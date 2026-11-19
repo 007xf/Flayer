@@ -1,0 +1,268 @@
+import Foundation
+import Security
+import LocalAuthentication
+#if canImport(Translation)
+import Translation
+#endif
+
+/// Only the account identifier belongs in app settings. The token belongs in Keychain.
+public protocol TranslationCredentialStoring {
+    func token(for account: String) throws -> String?
+    func setToken(_ token: String?, for account: String) throws
+}
+
+public struct TranslationCredentialStore: TranslationCredentialStoring {
+    public let service: String
+    public init(service: String = "org.flayer.translation") { self.service = service }
+
+    public func token(for account: String) throws -> String? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service, kSecAttrAccount as String: account,
+                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
+                                    kSecUseAuthenticationContext as String: context]
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = value as? Data, let token = String(data: data, encoding: .utf8) else {
+            throw SubtitleTranslationError.keychain(status)
+        }
+        return token
+    }
+
+    public func setToken(_ token: String?, for account: String) throws {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
+        guard let token, !token.isEmpty else {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw SubtitleTranslationError.keychain(status) }
+            return
+        }
+        let data = Data(token.utf8)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let created = SecItemAdd(item as CFDictionary, nil)
+            guard created == errSecSuccess else { throw SubtitleTranslationError.keychain(created) }
+        } else if status != errSecSuccess { throw SubtitleTranslationError.keychain(status) }
+    }
+}
+
+public struct DeepLXConfiguration: Codable, Sendable {
+    private static let tokenAccountPrefix = "flayer.deeplx."
+
+    /// Full POST endpoint, e.g. http://127.0.0.1:1188/translate. No implicit hosted service.
+    public let endpoint: URL
+    public let tokenAccount: String?
+    public let timeout: TimeInterval
+    public let maximumRetries: Int
+    public init(endpoint: URL, tokenAccount: String? = nil, timeout: TimeInterval = 30, maximumRetries: Int = 2) {
+        self.endpoint = endpoint; self.tokenAccount = tokenAccount
+        self.timeout = min(120, max(1, timeout.isFinite ? timeout : 30))
+        self.maximumRetries = min(3, max(0, maximumRetries))
+    }
+
+    static func validatedEndpoint(_ address: String) -> URL? {
+        guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)), tokenAccount(for: url) != nil else { return nil }
+        return url
+    }
+
+    /// Only scheme, host and port identify a stored token.
+    static func tokenAccount(for endpoint: URL) -> String? {
+        guard let host = endpoint.host?.lowercased(), !host.isEmpty,
+              let scheme = endpoint.scheme?.lowercased(),
+              endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil,
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)) else { return nil }
+        return tokenAccountPrefix + OpenAICompatibleConfiguration.origin(of: endpoint)
+    }
+
+    static func migrateLegacyToken(defaults: UserDefaults = .standard,
+                                   credentials: any TranslationCredentialStoring = TranslationCredentialStore()) {
+        let migratedKey = "flayer.translate.didMigrateDeepLXToken"
+        let legacyAccount = tokenAccountPrefix + "default"
+        guard !defaults.bool(forKey: migratedKey), let token = try? credentials.token(for: legacyAccount) else { return }
+
+        // A failed Keychain operation must not let a later endpoint edit rescope this token.
+        defaults.set(true, forKey: migratedKey)
+        defer { try? credentials.setToken(nil, for: legacyAccount) }
+        if let address = defaults.string(forKey: "flayer.translate.deeplxEndpoint"),
+           let endpoint = validatedEndpoint(address), let account = tokenAccount(for: endpoint) {
+            do {
+                if try credentials.token(for: account) == nil {
+                    try credentials.setToken(token, for: account)
+                }
+            } catch {
+                return
+            }
+        }
+    }
+}
+
+/// DeepLX's JSON API (not the different official DeepL /v2/translate API).
+/// Docs: https://deeplx.owo.network/endpoints/free.html
+/// This provider never logs request text, URL, token, error body or translated content.
+public final class DeepLXSubtitleTranslator: SubtitleTextTranslating {
+    private let configuration: DeepLXConfiguration
+    private let credentials: any TranslationCredentialStoring
+    private let session: URLSession
+    private let maximumResponseBytes = 1024 * 1024
+
+    public init(configuration: DeepLXConfiguration,
+                credentials: any TranslationCredentialStoring = TranslationCredentialStore(),
+                session: URLSession? = nil) throws {
+        guard let expectedAccount = DeepLXConfiguration.tokenAccount(for: configuration.endpoint) else {
+            throw SubtitleTranslationError.invalidEndpoint
+        }
+        if let account = configuration.tokenAccount, account != expectedAccount {
+            throw FlayerError(category: .translationAuth, message: FL("翻译凭证格式无效，请重新输入。"), recoveries: [.openSettings(.translation)])
+        }
+        self.configuration = configuration; self.credentials = credentials
+        if let session { self.session = session }
+        else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = configuration.timeout
+            config.timeoutIntervalForResource = configuration.timeout
+            config.httpCookieStorage = nil
+            config.urlCache = nil
+            self.session = URLSession(configuration: config, delegate: TranslationNoRedirectDelegate(), delegateQueue: nil)
+        }
+    }
+
+    public func translate(_ text: String, sourceLanguage: String, targetLanguage: String) async throws -> String {
+        try Task.checkCancellation()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 64 * 1024 else {
+            throw SubtitleTranslationError.invalidTranslation
+        }
+        let chunks = try Self.chunks(text, maximumUTF16Units: 1400)
+        var result = ""
+        for chunk in chunks {
+            let translated = try await translateChunk(chunk.text, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage)
+            result += translated.trimmingCharacters(in: .whitespacesAndNewlines) + chunk.separator
+        }
+        return result
+    }
+
+    private func translateChunk(_ text: String, sourceLanguage: String, targetLanguage: String) async throws -> String {
+        var request = URLRequest(url: configuration.endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = configuration.timeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let account = configuration.tokenAccount, let token = try credentials.token(for: account), !token.isEmpty {
+            guard !token.contains("\r"), !token.contains("\n") else { throw SubtitleTranslationError.invalidResponse }
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONEncoder().encode(DeepLXRequest(text: text, source_lang: Self.languageCode(sourceLanguage), target_lang: Self.languageCode(targetLanguage)))
+        for attempt in 0...configuration.maximumRetries {
+            try Task.checkCancellation()
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw SubtitleTranslationError.invalidResponse }
+            guard (200..<300).contains(http.statusCode) else {
+                if [429, 503].contains(http.statusCode), attempt < configuration.maximumRetries {
+                    let backoff = min(5, max(0.1, Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? (0.5 * pow(2, Double(attempt)))))
+                    try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+                    continue
+                }
+                throw SubtitleTranslationError.http(http.statusCode)
+            }
+            if response.expectedContentLength > Int64(maximumResponseBytes) { throw SubtitleTranslationError.responseTooLarge }
+            var data = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                guard data.count < maximumResponseBytes else { throw SubtitleTranslationError.responseTooLarge }
+                data.append(byte)
+            }
+            try Task.checkCancellation()
+            guard let result = try? JSONDecoder().decode(DeepLXResponse.self, from: data), result.code == 200,
+                  let translated = result.data, !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SubtitleTranslationError.invalidResponse
+            }
+            return translated
+        }
+        throw SubtitleTranslationError.invalidResponse
+    }
+
+    /// Current DeepLX anonymous endpoints cap requests at 1500 UTF-16 units.
+    /// Leave headroom, split at whitespace when available, never split a grapheme.
+    private static func chunks(_ text: String, maximumUTF16Units: Int) throws -> [(text: String, separator: String)] {
+        var chunks: [(String, String)] = []
+        var start = text.startIndex
+        while start < text.endIndex {
+            var cursor = start
+            var units = 0
+            var lastWhitespace: String.Index?
+            while cursor < text.endIndex {
+                let next = text.index(after: cursor)
+                let count = text[cursor..<next].utf16.count
+                if units + count > maximumUTF16Units { break }
+                units += count
+                cursor = next
+                if text[text.index(before: cursor)].isWhitespace { lastWhitespace = cursor }
+            }
+            guard cursor > start else { throw SubtitleTranslationError.invalidTranslation }
+            if cursor < text.endIndex, let whitespace = lastWhitespace,
+               text[start..<whitespace].utf16.count > maximumUTF16Units / 2 { cursor = whitespace }
+            let raw = String(text[start..<cursor])
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw SubtitleTranslationError.invalidTranslation }
+            let separator = cursor < text.endIndex && raw.last?.isWhitespace == true ? " " : ""
+            chunks.append((trimmed, separator))
+            start = cursor
+        }
+        return chunks
+    }
+
+    private static func languageCode(_ language: String) -> String {
+        let lower = language.lowercased().replacingOccurrences(of: "_", with: "-")
+        if lower == "auto" { return "auto" }
+        if lower == "zh-hans" || lower == "zh-cn" { return "ZH" }
+        if lower == "zh-hant" || lower == "zh-tw" { return "ZH-HANT" }
+        return lower.uppercased()
+    }
+}
+
+private struct DeepLXRequest: Encodable { let text: String; let source_lang: String; let target_lang: String }
+private struct DeepLXResponse: Decodable { let code: Int; let data: String? }
+
+final class TranslationNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        // Never send a configured token to a redirect destination.
+        completionHandler(nil)
+    }
+}
+
+#if canImport(Translation)
+/// The same session adapter also accepts macOS 15+ sessions supplied by SwiftUI .translationTask.
+/// Keep all calls on the actor that owns the session; Apple's session is not Sendable.
+@available(macOS 15.0, *)
+@MainActor
+public final class AppleSubtitleTranslator: @preconcurrency SubtitleTextTranslating {
+    private let session: TranslationSession
+    public init(session: TranslationSession) { self.session = session }
+
+    /// A real headless API, available on macOS 26+. It never downloads models silently.
+    @available(macOS 26.0, *)
+    public convenience init(installedSource sourceLanguage: String, targetLanguage: String) throws {
+        guard !sourceLanguage.isEmpty, sourceLanguage.lowercased() != "auto" else { throw SubtitleTranslationError.sourceLanguageRequired }
+        self.init(session: TranslationSession(installedSource: Locale.Language(identifier: sourceLanguage), target: Locale.Language(identifier: targetLanguage)))
+    }
+
+    public func translate(_ text: String, sourceLanguage: String, targetLanguage: String) async throws -> String {
+        try Task.checkCancellation()
+        if #available(macOS 26.0, *), !(await session.isReady) { throw SubtitleTranslationError.appleModelsNotInstalled }
+        let response = try await withTaskCancellationHandler(operation: {
+            try await session.translate(text)
+        }, onCancel: { [weak self] in
+            Task { @MainActor in
+                if #available(macOS 26.0, *) { self?.session.cancel() }
+            }
+        })
+        try Task.checkCancellation()
+        return response.targetText
+    }
+}
+#endif

@@ -1,0 +1,55 @@
+{
+  "description": "The surround data file of the application and where it comes from. scripts/package-flayer.py copies the file to Contents/Resources/AudioData/ in both editions, checks its SHA-256 and size against this record, writes the licence text and the attribution lines below into Contents/Resources/Licenses/AudioData-SADIE-II/, and refuses to package without the file. scripts/make-surround-data.py makes the file from the source member and, with --check, proves that the committed file equals it apart from the dropped positions; the release never runs that script.",
+  "files": [
+    {
+      "file": "SADIE-II-D1-KU100-48k-subset.sofa",
+      "dest": "AudioData/SADIE-II-D1-KU100-48k-subset.sofa",
+      "bytes": 815342,
+      "sha256": "d9fc9c950eac23e750de7591b37a437fd7e5081fcbc95017172f526d7075ba2e",
+      "format": "SOFA (AES69), convention SimpleFreeFieldHRIR 1.0, 48 kHz, 256 taps, 2 receivers, FIR",
+      "use": "HRTF data for the sofalizer filter of FFmpeg (headphone surround of 5.1 and 7.1 sound); loaded at run time from a separate file, it is not linked into any program",
+      "licence": "Apache-2.0",
+      "licenceFile": "LICENSE-SADIE-II.txt",
+      "licenceFileSHA256": "49bbe9114e49214df2ccc324cb3ac8d1d1aa1c3a0947f94c286765e86647b32e",
+      "licenceFileBytes": 11558,
+      "copyright": "Copyright 2018, University of York",
+      "modified": true,
+      "modification": "Subset of the source file: 193 of its 8802 measurement positions are kept (elevation 0 and 45 degrees at every 5 degrees of azimuth, elevation 30 and 60 degrees at every 15 degrees, and elevation 90 degrees). Impulse responses, sampling rate, delays, geometry and all global attributes are copied unchanged; the attributes History and Comment carry a sentence that states the change, and DateModified is 2026-11-16. Made with scripts/make-surround-data.py; the reason is load time (the full file takes about 0.9 s to load and the filter graph is rebuilt on every seek).",
+      "madeOn": "2026-11-16",
+      "positionsKept": 193,
+      "positionsInSource": 8802,
+      "subsetRule": "Source positions are kept when the elevation is 0 or 45 degrees and the azimuth is a multiple of 5 degrees, or the elevation is 30 or 60 degrees and the azimuth is a multiple of 15 degrees, or the elevation is 90 degrees (72 + 72 + 24 + 24 + 1).",
+      "makeCommand": "python3 scripts/make-surround-data.py SOURCE.sofa OUTPUT.sofa --date 2026-11-16",
+      "checkCommand": "python3 scripts/make-surround-data.py --check SOURCE.sofa third_party/audio-data/SADIE-II-D1-KU100-48k-subset.sofa",
+      "source": {
+        "database": "SADIE II Database, subject D1 (Neumann KU100), version V2-2",
+        "recordURL": "https://zenodo.org/records/12092466",
+        "doi": "10.5281/zenodo.12092466",
+        "doiURL": "https://doi.org/10.5281/zenodo.12092466",
+        "projectPage": "https://www.york.ac.uk/sadie-project/database.html",
+        "downloadURL": "https://zenodo.org/api/records/12092466/files/D1_HRIR_SOFA.zip/content",
+        "archive": "D1_HRIR_SOFA.zip",
+        "archiveBytes": 38151804,
+        "archiveMD5": "4850c1eb8e63e2d4f605edcdb4d5c883",
+        "archiveMD5Origin": "published in the file list of the Zenodo record",
+        "archiveSHA256": "366321fa78f211bacc0ec6bea96701625b196a5db54ec16748b0eab0b9705f75",
+        "member": "D1_48K_24bit_256tap_FIR_SOFA.sofa",
+        "memberBytes": 36310650,
+        "memberSHA256": "9af7cb19531e52fb7ae8ec92621e6ab62b1d5fe584b3742be36699a0ddb0ccd4",
+        "recordLicence": "apache2.0 (licence field of the Zenodo record)",
+        "recordLicenceFile": "LICENSE.txt of the record, 11558 bytes, identical to LICENSE-SADIE-II.txt",
+        "fileLicenceAttribute": "the file's own License attribute: Copyright 2018, University of York, Licensed under the Apache License, Version 2.0"
+      }
+    }
+  ],
+  "attribution": [
+    "SADIE II Database, subject D1 (Neumann KU100), version V2-2. Data file: SADIE-II-D1-KU100-48k-subset.sofa.",
+    "Copyright 2018, University of York. SADIE Database Copyright 2018 The University of York.",
+    "This product includes data developed at The Audio Lab, University of York, UK.",
+    "Licensed under the Apache License, Version 2.0 (the text is in LICENSE-SADIE-II.txt, and at https://www.apache.org/licenses/LICENSE-2.0). The data is not covered by the GNU General Public License of the program.",
+    "Source: https://www.york.ac.uk/sadie-project/database.html and https://doi.org/10.5281/zenodo.12092466 (record 12092466, version V2-2).",
+    "Reference: A Perceptual Evaluation of Individual and Non-Individual HRTFs: A Case Study of the SADIE II Database, Applied Sciences 8(11):2029, https://doi.org/10.3390/app8112029.",
+    "Changes by the Flayer project: this file is a modified copy of D1_48K_24bit_256tap_FIR_SOFA.sofa. 193 of its 8802 measurement positions are kept (elevation 0 and 45 degrees at every 5 degrees of azimuth, elevation 30 and 60 degrees at every 15 degrees, and elevation 90 degrees); the impulse responses and all other data are unchanged; History, Comment and DateModified record the change.",
+    "Provided \"AS IS\", without warranties or conditions of any kind; the University of York makes no representation about the contents."
+  ]
+}

@@ -1,0 +1,104 @@
+Flayer native live-stream danmaku source and protocol notices
+(Bilibili, Douyu, Huya, Douyin, Twitch)
+
+Flayer's Swift Tars reader, writer, Network.framework transport, Webcast protobuf
+reader, bounded gzip decoder, WebKit page instrumentation and lifecycle are
+original implementations. No upstream signing JavaScript or signature assets
+are included. Protocol field identities are interoperability facts referenced
+from these public sources:
+
+1. Tars Foundation protocol documentation (TarsCloud/Tars)
+   https://tarscloud.github.io/TarsDocs/base/tars-protocol.html
+   https://github.com/TarsCloud/Tars
+   observed HEAD 1f6167b0f69188cebc0d62239edfe75f9db0dc2d (2026-10-29)
+   Documentation/wire-format reference only; no Tars runtime source is copied.
+
+2. BacooTang/huya-danmu
+   https://github.com/BacooTang/huya-danmu
+   commit c79a99fafa2de9fb50c54ce74384359ec7908c83
+   package.json declares MIT and author BacooTang. At that commit the repository
+   contains no standalone LICENSE. This declaration is recorded as supplied;
+   no missing copyright/license text has been invented. Only Huya protocol field
+   identities were referenced, not the JavaScript Tars/runtime implementation.
+
+3. ymstar/dyhub
+   https://github.com/ymstar/dyhub
+   commit 77ab1fbb3ac6cb0886af40cf32865d998d9e6aab
+   src/proto/douyin.proto.ts field-name/number reference only. MIT project license
+   reproduced below for clarity. Its third_party/douyin-sign directory contains
+   separately licensed AGPL signing assets: none are copied, run or distributed
+   by Flayer. Authentication and signing remain inside the first-party Douyin
+   webpage running in Flayer's isolated WebKit context.
+
+4. Bilibili, Douyu and Twitch
+   Flayer's Bilibili connector (16-byte packet framing, public web request
+   signature), Douyu connector (text-framed STT protocol) and Twitch connector
+   (anonymous, read-only chat over Twitch's IRC WebSocket) are original Swift
+   implementations of the platforms' public protocols. These public projects
+   were read as references for protocol details; none of their code is included:
+   - xfgryujk/blivedm (MIT), https://github.com/xfgryujk/blivedm (Bilibili)
+   - xiaoyaocz/dart_simple_live (GPL-3.0), https://github.com/xiaoyaocz/dart_simple_live
+     (Bilibili, Douyu)
+   No reference commit was recorded for these three platforms.
+
+5. Streamlink
+   https://github.com/streamlink/streamlink (BSD 2-clause licence)
+   The Huya CDN signing routine (HuyaSigner) is based on Streamlink's public
+   protocol implementation. Streamlink's copyright notice and licence conditions
+   are reproduced in THIRD_PARTY_NOTICES.md, section 3.4.
+
+----- ymstar/dyhub MIT license -----
+
+MIT License
+
+Copyright (c) 2026 DyHub Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----- Tars project BSD license (reference only) -----
+
+BSD 3-Clause License
+
+Copyright (c) 2020, THE TARS FOUNDATION
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

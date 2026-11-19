@@ -1,0 +1,889 @@
+import SwiftUI
+
+/// Floating glass transport. In windows wide enough it is one capsule with a single row; narrower than
+/// `FlayerMetrics.transportSingleRowBreakpoint` it keeps the two-row layout (timeline above, controls below).
+struct TransportBarView: View {
+    let session: FlayerSession
+    private var model: FlayerPlayerModel { session.model }
+    private var ui: FlayerUIState { session.ui }
+
+    /// How much of the control set fits in the bar at the available width. What does not fit lives in the
+    /// overflow menu (`TransportMoreMenu`), so every control stays reachable.
+    enum Tier: Equatable {
+        /// Single row that keeps ±10 s and, with a queue, next beside the play button.
+        case full
+        /// Single row; ±10 s and next move to the overflow menu as well.
+        case medium
+        /// Two rows.
+        case compact
+
+        init(width: CGFloat) {
+            if width < FlayerMetrics.transportSingleRowBreakpoint { self = .compact }
+            else if width < FlayerMetrics.transportFullBreakpoint { self = .medium }
+            else { self = .full }
+        }
+    }
+
+    /// One control of the bar. Previous, the audio-track menu, 画面效果, AirPlay (unless a route is in use or was
+    /// revealed), 截图 and the inspector are not in the bar at any width: they live in `TransportMoreMenu`.
+    enum Control: Hashable {
+        case seekBack, play, seekForward, next, timeline, volume, speed, subtitles, airPlay, fullscreen, more
+    }
+
+    /// The controls the bar shows, in order, for a window content width and playback state. The view is built from this
+    /// list, so it is the single place that decides what each tier carries. The quality menu of a web or live source is
+    /// not listed: it is the same in every tier and depends on the source, not on the width.
+    static func controls(width: CGFloat, queueCount: Int, seekable: Bool, airPlayShown: Bool) -> [Control] {
+        let tier = Tier(width: width)
+        var list: [Control] = []
+        switch tier {
+        case .compact:
+            // The two-row layout keeps ±10 s, dimmed when the source cannot seek.
+            list = [.seekBack, .play, .seekForward, .timeline, .volume, .speed, .subtitles]
+        case .medium:
+            list = [.play, .timeline, .volume, .speed, .subtitles]
+        case .full:
+            // A live stream that cannot seek has no use for the ±10 s buttons, so they are left out rather than dimmed.
+            if seekable { list.append(.seekBack) }
+            list.append(.play)
+            if seekable { list.append(.seekForward) }
+            if queueCount > 1 { list.append(.next) }
+            list += [.timeline, .volume, .speed, .subtitles]
+        }
+        if airPlayShown { list.append(.airPlay) }
+        list += [.fullscreen, .more]
+        return list
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let tier = Tier(width: proxy.size.width)
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Group {
+                    if tier == .compact {
+                        twoRows
+                            .padding(.horizontal, FlayerSpace.pill)
+                            .padding(.vertical, FlayerSpace.control)
+                            .flayerGlass(.chrome, cornerRadius: FlayerRadius.transport)
+                    } else {
+                        singleRow(width: proxy.size.width)
+                            .padding(.horizontal, FlayerSpace.md)
+                            .padding(.vertical, FlayerSpace.sm)
+                            .flayerGlass(.chrome, in: Capsule())
+                    }
+                }
+                .flayerShadow(.hud)
+                .frame(maxWidth: FlayerMetrics.transportMaxWidth)
+                .background(GeometryReader { barProxy in
+                    Color.clear.preference(key: FlayerTransportMinYKey.self,
+                                           value: barProxy.frame(in: .named(FlayerChromeSpace.name)).minY)
+                })
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: FlayerMetrics.transportHeight)
+    }
+
+    // MARK: Single row
+
+    private func singleRow(width: CGFloat) -> some View {
+        let controls = TransportBarView.controls(width: width, queueCount: session.controller.playlist.items.count,
+                                                 seekable: model.live == nil || model.capabilities.canSeek,
+                                                 airPlayShown: AirPlayRouteButton.isShown(compact: true, session: session))
+        return HStack(spacing: FlayerSpace.sm) {
+            if controls.contains(.seekBack) { seekButton(-10, symbol: "gobackward.10", label: FL("后退 10 秒")) }
+            TransportPlayButton(session: session)
+            if controls.contains(.seekForward) { seekButton(10, symbol: "goforward.10", label: FL("前进 10 秒")) }
+            if controls.contains(.next) { nextButton }
+            timeline(clearance: FlayerSpace.xl)
+            qualityMenu.padding(.horizontal, FlayerSpace.sm)
+            HStack(spacing: FlayerSpace.xxs) {
+                VolumeControl(session: session, compact: false)
+                SpeedMenu(session: session)
+                TrackMenu(session: session, kind: .subtitle)
+                if controls.contains(.airPlay) { AirPlayRouteButton(session: session) }
+                fullscreenButton
+                // ±10 s is in the menu exactly when the tier leaves them out of the bar.
+                TransportMoreMenu(session: session, showsSeek: Tier(width: width) == .medium)
+            }
+        }
+        .frame(minHeight: FlayerMetrics.transportRowHeight)
+    }
+
+    // MARK: Two rows
+
+    private var twoRows: some View {
+        VStack(spacing: FlayerSpace.gap) {
+            timeline(clearance: FlayerSpace.lg + FlayerSpace.xs)
+            HStack(spacing: FlayerSpace.xs) {
+                HStack(spacing: FlayerSpace.xxs) {
+                    seekButton(-10, symbol: "gobackward.10", label: FL("后退 10 秒"))
+                    playButton(size: FlayerMetrics.iconButtonLarge)
+                    seekButton(10, symbol: "goforward.10", label: FL("前进 10 秒"))
+                }
+                Spacer(minLength: FlayerSpace.sm)
+                qualityMenu
+                Spacer(minLength: FlayerSpace.sm)
+                HStack(spacing: FlayerSpace.xxs) {
+                    VolumeControl(session: session, compact: true)
+                    SpeedMenu(session: session)
+                    TrackMenu(session: session, kind: .subtitle)
+                    if AirPlayRouteButton.isShown(compact: true, session: session) { AirPlayRouteButton(session: session) }
+                    fullscreenButton
+                    TransportMoreMenu(session: session, showsSeek: false)
+                }
+            }
+        }
+    }
+
+    // MARK: Pieces
+
+    /// Elapsed, timeline and duration (or the live timeline), as one flexible group.
+    @ViewBuilder
+    private func timeline(clearance: CGFloat) -> some View {
+        if model.live != nil && model.duration == nil {
+            LiveTimelineView(session: session)
+        } else {
+            HStack(spacing: FlayerSpace.control) {
+                Text(FlayerFormat.time(model.position))
+                    .flayerFont(.time)
+                    .foregroundStyle(FlayerPalette.textSecondary)
+                    .flayerLineLimitOutsideZh(1)
+                    .frame(minWidth: FlayerMetrics.transportTimeWidth, alignment: .trailing)
+                ScrubberView(session: session, previewClearance: clearance)
+                Button {
+                    ui.showRemainingTime.toggle()
+                } label: {
+                    Text(durationText)
+                        .flayerFont(.time)
+                        .foregroundStyle(FlayerPalette.textSecondary)
+                        .flayerLineLimitOutsideZh(1)
+                        .frame(minWidth: FlayerMetrics.transportDurationWidth, alignment: .leading)
+                }
+                .buttonStyle(FlayerPlainButtonStyle()).focusEffectDisabled()
+                .help(FL("切换总时长/剩余时间"))
+                .accessibilityLabel(ui.showRemainingTime ? FL("剩余时间") : FL("总时长"))
+                .accessibilityValue(durationText)
+                .accessibilityHint(FL("切换总时长/剩余时间"))
+                // Live with a seekable window: one click back to the newest picture.
+                if model.live != nil, let duration = model.duration, model.position < duration - 10 {
+                    let pill = FlayerPillButton(title: FL("回到直播"), symbol: "dot.radiowaves.left.and.right", style: .secondary, size: .compact) {
+                        session.controller.seek(.liveEdge)
+                    }
+                    if FlayerL10n.current == .zhHans {
+                        pill
+                    } else {
+                        pill.fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func playButton(size: CGFloat) -> some View {
+        FlayerIconButton(symbol: session.isPlaying ? "pause.fill" : "play.fill",
+                         label: session.isPlaying ? FL("暂停") : FL("播放"),
+                         size: size, symbolSize: FlayerGlyph.lg) {
+            session.togglePlay()
+        }
+    }
+
+    private func seekButton(_ seconds: Double, symbol: String, label: String) -> some View {
+        FlayerIconButton(symbol: symbol, label: label, isEnabled: model.capabilities.canSeek) { session.seekRelative(seconds) }
+    }
+
+    private var nextButton: some View {
+        FlayerIconButton(symbol: "forward.end.fill", label: FL("下一个"),
+                         isEnabled: session.controller.playlist.currentIndex + 1 < session.controller.playlist.items.count) {
+            session.controller.playlist.play(at: session.controller.playlist.currentIndex + 1)
+        }
+    }
+
+    private var fullscreenButton: some View {
+        FlayerIconButton(symbol: ui.isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                         label: ui.isFullscreen ? FL("退出全屏") : FL("全屏")) {
+            session.onToggleFullscreen?()
+        }
+    }
+
+    private var durationText: String {
+        guard let duration = model.duration else { return "--:--" }
+        return ui.showRemainingTime ? "-" + FlayerFormat.time(max(duration - model.position, 0)) : FlayerFormat.time(duration)
+    }
+
+    /// The quality picker of a live room or of a web video; nothing for local files.
+    @ViewBuilder
+    private var qualityMenu: some View {
+        if let live = model.live {
+            Menu {
+                ForEach(live.variants) { variant in
+                    Button(FlayerL10n.displayWords(variant.label) + (variant.id == live.selectedVariantID ? " ✓" : "")) {
+                        Task { try? await session.controller.selectLiveVariant(variant.id) }
+                    }
+                }
+            } label: {
+                Text(live.variants.first(where: { $0.id == live.selectedVariantID }).map { FlayerL10n.displayWords($0.label) } ?? FL("自动画质"))
+                    .flayerFont(.caption)
+                    .flayerLineLimitOutsideZh(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(FL("切换画质"))
+        } else if session.controller.webQuality.isAvailable {
+            WebQualityMenu(session: session)
+        }
+    }
+}
+
+extension FlayerMetrics {
+    /// How far above the bottom edge of a window of this width the visible transport reaches, plus a gap. Subtitles
+    /// are lifted by this much while the transport shows, so they never run behind it.
+    static func transportClearance(windowWidth: CGFloat) -> CGFloat {
+        let tier = TransportBarView.Tier(width: windowWidth - FlayerSpace.chromeInset * 2)
+        let bar = tier == .compact ? transportHeight : transportRowHeight + FlayerSpace.sm * 2
+        return bar + FlayerSpace.chromeInset + FlayerSpace.md
+    }
+}
+
+/// Quality of a non-live web video (YouTube, Bilibili VOD…), where live rooms show theirs.
+/// The label names what plays now; the check mark is on the choice.
+struct WebQualityMenu: View {
+    let session: FlayerSession
+
+    var body: some View {
+        let quality = session.controller.webQuality
+        let automatic = quality.choice == .automatic
+        Menu {
+            Button(FL("自动（最高）") + (automatic ? " ✓" : "")) { session.selectWebQuality(nil) }
+            ForEach(quality.entries) { entry in
+                Button(entry.label + (!automatic && entry.id == quality.selectedEntryID ? " ✓" : "")) { session.selectWebQuality(entry.id) }
+            }
+        } label: {
+            Text(quality.isSwitching ? FL("正在切换…") : quality.playingLabel ?? FL("自动画质"))
+                .flayerFont(.caption)
+                .flayerLineLimitOutsideZh(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(FL("切换清晰度"))
+        .accessibilityLabel(FL("清晰度"))
+        .accessibilityValue(quality.playingLabel ?? FL("自动画质"))
+    }
+}
+
+// MARK: - Scrubber
+
+private final class ScrubberState: ObservableObject {
+    @Published var hoverFraction: Double?
+    @Published var dragFraction: Double?
+    @Published var thumbnail: CGImage?
+    var thumbnailTask: Task<Void, Never>?
+    var lastThumbnailSecond = -1
+}
+
+struct ScrubberView: View {
+    let session: FlayerSession
+    /// Distance from the top of the timeline to the bottom of the preview bubble, so the bubble clears the bar around it.
+    var previewClearance: CGFloat = FlayerSpace.xl
+    @StateObject private var state = ScrubberState()
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    private var model: FlayerPlayerModel { session.model }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let duration = max(model.duration ?? 0, 0.001)
+            let played = state.dragFraction ?? min(max(model.position / duration, 0), 1)
+            let active = state.hoverFraction != nil || state.dragFraction != nil
+            let track: CGFloat = active ? FlayerMetrics.scrubberHoverHeight : FlayerMetrics.scrubberHeight
+            let options = session.ui.options
+            ZStack(alignment: .leading) {
+                Capsule().fill(FlayerPalette.trackBackground).frame(height: track)
+                ForEach(Array(model.bufferedRanges.enumerated()), id: \.offset) { _, range in
+                    Capsule().fill(FlayerPalette.trackBuffered)
+                        .frame(width: max(0, CGFloat((range.upperBound - range.lowerBound) / duration) * width), height: track)
+                        .offset(x: CGFloat(range.lowerBound / duration) * width)
+                }
+                if let a = model.abLoop.start {
+                    let b = model.abLoop.end ?? model.position
+                    Rectangle().fill(FlayerPalette.loopRange)
+                        .frame(width: max(2, CGFloat((b - a) / duration) * width), height: track + 4)
+                        .offset(x: CGFloat(a / duration) * width)
+                }
+                Capsule().fill(FlayerPalette.played).frame(width: max(track, CGFloat(played) * width), height: track)
+                if options.seekbarShowsMarkers {
+                    ForEach(model.chapters.dropFirst()) { chapter in
+                        Rectangle().fill(FlayerPalette.chapterMarker)
+                            .frame(width: FlayerMetrics.scrubMarkerWidth, height: track)
+                            .offset(x: CGFloat(chapter.start / duration) * width - FlayerMetrics.scrubMarkerWidth / 2)
+                    }
+                    ForEach(model.bookmarks) { mark in
+                        Circle().fill(FlayerPalette.warning).frame(width: FlayerMetrics.scrubBookmarkDiameter, height: FlayerMetrics.scrubBookmarkDiameter)
+                            .offset(x: CGFloat(mark.time / duration) * width - FlayerMetrics.scrubBookmarkDiameter / 2, y: -track)
+                    }
+                }
+                Circle().fill(FlayerPalette.played)
+                    .frame(width: active ? FlayerMetrics.scrubThumbDiameter : 0, height: active ? FlayerMetrics.scrubThumbDiameter : 0)
+                    .flayerShadow(.thumb)
+                    .offset(x: CGFloat(played) * width - FlayerMetrics.scrubThumbDiameter / 2)
+                if let hover = state.dragFraction ?? state.hoverFraction,
+                   options.seekbarShowsTime || (options.seekbarShowsThumbnail && state.thumbnail != nil) {
+                    previewBubble(time: hover * duration)
+                        .offset(x: min(max(CGFloat(hover) * width - FlayerMetrics.scrubPreviewWidth / 2, 0), width - FlayerMetrics.scrubPreviewWidth),
+                                y: -previewClearance - FlayerMetrics.transportScrubberHeight / 2 - previewHeight / 2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    let fraction = min(max(Double(point.x / width), 0), 1)
+                    state.hoverFraction = fraction
+                    requestThumbnail(at: fraction * duration)
+                case .ended:
+                    state.hoverFraction = nil
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { gesture in
+                    guard model.capabilities.canSeek else { return }
+                    let fraction = min(max(Double(gesture.location.x / width), 0), 1)
+                    state.dragFraction = fraction
+                    requestThumbnail(at: fraction * duration)
+                }
+                .onEnded { gesture in
+                    guard model.capabilities.canSeek else { return }
+                    let fraction = min(max(Double(gesture.location.x / width), 0), 1)
+                    state.dragFraction = nil
+                    session.controller.seek(.absolute(fraction * duration))
+                })
+            .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: active)
+        }
+        .frame(height: FlayerMetrics.transportScrubberHeight)
+        // Keyboard navigation: ←/→ seek like the player keys (⇧ for the long step), ↑/↓ keep the volume.
+        .flayerKeyAdjustable { press in
+            let prefs = FlayerPreferencesStore.shared.value
+            let step = press.modifiers.contains(.shift) ? prefs.seekStepLong : prefs.seekStepShort
+            switch press.key {
+            case .leftArrow: session.seekRelative(-step)
+            case .rightArrow: session.seekRelative(step)
+            case .upArrow: session.changeVolume(by: prefs.volumeStep)
+            case .downArrow: session.changeVolume(by: -prefs.volumeStep)
+            default: return false
+            }
+            return true
+        }
+        .accessibilityElement()
+        .accessibilityLabel(FL("播放进度"))
+        .accessibilityValue(Text("\(FlayerFormat.time(model.position)) / \(FlayerFormat.time(model.duration ?? 0))"))
+        .accessibilityAdjustableAction { direction in
+            session.seekRelative(direction == .increment ? 10 : -10)
+        }
+    }
+
+    /// Height of the preview bubble: with a picture, or just the time.
+    private var previewHeight: CGFloat {
+        state.thumbnail == nil || !session.ui.options.seekbarShowsThumbnail ? FlayerMetrics.scrubPreviewShortHeight : FlayerMetrics.scrubPreviewTallHeight
+    }
+
+    private func previewBubble(time: Double) -> some View {
+        VStack(spacing: FlayerSpace.xs) {
+            if let image = state.thumbnail, session.ui.options.seekbarShowsThumbnail {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: FlayerMetrics.scrubPreviewImageWidth, height: FlayerMetrics.scrubPreviewImageHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous))
+            }
+            if session.ui.options.seekbarShowsTime {
+                HStack(spacing: FlayerSpace.gap) {
+                    Text(FlayerFormat.time(time)).flayerFont(.time).foregroundStyle(FlayerPalette.textPrimary)
+                    if let chapter = model.chapters.last(where: { $0.start <= time }) {
+                        Text(chapter.title).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(FlayerSpace.xs)
+        .frame(width: FlayerMetrics.scrubPreviewWidth)
+        .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
+        .flayerShadow(.popover)
+        .frame(height: previewHeight, alignment: .bottom)
+    }
+
+    private func requestThumbnail(at seconds: Double) {
+        guard model.capabilities.supportsThumbnails, session.ui.options.seekbarShowsThumbnail else { return }
+        let second = Int(seconds)
+        guard second != state.lastThumbnailSecond else { return }
+        state.lastThumbnailSecond = second
+        state.thumbnailTask?.cancel()
+        state.thumbnailTask = Task { @MainActor [state, session] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            let image = await session.controller.thumbnail(at: Double(second), maxPixelWidth: 344)
+            guard !Task.isCancelled else { return }
+            state.thumbnail = image
+        }
+    }
+}
+
+struct LiveTimelineView: View {
+    let session: FlayerSession
+
+    /// Laid-out choice of the active `LiveTimelineView` row inside the transport bar (observed by layout tests).
+    struct LaidOutState: Equatable, Sendable {
+        var visibleElapsed: String?
+        var elapsedHelp: String?
+        var elapsedAccessibilityLabel: String?
+        var visibleLatency: String?
+        var height: CGFloat = 0
+    }
+
+    struct LaidOutStateKey: PreferenceKey {
+        static let defaultValue: LaidOutState? = nil
+        static func reduce(value: inout LaidOutState?, nextValue: () -> LaidOutState?) {
+            if let next = nextValue() { value = next }
+        }
+    }
+
+    struct ElapsedTexts: Equatable {
+        var full: String
+        var short: String
+    }
+
+    struct ElapsedPresentation: Equatable {
+        var visible: String
+        var help: String?
+        var accessibilityLabel: String?
+    }
+
+    static func elapsedTexts(seconds: Double) -> ElapsedTexts {
+        let short = FlayerFormat.liveElapsed(seconds)
+        return ElapsedTexts(full: FL("已开播 ") + short, short: short)
+    }
+
+    static func elapsedPresentation(_ elapsed: ElapsedTexts, short: Bool) -> ElapsedPresentation {
+        if short {
+            return ElapsedPresentation(visible: elapsed.short, help: elapsed.full, accessibilityLabel: elapsed.full)
+        }
+        return ElapsedPresentation(visible: elapsed.full, help: nil, accessibilityLabel: nil)
+    }
+
+    var body: some View {
+        if FlayerL10n.current == .zhHans {
+            zhBody
+        } else {
+            localizedBody
+        }
+    }
+
+    /// Simplified Chinese presentation preserved verbatim from `71bfd96` across every bar width and state (T6).
+    private var zhBody: some View {
+        let latencyText = session.model.live?.latencySeconds.map { FlayerL10n.decimal(FL("延迟 %.1fs"), $0) }
+        return HStack(spacing: FlayerSpace.md) {
+            HStack(spacing: FlayerSpace.xs) {
+                FlayerLiveDot()
+                Text(FL("直播中")).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
+            }
+            Capsule().fill(FlayerPalette.liveTrack).frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
+            if let latencyText {
+                Text(latencyText).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
+            }
+            if let live = session.model.live, live.isReconnecting {
+                // One line: the live line (the flexible capsule) gives way, so the status does not wrap inside the bar.
+                let status = live.reconnectAttempt > 0 ? FL("重连中（第 \(live.reconnectAttempt) 次）") : FL("重连中…")
+                Text(status)
+                    .flayerFont(.caption).foregroundStyle(FlayerPalette.warning)
+                    .flayerSingleLine(status).layoutPriority(1)
+            } else if let started = session.model.live?.startedAt {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    let shown = FL("已开播 ") + FlayerFormat.liveElapsed(context.date.timeIntervalSince(started))
+                    Text(shown)
+                        .flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+                        .background(GeometryReader { proxy in
+                            Color.clear.preference(key: LaidOutStateKey.self,
+                                                   value: LaidOutState(visibleElapsed: shown, elapsedHelp: nil, elapsedAccessibilityLabel: nil,
+                                                                       visibleLatency: latencyText, height: proxy.size.height))
+                        })
+                }
+            }
+        }
+        .frame(minHeight: FlayerMetrics.transportScrubberHeight)
+        // Observation only (a background never takes part in sizing): reports latency and row height for the states that show no
+        // elapsed text. The elapsed text above reports its own, later and therefore winning, value.
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: LaidOutStateKey.self,
+                                   value: LaidOutState(visibleElapsed: nil, elapsedHelp: nil, elapsedAccessibilityLabel: nil,
+                                                       visibleLatency: latencyText, height: proxy.size.height))
+        })
+    }
+
+    /// Non-Chinese presentation (T-S8 / T6): every text stays on one line, latency is never dropped, and elapsed shortens to
+    /// duration alone (with full sentence in tooltip and accessibility label) only when the full text would otherwise wrap.
+    private var localizedBody: some View {
+        let latencyText = session.model.live?.latencySeconds.map { FlayerL10n.decimal(FL("延迟 %.1fs"), $0) }
+        return Group {
+            if let live = session.model.live, live.isReconnecting {
+                let status = live.reconnectAttempt > 0 ? FL("重连中（第 \(live.reconnectAttempt) 次）") : FL("重连中…")
+                singleLineRow(latency: latencyText, flexibleBadgeAndLatency: true) {
+                    Text(status)
+                        .flayerFont(.caption).foregroundStyle(FlayerPalette.warning)
+                        .flayerSingleLine(status).layoutPriority(1)
+                }
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(key: LaidOutStateKey.self,
+                                           value: LaidOutState(visibleElapsed: nil, elapsedHelp: nil, elapsedAccessibilityLabel: nil,
+                                                               visibleLatency: latencyText, height: proxy.size.height))
+                })
+            } else if let started = session.model.live?.startedAt {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    let elapsed = Self.elapsedTexts(seconds: context.date.timeIntervalSince(started))
+                    ViewThatFits(in: .horizontal) {
+                        singleLineRow(latency: latencyText, flexibleBadgeAndLatency: false) {
+                            elapsedText(elapsed, short: false, flexible: false, latency: latencyText)
+                        }
+                        singleLineRow(latency: latencyText, flexibleBadgeAndLatency: false) {
+                            elapsedText(elapsed, short: true, flexible: false, latency: latencyText)
+                        }
+                        singleLineRow(latency: latencyText, flexibleBadgeAndLatency: true) {
+                            elapsedText(elapsed, short: true, flexible: true, latency: latencyText)
+                        }
+                    }
+                }
+            } else {
+                singleLineRow(latency: latencyText, flexibleBadgeAndLatency: true) { EmptyView() }
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: LaidOutStateKey.self,
+                                               value: LaidOutState(visibleElapsed: nil, elapsedHelp: nil, elapsedAccessibilityLabel: nil,
+                                                                   visibleLatency: latencyText, height: proxy.size.height))
+                    })
+            }
+        }
+        .frame(minHeight: FlayerMetrics.transportScrubberHeight)
+    }
+
+    private func singleLineRow<Trailing: View>(latency: String?, flexibleBadgeAndLatency: Bool, @ViewBuilder trailing: () -> Trailing) -> some View {
+        let liveLabel = FL("直播中")
+        return HStack(spacing: FlayerSpace.md) {
+            HStack(spacing: FlayerSpace.xs) {
+                FlayerLiveDot()
+                if flexibleBadgeAndLatency {
+                    Text(liveLabel).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
+                        .flayerSingleLine(liveLabel)
+                } else {
+                    Text(liveLabel).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            Capsule().fill(FlayerPalette.liveTrack).frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
+            if let latency {
+                if flexibleBadgeAndLatency {
+                    Text(latency).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
+                        .flayerSingleLine(latency).layoutPriority(1)
+                } else {
+                    Text(latency).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            trailing()
+        }
+    }
+
+    @ViewBuilder
+    private func elapsedText(_ elapsed: ElapsedTexts, short: Bool, flexible: Bool, latency: String?) -> some View {
+        let presentation = Self.elapsedPresentation(elapsed, short: short)
+        let reported = LaidOutState(
+            visibleElapsed: presentation.visible,
+            elapsedHelp: flexible ? elapsed.full : presentation.help,
+            elapsedAccessibilityLabel: flexible ? elapsed.full : presentation.accessibilityLabel,
+            visibleLatency: latency
+        )
+        if flexible {
+            Text(presentation.visible)
+                .flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+                .flayerSingleLine(elapsed.full)
+                .background(GeometryReader { proxy in
+                    var state = reported; state.height = proxy.size.height
+                    return Color.clear.preference(key: LaidOutStateKey.self, value: state)
+                })
+        } else {
+            let base = Text(presentation.visible)
+                .flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                .background(GeometryReader { proxy in
+                    var state = reported; state.height = proxy.size.height
+                    return Color.clear.preference(key: LaidOutStateKey.self, value: state)
+                })
+            if let help = presentation.help, let a11y = presentation.accessibilityLabel {
+                base.help(help).accessibilityLabel(a11y)
+            } else {
+                base
+            }
+        }
+    }
+}
+
+// MARK: - Volume, speed and track menus
+
+struct VolumeControl: View {
+    let session: FlayerSession
+    let compact: Bool
+    @StateObject private var hovering = FlayerLocal(false)
+    /// Keyboard focus on the mute button or the slider keeps the slider out, as hovering does.
+    @StateObject private var focusInside = FlayerLocal(false)
+    @StateObject private var focusScope = FlayerLocal(FlayerKeyboardFocus())
+    @Environment(\.flayerKeyboardFocus) private var windowFocus
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerSnapshot) private var snapshot
+
+    var body: some View {
+        let model = session.model
+        HStack(spacing: FlayerSpace.xs) {
+            FlayerIconButton(symbol: volumeSymbol(model), label: model.isMuted ? FL("取消静音") : FL("静音")) {
+                session.toggleMute()
+            }
+            if hovering.value || focusInside.value || snapshot?.expandedControls == true {
+                FlayerSlider(value: Binding(get: { model.isMuted ? 0 : model.volume },
+                                            set: { session.controller.setVolume($0); if model.isMuted { session.controller.setMuted(false) } }),
+                             range: 0...2, centerMark: 1, accessibilityTitle: FL("音量"),
+                             accessibilityText: { FlayerL10n.percent($0) })
+                    .frame(width: compact ? FlayerMetrics.volumeSliderCompactWidth : FlayerMetrics.volumeSliderWidth)
+                    .transition(FlayerMotion.transition(.move(.leading), reduceMotion: reduceMotion))
+            }
+        }
+        .environment(\.flayerKeyboardFocus, focusScope.value)
+        .onAppear {
+            focusScope.value.parent = windowFocus
+            focusScope.value.onChange = { [focusInside] focused in focusInside.value = focused }
+        }
+        .onHover { inside in withAnimation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion)) { hovering.value = inside } }
+        .onScrollWheel { delta in
+            let step = FlayerPreferencesStore.shared.value.volumeStep
+            session.changeVolume(by: delta > 0 ? step : -step)
+        }
+    }
+
+    private func volumeSymbol(_ model: FlayerPlayerModel) -> String {
+        if model.isMuted || model.volume == 0 { return "speaker.slash.fill" }
+        if model.volume < 0.34 { return "speaker.wave.1.fill" }
+        if model.volume < 0.67 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+}
+
+struct SpeedMenu: View {
+    let session: FlayerSession
+    private let rates: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4]
+
+    var body: some View {
+        Menu {
+            ForEach(rates, id: \.self) { rate in
+                Button(FlayerFormat.rate(rate) + (abs(session.model.rate - rate) < 0.001 ? "  ✓" : "")) {
+                    session.setRate(rate)
+                }
+            }
+        } label: {
+            Text(FlayerFormat.rate(session.model.rate))
+                .flayerFont(.caption)
+                .flayerLineLimitOutsideZh(1)
+                .foregroundStyle(FlayerPalette.style(abs(session.model.rate - 1) > 0.001, FlayerPalette.accent, else: FlayerPalette.textPrimary))
+                .frame(minWidth: FlayerMetrics.speedMenuMinWidth, minHeight: FlayerMetrics.iconButton)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(!session.model.capabilities.canChangeRate)
+        .help(FL("播放速度"))
+        .accessibilityLabel(FL("播放速度 \(FlayerFormat.rate(session.model.rate))"))
+    }
+}
+
+struct TrackMenu: View {
+    let session: FlayerSession
+    let kind: FlayerTrackKind
+
+    var body: some View {
+        let model = session.model
+        let tracks = model.tracks.filter { $0.id.kind == kind }
+        let selected = model.selectedTracks[kind]
+        Menu {
+            if kind == .subtitle {
+                Button(FL("关闭字幕") + (selected == nil ? "  ✓" : "")) { session.controller.select(track: nil, kind: .subtitle) }
+                Divider()
+            }
+            ForEach(tracks) { track in
+                Button(trackTitle(track) + (track.id == selected ? "  ✓" : "")) {
+                    session.controller.select(track: track.id, kind: kind)
+                }
+            }
+            Divider()
+            Button(kind == .subtitle ? FL("加载字幕文件…") : FL("加载外部音轨…")) { session.loadExternal(kind: kind) }
+            if kind == .subtitle {
+                Button(FL("翻译字幕…")) { session.ui.overlay = .translate }
+                Button(FL("字幕设置…")) { session.ui.toggleInspector(.subtitles) }
+            } else {
+                Button(FL("音频设置…")) { session.ui.toggleInspector(.audio) }
+            }
+        } label: {
+            Image(systemName: kind == .subtitle ? (selected == nil ? "captions.bubble" : "captions.bubble.fill") : "waveform")
+                .font(.flayerGlyph(FlayerGlyph.md, weight: .semibold))
+                .foregroundStyle(FlayerPalette.textPrimary)
+                .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(kind == .subtitle ? FL("字幕") : FL("音轨"))
+        .accessibilityLabel(kind == .subtitle ? FL("字幕") : FL("音轨"))
+    }
+}
+
+func trackTitle(_ track: FlayerTrack) -> String {
+    var parts = [track.title.isEmpty ? FL("轨道 \(track.id.raw)") : track.title]
+    if let language = track.language, !language.isEmpty, !parts[0].contains(language) { parts.append(language) }
+    if let codec = track.codec, !codec.isEmpty { parts.append(codec.uppercased()) }
+    if track.isExternal { parts.append(FL("外部")) }
+    return parts.joined(separator: " · ")
+}
+
+private struct ScrollWheelModifier: ViewModifier {
+    let action: (CGFloat) -> Void
+    func body(content: Content) -> some View {
+        content.background(ScrollWheelCatcher(action: action))
+    }
+}
+
+private struct ScrollWheelCatcher: NSViewRepresentable {
+    let action: (CGFloat) -> Void
+    func makeNSView(context: Context) -> CatcherView { CatcherView(action: action) }
+    func updateNSView(_ nsView: CatcherView, context: Context) { nsView.action = action }
+
+    final class CatcherView: NSView {
+        var action: (CGFloat) -> Void
+        init(action: @escaping (CGFloat) -> Void) { self.action = action; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func scrollWheel(with event: NSEvent) {
+            guard abs(event.scrollingDeltaY) > 0.5 else { return }
+            action(event.scrollingDeltaY)
+        }
+    }
+}
+
+extension View {
+    func onScrollWheel(_ action: @escaping (CGFloat) -> Void) -> some View {
+        modifier(ScrollWheelModifier(action: action))
+    }
+}
+
+/// The overflow menu of the transport. It carries what is not in the bar at any width, so every control stays
+/// reachable under its own label: 上一个 / 下一个, ±10 s (single row without the full tier), 音轨…, 画面效果, AirPlay,
+/// 截图 and, last, 检查器.
+struct TransportMoreMenu: View {
+    enum Item: Hashable {
+        case previous, next, seekBack, seekForward, audio, effects, airPlay, snapshot, inspector
+
+        /// The title the item is announced and shown with. AirPlay's entry changes with the route; this is its lead title.
+        var title: String {
+            switch self {
+            case .previous: return FL("上一个")
+            case .next: return FL("下一个")
+            case .seekBack: return FL("后退 10 秒")
+            case .seekForward: return FL("前进 10 秒")
+            case .audio: return FL("音轨…")
+            case .effects: return FL("画面效果")
+            case .airPlay: return "AirPlay…"
+            case .snapshot: return FL("截图")
+            case .inspector: return FL("检查器")
+            }
+        }
+    }
+
+    let session: FlayerSession
+    /// ±10 s are not in the bar.
+    let showsSeek: Bool
+
+    /// The items in order, split into the groups the menu separates with dividers.
+    static func groups(showsSeek: Bool) -> [[Item]] {
+        var groups: [[Item]] = [[.previous, .next]]
+        if showsSeek { groups.append([.seekBack, .seekForward]) }
+        groups.append([.audio, .effects, .airPlay, .snapshot, .inspector])
+        return groups
+    }
+
+    var body: some View {
+        let groups = Self.groups(showsSeek: showsSeek)
+        Menu {
+            ForEach(groups.indices, id: \.self) { index in
+                if index > 0 { Divider() }
+                ForEach(groups[index], id: \.self) { item in entry(item) }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.flayerGlyph(FlayerGlyph.md, weight: .semibold))
+                .foregroundStyle(FlayerPalette.textPrimary)
+                .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(FL("更多"))
+        .accessibilityLabel(FL("更多"))
+    }
+
+    @ViewBuilder
+    private func entry(_ item: Item) -> some View {
+        let playlist = session.controller.playlist
+        let canSeek = session.model.capabilities.canSeek
+        switch item {
+        case .previous: Button(item.title) { playlist.play(at: playlist.currentIndex - 1) }.disabled(playlist.currentIndex <= 0)
+        case .next: Button(item.title) { playlist.play(at: playlist.currentIndex + 1) }.disabled(playlist.currentIndex + 1 >= playlist.items.count)
+        case .seekBack: Button(item.title) { session.seekRelative(-10) }.disabled(!canSeek)
+        case .seekForward: Button(item.title) { session.seekRelative(10) }.disabled(!canSeek)
+        case .audio: Button(item.title) { session.ui.toggleInspector(.audio) }
+        case .effects: Button(item.title) { session.ui.toggleInspector(.video) }
+        case .airPlay: AirPlayMoreMenuItems(session: session)
+        // The command 文件 › 截图 runs.
+        case .snapshot: Button(item.title) { session.snapshot() }
+        case .inspector: Button(item.title) { session.ui.toggleInspector() }
+        }
+    }
+}
+
+/// The play / pause button of the single-row bar: a 40 pt circle in the prominent fill with a dark glyph.
+struct TransportPlayButton: View {
+    let session: FlayerSession
+    @StateObject private var hovering = FlayerLocal(false)
+
+    var body: some View {
+        let playing = session.isPlaying
+        let label = playing ? FL("暂停") : FL("播放")
+        Button { session.togglePlay() } label: {
+            Image(systemName: playing ? "pause.fill" : "play.fill")
+                .font(.flayerGlyph(FlayerGlyph.lg, weight: .semibold))
+                .foregroundStyle(FlayerPalette.onProminent)
+                .frame(width: FlayerMetrics.transportPlayButton, height: FlayerMetrics.transportPlayButton)
+                .background(Circle().fill(FlayerPalette.prominentFill.opacity(hovering.value ? FlayerMetrics.capsuleHoverOpacity : 1)))
+                .contentShape(Circle())
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
+        .onHover { hovering.value = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+extension View {
+    /// `.lineLimit(n)` for every language except Simplified Chinese, whose view tree stays exactly as before.
+    @ViewBuilder
+    func flayerLineLimitOutsideZh(_ limit: Int) -> some View {
+        if FlayerL10n.current == .zhHans {
+            self
+        } else {
+            self.lineLimit(limit)
+        }
+    }
+}

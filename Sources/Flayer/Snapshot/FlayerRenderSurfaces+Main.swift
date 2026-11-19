@@ -1,0 +1,130 @@
+import AppKit
+import SwiftUI
+
+extension FlayerRenderSurfaces {
+    private static let narrow = CGSize(width: 640, height: 400)
+    private static let mini = CGSize(width: 480, height: 270)
+
+    static let main: [FlayerRenderSurface] = [
+        .init(name: "player-error", group: "home", usesWindowSize: true) { mainStage($0, .failed) },
+
+        // The player
+        .init(name: "player-chrome", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) },
+        .init(name: "player-paused", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .paused) },
+        .init(name: "player-idle", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.chromeVisible = false } },
+        .init(name: "player-narrow", group: "player", size: narrow, overVideo: true) { mainStage($0, .playing) },
+        .init(name: "player-mini", group: "player", size: mini, overVideo: true) { mainStage($0, .playing) { $0.ui.isMiniMode = true } },
+        .init(name: "player-audio-only", group: "player", usesWindowSize: true) { mainStage($0, .audioOnly) },
+        .init(name: "player-live", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .live) },
+        .init(name: "player-live-reconnecting", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .liveReconnecting) },
+        .init(name: "player-loading", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .opening) },
+        .init(name: "player-buffering", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .buffering) },
+        .init(name: "player-ended", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .ended) },
+        .init(name: "player-ended-single", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .ended) { _ in env.fixture.useSingleItemPlaylist() }
+        },
+        .init(name: "player-ended-countdown", group: "player", usesWindowSize: true, overVideo: true) { env in
+            // The countdown is parked an hour ahead and its clock frozen five seconds before the deadline, so it reads 5 in every run.
+            let deadline = Date(timeIntervalSinceReferenceDate: floor(Date.timeIntervalSinceReferenceDate) + 3600)
+            var built = mainStage(env, .ended, countdownNow: deadline.addingTimeInterval(-5)) {
+                $0.controller.autoAdvance.begin(title: "Deep Sea S01E03", deadline: deadline)
+            }
+            built.notes.append("The auto-advance countdown is frozen at 5 seconds; in the app it counts down.")
+            return built
+        },
+        .init(name: "player-subtitle", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.capabilities.rendersSubtitlesInEngine = false
+                $0.model.subtitleCue = FlayerSubtitleCue(primary: AttributedString("Wait for the light to reach the ridge."),
+                                                         secondary: AttributedString("等光线到达山脊再按快门。"))  // l10n-ignore
+            }
+        },
+        .init(name: "player-translation", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.translationJobs = [FlayerTranslationJob(sourceName: "Alpine Trail.en.srt", engine: .apple, targetLanguage: "zh-Hans",
+                                                                 mode: .bilingual, completedSegments: 12, totalSegments: 40, state: .running)]
+            }
+        },
+        .init(name: "player-volume-expanded", group: "player", usesWindowSize: true, overVideo: true) { env in
+            var built = mainStage(env, .playing, expandedControls: true)
+            built.notes.append("The volume slider is forced open; in the app it appears on hover.")
+            return built
+        },
+
+        // OSD and HUD toasts
+        .init(name: "osd-message", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.ui.osd = FlayerOSDItem(symbol: "goforward", text: FL("快进 10 秒")) }
+        },
+        .init(name: "osd-volume", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.ui.osd = FlayerOSDItem(symbol: "speaker.wave.2.fill", text: FlayerRenderFixture.volumeOSDText(0.8), level: 0.8) }
+        },
+        .init(name: "hud-brief-info", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.ui.chromeVisible = false }
+        },
+
+        // Overlays
+        .init(name: "overlay-palette", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing, recents: true) { $0.ui.overlay = .palette } },
+        .init(name: "overlay-palette-home", group: "overlay", usesWindowSize: true) { homeStage($0, .many) { $0.ui.overlay = .palette } },
+        .init(name: "overlay-quick-search-files-home", group: "overlay", usesWindowSize: true) { env in
+            homeStage(env, .many) { $0.ui.overlay = .quickSearch(.files) }
+        },
+        .init(name: "overlay-quick-search-live-home", group: "overlay", usesWindowSize: true) { env in
+            homeStage(env, .many) { $0.ui.overlay = .quickSearch(.live) }
+        },
+        .init(name: "overlay-favorites-home", group: "overlay", usesWindowSize: true) { env in
+            homeStage(env, .many) { $0.ui.overlay = .favorites }
+        },
+        .init(name: "overlay-drive-browser-home", group: "overlay", usesWindowSize: true) { env in
+            var built = homeStage(env, .many) { $0.ui.overlay = .nasBrowser }
+            built.notes.append("The real overlay with its own state: no fixture drives, so it shows the empty browser.")
+            return built
+        },
+        .init(name: "overlay-open-url", group: "overlay", usesWindowSize: true) { env in
+            homeStage(env, .many) { $0.ui.overlay = .openURL }
+        },
+        .init(name: "overlay-open-live", group: "overlay", usesWindowSize: true) { env in
+            homeStage(env, .many) { $0.ui.pendingURLText = "https://live.bilibili.com/21452505"; $0.ui.overlay = .live }
+        },
+        .init(name: "overlay-translate", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.overlay = .translate } },
+        .init(name: "overlay-translate-jobs", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.translationJobs = [FlayerTranslationJob(sourceName: "Alpine Trail.en.srt", engine: .apple, targetLanguage: "zh-Hans",
+                                                                 mode: .bilingual, completedSegments: 12, totalSegments: 40, skippedCues: 3, state: .running)]
+                $0.ui.overlay = .translate
+            }
+        },
+        .init(name: "overlay-translate-failed", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.translationJobs = [FlayerTranslationJob(sourceName: "Alpine Trail.en.srt", engine: .deepLX, targetLanguage: "zh-Hans",
+                                                                 mode: .translatedOnly, completedSegments: 12, totalSegments: 40,
+                                                                 state: .failed(FlayerRenderFixture.translationConnectionFailure))]
+                $0.ui.overlay = .translate
+            }
+        },
+        .init(name: "overlay-quick-search-files", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.files) }
+        },
+        .init(name: "overlay-quick-search-menus", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.menus) }
+        },
+        .init(name: "overlay-quick-search-live", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.live) }
+        },
+        .init(name: "overlay-quick-search-playing", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.playing) }
+        },
+        .init(name: "overlay-quick-search-remote", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.remote) }
+        },
+        .init(name: "overlay-subtitle-browser", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.overlay = .subtitleBrowser } },
+        .init(name: "overlay-scene-browser-time", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.overlay = .sceneBrowser(.time) } },
+        .init(name: "overlay-scene-browser-chapters", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.overlay = .sceneBrowser(.chapters) } },
+        .init(name: "overlay-favorites", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing, recents: true) { $0.ui.overlay = .favorites }
+        },
+        .init(name: "overlay-properties", group: "overlay", usesWindowSize: true, overVideo: true) { env in
+            let file = env.fixture.playingFile
+            return mainStage(env, .playing) { $0.ui.overlay = .properties(file) }
+        },
+    ]
+}

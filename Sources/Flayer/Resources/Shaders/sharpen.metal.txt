@@ -1,0 +1,45 @@
+// Flayer - port of the MPC-HC shader "sharpen.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/da6407dd4522973ce5e6b152b4264d88acac7595/src/apps/mplayerc/res/shaders/sharpen.psh  (MPC-HC release_v1_5_2_3456)
+// Copyright (C) the MPC-HC project authors (author list: src/apps/mplayerc/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: sharpen
+// Flayer extensions: none; the result equals the MPC-HC shader.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float effectWidth = params[0].x;
+    float val0 = params[0].y;
+    float val1 = params[0].z;
+    float dx = params[0].w * effectWidth;
+    float dy = params[1].x * effectWidth;
+    float2 uv = in.texCoord;
+
+    float4 c1 = source.sample(smp, uv + float2(-dx, -dy)) * val1;
+    float4 c2 = source.sample(smp, uv + float2(0.0, -dy)) * val1;
+    float4 c3 = source.sample(smp, uv + float2(-dx, 0.0)) * val1;
+    float4 c4 = source.sample(smp, uv + float2(dx, 0.0)) * val1;
+    float4 c5 = source.sample(smp, uv + float2(0.0, dy)) * val1;
+    float4 c6 = source.sample(smp, uv + float2(dx, dy)) * val1;
+    float4 c7 = source.sample(smp, uv + float2(-dx, dy)) * val1;
+    float4 c8 = source.sample(smp, uv + float2(dx, -dy)) * val1;
+    float4 c9 = source.sample(smp, uv) * val0;
+    return c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9;
+}

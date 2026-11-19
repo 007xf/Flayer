@@ -1,0 +1,159 @@
+{
+  "description": "Licence texts that the packaged application must carry and that the installed packages do not provide. scripts/package-flayer.py copies each text next to its component and fails when a file does not match its SHA-256, when the bundled version differs from the one named here, or when a text is missing.",
+  "texts": [
+    {
+      "component": "gettext",
+      "version": "1.0",
+      "file": "gettext-1.0-libintl-LGPL-2.1.txt",
+      "dest": "libintl-LGPL-2.1.txt",
+      "sourceURL": "https://raw.githubusercontent.com/autotools-mirror/gettext/v1.0/gettext-runtime/intl/COPYING.LIB",
+      "note": "licence of libintl, the only part of gettext that is bundled; the package COPYING is the GPL-3.0 text of the whole gettext package",
+      "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+    },
+    {
+      "component": "svt-av1",
+      "version": "4.3.0",
+      "file": "svt-av1-4.3.0-PATENTS.md",
+      "dest": "PATENTS.md",
+      "sourceURL": "https://gitlab.com/AOMediaCodec/SVT-AV1/-/raw/v4.3.0/PATENTS.md",
+      "note": "Alliance for Open Media Patent License 1.0, which the bundled LICENSE.md refers to (the file is identical at v4.2.0 and v4.3.0)",
+      "sha256": "20678ab10402659106dc4c147c97b2a6e94b5c0695415e15a8f195ebc3547922"
+    },
+    {
+      "component": "libvpx",
+      "version": "1.17.0",
+      "file": "libvpx-1.17.0-PATENTS.txt",
+      "dest": "PATENTS",
+      "sourceURL": "https://raw.githubusercontent.com/webmproject/libvpx/v1.17.0/PATENTS",
+      "note": "additional IP rights grant (patents)",
+      "sha256": "cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c"
+    },
+    {
+      "component": "dav1d",
+      "version": "1.5.4",
+      "file": "dav1d-1.5.4-PATENTS.txt",
+      "dest": "PATENTS",
+      "sourceURL": "https://raw.githubusercontent.com/videolan/dav1d/1.5.4/doc/PATENTS",
+      "note": "Alliance for Open Media Patent License 1.0 (doc/PATENTS of the release tag, GitHub mirror of the VideoLAN repository)",
+      "sha256": "335eca574598bf4ca181b12f708d6669e5a5e78c8e1513e5b35fa1f03901484b"
+    },
+    {
+      "component": "shaderc",
+      "version": "2026.4",
+      "file": "shaderc-2026.4-glslang-LICENSE.txt",
+      "dest": "glslang-LICENSE.txt",
+      "sourceURL": "https://raw.githubusercontent.com/KhronosGroup/glslang/e1b562a8bed273a02f30b59b66a5d499793cede5/LICENSE.txt",
+      "note": "libshaderc_shared embeds glslang; the revision is the one pinned in the DEPS file of shaderc v2026.4 (identical to the file at tag 16.6.0)",
+      "sha256": "17e70c676e1521ff3e4686f04a2053d93a7e28a33be8de7ec37ab0ff72feb677"
+    },
+    {
+      "component": "shaderc",
+      "version": "2026.4",
+      "file": "shaderc-2026.4-SPIRV-Tools-LICENSE.txt",
+      "dest": "SPIRV-Tools-LICENSE.txt",
+      "sourceURL": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Tools/ef96ed763b43b59b33b31b362f09a02b729fa1c9/LICENSE",
+      "note": "libshaderc_shared embeds SPIRV-Tools; the revision is the one pinned in the DEPS file of shaderc v2026.4",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "component": "ffmpeg",
+      "version": "9.0.2",
+      "file": "libmysofa-1.3.5-LICENSE.txt",
+      "dest": "LICENSE-libmysofa.txt",
+      "sourceURL": "https://raw.githubusercontent.com/hoene/libmysofa/v1.3.5/LICENSE",
+      "note": "licence of libmysofa itself (Symonics GmbH, Christian Hoene), copied byte for byte from the archive; libmysofa 1.3.5 is linked statically into libavfilter",
+      "sha256": "9c8713ccc5d6d93d20c7a1cfcb876e64baf551bfbe67faa4e60d39cda9ffd023"
+    },
+    {
+      "component": "ffmpeg",
+      "version": "9.0.2",
+      "file": "libmysofa-1.3.5-speex-resampler.txt",
+      "dest": "LICENSE-libmysofa-speex-resampler.txt",
+      "sourceURL": "https://raw.githubusercontent.com/hoene/libmysofa/v1.3.5/src/resampler/speex_resampler.c",
+      "note": "notice at the top of src/resampler/speex_resampler.c and .h (Jean-Marc Valin, Thorvald Natvig), comment delimiters removed; read from the source archive https://github.com/hoene/libmysofa/archive/refs/tags/v1.3.5.tar.gz (SHA-256 f29508c335c83d8703f943ffc9ca783ac39aca84e851357f13a55af0f8143137); statically linked into libavfilter",
+      "sha256": "0ae987e737d6ff6a44510760f87f2e7cc65ef06433bbcd60cdba3559bdd13e9f"
+    },
+    {
+      "component": "ffmpeg",
+      "version": "9.0.2",
+      "file": "libmysofa-1.3.5-speex-xiph.txt",
+      "dest": "LICENSE-libmysofa-speex-xiph.txt",
+      "sourceURL": "https://raw.githubusercontent.com/hoene/libmysofa/v1.3.5/src/resampler/arch.h",
+      "note": "notices at the top of src/resampler/arch.h and stack_alloc.h (Jean-Marc Valin, Xiph.org Foundation form), comment delimiters removed; read from the source archive https://github.com/hoene/libmysofa/archive/refs/tags/v1.3.5.tar.gz (SHA-256 f29508c335c83d8703f943ffc9ca783ac39aca84e851357f13a55af0f8143137); statically linked into libavfilter",
+      "sha256": "1c2479d1edf0ffde6370d248246d140d55fbaae3092f3913cfbf253030fca644"
+    },
+    {
+      "component": "ffmpeg",
+      "version": "9.0.2",
+      "file": "libmysofa-1.3.5-kdtree.txt",
+      "dest": "LICENSE-libmysofa-kdtree.txt",
+      "sourceURL": "https://raw.githubusercontent.com/hoene/libmysofa/v1.3.5/src/hrtf/kdtree.c",
+      "note": "notices at the top of src/hrtf/kdtree.c and kdtree.h (John Tsiombikas, credit to Tamas Nepusz), comment delimiters removed; read from the source archive https://github.com/hoene/libmysofa/archive/refs/tags/v1.3.5.tar.gz (SHA-256 f29508c335c83d8703f943ffc9ca783ac39aca84e851357f13a55af0f8143137); statically linked into libavfilter",
+      "sha256": "831df2b928fc3c95cb6061834371a287f26258d331aa58c15ee759aa80a455ee"
+    }
+  ],
+  "helperTexts": [
+    {
+      "component": "openssl",
+      "version": "3.0.16",
+      "file": "helper-openssl-3.0.16-LICENSE.txt",
+      "dest": "openssl-3.0.16-LICENSE.txt",
+      "sourceURL": "https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.16/LICENSE.txt",
+      "note": "libssl.3 and libcrypto.3 inside both helper applications (Apache-2.0)",
+      "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+    },
+    {
+      "component": "ncurses",
+      "version": "6.5",
+      "file": "helper-ncurses-6.5-COPYING.txt",
+      "dest": "ncurses-6.5-COPYING.txt",
+      "sourceURL": "https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz (SHA-256 136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6, member ncurses-6.5/COPYING)",
+      "note": "libncurses.6 inside the helper applications reports 6.5.20240427, a patch level of 6.5; the text is that of the 6.5 release",
+      "sha256": "b2feb54f39529abe226f709a292584fde48a2e5721559fee417d2cdd51cb7cc1"
+    },
+    {
+      "component": "meriyah",
+      "version": "6.1.4",
+      "file": "helper-meriyah-6.1.4-LICENSE.md",
+      "dest": "meriyah-6.1.4-LICENSE.md",
+      "sourceURL": "https://raw.githubusercontent.com/meriyah/meriyah/v6.1.4/LICENSE.md",
+      "note": "bundled inside the yt-dlp-ejs 0.8.0 wheel (yt_dlp_ejs/yt/solver/lib.min.js), ISC",
+      "sha256": "e9a5df5a6ae5cd51ca430715f4c62fb5424946e8da07b7caa058a1ba0582a848"
+    },
+    {
+      "component": "astring",
+      "version": "1.9.0",
+      "file": "helper-astring-1.9.0-LICENSE.txt",
+      "dest": "astring-1.9.0-LICENSE.txt",
+      "sourceURL": "https://raw.githubusercontent.com/davidbonnet/astring/v1.9.0/LICENSE",
+      "note": "bundled inside the yt-dlp-ejs 0.8.0 wheel (yt_dlp_ejs/yt/solver/lib.min.js), MIT",
+      "sha256": "d7e882d386050a13b3244078d95b1e3d943b4741fb1b2d7d936cf39a08f52a09"
+    }
+  ],
+  "fontTexts": [
+    {
+      "component": "Fraunces",
+      "version": "commit 4024282d9b0cffcdb8e3024560862746178d741f",
+      "file": "fraunces-OFL-1.1.txt",
+      "dest": "Fraunces-OFL-1.1.txt",
+      "sourceURL": "https://raw.githubusercontent.com/google/fonts/4024282d9b0cffcdb8e3024560862746178d741f/ofl/fraunces/OFL.txt",
+      "note": "SIL Open Font License 1.1 of the Fraunces typeface; only the vector outline of the word Flayer, made from Fraunces Italic by scripts/generate-wordmark.swift, is in the application (the font file is not)",
+      "sha256": "bdf4c22802eaf804f998195871c6b8938aac2ac14b2d78a8bd66a6f1eced833b"
+    }
+  ],
+  "requiredOwnFiles": {
+    "ffmpeg": [
+      "COPYING.GPLv3"
+    ],
+    "glib": [
+      "LGPL-2.1-or-later.txt"
+    ],
+    "libunibreak": [
+      "LICENCE"
+    ],
+    "pcre2": [
+      "LICENCE.md"
+    ]
+  },
+  "exemptions": {}
+}

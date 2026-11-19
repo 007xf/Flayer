@@ -1,0 +1,2739 @@
+import AppKit
+import AVFoundation
+import Combine
+import ImageIO
+import UniformTypeIdentifiers
+
+public enum SimilarFilesPolicy: String, Codable, Sendable { case selected, similar, all }
+
+public struct PlaybackCoordinatorConfiguration {
+    /// nil selects by media: compatible HDR sources use AVFoundation, other sources use mpv.
+    public var defaultEngine: FlayerEngineKind?
+    public var softwareRendering: Bool
+    public var audioEnabled: Bool
+    public var hardwareDecoding: Bool
+    public var persistHistory: Bool
+    public var playbackRangeStorageURL: URL?
+    /// Select a subtitle track after opening when the file marks none as default (classic behaviour).
+    public var autoSelectSubtitles = true
+    /// ISO 639 codes in preference order (both 639-1 and 639-2 forms are matched).
+    public var preferredSubtitleLanguages: [String] = ["zh", "chi", "zho", "chs", "cht", "en", "eng"]
+    public var preferredAudioLanguages: [String] = []
+    /// 设置 › 账号: borrow the Google sign-in of the user's own browser for YouTube addresses (off unless confirmed).
+    public var googleBrowserLogin = GoogleBrowserLoginSetting.off
+    /// 相似文件操作: what else joins the playlist when a single local file is opened.
+    public var similarFiles: SimilarFilesPolicy = .similar
+    /// Proxy for network media connections, including resolved live streams.
+    /// Live webpage resolution keeps its ordinary system-proxy URLSession.
+    public var httpProxy: String?
+    /// Extra mpv (non-lavfi) video filter appended after the composed lavfi chain, e.g. vapoursynth.
+    public var extraMPVVideoFilter: String?
+    /// Seconds the ended card counts down before the next queue item opens (0 = at once).
+    public var autoAdvanceDelay: TimeInterval = 0
+    /// 画质预设 for mpv: the backend starts with it; later changes go through setVideoQuality.
+    public var videoQuality: MPVVideoQualityPreset = .high
+    /// What this Mac decodes in hardware; tests inject other machines.
+    public var decoderCapabilities: FlayerDecoderCapabilities = .current
+    /// HDR 原生显示: HDR may be presented with EDR. Off sends HDR to mpv's SDR tone mapping (Dolby Vision excepted).
+    public var hdrNativeDisplay = true
+    /// Experimental mpv EDR output on a float framebuffer; read when the mpv backend is created.
+    public var mpvEDROutput = false
+    /// mpv's diagnostic log for this coordinator's backend, as FLAYER_MPV_LOG_FILE would set it for the
+    /// whole process. Read when the mpv backend is created.
+    public var mpvLogFile: String?
+    /// Tests: route against this display instead of the window's screen.
+    public var displayCapabilityOverride: HDRDisplayCapability?
+    /// Tie-breaks between equal-tier live/web renditions (codec, hardware decode, HDR). Resolution
+    /// also applies hardwareDecoding, the HDR output and preferredAudioLanguages (see liveRankingOptions).
+    public var liveRanking = LiveRankingOptions()
+    /// 网页视频默认清晰度: the quality a non-live web video starts at until a quality is picked
+    /// in its menu (see `selectWebQuality`).
+    public var webVideoQuality: WebVideoQualityChoice = .automatic
+    public init(defaultEngine: FlayerEngineKind? = nil, softwareRendering: Bool = false,
+                audioEnabled: Bool = true, hardwareDecoding: Bool = true, persistHistory: Bool = true,
+                playbackRangeStorageURL: URL? = PlaybackRangeController.defaultStorageURL) {
+        self.defaultEngine = defaultEngine; self.softwareRendering = softwareRendering
+        self.audioEnabled = audioEnabled; self.hardwareDecoding = hardwareDecoding; self.persistHistory = persistHistory
+        self.playbackRangeStorageURL = playbackRangeStorageURL
+    }
+}
+
+/// The only frontend-facing playback owner. Both engine instances remain private;
+/// every open/switch stops the other engine before it can make sound.
+@MainActor
+public final class PlaybackCoordinator: FlayerPlayerControlling {
+    public let model = FlayerPlayerModel()
+    public let videoView: NSView
+    public let events: AsyncStream<FlayerEvent>
+    public let playlist: PlaylistStore
+    public let library: MediaLibrary
+    public var configuration: PlaybackCoordinatorConfiguration {
+        didSet {
+            if configuration.persistHistory != oldValue.persistHistory { playlist.persistHistory = configuration.persistHistory }
+        }
+    }
+    public private(set) var mpv: MPVBackend?
+    public let avEngine: PlaybackEngine
+    public private(set) var originalSource: MediaSource?
+    /// What the address being opened is (from the link classifier), set before the opening phase starts. The phase enum is
+    /// part of the contract and cannot carry it; the progress label reads it beside the phase.
+    public private(set) var openingAddressKind: LinkKind?
+    public private(set) var generation: UInt64 = 0
+    /// The most recent non-append open request, so a failed open can be retried
+    /// even though model.media was already cleared.
+    public private(set) var lastOpenRequest: FlayerOpenRequest?
+    /// Tests only: runs once when a failed open starts cleaning up, before the engine is stopped,
+    /// so a test can supersede the open at exactly that point.
+    var willCleanUpFailedOpen: (@MainActor () -> Void)?
+    /// Durations only; never includes source URLs, credentials or subtitle text.
+    public private(set) var lastOpenPhaseSeconds: [String: Double] = [:]
+    public var commandHandler: ((FlayerCommandID) -> Bool)?
+    /// Extra lavfi fragments contributed by catalog features (3D output, image
+    /// processing, audio effects). Keyed by an ordering label such as "50-image";
+    /// composed after the base adjustment filters, never replacing them.
+    public internal(set) var auxiliaryVideoFilters: [String: String] = [:]
+    /// Called on natural end of a non-live item, before automatic advance.
+    /// Argument: true when the queue has no further item. Return true to stop
+    /// automatic advance (the handler performed its own end action).
+    public var onPlaybackFinished: (@MainActor (_ queueFinished: Bool) -> Bool)?
+    /// The countdown shown before an automatic advance; the frontend observes it.
+    public let autoAdvance = PlaybackAutoAdvance()
+    /// How HDR is presented now (EDR or tone mapped, and why); the badge observes it.
+    public let hdrPresentation = FlayerHDRPresentation()
+    /// What the current open's automatic engine choice was based on; nil when the engine was explicit.
+    private var automaticRouting: PlaybackRoutingInput?
+    /// HDR signalling of what the active engine plays (mpv: video-params and track-list).
+    private var sourceHDR = HDRMetadata()
+    /// EDR transfer mpv's colour targets were last written for; nil while they hold the user's values.
+    private var appliedEDRLayer: MPVLayerOutput?
+    private var noticedGeneration: (adjustments: UInt64?, dolbyVision: UInt64?) = (nil, nil)
+    /// Tests only: runs before AVFoundation starts, so a test can make the system engine fail.
+    var willStartAVFoundation: (@MainActor () throws -> Void)?
+    /// Tests only: runs when the routing probe has returned, so a test can start a newer open at that point.
+    var didProbeRouting: (@MainActor () async -> Void)?
+    /// What the AirPlay control offers for the current media, and whether AirPlay video is active.
+    public let route = PlaybackRouteState()
+    public internal(set) var auxiliaryAudioFilters: [String: String] = [:]
+    /// The labelled instances beside the anonymous base graph (see `AudioFilterChain`).
+    public internal(set) var audioChain = AudioFilterChain()
+    /// The device and filter terms of `audio-delay` (`PlaybackAudioDelay.swift`) and the user's own part of it.
+    var audioDelayTerms = AudioDelayTerms()
+    var userAudioDelay = 0.0
+    /// Set once the legacy 音量标准化 toggle has migrated into the audio-effect loudness choice: the base graph then never
+    /// carries its own normaliser (one loudness owner).
+    var legacyNormalizerSuppressed = false
+    /// Every writer of the `af` property holds this from composing the value to writing it.
+    let audioFilterGate = SerialGate()
+    /// 无缝播放 › 预读: the next local queue item waits in mpv's playlist so
+    /// prefetch-playlist opens it before the current file ends. The coordinator
+    /// still owns end-of-file: mpv never advances by itself, and open() adopts it.
+    var preloadsNextItem = false {
+        didSet {
+            guard preloadsNextItem != oldValue else { return }
+            // Follow queue edits only while preload is on; otherwise playlist changes cost nothing.
+            if preloadsNextItem {
+                preloadSubscription = playlist.objectWillChange
+                    .sink { [weak self] _ in Task { @MainActor [weak self] in self?.refreshNativePreload() } }
+            } else {
+                preloadSubscription = nil
+            }
+            refreshNativePreload()
+        }
+    }
+    private var preloadSubscription: AnyCancellable?
+    private var preloadTask: Task<Void, Never>?
+    /// True from the first preload request until a clear has completed; while it is false
+    /// and preload is off, playlist changes cost nothing (no task, no native property reads).
+    private var nativePreloadMayExist = false
+    /// Native generation of the finished file left loaded while open() adopts the
+    /// preloaded entry; every exit path stops exactly that file if the switch did not happen.
+    private var preloadHandoff: UInt64?
+    public var commandState: ((FlayerCommandID) -> FlayerCommandState?)?
+    public private(set) var commandRuntime: CommandCatalogRuntime?
+    private let container: CoordinatorVideoContainer
+    private let continuation: AsyncStream<FlayerEvent>.Continuation
+    private var openTask: Task<Void, Error>?
+    private var eventTask: Task<Void, Never>?
+    private var commandTasks: [UUID: Task<Void, Never>] = [:]
+    private var cancellables = Set<AnyCancellable>()
+    private var nativeGeneration: UInt64?
+    private var liveResolution: LiveRoomResolution?
+    public let liveHTTPSession = LiveHTTPSession()
+    public lazy var liveBrowserSessions = LiveBrowserSessionStore(httpSession: liveHTTPSession)
+    /// Set before opening Douyin. The frontend owns layout; no host means an
+    /// explicit dependency failure and no page or window is created.
+    public weak var douyinDanmakuPresentationHost: (any DouyinWebDanmakuPresentationHost)?
+    /// Tests replace it with one whose site adapters return local renditions.
+    lazy var liveResolver = NativeLiveResolver(session: liveHTTPSession, cookieProvider: liveBrowserSessions)
+    private var activeLiveCandidate: LiveStreamCandidate?
+    /// Quality menu of the open non-live web video (YouTube, Bilibili VOD and other resolved pages).
+    public let webQuality = PlaybackWebQuality()
+    /// The quality last picked in that menu. Later web videos prefer it over the default; in memory only.
+    /// Internal so tests can check that changing the default forgets it.
+    var webQualityChoice: WebVideoQualityChoice?
+    /// Bumped by every quality switch: a newer switch supersedes one in progress.
+    private var webQualityRevision: UInt64 = 0
+    /// What the switch in progress carries over, by open generation. A switch that supersedes it
+    /// carries the same: the stream it would read from may already be half replaced.
+    private var webQualityCarry: (generation: UInt64, state: WebQualityCarryOver)?
+    /// A seek made during the switch in progress, by open generation; the new stream starts there.
+    private var webQualityPendingSeek: (generation: UInt64, seconds: Double)?
+    /// What a switch that failed together with its fallback carried, by open generation: mpv no longer
+    /// holds that stream, so picking a quality again restores this instead of reading the failed player.
+    private var webQualityLostCarry: (generation: UInt64, state: WebQualityCarryOver)?
+    /// The quality the open of that generation started at. The menu is published when the open has
+    /// finished: until then there is no stream a pick could replace.
+    private var webQualityAtOpen: (generation: UInt64, choice: WebVideoQualityChoice)?
+    /// The generation whose video still counts as ended after a quality switch: it had ended when the
+    /// switch took over its stream and no Play or seek has moved it since. The new stream loads at its
+    /// end, where the engine reports it paused (or playing), not ended.
+    private var webQualityEndedAfterSwitch: UInt64?
+    /// Whether mpv plays the stream the menus list during an mpv quality switch: the stream being replaced
+    /// until the switch adopts the new one (`restoreWebCandidate`). Until then track choices are recorded
+    /// for the switch to select; afterwards they go to mpv as well.
+    private var webQualityTracksAdopted = false
+    /// Tests only: runs when a quality switch has handed the new stream to the engine, before it is
+    /// made ready and restored, so a test can supersede the switch at exactly that point.
+    var webQualityWillRestore: (@MainActor () async -> Void)?
+    /// Tests only: runs when a quality switch has its stream playing, before it records the new quality.
+    var webQualityWillCommit: (@MainActor () async -> Void)?
+    /// Tests only: runs when a quality switch on mpv has selected the tracks it carries in the new stream,
+    /// before it adopts that stream (from then on the model lists the new stream).
+    var webQualityWillAdopt: (@MainActor () async -> Void)?
+    private var liveWatchdog: Task<Void, Never>?
+    private var retryBudget = LiveRetryBudget()
+    private var liveRecoveryEpisode: LiveRecoveryEpisode?
+    private var lastLiveRecovery = Date.distantPast
+    private var lastLiveProgress = Date()
+    private var lastLivePosition: Double = 0
+    private var lastLiveRefresh = Date.distantPast
+    private var livePolicy: FlayerLiveQualityPolicy = .best
+    private var userWantsPlayback = false {
+        didSet { if webQuality.playsAfterSwitch != userWantsPlayback { webQuality.playsAfterSwitch = userWantsPlayback } }
+    }
+    private var danmakuConnector: (any LiveDanmakuConnector)?
+    private var preferredLiveVariant: String?
+    private var preferredLiveLine: String?
+    private var lastSave = Date.distantPast
+    private var resumedGeneration: UInt64?
+    private var endedGeneration: UInt64?
+    private var virtualSources: [URL: MediaSource] = [:]
+    /// Subtitles that come with every open of a registered virtual source (media server stream), loaded unselected.
+    private var virtualSubtitles: [URL: (urls: [URL], languages: [URL: String])] = [:]
+    /// Launch titles and request headers per URL (see `PlaybackSourceOverride`); in memory only.
+    private var sourceOverrides: [URL: PlaybackSourceOverride] = [:]
+    private var titleOverride: String?
+    private var subtitleSelectionRevision: UInt64 = 0
+    /// Subtitles that travel with the open of this generation (drag and drop, command line, engine switch).
+    private var pendingExternalSubtitles: (token: UInt64, urls: [URL], select: Bool, languages: [URL: String])?
+    /// Subtitles held back while the system engine plays (Dolby Vision); a switch to mpv in this generation loads them.
+    private var subtitlesAwaitingMPV: (generation: UInt64, urls: [URL])?
+    /// Subtitles that came with the last batch of files, by media file (see `setBatchSubtitles`).
+    private var batchSubtitles: [String: [URL]] = [:]
+    /// True until the current subtitle style has been written to the mpv core (a new core, or a change made without one).
+    private var subtitleStyleStale = true
+    /// The style write in flight; the next one waits for it, so the newest style is written last.
+    private var subtitleStyleWrite: Task<Void, Error>?
+    private var transientCommandDefaultsName: String?
+    private var bookIDs: [UUID: Int64] = [:]
+    private var videoAdjustments = FlayerVideoAdjustments()
+    private var audioSettings = FlayerAudioSettings()
+    private var appliedVideoAdjustments = FlayerVideoAdjustments()
+    private var appliedAudioSettings = FlayerAudioSettings()
+    /// What the current mpv core was last given. A new core starts at the defaults; a core that was idle while the
+    /// system engine played (or that did not exist yet when the stored settings were pushed) is brought up to date
+    /// by `syncAudioSettings(to:)` before the next file loads.
+    private var coreAudioSettings = FlayerAudioSettings()
+    private var legacyVideoRevision: UInt64 = 0
+    private var legacyAudioRevision: UInt64 = 0
+    private var legacyVideoFence: MPVPropertyTransactionFence?
+    private var legacyAudioFence: MPVPropertyTransactionFence?
+    private let legacyPropertyNamespace = UUID().uuidString
+    private var legacyVideoPending = false
+    private var legacyAudioPending = false
+    private var pendingLegacyDeinterlaceIntent: Bool?
+    var hasPendingLegacyAdjustments: Bool { legacyVideoPending || legacyAudioPending }
+    public var currentVideoAdjustments: FlayerVideoAdjustments { videoAdjustments }
+    public var currentAudioSettings: FlayerAudioSettings { audioSettings }
+    private let effects = VideoEffectPipeline()
+    private let audioProcessor = AudioProcessor()
+    public lazy var captureService = PlaybackCaptureController(owner: self)
+    public lazy var navigation = PlaybackNavigationController(owner: self)
+    public lazy var timeline = PlaybackTimelineController(owner: self)
+    public lazy var subtitleEditing = PlaybackSubtitleEditingController(owner: self)
+    public lazy var playbackRanges = PlaybackRangeController(owner: self, storageURL: configuration.persistHistory ? configuration.playbackRangeStorageURL : nil)
+    public lazy var advancedMedia = PlaybackAdvancedMedia(controller: self)
+    private let liveStartupPolicy = MPVLiveStartupPolicy()
+    private let thumbnails = PlaybackThumbnailService()
+    private var nowPlaying: PlaybackNowPlayingController?
+    private lazy var pictureInPicture = PlaybackPictureInPictureBridge(owner: self)
+    private var subtitleExporter: EmbeddedSubtitleExporter?
+    public lazy var translationService: FlayerTranslationController = {
+        FlayerTranslationController(model: model,
+            exportTrack: { [weak self] track in
+                guard let self else { throw CancellationError() }
+                return try await self.exportSubtitleTrack(track)
+            },
+            loadOutput: { [weak self] url in
+                guard let self else { throw CancellationError() }
+                try await self.addExternalTrack(url, kind: .subtitle)
+            },
+            mediaIdentity: { [weak self] in self.map { String($0.generation) } })
+    }()
+
+    public init(configuration: PlaybackCoordinatorConfiguration = .init(),
+                avEngine: PlaybackEngine? = nil, playlist: PlaylistStore? = nil, library: MediaLibrary? = nil,
+                commandDefaults: UserDefaults? = nil) {
+        let resolvedCommandDefaults: UserDefaults
+        if let supplied = commandDefaults { resolvedCommandDefaults = supplied }
+        else if configuration.persistHistory { resolvedCommandDefaults = .standard }
+        else {
+            let name = "flayer.system.tests." + UUID().uuidString
+            transientCommandDefaultsName = name
+            resolvedCommandDefaults = UserDefaults(suiteName: name)!
+        }
+        self.configuration = configuration
+        self.avEngine = avEngine ?? PlaybackEngine()
+        self.playlist = playlist ?? PlaylistStore(persistHistory: configuration.persistHistory)
+        self.playlist.persistHistory = configuration.persistHistory
+        self.library = library ?? MediaLibrary()
+        let stream = AsyncStream<FlayerEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
+        self.events = stream.stream; self.continuation = stream.continuation
+        self.container = CoordinatorVideoContainer(player: self.avEngine.player)
+        self.videoView = container
+        self.container.onDisplayChange = { [weak self] in self?.refreshHDRPresentation() }
+        self.avEngine.configureFFmpeg(enabled: false, path: "")
+        self.audioProcessor.attach(to: self.avEngine.player)
+        bindAVFoundation()
+        // The coordinator owns playlist repeat/advance for both engines.
+        self.avEngine.repeatMode = .none
+        self.avEngine.onEnded = { [weak self] in self?.applyAVFoundation(); self?.handlePlaybackEnded() }
+        self.playlist.onRequestPlay = { [weak self] source in self?.requestOpen(.init(source: .url(source.url))) }
+        if configuration.persistHistory && configuration.audioEnabled { nowPlaying = PlaybackNowPlayingController(controller: self) }
+        if let catalog = try? CommandCatalog() {
+            let runtime = CommandCatalogRuntime(controller: self, catalog: catalog,
+                readVideoAdjustments: { [weak self] in self?.currentVideoAdjustments ?? .init() },
+                readAudioSettings: { [weak self] in self?.currentAudioSettings ?? .init() })
+            runtime.rangeServices = playbackRanges
+            runtime.captureServices = captureService
+            runtime.navigationServices = navigation
+            runtime.timelineServices = timeline
+            runtime.subtitleEditingServices = subtitleEditing
+            runtime.advancedMediaServices = advancedMedia
+            runtime.playlistServices = .init(playlist: self.playlist, library: self.library, currentSource: { [weak self] in self?.originalSource })
+            runtime.mediaIdentity = { [weak self] in String(self?.generation ?? 0) }
+            runtime.subtitleSelectionIdentity = { [weak self] in String(self?.subtitleSelectionRevision ?? 0) }
+            runtime.mpvServices = CommandMPVServices(coordinator: self)
+            runtime.videoService = FlayerVideoCommandService(coordinator: self, defaults: resolvedCommandDefaults)
+            runtime.mediaService = FlayerMediaCommandService(coordinator: self, defaults: resolvedCommandDefaults)
+            runtime.systemService = FlayerSystemCommandService(coordinator: self, defaults: resolvedCommandDefaults)
+            runtime.messageHandler = { [weak self] in self?.emit(.message($0, symbol: nil)) }
+            runtime.secondarySubtitleLoader = { [weak self] url in
+                guard let self else { throw FlayerError(category: .unsupportedFormat, message: FL("次字幕需要 mpv 内核")) }
+                // As addExternalTrack: the subtitle goes to the stream a quality switch leaves playing.
+                try await self.waitForWebQualitySwitch()
+                guard self.model.engine == .mpv, let core = self.mpv else { throw FlayerError(category: .unsupportedFormat, message: FL("次字幕需要 mpv 内核")) }
+                try await core.loadSubtitle(url: url, secondary: true)
+            }
+            commandRuntime = runtime
+            commandHandler = { runtime.perform($0) }; commandState = { runtime.state(of: $0) }
+            runtime.errorHandler = { [weak self] in self?.emit(.error($0)) }
+        }
+    }
+
+    public convenience init(app: AppState, configuration: PlaybackCoordinatorConfiguration = .init()) {
+        self.init(configuration: configuration, avEngine: app.playback, playlist: app.playlist, library: app.library)
+        // The coordinator records history for both engines (configuration.persistHistory); AppState's
+        // own bookkeeping on the shared system engine stands down.
+        app.recordsPlaybackHistory = false
+    }
+
+    deinit {
+        openTask?.cancel(); eventTask?.cancel(); liveWatchdog?.cancel(); continuation.finish()
+        if let name = transientCommandDefaultsName { UserDefaults.standard.removePersistentDomain(forName: name) }
+    }
+
+    public func open(_ request: FlayerOpenRequest) async throws {
+        try Task.checkCancellation()
+        if request.appendToPlaylist {
+            playlist.add(contentsOf: try await sources(for: request.source, expandSimilar: false).compactMap(persistableSource))
+            return
+        }
+        lastOpenRequest = request
+        autoAdvance.cancel()
+        timeline.willOpen(request.source)
+        saveResume(force: true)
+        cancelPendingCommands(); advancedMedia.cancel(); liveStartupPolicy.cancel(); subtitleEditing.cancel()
+        openTask?.cancel()
+        generation &+= 1
+        let token = generation
+        let operation = Task { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.performOpen(request, token: token)
+        }
+        openTask = operation
+        do {
+            try await withTaskCancellationHandler(operation: { try await operation.value }, onCancel: { operation.cancel() })
+            guard generation == token else { throw CancellationError() }
+            openTask = nil
+            if let opened = webQualityAtOpen, opened.generation == token, let resolution = liveResolution {
+                webQuality.publish(resolution, choice: opened.choice, playing: activeLiveCandidate, options: liveRankingOptions)
+            }
+            webQualityAtOpen = nil
+            refreshNativePreload()
+            refreshHDRPresentation()
+            if model.phase == .ended { handlePlaybackEnded() }
+        } catch {
+            // Superseded by a newer open or a close (also while the engine stops below): the
+            // failure no longer describes what is playing, so callers see a cancellation.
+            guard generation == token else { throw CancellationError() }
+            if let hook = willCleanUpFailedOpen { willCleanUpFailedOpen = nil; hook() }
+            openTask = nil
+            avEngine.unload()
+            if let core = mpv, let nativeGeneration { _ = await core.stopIfGeneration(nativeGeneration) }
+            else if let core = mpv, let preloadHandoff { _ = await core.stopIfGeneration(preloadHandoff) }
+            preloadHandoff = nil
+            guard generation == token else { throw CancellationError() }
+            resetWebQuality()
+            let failure = Self.openFailure(mapError(error), request: request)
+            if failure.category == .cancelled { model.phase = .idle }
+            else { model.phase = .failed(failure); emit(.error(failure)) }
+            throw mapError(error)
+        }
+    }
+
+    private func performOpen(_ request: FlayerOpenRequest, token: UInt64) async throws {
+        var phases: [String: Double] = [:]
+        var previous = ProcessInfo.processInfo.systemUptime
+        func mark(_ phase: String) {
+            let now = ProcessInfo.processInfo.systemUptime
+            phases[phase] = now - previous; previous = now
+        }
+        defer { if generation == token { lastOpenPhaseSeconds = phases } }
+        try check(token)
+        pictureInPicture.stop()
+        await captureService.cancelRecording()
+        try check(token)
+        liveWatchdog?.cancel(); liveWatchdog = nil; activeLiveCandidate = nil; retryBudget.reset(); liveRecoveryEpisode = nil
+        let previousDanmaku = danmakuConnector
+        danmakuConnector = nil
+        if let previousDanmaku { await previousDanmaku.close() }
+        try check(token)
+        livePolicy = request.livePolicy
+        userWantsPlayback = request.autoplay
+        route.willOpen()
+        avEngine.unload()
+        // An automatic advance onto the preloaded file keeps mpv's queue intact; load() switches to it.
+        var adoptsPreload = false
+        if case .url(let next) = request.source, virtualSources[next] == nil, nativeGeneration != nil,
+           (request.enginePreference ?? configuration.defaultEngine) == .mpv, let core = mpv {
+            adoptsPreload = await core.isPreloaded(next)
+        }
+        preloadHandoff = adoptsPreload ? nativeGeneration : nil
+        if let core = mpv, !adoptsPreload { try await core.stop() }
+        try check(token)
+        nativeGeneration = nil; originalSource = nil; liveResolution = nil; resetWebQuality()
+        titleOverride = nil
+        model.phase = .opening(.probingMedia)
+        model.media = nil; model.live = nil; model.position = 0; model.duration = nil
+        model.tracks = []; model.selectedTracks = [:]; model.secondarySubtitle = nil
+        model.bookmarks = []; model.chapters = []; model.abLoop = .init(); model.stats = nil
+        sourceHDR = HDRMetadata()
+        var sources = try await sources(for: request.source)
+        mark("prepare")
+        // A single opened file stays the one that plays even when its siblings join the playlist.
+        var requested: URL?
+        if case .files(let urls) = request.source, urls.count == 1 { requested = urls[0] }
+        guard var source = requested.flatMap({ url in sources.first { $0.url.standardizedFileURL == url.standardizedFileURL } }) ?? sources.first else {
+            throw FlayerError(category: .fileNotFound, message: FL("没有找到可播放的媒体"))
+        }
+        // A platform's short link (b23.tv, v.douyin.com) is resolved once, before anything is queued or remembered,
+        // so the queue and the history hold the page it leads to.
+        if !source.url.isFileURL, source.kind != .virtual, case .shortLink = LinkClassifier.classify(source.url) {
+            let page = try await liveResolver.expandShortLink(source.url)
+            try check(token)
+            source.url = page
+            sources = [source]
+        }
+        if source.driveID != nil, !source.url.isFileURL, source.kind != .virtual, !drives.owns(source.url) {
+            throw FlayerError(category: .fileNotFound, message: FL("这个网盘已不再配置，请重新添加后再试"))
+        }
+        guard !source.url.isFileURL || FileManager.default.fileExists(atPath: source.url.path) else {
+            throw FlayerError(category: .fileNotFound, message: FL("媒体文件不存在"), recoveries: [.retry])
+        }
+        let persistable = sources.compactMap(persistableSource)
+        originalSource = source
+        titleOverride = source.kind == .virtual ? nil : sourceOverrides[Self.overrideKey(source.url)]?.title
+        if persistable.count > 1 { playlist.load(sources: persistable) }
+        else { playlist.add(contentsOf: persistable.filter { source in !playlist.items.contains { $0.url == source.url } }) }
+        if let current = persistable.first(where: { $0.url == source.url }) ?? persistable.first { playlist.setCurrent(current) }
+        if source.isImage {
+            guard let image = NSImage(contentsOf: source.url) else { throw FlayerError(category: .unsupportedFormat, message: FL("无法读取图片")) }
+            container.showImage(image)
+            model.media = .init(title: source.displayTitle, sourceURL: source.url, isStillImage: true,
+                                engine: .avfoundation, renderer: "CALayer")
+            model.engine = .avfoundation; model.phase = .paused; model.capabilities = .init()
+            noteSuccessfulOpen(source); return
+        }
+        var playable = source
+        if !source.url.isFileURL, source.kind != .virtual, !drives.owns(source.url), NativeLiveResolver.shouldResolveWebpage(source.url) {
+            openingAddressKind = LinkClassifier.classify(source.url)
+            model.phase = .opening(.detectingPlatform)
+            model.phase = .opening(.resolvingRoom)
+            let result: LiveRoomResolution
+            // A web video lists every rendition for its quality menu; the live policy caps live rooms only.
+            do { result = try await liveResolver.resolve(url: source.url, policy: request.livePolicy, options: liveRankingOptions, nonLivePolicy: .best) }
+            catch where Self.isTransientLiveFailure(error) {
+                // Room APIs and CDNs occasionally drop a request; one quick retry avoids a user-visible failure.
+                try check(token)
+                try await Task.sleep(nanoseconds: 250_000_000)
+                try check(token)
+                result = try await liveResolver.resolve(url: source.url, policy: request.livePolicy, options: liveRankingOptions, nonLivePolicy: .best)
+            }
+            try check(token)
+            var selected = result.selected
+            if result.room.isLive != true {
+                let choice = webQualityChoice ?? configuration.webVideoQuality
+                selected = WebVideoQualityCatalog.candidate(for: choice, in: result, options: liveRankingOptions)
+                webQualityAtOpen = (token, choice)
+            }
+            liveResolution = result; activeLiveCandidate = selected
+            playable = Self.webPlayable(selected, of: result)
+            model.phase = .opening(.selectingVariant)
+            model.live = result.room.isLive == true ? result.toFlayerState() : nil
+            if result.room.isLive == true { danmakuConnector = LiveDanmakuSources.connector(for: result.room, session: liveHTTPSession, douyinPresentationHost: douyinDanmakuPresentationHost) }
+        }
+        try check(token)
+        mark("resolve")
+        let attached = attachedSubtitles(for: source, token: token)
+        // Only libass renders styled subtitles, so subtitles that come with the open choose mpv
+        // (Dolby Vision the system engine plays keeps it; selectEngine holds the subtitles then).
+        var engine = try await selectEngine(for: playable, preference: request.enginePreference, attachedSubtitles: attached, token: token)
+        try check(token)
+        if engine == .avfoundation { adoptSystemWebRendition(token: token, playable: &playable) }
+        // The system engine was asked for (an advance keeps an explicit choice): a switch to mpv brings them.
+        if engine == .avfoundation, !attached.isEmpty, subtitlesAwaitingMPV?.generation != token {
+            subtitlesAwaitingMPV = (token, attached)
+            emit(.message(FL("系统内核不显示外挂字幕；改用 mpv 内核即可加载"), symbol: "captions.bubble"))
+        }
+        let routeFacts = airPlayFacts(for: playable, isLiveRoom: liveResolution != nil)
+        // AirPlay video continues on the system engine where automatic routing would end it. The
+        // choice stays automatic, so media the system engine cannot show still falls back to mpv.
+        if engine == .mpv, attached.isEmpty, let input = automaticRouting,
+           route.keepsAirPlay(request.source, facts: routeFacts, videoCodec: input.videoCodec, avPlayable: input.avPlayable) {
+            engine = .avfoundation
+        }
+        mark("selectEngine")
+        model.phase = .opening(.startingPlayback)
+        model.engine = engine
+        if let notice = route.didSelect(engine: engine, facts: routeFacts) {
+            emit(.message(notice, symbol: "airplayvideo"))
+        }
+        func start(_ playable: MediaSource) async throws {
+            if engine == .mpv {
+                try await startMPV(request, source: source, playable: playable, token: token, attached: attached, mark: mark)
+            } else {
+                do { try await startAVFoundation(request, source: source, playable: playable, token: token, automatic: automaticRouting != nil) }
+                catch where automaticRouting != nil && generation == token && !(error is CancellationError)
+                    && (error as? FlayerError)?.category != .cancelled {
+                    // Only an automatic choice falls back; an explicit system-engine request reports the failure.
+                    avEngine.unload()
+                    automaticRouting = nil; model.engine = .mpv
+                    let airPlayNotice = route.systemEngineDidFail()
+                    try await startMPV(request, source: source, playable: playable, token: token, attached: attached, mark: mark)
+                    // Without AirPlay only HDR is routed to the system engine automatically.
+                    emit(.message(airPlayNotice ?? FL("系统内核无法解码此 HDR 视频，已改用 mpv"), symbol: airPlayNotice == nil ? nil : "airplayvideo"))
+                }
+            }
+        }
+        do { try await start(playable) }
+        catch {
+            // A web video opened at the remembered or default quality whose rendition does not start
+            // plays the automatic choice instead: one broken rendition never leaves the video failed
+            // with a Retry that repeats it, and the quality menu stays available.
+            guard let failed = activeLiveCandidate, let fallback = webOpenFallback(token: token, after: error),
+                  let resolution = liveResolution else { throw error }
+            avEngine.unload()
+            if let core = mpv, let failedLoad = nativeGeneration { _ = await core.stopIfGeneration(failedLoad) }
+            nativeGeneration = nil
+            try check(token)
+            model.phase = .opening(.startingPlayback)
+            engine = model.engine
+            activeLiveCandidate = fallback
+            playable = Self.webPlayable(fallback, of: resolution)
+            try await start(playable)
+            try check(token)
+            didSwitchWebStream(to: fallback)
+            let failedLabel = WebVideoQualityCatalog.entryID(of: failed) ?? failed.label
+            emit(.message(FL("无法以 \(failedLabel) 起播，已改用 \(WebVideoQualityCatalog.entryID(of: fallback) ?? FL("自动画质"))"),
+                          symbol: "exclamationmark.triangle"))
+        }
+        try check(token)
+        refreshHDRPresentation()
+        if model.engine == .mpv { await syncMPVHDROutput() }
+        try check(token)
+        let notices = try await advancedMedia.reapplyAfterOpen()
+        try check(token)
+        for notice in notices { emit(.message(notice, symbol: nil)) }
+        mark("restoreSettings")
+        timeline.didSwitchToSource(source.url)
+        resumedGeneration = token; noteSuccessfulOpen(source); restoreBookmarks()
+        if model.live != nil, model.engine == .mpv { startLiveWatchdog(token: token) }
+        if model.engine == .mpv, let runtime = commandRuntime {
+            // Per-file command state (3D from name, resize/filter conditions, audio/subtitle modes).
+            Task { [weak self, weak runtime] in
+                guard let runtime, self?.generation == token else { return }
+                await runtime.videoService?.mediaDidOpen()
+                // A newer open came while the video service was busy: the sound modes belong to that file, not to this one.
+                guard self?.generation == token else { return }
+                await runtime.mediaService?.mediaDidOpen()
+                await runtime.systemService?.mediaDidOpen()
+            }
+        }
+    }
+
+    /// What the engine loads for `candidate`, a rendition of the page `resolution` resolved.
+    private static func webPlayable(_ candidate: LiveStreamCandidate, of resolution: LiveRoomResolution) -> MediaSource {
+        var playable = MediaSource(url: candidate.url, kind: .url, title: resolution.room.title)
+        playable.headers = candidate.headers; playable.audioURL = candidate.audioURL; playable.isLiveStream = resolution.room.isLive == true
+        return playable
+    }
+    /// The system engine plays one URL: a web video opened on it starts at a rendition that carries
+    /// its own audio, of the remembered or default quality when it has one, else of the nearest lower
+    /// quality that has one (`systemOpenCandidate`), and the message says when the quality differs.
+    private func adoptSystemWebRendition(token: UInt64, playable: inout MediaSource) {
+        guard let opened = webQualityAtOpen, opened.generation == token, let resolution = liveResolution, let chosen = activeLiveCandidate,
+              let system = WebVideoQualityCatalog.systemOpenCandidate(for: opened.choice, in: resolution, options: liveRankingOptions),
+              system.id != chosen.id else { return }
+        activeLiveCandidate = system
+        playable = Self.webPlayable(system, of: resolution)
+        if let wanted = WebVideoQualityCatalog.entryID(of: chosen), let used = WebVideoQualityCatalog.entryID(of: system), wanted != used {
+            emit(.message(FL("系统内核无法播放 \(wanted)，已改用 \(used)"), symbol: "exclamationmark.triangle"))
+        }
+    }
+    /// What an open of a web video starts after the rendition of its remembered or default quality
+    /// failed: the automatic choice (on the system engine one that carries its own audio). nil when
+    /// that is what failed, when the open was superseded, or when it is not a web video's open.
+    private func webOpenFallback(token: UInt64, after error: Error) -> LiveStreamCandidate? {
+        guard generation == token, !(error is CancellationError), mapError(error).category != .cancelled,
+              let opened = webQualityAtOpen, opened.generation == token, let resolution = liveResolution,
+              let failed = activeLiveCandidate else { return nil }
+        let automatic = model.engine == .avfoundation
+            ? WebVideoQualityCatalog.systemOpenCandidate(for: .automatic, in: resolution, options: liveRankingOptions) ?? resolution.selected
+            : resolution.selected
+        return automatic.id == failed.id ? nil : automatic
+    }
+
+    private func startMPV(_ request: FlayerOpenRequest, source: MediaSource, playable: MediaSource, token: UInt64,
+                          attached: [URL], mark: (String) -> Void) async throws {
+        let selectionRevision = subtitleSelectionRevision
+        let core = try ensureMPV()
+        container.showMPV()
+        await syncAudioSettings(to: core, token: token)
+        if subtitleStyleStale { try? await applySubtitleStyle(to: core) }
+        try await liveStartupPolicy.configure(live: playable.isLiveStream == true, core: core)
+        try check(token)
+        mark("initializeEngine")
+        // Decoding follows the current preference on every open, so the Settings toggle needs no relaunch.
+        let hwdec = mpvHWDec(deinterlace: advancedMedia.nativeDeinterlaceMode(base: currentVideoAdjustments.deinterlace))
+        if (try? await core.propertyString("hwdec")) != hwdec { try? await core.setProperty("hwdec", string: hwdec) }
+        // The per-file sync policy goes in before the file loads: the model reports "playing"
+        // from engine events while open() is still finishing, and a delay the user sets in
+        // that moment must not be reset afterwards. These are global mpv options.
+        if model.live == nil, let plan = commandRuntime?.mediaService?.delaysForNewFile() {
+            if let subtitle = plan.subtitle { try? await core.setSubtitleDelay(subtitle) }
+            if let audio = plan.audio { userAudioDelay = audio; try? await core.setProperty("audio-delay", double: audioDelayWritten(user: audio)) }
+            if plan.resetSpeed { try? await core.setProperty("sub-speed", double: 1) }
+        } else if model.live != nil {
+            // A live stream keeps its subtitle timing, but the sound's total delay (the user's part by the per-file policy plus the
+            // device's remembered delay) is written for it as well: it must not inherit the previous file's value.
+            let audio = commandRuntime?.mediaService?.audioDelayForNewFile() ?? 0
+            userAudioDelay = audio; try? await core.setProperty("audio-delay", double: audioDelayWritten(user: audio))
+        }
+        let engineSource = try await engineSource(for: playable, token: token)
+        // mpv writes every property value, request headers and addresses included, into FLAYER_MPV_LOG_FILE:
+        // with that log on, a drive's credential or signed address is not handed to it.
+        if mpvDiagnosticLogIsOn(), engineSource.url != playable.url || engineSource.headers != playable.headers {
+            throw FlayerError(category: .permissionDenied, message: FL("已开启 mpv 诊断日志，为避免网盘凭据写入日志，不播放需要登录的网盘文件"), detail: "FLAYER_MPV_LOG_FILE")
+        }
+        if engineSource.url != playable.url, titleOverride == nil, liveResolution == nil { titleOverride = source.displayTitle }
+        // Set for every load, so a drive file's "no proxy" never carries over to the next open.
+        try? await core.setProperty("http-proxy", string: mpvProxy(for: engineSource, stable: playable))
+        let loaded = try await core.load(url: engineSource.url, headers: mergedHeaders(engineSource), autoplay: request.autoplay)
+        preloadHandoff = nil
+        try check(token); nativeGeneration = loaded
+        mark("load")
+        try await core.waitUntilReady(timeout: playable.url.isFileURL ? 20 : 35)
+        try check(token)
+        mark("ready")
+        if let externalAudio = playable.audioURL { try await core.performCommand(["audio-add", externalAudio.absoluteString, "select"]) }
+        if let start = request.startTime { try await core.seek(to: start) }
+        else if remembersPosition(source), let position = library.resumePosition(for: source.url), position > 5 {
+            let info = await core.playbackSnapshot()
+            if position < info.duration - 5 { try await core.seek(to: position) }
+        }
+        try check(token)
+        let pending = externalSubtitles(token: token, source: source)
+        var automaticSubtitle: URL?
+        if source.subtitleURL == nil, source.isLocalFile {
+            let media = source.url
+            automaticSubtitle = await Task.detached(priority: .userInitiated) { SubtitleLocator.candidates(for: media, settings: SubtitleSettings()).first }.value
+            try check(token)
+        }
+        if let subtitle = source.subtitleURL ?? automaticSubtitle,
+           !attached.contains(where: { $0.standardizedFileURL == subtitle.standardizedFileURL }) {
+            try? await core.loadSubtitle(url: subtitle)
+        }
+        // The last attached subtitle stays selected; applyTrackPreferences keeps an existing selection
+        // (or, for attachments loaded unselected, picks one by language).
+        for url in attached {
+            let select = pending.map { !$0.urls.contains(url) || $0.select } ?? true
+            do { try await core.loadSubtitle(url: url, select: select, language: pending?.languages[url]) }
+            catch { try check(token); emit(.message(FL("字幕加载失败：\(url.lastPathComponent)"), symbol: "exclamationmark.triangle")) }
+        }
+        await reportSkippedFonts(core)
+        // Subtitles attached unselected compete with a track mpv picked itself (an embedded default),
+        // unless the user has chosen a subtitle during this open.
+        let outranking = pending?.select == false && !attached.isEmpty && subtitleSelectionRevision == selectionRevision
+        if model.live == nil { await applyTrackPreferences(core, outrankingSubtitleSelection: outranking) }
+        // A preset chosen after the backend started is written once per backend, then kept across files.
+        if !configuration.softwareRendering, (advancedMedia.qualityPreset ?? core.configuration.videoQuality) != configuration.videoQuality {
+            try? await advancedMedia.applyQualityPreset(configuration.videoQuality)
+        }
+        applyMPV(await core.playbackSnapshot())
+    }
+
+    private func startAVFoundation(_ request: FlayerOpenRequest, source: MediaSource, playable: MediaSource, token: UInt64,
+                                   automatic: Bool) async throws {
+        if let core = mpv, let preloadHandoff { _ = await core.stopIfGeneration(preloadHandoff); self.preloadHandoff = nil }
+        try willStartAVFoundation?()
+        container.showAVFoundation()
+        var adjusted = try await engineSource(for: playable, token: token)
+        // AVFoundation follows the system proxy settings and cannot be told otherwise per asset: a drive's
+        // credential over plain http must not reach a proxy, so mpv (which can bypass it) is asked for instead.
+        if drives.owns(playable.url), adjusted.headers.keys.contains(where: { $0.lowercased() == "authorization" }),
+           !RemoteDriveProxyPolicy.mayUseProxy(to: adjusted.url, carriesAuthorization: true), systemProxyApplies(adjusted.url) {
+            throw FlayerError(category: .permissionDenied, message: FL("系统代理会收到网盘凭据，请改用 mpv 内核播放"), recoveries: [.switchEngine(.mpv)])
+        }
+        adjusted.startPosition = request.startTime ?? (remembersPosition(source) ? library.resumePosition(for: source.url) : nil)
+        await avEngine.load(adjusted, autoplay: request.autoplay)
+        try check(token)
+        for _ in 0..<1000 {
+            try check(token)
+            if avEngine.player.currentItem?.status == .readyToPlay { break }
+            if case .failed = avEngine.state { throw FlayerError(category: .decoderFailure, message: FL("AVFoundation 无法打开此媒体"), recoveries: [.switchEngine(.mpv)]) }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard avEngine.player.currentItem?.status == .readyToPlay else { throw FlayerError(category: .timeout, message: FL("等待媒体打开超时"), recoveries: [.retry, .switchEngine(.mpv)]) }
+        if automatic, avEngine.metadata.videoTracks.isEmpty == false {
+            // Ready but no picture: the system engine accepted a stream it cannot decode. On an
+            // AirPlay receiver the picture is not drawn here, so the check does not apply.
+            var waited = 0
+            while avEngine.player.currentItem?.presentationSize == .zero, !avEngine.player.isExternalPlaybackActive, waited < 50 {
+                try check(token); try await Task.sleep(nanoseconds: 20_000_000); waited += 1
+            }
+            if avEngine.player.currentItem?.presentationSize == .zero, !avEngine.player.isExternalPlaybackActive {
+                throw FlayerError(category: .decoderFailure, message: FL("AVFoundation 无法解码此视频"), recoveries: [.switchEngine(.mpv)])
+            }
+        }
+        applyAVFoundation()
+    }
+
+    public func cancelOpen() {
+        guard openTask != nil else { return }
+        subtitleEditing.cancel()
+        generation &+= 1; openTask?.cancel(); openTask = nil
+        avEngine.unload()
+        if let core = mpv, let native = nativeGeneration ?? preloadHandoff { Task { _ = await core.stopIfGeneration(native) } }
+        preloadHandoff = nil
+        resetWebQuality()
+        model.phase = .idle
+    }
+    public func close() {
+        autoAdvance.cancel()
+        saveResume(force: true); generation &+= 1
+        timeline.close()
+        subtitleEditing.cancel()
+        captureService.invalidate(); advancedMedia.cancel(); liveStartupPolicy.cancel()
+        pictureInPicture.stop()
+        liveWatchdog?.cancel(); liveWatchdog = nil
+        if let connection = danmakuConnector { danmakuConnector = nil; Task { await connection.close() } }
+        openTask?.cancel(); openTask = nil; cancelPendingCommands()
+        avEngine.unload()
+        if let core = mpv, let native = nativeGeneration ?? preloadHandoff { Task { _ = await core.stopIfGeneration(native) } }
+        preloadHandoff = nil
+        originalSource = nil; liveResolution = nil; nativeGeneration = nil; resetWebQuality()
+        model.phase = .idle; model.media = nil; model.live = nil; model.position = 0; model.duration = nil
+        model.tracks = []; model.selectedTracks = [:]; model.chapters = []; model.capabilities = .init()
+        route.reset()
+        container.clear()
+        batchSubtitles = [:]
+        sourceHDR = HDRMetadata(); refreshHDRPresentation()
+    }
+    public func shutdown() async {
+        close(); translationService.cancelAll(); commandRuntime?.shutdown(); nowPlaying?.stop(); nowPlaying = nil; eventTask?.cancel(); eventTask = nil
+        await captureService.cancelRecording()
+        await thumbnails.clear(); await mpv?.close(); mpv = nil; liveStartupPolicy.clear()
+        try? await subtitleExporter?.clearTemporaryExports()
+    }
+
+    public func play() {
+        autoAdvance.cancel()
+        userWantsPlayback = true
+        let restart = transportHasEnded
+        // A switch replacing the stream of an ended video starts the new one from the beginning; noted at
+        // once, so a press that follows (the toggle pressed twice) finds the video restarted.
+        if restart { endedGeneration = nil; webQualityEndedAfterSwitch = nil; noteWebQualitySeek(0) }
+        launch { c in
+            if c.model.engine == .mpv { try await c.mpvTransport { core in if restart { try await core.seek(to: 0) }; try await core.play() } }
+            else { if restart { c.avEngine.seek(to: 0) }; c.avEngine.play() }
+        }
+    }
+    public func pause() {
+        autoAdvance.cancel(); userWantsPlayback = false; saveResume(force: true)
+        launch { c in if c.model.engine == .mpv { try await c.mpvTransport { try await $0.pause() } } else { c.avEngine.pause() } }
+    }
+    /// During a quality switch the model can still describe the stream being replaced (mpv) or a new
+    /// item that loads paused (system engine); the switch plays afterwards when the user wants it to,
+    /// so the toggle follows that intent. A video that has ended restarts, as without a switch.
+    public func togglePlayPause() {
+        let playing = !transportHasEnded && (webQuality.isSwitching ? userWantsPlayback : model.phase == .playing)
+        if playing { pause() } else { play() }
+    }
+    /// Whether the video has ended, so Play restarts it. During a quality switch the model can describe
+    /// the stream being replaced or the new item loading; once the switch has taken over the stream, its
+    /// own record counts (`PlaybackWebQuality.endedWhileSwitching`). A video that ended stays ended
+    /// after the switch until Play or a seek moves it (`webQualityEndedAfterSwitch`).
+    var transportHasEnded: Bool {
+        if webQuality.isSwitching, let ended = webQuality.endedWhileSwitching { return ended }
+        return webQualityEndedAfterSwitch == generation || model.phase == .ended
+    }
+    public func stop() { if openTask != nil { cancelOpen() } else { pause(); seek(.absolute(0)) } }
+    public func seek(_ target: FlayerSeekTarget) {
+        autoAdvance.cancel()   // seeking back from the end means staying on this item
+        captureService.invalidate()
+        endedGeneration = nil; webQualityEndedAfterSwitch = nil
+        launch { c in
+            let seconds: Double
+            switch target {
+            case .absolute(let value): seconds = value
+            case .relative(let value): seconds = c.transportPosition + value
+            case .percent(let value):
+                guard value.isFinite, (0...1).contains(value), let duration = c.model.duration else { throw FlayerError(category: .unsupportedFormat, message: FL("当前媒体不能按百分比定位")) }
+                seconds = duration * value
+            case .chapter(let index):
+                guard c.model.chapters.indices.contains(index) else { throw FlayerError(category: .unsupportedFormat, message: FL("章节不存在")) }
+                seconds = c.model.chapters[index].start
+            case .frames(let frames):
+                guard abs(frames) <= 120 else { throw FlayerError(category: .unsupportedFormat, message: FL("逐帧步数超出范围")) }
+                // Stepping needs a ready stream; a quality switch is replacing it.
+                if c.webQuality.isSwitching { return }
+                if c.model.engine == .mpv {
+                    for _ in 0..<abs(frames) { try await c.mpv?.stepFrame(backward: frames < 0) }
+                } else { c.avEngine.stepFrame(frames) }
+                return
+            case .liveEdge:
+                if c.model.engine == .mpv { try await c.mpv?.performCommand(["seek", "100", "absolute-percent"]) }
+                else if let range = c.model.seekableRange { c.avEngine.seek(to: range.upperBound) }
+                return
+            }
+            guard seconds.isFinite else { throw FlayerError(category: .unsupportedFormat, message: FL("跳转时间无效")) }
+            // During a quality switch the new stream starts at (or is moved to) the target once it is ready.
+            c.noteWebQualitySeek(seconds)
+            if c.model.engine == .mpv { try await c.mpvTransport { try await $0.seek(to: seconds) } } else { c.avEngine.seek(to: seconds) }
+            c.emit(.seeked(to: max(0, seconds)))
+        }
+    }
+    public func setRate(_ value: Double) {
+        guard value.isFinite, (0.0625...16).contains(value) else { return }
+        launch { c in if c.model.engine == .mpv { try await c.mpv?.setRate(value) } else { c.avEngine.setRate(Float(value)) }; c.emit(.rateChanged(value)) }
+    }
+    public func setVolume(_ value: Double) { setVolume(value, announce: true) }
+    /// `announce: false` applies a value nobody just asked for (the stored volume at launch, a launch switch): the
+    /// same change without the `.volumeChanged` event that raises the volume toast.
+    func setVolume(_ value: Double, announce: Bool) {
+        guard value.isFinite else { return }; let clamped = min(2, max(0, value))
+        launch { c in
+            if c.model.engine == .mpv { try await c.mpv?.setVolume(clamped * 100) }
+            else { c.avEngine.volume = Float(min(1, clamped)) }
+            if announce { c.emit(.volumeChanged(c.model.engine == .mpv ? clamped : min(1, clamped), muted: c.model.isMuted)) }
+        }
+    }
+    public func setMuted(_ value: Bool) {
+        launch { c in if c.model.engine == .mpv { try await c.mpv?.setMuted(value) } else { c.avEngine.muted = value } }
+    }
+    public func setABLoop(_ loop: FlayerABLoop) {
+        launch { c in
+            if c.model.engine == .mpv { try await c.mpv?.setABLoop(start: loop.start, end: loop.end) }
+            else if let start = loop.start, let end = loop.end { c.avEngine.setABRepeat(start: start, end: end) }
+            else { c.avEngine.clearABRepeat() }
+            c.model.abLoop = loop
+        }
+    }
+    public func select(track: FlayerTrackID?, kind: FlayerTrackKind) {
+        if kind == .subtitle { subtitleSelectionRevision &+= 1; subtitleEditing.cancel() }
+        if kind != .subtitle { captureService.invalidate() }
+        // A quality switch replacing the stream selects the choice in the stream it leaves playing.
+        if track == nil || track?.kind == kind, noteWebQualityTrackChoice(track, kind: kind == .subtitle ? "sub" : kind.rawValue) { return }
+        launch { c in
+            guard track == nil || track?.kind == kind else { throw FlayerError(category: .unsupportedFormat, message: FL("轨道类型不匹配")) }
+            if c.model.engine == .mpv { try await c.mpv?.selectTrack(kind: kind == .subtitle ? "sub" : kind.rawValue, id: track.flatMap { Int($0.raw) }) }
+            else { try c.selectAVTrack(track, kind: kind) }
+            if kind == .subtitle, c.model.engine == .mpv {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await c.commandRuntime?.videoService?.subtitleSelectionChanged()
+            }
+        }
+    }
+    public func selectSecondarySubtitle(_ track: FlayerTrackID?) {
+        subtitleSelectionRevision &+= 1
+        subtitleEditing.cancel()
+        if noteWebQualityTrackChoice(track, kind: "secondary-sub") { return }
+        launch { c in
+            guard c.model.engine == .mpv else { throw FlayerError(category: .unsupportedFormat, message: FL("当前内核不支持次字幕"), recoveries: [.switchEngine(.mpv)]) }
+            try await c.mpv?.selectTrack(kind: "secondary-sub", id: track.flatMap { Int($0.raw) })
+        }
+    }
+    public func addExternalTrack(_ url: URL, kind: FlayerTrackKind) async throws {
+        if kind == .subtitle { subtitleSelectionRevision &+= 1; subtitleEditing.cancel() }
+        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { throw FlayerError(category: .fileNotFound, message: FL("外部轨道文件不存在")) }
+        // A quality switch is replacing the stream: mpv rejects tracks while it loads the new one, and the
+        // switch restores only what it carried. The track goes to the stream the switch leaves playing.
+        try await waitForWebQualitySwitch()
+        if model.engine == .mpv {
+            if kind == .subtitle { try await mpv?.loadSubtitle(url: url); if let core = mpv { await reportSkippedFonts(core) } }
+            else if kind == .audio { try await mpv?.performCommand(["audio-add", url.path, "select"]) }
+            else { throw FlayerError(category: .unsupportedFormat, message: FL("不支持添加外部视频轨")) }
+        } else if kind == .subtitle, let source = originalSource, !source.isImage {
+            if sourceHDR.dolbyVisionNeedsReshaping {
+                // mpv cannot reshape Dolby Vision, so the switch is the user's choice; it brings this subtitle along.
+                let held = subtitlesAwaitingMPV?.generation == generation ? subtitlesAwaitingMPV?.urls ?? [] : []
+                subtitlesAwaitingMPV = (generation, held + [url])
+                throw FlayerError(category: .unsupportedFormat, message: FL("杜比视界视频由系统内核播放；外挂字幕需要 mpv 内核，但 mpv 无法还原杜比视界的颜色"),
+                                  recoveries: [.switchEngine(.mpv)])
+            }
+            // AVPlayerLayer cannot draw external styled subtitles: reopen in mpv at the same position with this subtitle.
+            let hdr = model.media.map { $0.hdr != .sdr } ?? false
+            emit(.message(hdr ? FL("已切换到 mpv 内核以渲染特效字幕（HDR 将以色调映射方式显示）") : FL("已切换到 mpv 内核以渲染特效字幕"), symbol: "captions.bubble"))
+            try await switchEngine(.mpv, carrying: [url])
+        } else if kind == .subtitle {
+            throw FlayerError(category: .unsupportedFormat, message: FL("当前显示面未接入复杂外挂字幕，请切换至 mpv"), recoveries: [.switchEngine(.mpv)])
+        } else { throw FlayerError(category: .unsupportedFormat, message: FL("当前内核不支持此类外挂轨道"), recoveries: [.switchEngine(.mpv)]) }
+    }
+    public func setSubtitleDelay(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        launch { c in
+            guard c.model.engine == .mpv else { throw FlayerError(category: .unsupportedFormat, message: FL("当前内核不支持字幕延迟调整"), recoveries: [.switchEngine(.mpv)]) }
+            try await c.mpv?.setSubtitleDelay(seconds); c.emit(.delayChanged(.subtitle, seconds: seconds))
+        }
+    }
+    public func setAudioDelay(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        launch { c in
+            if c.model.engine == .mpv { c.userAudioDelay = seconds; try await c.mpv?.setProperty("audio-delay", double: c.audioDelayWritten(user: seconds)) }
+            else { throw FlayerError(category: .unsupportedFormat, message: FL("当前内核不支持音频延迟调整"), recoveries: [.switchEngine(.mpv)]) }
+            c.emit(.delayChanged(.audio, seconds: seconds))
+            c.commandRuntime?.mediaService?.audioDelayChanged(seconds)
+        }
+    }
+    public func switchEngine(_ engine: FlayerEngineKind) async throws { try await switchEngine(engine, carrying: []) }
+    /// `subtitles` are loaded into the reopened file (mpv only).
+    func switchEngine(_ engine: FlayerEngineKind, carrying subtitles: [URL]) async throws {
+        guard originalSource?.kind != .virtual || engine == .mpv else {
+            throw FlayerError(category: .unsupportedFormat, message: originalSource?.isMergedTimeline == true ? FL("合并时间线使用 mpv 内核") : FL("媒体服务器的流使用 mpv 内核"))
+        }
+        guard let source = originalSource else { configuration.defaultEngine = engine; return }
+        var subtitles = subtitles
+        if engine == .mpv, model.engine != .mpv, let held = subtitlesAwaitingMPV, held.generation == generation { subtitles = held.urls + subtitles }
+        subtitlesAwaitingMPV = nil
+        // During a quality switch the model can describe the stream being replaced or the new item's start.
+        let position = transportPosition, autoplay = userWantsPlayback
+        let rate = model.rate, volume = model.volume, muted = model.isMuted
+        try await open(.init(source: .url(source.url), autoplay: autoplay, startTime: position, enginePreference: engine), attachingSubtitles: subtitles)
+        if engine == .mpv {
+            try await mpv?.setRate(rate); try await mpv?.setVolume(volume * 100); try await mpv?.setMuted(muted)
+        } else { avEngine.setRate(Float(rate)); avEngine.volume = Float(min(1, volume)); avEngine.muted = muted }
+    }
+
+    public func snapshot(_ options: FlayerSnapshotOptions) async throws -> URL {
+        let system = commandRuntime?.systemService
+        let folder = options.destinationFolder ?? system?.captureFolder(.image)
+            ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!.appendingPathComponent("Flayer", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = system?.reserveCaptureFileName(extension: "png") ?? "Flayer-" + UUID().uuidString + ".png"
+        defer { system?.releaseCaptureFileName(name) }
+        let destination = folder.appendingPathComponent(name)
+        let url = try await captureService.snapshot(.init(destination: destination, includeSubtitles: options.includeSubtitles,
+                                                          correctAspect: system?.preferences.imageCorrectAspect ?? true))
+        if options.copyToPasteboard, let image = NSImage(contentsOf: url) { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }
+        return url
+    }
+    func snapshotDidSave(_ url: URL) { emit(.snapshotSaved(url)); commandRuntime?.systemService?.noteCapture(url) }
+    public func thumbnail(at seconds: Double, maxPixelWidth: Int) async -> CGImage? {
+        guard let source = originalSource, source.isLocalFile, model.live == nil, model.media?.isLive != true else { return nil }
+        return await thumbnails.thumbnail(url: source.url, seconds: seconds, maxPixelWidth: maxPixelWidth)
+    }
+    public func startPictureInPicture() async throws {
+        if model.engine == .avfoundation { try await pictureInPicture.start(avLayer: container.playerLayer, renderer: nil) }
+        else {
+            guard let core = mpv, !configuration.softwareRendering else { throw FlayerError(category: .unsupportedFormat, message: FL("当前显示面不支持画中画")) }
+            container.installPiPSource(pictureInPicture.sampleLayer)
+            try await pictureInPicture.start(avLayer: nil, renderer: core.renderer)
+        }
+    }
+    public var isPictureInPictureActive: Bool { pictureInPicture.isActive }
+    public func stopPictureInPicture() { pictureInPicture.stop() }
+    public func exportSubtitleTrack(_ track: FlayerTrackID) async throws -> URL {
+        guard track.kind == .subtitle, let source = originalSource, source.isLocalFile else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("请先打开包含文本字幕的本地媒体"))
+        }
+        let token = generation
+        let index: Int, codec: String
+        if model.engine == .mpv, let core = mpv {
+            let snapshot = await core.playbackSnapshot()
+            guard let raw = Int(track.raw), let selected = snapshot.tracks.first(where: { $0.kind == "sub" && $0.id == raw }) else {
+                throw FlayerError(category: .unsupportedFormat, message: FL("字幕轨道已变化，请重新选择"))
+            }
+            if selected.external, let name = selected.externalFilename {
+                let url = URL(fileURLWithPath: name)
+                guard FileManager.default.fileExists(atPath: url.path) else { throw FlayerError(category: .fileNotFound, message: FL("外挂字幕文件不存在")) }
+                return url
+            }
+            guard let ffIndex = selected.ffIndex else { throw FlayerError(category: .unsupportedFormat, message: FL("该字幕轨没有可导出的流编号")) }
+            index = ffIndex; codec = selected.codec
+        } else {
+            guard let ordinal = Int(track.raw), ordinal >= 0 else { throw FlayerError(category: .unsupportedFormat, message: FL("字幕轨编号无效")) }
+            let ffprobe = BackendToolLocator.executable("ffprobe")
+            guard let ffprobe else { throw FlayerError(category: .engineUnavailable, message: FL("未找到字幕流探测组件"), recoveries: [.installDependency("ffprobe")]) }
+            let result = try await BackendProcess.run(executable: ffprobe, arguments: ["-v","error","-select_streams","s","-show_entries","stream=index,codec_name","-of","json",source.url.path], timeout: 15)
+            guard result.status == 0, let object = try JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
+                  let streams = object["streams"] as? [[String: Any]], streams.indices.contains(ordinal),
+                  let raw = streams[ordinal]["index"] as? Int, let name = streams[ordinal]["codec_name"] as? String else {
+                throw FlayerError(category: .unsupportedFormat, message: FL("无法确定该字幕轨的流编号"))
+            }
+            index = raw; codec = name
+        }
+        try check(token)
+        let exporter = try subtitleExporter ?? EmbeddedSubtitleExporter()
+        subtitleExporter = exporter
+        let output = try await exporter.export(mediaURL: source.url, streamIndex: index, codec: codec)
+        try check(token)
+        return output
+    }
+    public func addBookmark(title: String?) {
+        guard let source = originalSource, source.isLocalFile else { return }
+        let label = title ?? PlayerTime.string(from: model.position)
+        if let saved = library.addBookmark(url: source.url, time: model.position, title: label) {
+            let id = UUID(); bookIDs[id] = saved.id
+            model.bookmarks.append(.init(id: id, title: label, time: model.position))
+        }
+    }
+    public func removeBookmark(_ id: UUID) { if let raw = bookIDs.removeValue(forKey: id) { library.removeBookmark(id: raw) }; model.bookmarks.removeAll { $0.id == id } }
+
+    public func selectLiveVariant(_ id: String) async throws { try await switchLegacyLive(variant: id, line: nil) }
+    public func selectLiveLine(_ id: String) async throws { try await switchLegacyLive(variant: nil, line: id) }
+
+    // MARK: Web video quality
+
+    /// Plays the open web video at the quality of `entryID` from `webQuality.entries` (nil: automatic,
+    /// the resolver's choice) on the current engine, at the current position, keeping the pause state,
+    /// speed, volume and the subtitle and audio choices. A signed address about to expire is resolved
+    /// again first. A stream that does not start is replaced by the one that played before, and the
+    /// error says so. A newer switch or open supersedes this one (CancellationError). The choice is
+    /// remembered for later web videos in this run.
+    public func selectWebQuality(_ entryID: String?) async throws {
+        let (resolution, page) = try webQualityContext()
+        let choice: WebVideoQualityChoice
+        if let entryID {
+            guard let entry = webQuality.entries.first(where: { $0.id == entryID }) else {
+                throw FlayerError(category: .liveNoPlayableStream, message: FL("所选清晰度已不可用"))
+            }
+            choice = .resolution(height: entry.height, framesPerSecond: entry.framesPerSecond)
+        } else { choice = .automatic }
+        try await switchWebQuality(to: choice, in: resolution, page: page)
+    }
+    /// Whether the failure shown is a quality switch that failed together with the way back, with nothing
+    /// playing (`webQualityLostCarry`): 重试 then runs the switch again (`retryLostWebQualitySwitch`)
+    /// instead of opening the page again from the start.
+    var hasLostWebQualitySwitch: Bool {
+        guard case .failed = model.phase, openTask == nil, let lost = webQualityLostCarry else { return false }
+        return lost.generation == generation
+    }
+    /// 重试 after a lost quality switch: plays the choice in effect (the checked entry) again where the video
+    /// was, with the pause state, the subtitle and audio files and the track choices the switch carried.
+    func retryLostWebQualitySwitch() async throws {
+        let (resolution, page) = try webQualityContext()
+        try await switchWebQuality(to: webQuality.choice, in: resolution, page: page)
+    }
+    /// What a quality switch plays from: the resolution of the open web video and its page.
+    private func webQualityContext() throws -> (LiveRoomResolution, URL) {
+        guard openTask == nil else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("视频正在打开，请稍后再切换清晰度"))
+        }
+        guard model.live == nil, let resolution = liveResolution, let page = originalSource?.url, webQuality.isAvailable else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("当前视频没有可选的清晰度"))
+        }
+        return (resolution, page)
+    }
+    private func switchWebQuality(to choice: WebVideoQualityChoice, in resolution: LiveRoomResolution, page: URL) async throws {
+        // Checked before this switch supersedes one in progress, which then finishes undisturbed.
+        var target = try webQualityTarget(for: choice, in: resolution)
+        // A pick is made on this video, as a seek is: the end-of-item countdown does not open the next one.
+        autoAdvance.cancel()
+        let inFlight = webQuality.isSwitching
+        webQualityRevision &+= 1
+        let token = generation, revision = webQualityRevision
+        func current() throws { try check(token); guard revision == webQualityRevision else { throw CancellationError() } }
+        // The switch in progress has started replacing the stream when it recorded what it carries over.
+        let replacing = inFlight ? webQualityCarry.flatMap { $0.generation == token ? $0.state : nil } : nil
+        // A seek is recorded for the switch in progress only; none can be left from another.
+        if !inFlight { webQualityPendingSeek = nil }
+        webQuality.isSwitching = true
+        defer {
+            if generation == token, revision == webQualityRevision {
+                webQuality.isSwitching = false; webQuality.endedWhileSwitching = nil; webQualityCarry = nil; webQualityPendingSeek = nil
+            }
+        }
+        var source = resolution
+        let previous = activeLiveCandidate
+        // What the switch falls back to: the stream before it, at its address in the resolution this
+        // switch plays from (a superseded switch may have resolved the page again since it started).
+        var fallback = previous.map { WebVideoQualityCatalog.counterpart(of: $0, in: resolution, options: liveRankingOptions) }
+        var label = WebVideoQualityCatalog.entryID(of: target) ?? FL("自动画质")
+        // What plays already needs no reload, unless a switch in progress has started replacing it
+        // or nothing plays any more (a failed stream or switch).
+        let stalled: Bool = { if case .failed = model.phase { return true }; return model.phase == .idle }()
+        guard replacing != nil || stalled || target.id != previous?.id else {
+            webQualityChoice = choice; webQuality.choice = choice
+            return
+        }
+        if Self.needsFreshAddress(target, resolvedAt: resolution.resolvedAt) {
+            do {
+                let fresh = try await liveResolver.resolve(url: page, policy: livePolicy, options: liveRankingOptions, nonLivePolicy: .best)
+                try current()
+                guard fresh.room.isLive != true else { throw FlayerError(category: .liveNoPlayableStream, message: FL("所选清晰度已不可用")) }
+                let freshTarget = try webQualityTarget(for: choice, in: fresh)
+                source = fresh; liveResolution = fresh; target = freshTarget
+                label = WebVideoQualityCatalog.entryID(of: target) ?? FL("自动画质")
+                // The stream before shares the expiring lease; its fresh address is the one to come back to.
+                fallback = previous.map { WebVideoQualityCatalog.counterpart(of: $0, in: fresh, options: liveRankingOptions) }
+                webQuality.publish(fresh, choice: webQuality.choice, playing: fallback, options: liveRankingOptions)
+            } catch {
+                try current()
+                let failure = mapError(error)
+                // Nothing has been replaced: the stream playing now stays.
+                guard let replacing, let fallback else { throw failure }
+                // The superseded switch left its half-loaded stream in the player.
+                try await fallBackFromWebQuality(to: fallback, from: source, carrying: replacing, label: label, failure: failure, check: current)
+            }
+        }
+        let carried: WebQualityCarryOver
+        // With the track choices made since the switch in progress took it.
+        if let replacing { carried = currentWebQualityCarry(replacing) }
+        else if stalled, let lost = webQualityLostCarry, lost.generation == token { carried = lost.state }
+        else {
+            // A recording ends first, so the carried position is where the stream got to meanwhile.
+            await stopRecordingBeforeWebQualitySwitch(); try current()
+            carried = await webQualityCarryOver(); try current()
+        }
+        webQualityCarry = (token, carried)
+        webQuality.endedWhileSwitching = carried.ended && webQualitySeekTarget == nil
+        do {
+            try await loadWebCandidate(target, carrying: carried, check: current)
+        } catch {
+            // Superseded: the newer switch or open owns the player now.
+            try current()
+            let failure = mapError(error)
+            if failure.category == .cancelled { throw failure }
+            guard let fallback else { loseWebQualitySwitch(carried, failure: failure); throw failure }
+            try await fallBackFromWebQuality(to: fallback, from: source, carrying: carried, label: label, failure: failure, check: current)
+        }
+        if let hook = webQualityWillCommit { await hook() }
+        // Superseded during the last steps of the load: the newer switch or open owns the state.
+        try current()
+        webQualityLostCarry = nil
+        keepEndedAfterWebQualitySwitch(at: carried.position)
+        activeLiveCandidate = target
+        webQualityChoice = choice
+        webQuality.publish(source, choice: choice, playing: target, options: liveRankingOptions)
+        didSwitchWebStream(to: target)
+        // The switch replaced mpv's queue: the next local item is preloaded again, as after an open.
+        refreshNativePreload()
+        // On the system engine the choice can play another quality (one that carries its own audio).
+        if model.engine == .avfoundation, let used = WebVideoQualityCatalog.entryID(of: target),
+           let wanted = WebVideoQualityCatalog.entryID(of: WebVideoQualityCatalog.candidate(for: choice, in: source, options: liveRankingOptions)),
+           wanted != used {
+            emit(.message(FL("系统内核无法播放 \(wanted)，已改用 \(used)"), symbol: "exclamationmark.triangle"))
+        } else {
+            emit(.message(FL("清晰度：\(label)"), symbol: "sparkles.tv"))
+        }
+    }
+    /// 网页视频默认清晰度 changed in Settings: later web videos start at it, also when a quality
+    /// was picked earlier in this run. The video playing now keeps its quality.
+    public func setWebVideoQualityDefault(_ choice: WebVideoQualityChoice) {
+        configuration.webVideoQuality = choice
+        webQualityChoice = nil
+    }
+    /// A signed address that expires sooner than this is resolved again before a switch uses it.
+    nonisolated static let webQualityExpiryMargin: TimeInterval = 60
+    /// How long an address that reports no expiry is trusted: YouTube's leases last about six hours.
+    nonisolated static let webQualityUnleasedLifetime: TimeInterval = 2 * 3600
+    /// Whether a switch resolves the page again before it uses `candidate`: its address expires within
+    /// `webQualityExpiryMargin`, or it reports no expiry and the page was resolved long ago.
+    nonisolated static func needsFreshAddress(_ candidate: LiveStreamCandidate, resolvedAt: Date, now: Date = Date()) -> Bool {
+        if let expiry = candidate.expiresAt { return expiry.timeIntervalSince(now) < webQualityExpiryMargin }
+        return now.timeIntervalSince(resolvedAt) > webQualityUnleasedLifetime
+    }
+    /// The rendition `choice` plays on the current engine. The system engine plays one URL, so it
+    /// needs a rendition that carries its own audio. The automatic choice, and the choice in effect,
+    /// resolve as an open on that engine resolves them (`systemOpenCandidate`: the nearest quality
+    /// that has one); another quality without one is refused before anything changes.
+    private func webQualityTarget(for choice: WebVideoQualityChoice, in resolution: LiveRoomResolution) throws -> LiveStreamCandidate {
+        let preferred = WebVideoQualityCatalog.candidate(for: choice, in: resolution, options: liveRankingOptions)
+        // What plays now stays acceptable however it was opened.
+        guard model.engine == .avfoundation, preferred.id != activeLiveCandidate?.id else { return preferred }
+        // The choice in effect is the checked entry, also when it names no frame rate (网页视频默认清晰度)
+        // or another frame-rate class than the entries offer.
+        let entries = WebVideoQualityCatalog.entries(resolution.candidates, options: liveRankingOptions)
+        let picked = WebVideoQualityCatalog.entry(for: choice, in: entries)?.id
+        let inEffect = picked != nil && picked == WebVideoQualityCatalog.entry(for: webQuality.choice, in: entries)?.id
+        if choice == .automatic || inEffect,
+           let opened = WebVideoQualityCatalog.systemOpenCandidate(for: choice, in: resolution, options: liveRankingOptions) { return opened }
+        guard let candidate = WebVideoQualityCatalog.systemCandidate(for: choice, in: resolution, options: liveRankingOptions) else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("系统内核无法播放这一清晰度（音视频分开传输），请改用 mpv 内核"),
+                              recoveries: [.switchEngine(.mpv)])
+        }
+        return candidate
+    }
+    /// After `label` did not start: loads `fallback` (what played before) and throws the error that
+    /// says so. When that does not start either, the player is left failed with a retry.
+    private func fallBackFromWebQuality(to fallback: LiveStreamCandidate, from source: LiveRoomResolution, carrying carried: WebQualityCarryOver,
+                                        label: String, failure: FlayerError, check current: () throws -> Void) async throws -> Never {
+        let previousLabel = WebVideoQualityCatalog.entryID(of: fallback) ?? FL("原清晰度")
+        do { try await loadWebCandidate(fallback, carrying: carried, check: current) }
+        catch {
+            try current()
+            let lost = FlayerError(category: failure.category, message: FL("无法切换到 \(label)，也无法恢复原清晰度"),
+                                   detail: failure.detail ?? failure.message, recoveries: [.retry])
+            loseWebQualitySwitch(carried, failure: lost)
+            throw lost
+        }
+        try current()
+        webQualityLostCarry = nil
+        keepEndedAfterWebQualitySwitch(at: carried.position)
+        activeLiveCandidate = fallback
+        webQuality.publish(source, choice: webQuality.choice, playing: fallback, options: liveRankingOptions)
+        didSwitchWebStream(to: fallback)
+        refreshNativePreload()
+        throw FlayerError(category: failure.category, message: FL("无法切换到 \(label)，已恢复 \(previousLabel)"),
+                          detail: failure.detail ?? failure.message)
+    }
+    /// The AirPlay offer follows the stream that plays now (its container and separate audio).
+    private func didSwitchWebStream(to candidate: LiveStreamCandidate) {
+        var playable = MediaSource(url: candidate.url, kind: .url, title: liveResolution?.room.title ?? "")
+        playable.headers = candidate.headers; playable.audioURL = candidate.audioURL
+        if let notice = route.didSelect(engine: model.engine, facts: AirPlaySourceFacts(source: playable, isLiveRoom: true)) {
+            emit(.message(notice, symbol: "airplayvideo"))
+        }
+    }
+    /// Where a seek made during a quality switch lands; the new stream starts there.
+    private var webQualitySeekTarget: Double? { webQualityPendingSeek.flatMap { $0.generation == generation ? $0.seconds : nil } }
+    /// Records a seek for the quality switch in progress once it has taken what it carries over. Before
+    /// that (while it resolves the page again) the playing stream takes the seek and keeps playing, and
+    /// the carry reads where it got to.
+    private func noteWebQualitySeek(_ seconds: Double) {
+        guard webQuality.isSwitching, let carry = webQualityCarry, carry.generation == generation else { return }
+        webQualityPendingSeek = (generation, max(0, seconds))
+        // Moved from the end: the video no longer counts as ended.
+        if webQuality.endedWhileSwitching == true { webQuality.endedWhileSwitching = false }
+    }
+    /// Records a track choice for the quality switch in progress once it has taken what it carries over:
+    /// the menus still list the stream being replaced while mpv loads the next one, and the switch selects
+    /// what it carries there. The choice is carried by file, or by language and title, as the selection
+    /// from before the switch is, and the model shows it at once (the check marks, and the toggle and cycle
+    /// commands that read the selection). True when recorded for the switch to select; false once the
+    /// switch has adopted the new stream the menus list, so the choice goes to mpv too (a switch that
+    /// supersedes this one still carries it).
+    private func noteWebQualityTrackChoice(_ track: FlayerTrackID?, kind: String) -> Bool {
+        guard webQuality.isSwitching, model.engine == .mpv, var carry = webQualityCarry, carry.generation == generation else { return false }
+        var chosen: MPVTrack?
+        if let track {
+            let listed = kind == "secondary-sub" ? "sub" : kind
+            guard let id = Int(track.raw), let found = carry.state.tracks.first(where: { $0.kind == listed && $0.id == id }) else { return false }
+            chosen = found
+        }
+        let reference = chosen.map(WebQualityCarryOver.reference)
+        switch kind {
+        case "sub": carry.state.primarySubtitle = reference
+        case "secondary-sub": carry.state.secondarySubtitle = reference
+        case "audio":
+            // The stream's own separate audio is no file to carry: the next rendition brings its own.
+            if case .file(let path) = reference, !carry.state.audioFiles.contains(path) { carry.state.audio = nil }
+            else { carry.state.audio = reference }
+            carry.state.audioOff = track == nil
+        default: return false
+        }
+        webQualityCarry = carry
+        guard !webQualityTracksAdopted else { return false }
+        switch kind {
+        case "sub": model.selectedTracks[.subtitle] = track
+        case "secondary-sub": model.secondarySubtitle = track
+        default: model.selectedTracks[.audio] = track
+        }
+        return true
+    }
+    /// What the switch in progress carries: `carried`, with the track choices made since it was taken.
+    private func currentWebQualityCarry(_ carried: WebQualityCarryOver) -> WebQualityCarryOver {
+        webQualityCarry.flatMap { $0.generation == generation ? $0.state : nil } ?? carried
+    }
+    /// A switch failed with nothing playing: what it carried, with the track choices and the seek made
+    /// during it, is kept for the next pick and for an engine switch (`transportPosition`).
+    private func keepLostWebQualityCarry(_ carried: WebQualityCarryOver) {
+        var lost = currentWebQualityCarry(carried)
+        if let seek = webQualitySeekTarget { lost.position = seek; lost.ended = false }
+        webQualityLostCarry = (generation, lost)
+    }
+    /// The switch has its stream playing: a video that counted as ended through it stays ended when the
+    /// new stream starts at its end (`position`, the carried one). A video that ended before its end (the
+    /// stream broke off) plays on from there in the new stream and is not ended any more.
+    private func keepEndedAfterWebQualitySwitch(at position: Double) {
+        guard webQuality.endedWhileSwitching == true else { return }
+        let duration = model.engine == .mpv ? model.duration ?? 0 : avEngine.duration
+        if duration > 0, position >= duration - Self.webQualityEndMargin { webQualityEndedAfterSwitch = generation }
+    }
+    /// How close to its end the new stream of a switch starts for a video that had ended to stay ended.
+    nonisolated static let webQualityEndMargin: TimeInterval = 1.5
+    /// A switch failed with nothing playing: the error stays on screen with what the switch carried kept
+    /// (`keepLostWebQualityCarry`). The system engine's failed item is unloaded, as after a failed open:
+    /// left loaded, Play would start waiting for it under a 正在载入… that nothing ends.
+    private func loseWebQualitySwitch(_ carried: WebQualityCarryOver, failure: FlayerError) {
+        keepLostWebQualityCarry(carried)
+        if model.engine == .avfoundation { avEngine.unload() }
+        model.phase = .failed(failure)
+    }
+    /// Returns once no quality switch is replacing the stream (it has committed, fallen back or failed);
+    /// CancellationError when an open or a close comes first.
+    private func waitForWebQualitySwitch() async throws {
+        let token = generation
+        while webQuality.isSwitching {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try check(token)
+        }
+    }
+    /// Forgets the quality menu and what any switch carried or was asked: an open, a failed open, a close.
+    private func resetWebQuality() {
+        webQuality.reset()
+        webQualityCarry = nil; webQualityPendingSeek = nil; webQualityLostCarry = nil; webQualityEndedAfterSwitch = nil
+    }
+    /// A recording of the stream a quality switch replaces is saved before the switch reads its position.
+    private func stopRecordingBeforeWebQualitySwitch() async {
+        if captureService.isRecording {
+            do { if try await captureService.stopRecording() != nil { emit(.message(FL("切换清晰度前的录制片段已保存"), symbol: nil)) } }
+            catch { emit(.error(mapError(error))) }
+        }
+    }
+    /// The position relative seeks start from. During a quality switch the model can still describe
+    /// the stream being replaced (mpv), or the new one before it reached the carried position (system engine).
+    /// After a switch that failed with nothing playing, the failed engine reads its own start: the video
+    /// is where the switch carried it.
+    private var transportPosition: Double {
+        guard webQuality.isSwitching else {
+            if case .failed = model.phase, let lost = webQualityLostCarry, lost.generation == generation { return lost.state.position }
+            return model.position
+        }
+        if let seek = webQualitySeekTarget { return seek }
+        if let carry = webQualityCarry, carry.generation == generation { return max(model.position, carry.state.position) }
+        return model.position
+    }
+    /// Runs a play, pause or seek command on mpv. While a quality switch replaces the stream mpv can
+    /// still be loading the new one and reject it; the switch applies the play/pause intent and the
+    /// seek target once that stream is ready, so a rejection then is not an error.
+    private func mpvTransport(_ body: (MPVBackend) async throws -> Void) async throws {
+        guard let core = mpv else { return }
+        if webQuality.isSwitching { try? await body(core) } else { try await body(core) }
+    }
+
+    /// What a quality switch carries from the stream playing now to the next one. Speed, volume,
+    /// mute and the delays are mpv options and stay as they are; the A-B loop is restored from the
+    /// model, which holds the one set last (also during the switch).
+    private struct WebQualityCarryOver {
+        enum Track: Equatable { case file(String), embedded(language: String, title: String) }
+        var position: Double
+        var playing: Bool
+        /// The video had ended: until Play or a seek moves it, it stays ended during the switch.
+        var ended: Bool
+        /// External subtitle files in load order, with the language they were tagged with.
+        var subtitles: [(path: String, language: String)] = []
+        var primarySubtitle: Track?
+        var secondarySubtitle: Track?
+        /// Audio files the user added, and the chosen audio track unless it is the stream's own.
+        var audioFiles: [String] = []
+        var audio: Track?
+        /// Audio turned off in the menus during the switch.
+        var audioOff = false
+        /// The tracks of the stream the menus list during the switch: the one the carry was taken from, then
+        /// the new stream once the switch has adopted it.
+        var tracks: [MPVTrack] = []
+        /// The track choices a switch selects in the new stream.
+        struct Choices: Equatable {
+            var primarySubtitle: Track?, secondarySubtitle: Track?, audio: Track?, audioOff: Bool
+        }
+        var choices: Choices { .init(primarySubtitle: primarySubtitle, secondarySubtitle: secondarySubtitle, audio: audio, audioOff: audioOff) }
+        static func reference(_ track: MPVTrack) -> Track {
+            if track.external, let file = track.externalFilename { return .file(file) }
+            return .embedded(language: track.language, title: track.title)
+        }
+    }
+    private func webQualityCarryOver() async -> WebQualityCarryOver {
+        var carried = WebQualityCarryOver(position: model.position, playing: userWantsPlayback, ended: transportHasEnded)
+        guard model.engine == .mpv, let core = mpv else { return carried }
+        let snapshot = await core.playbackSnapshot()
+        let tracks = (try? await core.currentTrackList()) ?? snapshot.tracks
+        if snapshot.position > 0 { carried.position = snapshot.position }
+        carried.tracks = tracks
+        let reference = WebQualityCarryOver.reference
+        for track in tracks where track.kind == "sub" && track.external {
+            if let file = track.externalFilename, file.hasPrefix("/") { carried.subtitles.append((file, track.language)) }
+        }
+        carried.primarySubtitle = tracks.first { $0.kind == "sub" && $0.selected && $0.id != snapshot.secondarySubtitleID }.map(reference)
+        carried.secondarySubtitle = snapshot.secondarySubtitleID.flatMap { id in tracks.first { $0.kind == "sub" && $0.id == id } }.map(reference)
+        // The stream's own separate audio is added from the next rendition; files the user added come along.
+        let streamAudio = Set([activeLiveCandidate?.audioURL?.absoluteString, activeLiveCandidate?.audioURL?.path].compactMap { $0 })
+        carried.audioFiles = tracks.compactMap { $0.kind == "audio" && $0.external ? $0.externalFilename : nil }
+            .filter { $0.hasPrefix("/") && !streamAudio.contains($0) }
+        if let audio = tracks.first(where: { $0.kind == "audio" && $0.selected }) {
+            let embedded = tracks.filter { $0.kind == "audio" && !$0.external }
+            if audio.external ? carried.audioFiles.contains(audio.externalFilename ?? "") : embedded.count > 1 { carried.audio = reference(audio) }
+        }
+        return carried
+    }
+    /// Starts `candidate` in place of what plays now and restores `carried`. mpv loads it paused, so
+    /// nothing plays from the start; the model keeps describing the old stream until it is ready.
+    private func loadWebCandidate(_ candidate: LiveStreamCandidate, carrying carried: WebQualityCarryOver,
+                                  check current: () throws -> Void) async throws {
+        advancedMedia.cancel()
+        await captureService.cancelRecording()
+        try current()
+        // A seek made during the switch moves the start.
+        let start = webQualitySeekTarget ?? carried.position
+        if model.engine == .avfoundation {
+            var source = MediaSource(url: candidate.url, kind: .url, title: liveResolution?.room.title ?? "")
+            source.headers = candidate.headers
+            source.userAgent = candidate.headers.first { $0.key.lowercased() == "user-agent" }?.value
+            source.referer = candidate.headers.first { $0.key.lowercased() == "referer" }?.value
+            source.startPosition = start
+            // Loaded paused: play/pause pressed while it loads must not be overridden by the state at the start.
+            await avEngine.load(source, autoplay: false)
+            if let hook = webQualityWillRestore { await hook() }
+            for _ in 0..<1000 {
+                try current()
+                if avEngine.player.currentItem?.status == .readyToPlay {
+                    if let seek = webQualitySeekTarget, seek != start { avEngine.seek(to: seek) }
+                    try await waitForSystemWebQualitySeek(from: start, check: current)
+                    // Loading dropped the A-B loop; the model holds the one set last (also during the switch).
+                    if let a = model.abLoop.start, let b = model.abLoop.end { avEngine.setABRepeat(start: a, end: b) }
+                    if userWantsPlayback { avEngine.play() } else { avEngine.pause() }
+                    // The model reads the new item now, not when its change notifications arrive.
+                    applyAVFoundation()
+                    return
+                }
+                if case .failed = avEngine.state { throw FlayerError(category: .decoderFailure, message: FL("AVFoundation 无法打开此媒体")) }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            throw FlayerError(category: .timeout, message: FL("等待媒体打开超时"))
+        }
+        guard let core = mpv else { throw CancellationError() }
+        let token = generation
+        // From here mpv no longer plays the stream the menus list: track choices are recorded for the switch.
+        webQualityTracksAdopted = false
+        // Opened at the current time: a stream is fetched from there, and a stream that cannot seek plays from its start.
+        let loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: false,
+                                         startPosition: start > 0.5 ? start : nil)
+        do {
+            if let hook = webQualityWillRestore { await hook() }
+            try await restoreWebCandidate(candidate, loaded: loaded, start: start, core: core, carrying: carried, check: current)
+        } catch {
+            // Not adopted (it did not start, or a newer switch, open or close came first): nothing names
+            // this stream, so it is stopped unless mpv has moved on to a newer load already. Left loaded,
+            // it would buffer on, and Play could start it under a failed interface.
+            if generation != token || nativeGeneration != loaded { _ = await core.stopIfGeneration(loaded) }
+            throw error
+        }
+    }
+    /// Waits (up to two seconds) until the system engine's new item is at the start of the switch, or at a
+    /// seek made during it, so the position reads that once the switch is over.
+    private func waitForSystemWebQualitySeek(from start: Double, check current: () throws -> Void) async throws {
+        for _ in 0..<100 {
+            guard let target = PlaybackEngine.clampedSeekTarget(webQualitySeekTarget ?? start, duration: avEngine.duration, isSeekable: avEngine.isSeekable),
+                  abs(avEngine.currentTime - target) > 0.25 else { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            try current()
+        }
+    }
+    private func restoreWebCandidate(_ candidate: LiveStreamCandidate, loaded: UInt64, start: Double, core: MPVBackend,
+                                     carrying carried: WebQualityCarryOver, check current: () throws -> Void) async throws {
+        try current()
+        try await core.waitUntilReady(timeout: 35); try current()
+        // A seek made after the load started.
+        if let seek = webQualitySeekTarget, seek != start { try? await core.seek(to: seek); try current() }
+        if let audio = candidate.audioURL { try await core.performCommand(["audio-add", audio.absoluteString, "select"]); try current() }
+        for subtitle in carried.subtitles {
+            try? await core.loadSubtitle(url: URL(fileURLWithPath: subtitle.path), select: false, language: subtitle.language.isEmpty ? nil : subtitle.language)
+            try current()
+        }
+        for file in carried.audioFiles { try? await core.performCommand(["audio-add", file, "auto"]); try current() }
+        let tracks = try await core.currentTrackList(); try current()
+        func find(_ track: WebQualityCarryOver.Track?, kind: String) -> Int? {
+            switch track {
+            case .file(let path): return tracks.last { $0.kind == kind && $0.external && $0.externalFilename == path }?.id
+            case .embedded(let language, let title): return tracks.first { $0.kind == kind && !$0.external && $0.language == language && $0.title == title }?.id
+            case nil: return nil
+            }
+        }
+        // The A-B loop the model holds is the one set last, also during the switch (cleared included).
+        try? await core.setABLoop(start: model.abLoop.start, end: model.abLoop.end)
+        // Track choices made in the menus during the switch replace the selection it started with, also those
+        // made while these are selected. The new stream is adopted once nothing is left to select: the model
+        // then lists it, and later choices go to it directly.
+        var applied: WebQualityCarryOver.Choices?
+        while true {
+            let chosen = currentWebQualityCarry(carried).choices
+            if chosen == applied {
+                let snapshot = await core.playbackSnapshot()
+                let listed = (try? await core.currentTrackList()) ?? snapshot.tracks
+                try current()
+                guard chosen == currentWebQualityCarry(carried).choices else { continue }
+                nativeGeneration = loaded
+                webQualityTracksAdopted = true
+                if var carry = webQualityCarry, carry.generation == generation { carry.state.tracks = listed; webQualityCarry = carry }
+                applyMPV(snapshot)
+                break
+            }
+            let all = applied == nil
+            if tracks.contains(where: { $0.kind == "sub" }) {
+                if all || chosen.primarySubtitle != applied?.primarySubtitle {
+                    try? await core.selectTrack(kind: "sub", id: find(chosen.primarySubtitle, kind: "sub"))
+                }
+                if all || chosen.secondarySubtitle != applied?.secondarySubtitle {
+                    try? await core.selectTrack(kind: "secondary-sub", id: find(chosen.secondarySubtitle, kind: "sub"))
+                }
+            }
+            if all || chosen.audio != applied?.audio || chosen.audioOff != applied?.audioOff {
+                // Audio turned on again during the switch without a track of its own: the one mpv chose at the load.
+                let automatic = all ? nil : tracks.first { $0.kind == "audio" && $0.selected }?.id
+                if chosen.audioOff { try? await core.selectTrack(kind: "audio", id: nil) }
+                else if let audio = find(chosen.audio, kind: "audio") ?? automatic { try? await core.selectTrack(kind: "audio", id: audio) }
+            }
+            try current()
+            applied = chosen
+            if let hook = webQualityWillAdopt { await hook() }
+        }
+        // Filters, colour and audio processing set for this video apply to the new stream too.
+        if let notices = try? await advancedMedia.reapplyAfterOpen() { for notice in notices { emit(.message(notice, symbol: nil)) } }
+        commandRuntime?.mediaService?.audioEffects.streamDidReload()
+        try current()
+        // Play/pause pressed during the switch counts.
+        if userWantsPlayback { try await core.play() } else { try? await core.pause() }
+        applyMPV(await core.playbackSnapshot())
+        try current()
+    }
+    public func danmakuStream() -> AsyncStream<FlayerDanmakuItem>? { danmakuConnector?.stream() }
+    public func liveDanmakuStatus() async -> LiveDanmakuStatus? { await danmakuConnector?.status() }
+
+    public func perform(_ command: FlayerCommandID) {
+        if commandHandler?(command) == true { return }
+        switch command.rawValue {
+        case "flayer.play.toggle", "ID_PLAY_PAUSE": togglePlayPause()
+        case "flayer.play.stop", "ID_STOP": stop()
+        case "flayer.seek.forward", "ID_SEEK_FORWARD": seek(.relative(5))
+        case "flayer.seek.backward", "ID_SEEK_BACKWARD": seek(.relative(-5))
+        case "flayer.volume.up", "ID_VOLUME_UP": setVolume(model.volume + 0.05)
+        case "flayer.volume.down", "ID_VOLUME_DOWN": setVolume(model.volume - 0.05)
+        case "flayer.volume.mute", "ID_MUTE": setMuted(!model.isMuted)
+        case "flayer.speed.reset", "ID_PLAY_RESET_SPEED": setRate(1)
+        case "flayer.speed.up", "ID_PLAY_SPEED_UP": setRate(model.rate + 0.1)
+        case "flayer.speed.down", "ID_PLAY_SPEED_DOWN": setRate(max(0.0625, model.rate - 0.1))
+        case "flayer.play.next", "ID_PLAY_NEXT": if let next = playlist.next() { requestOpen(.init(source: .url(next.url))) }
+        case "flayer.play.previous", "ID_PLAY_PREV": if let previous = playlist.previous() { requestOpen(.init(source: .url(previous.url))) }
+        case "flayer.bookmark.add": addBookmark(title: nil)
+        case "flayer.subtitle.delayPlus", "ID_SUBITITLE_DELAY_PLUS": setSubtitleDelay(model.subtitleDelay + 0.5)
+        case "flayer.subtitle.delayMinus", "ID_SUBITITLE_DELAY_MINUS": setSubtitleDelay(model.subtitleDelay - 0.5)
+        case "flayer.snapshot", "ID_CAPTURE": launch { _ = try await $0.snapshot(.init()) }
+        default: emit(.error(.init(category: .unsupportedFormat, message: FL("此命令尚未实现或需要前端交互"))))
+        }
+    }
+    public func state(of command: FlayerCommandID) -> FlayerCommandState {
+        commandState?(command) ?? .init(isEnabled: originalSource != nil, disabledReason: originalSource == nil ? FL("请先打开媒体") : nil)
+    }
+
+    // MARK: Backend integration
+    private func ensureMPV() throws -> MPVBackend {
+        if let mpv { return mpv }
+        var backendConfiguration = MPVBackendConfiguration(audioEnabled: configuration.audioEnabled,
+            renderMode: configuration.softwareRendering ? .software : .openGL, hardwareDecoding: configuration.hardwareDecoding,
+            videoQuality: configuration.videoQuality, floatFramebuffer: configuration.mpvEDROutput && !configuration.softwareRendering)
+        backendConfiguration.logFile = configuration.mpvLogFile
+        let core = try MPVBackend(configuration: backendConfiguration)
+        mpv = core; appliedEDRLayer = nil; coreAudioSettings = FlayerAudioSettings()
+        if !configuration.softwareRendering { container.installMPV(MPVVideoView(backend: core)) }
+        eventTask = Task { [weak self] in
+            for await snapshot in await core.snapshots() {
+                guard let self else { return }
+                if self.model.engine == .mpv, self.originalSource != nil { self.applyMPV(snapshot) }
+            }
+        }
+        return core
+    }
+    private func bindAVFoundation() {
+        avEngine.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in
+            guard let self, self.model.engine == .avfoundation, self.originalSource != nil else { return }
+            self.applyAVFoundation()
+        }.store(in: &cancellables)
+    }
+    private func applyMPV(_ state: MPVPlaybackSnapshot) {
+        guard model.engine == .mpv, nativeGeneration == state.generation, let source = originalSource else { return }
+        let phase: FlayerPhase
+        switch state.state {
+        case .idle, .closed: phase = .idle
+        case .loading: phase = .loading
+        case .playing: phase = state.buffering ? .buffering(progress: state.cacheBufferingPercent.map { $0 / 100 }) : .playing
+        case .paused: phase = .paused
+        case .ended: phase = .ended
+        case .failed: phase = .failed(.init(category: .decoderFailure, message: FL("媒体播放失败"), recoveries: [.retry, .switchEngine(.avfoundation)]))
+        }
+        if model.phase != phase { model.phase = phase }
+        if model.position != state.position { model.position = state.position }
+        model.duration = state.duration > 0 ? state.duration : nil
+        model.seekableRange = state.seekable && state.duration > 0 ? 0...state.duration : nil
+        if model.volume != state.volume / 100 { model.volume = state.volume / 100 }
+        if model.rate != state.rate { model.rate = state.rate }
+        if model.isMuted != state.muted { model.isMuted = state.muted }
+        if model.bufferedRanges != state.bufferedRanges { model.bufferedRanges = state.bufferedRanges }
+        model.subtitleDelay = state.subtitleDelay; model.audioDelay = userAudioDelay(fromMPV: state.audioDelay)
+        model.abLoop = .init(start: state.abLoopStart, end: state.abLoopEnd)
+        model.currentChapterIndex = state.chapterIndex
+        model.secondarySubtitle = state.secondarySubtitleID.map { .init(kind: .subtitle, raw: String($0)) }
+        model.stats = .init(droppedFrames: state.droppedFrames, decoderDroppedFrames: state.decoderDroppedFrames,
+            displayFPS: state.displayFPS, avSyncSeconds: state.avSyncSeconds, videoBitrate: state.videoBitrate,
+            audioBitrate: state.audioBitrate, cacheSeconds: state.cacheSeconds, downloadBytesPerSecond: state.downloadBytesPerSecond)
+        let video = state.tracks.first { $0.kind == "video" }, audio = state.tracks.first { $0.kind == "audio" }
+        let transfer = state.transferFunction?.lowercased() ?? ""
+        let dolbyVision = video?.dolbyVisionProfile != nil
+        let hdr: FlayerHDRKind = dolbyVision ? .dolbyVision : transfer.contains("hlg") || transfer.contains("b67") ? .hlg : (transfer.contains("pq") || transfer.contains("2084") ? .hdr10 : .sdr)
+        let media = FlayerMediaInfo(title: source.kind == .virtual ? source.displayTitle : (titleOverride ?? liveResolution?.room.title ?? state.title), subtitle: liveResolution?.room.streamer, sourceURL: source.url,
+            isLive: model.live != nil, isAudioOnly: video == nil && audio != nil, container: source.url.pathExtension,
+            videoCodec: state.videoCodec ?? video?.codec, videoProfile: state.videoProfile, bitDepth: state.bitDepth,
+            width: state.width, height: state.height, framesPerSecond: state.displayFPS, hdr: hdr,
+            audioCodec: state.audioCodec ?? audio?.codec, audioChannels: state.audioChannels,
+            audioSampleRate: state.audioSampleRate, hardwareDecoding: !state.hardwareDecoder.isEmpty && state.hardwareDecoder != "no",
+            engine: .mpv, renderer: state.renderer)
+        if model.media != media { model.media = media }
+        var signalled = HDRMetadata()
+        signalled.transferFunction = state.transferFunction ?? ""; signalled.colorPrimaries = state.colorPrimaries ?? ""
+        signalled.isDolbyVision = dolbyVision; signalled.dolbyVisionProfile = video?.dolbyVisionProfile
+        if signalled != sourceHDR {
+            sourceHDR = signalled; refreshHDRPresentation()
+            if signalled.dolbyVisionNeedsReshaping, noticedGeneration.dolbyVision != generation,
+               PlaybackRoutingPolicy.systemContainers.contains(source.url.pathExtension.lowercased()) {
+                noticedGeneration.dolbyVision = generation
+                emit(.message(FL("mpv 无法还原杜比视界的颜色，可切换到系统内核播放"), symbol: nil))
+            }
+        }
+        let tracks = state.tracks.compactMap { item -> FlayerTrack? in
+            guard let kind = FlayerTrackKind(rawValue: item.kind == "sub" ? "subtitle" : item.kind) else { return nil }
+            return FlayerTrack(id: .init(kind: kind, raw: String(item.id)), title: item.title.isEmpty ? "\(kind.rawValue) \(item.id)" : item.title,
+                               language: item.language, codec: item.codec, isDefault: item.isDefault, isForced: item.forced,
+                               isExternal: item.external, channels: item.channels, width: item.width, height: item.height)
+        }
+        if model.tracks != tracks { model.tracks = tracks }
+        var selection: [FlayerTrackKind: FlayerTrackID] = [:]
+        for item in state.tracks where item.selected {
+            if let kind = FlayerTrackKind(rawValue: item.kind == "sub" ? "subtitle" : item.kind) { selection[kind] = .init(kind: kind, raw: String(item.id)) }
+        }
+        if model.selectedTracks != selection { model.selectedTracks = selection }
+        let chapters = state.chapters.map { FlayerChapter(id: $0.id, title: $0.title, start: $0.time) }
+        if model.chapters != chapters { model.chapters = chapters }
+        var caps = FlayerCapabilities()
+        caps.canSeek = state.seekable; caps.canStepFrame = video != nil; caps.canChangeRate = true
+        caps.canRecord = source.kind != .virtual && (video != nil || audio != nil)
+        caps.canSnapshot = video != nil; caps.supportsSecondarySubtitle = true; caps.supportsSubtitleStyleOverride = true
+        caps.canPictureInPicture = video != nil && !configuration.softwareRendering && PlaybackPictureInPictureBridge.supported
+        caps.supportsVideoFilters = true; caps.supportsAudioFilters = true; caps.supportsShaders = !configuration.softwareRendering
+        caps.supportsThumbnails = source.isLocalFile; caps.rendersSubtitlesInEngine = true
+        caps.supportsHDROutput = hdrPresentation.output.isEDR
+        model.capabilities = caps
+        route.update(engine: .mpv, videoCodec: state.videoCodec ?? video?.codec, externalPlaybackActive: false)
+        _ = playbackRanges.onPlaybackUpdate()
+        saveResume()
+        if state.state == .ended { handlePlaybackEnded() }
+    }
+    /// Describes the file the system engine has loaded; with nothing loaded it describes no file.
+    /// An open unloads the system engine before it chooses the next file's engine, and the change
+    /// notifications of that unload arrive while `model.engine` still names the previous file's
+    /// engine: they must not show the opening file as an idle, audio-only system-engine file.
+    private func applyAVFoundation() {
+        guard model.engine == .avfoundation, avEngine.currentSource != nil, let source = originalSource else { return }
+        switch avEngine.state {
+        case .idle: model.phase = .idle
+        case .loading: model.phase = .loading
+        case .playing: model.phase = .playing
+        case .paused: model.phase = .paused
+        case .ended: model.phase = .ended
+        case .failed: model.phase = .failed(.init(category: .decoderFailure, message: FL("AVFoundation 播放失败"), recoveries: [.switchEngine(.mpv)]))
+        }
+        if model.position != avEngine.currentTime { model.position = avEngine.currentTime }
+        model.duration = avEngine.duration > 0 ? avEngine.duration : nil
+        model.seekableRange = avEngine.isSeekable && avEngine.duration > 0 ? 0...avEngine.duration : nil
+        model.volume = Double(avEngine.volume); model.isMuted = avEngine.muted; model.rate = Double(avEngine.rate)
+        let metadata = avEngine.metadata
+        let video = metadata.videoTracks.first, audio = metadata.audioTracks.first
+        let hdr: FlayerHDRKind = metadata.hdr.isDolbyVision ? .dolbyVision : metadata.hdr.isHDR ? (metadata.hdr.isHLG ? .hlg : .hdr10) : .sdr
+        model.media = FlayerMediaInfo(title: source.displayTitle, sourceURL: source.url, isAudioOnly: video == nil,
+            container: metadata.container, videoCodec: video?.codec, width: video?.width, height: video?.height,
+            framesPerSecond: video?.frameRate, hdr: hdr,
+            audioCodec: audio?.codec, audioChannels: audio?.channels, engine: .avfoundation, renderer: "AVPlayerLayer")
+        if metadata.hdr != sourceHDR { sourceHDR = metadata.hdr; refreshHDRPresentation() }
+        model.tracks = (metadata.videoTracks + metadata.audioTracks + metadata.subtitleTracks).map { track in
+            let kind = FlayerTrackKind(rawValue: track.kind == .subtitle ? "subtitle" : track.kind.rawValue)!
+            return .init(id: .init(kind: kind, raw: String(track.id)), title: track.title.isEmpty ? "\(kind.rawValue) \(track.id)" : track.title,
+                         language: track.language, codec: track.codec, channels: track.channels, width: track.width, height: track.height)
+        }
+        model.chapters = metadata.chapters.map { .init(id: $0.id, title: $0.title, start: $0.start) }
+        var selected: [FlayerTrackKind: FlayerTrackID] = [:]
+        if let video = metadata.videoTracks.first { selected[.video] = .init(kind: .video, raw: String(video.id)) }
+        if let item = avEngine.player.currentItem {
+            for (kind, characteristic) in [(FlayerTrackKind.audio, AVMediaCharacteristic.audible), (.subtitle, .legible)] {
+                if let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic),
+                   let option = item.currentMediaSelection.selectedMediaOption(in: group),
+                   let index = group.options.firstIndex(of: option) { selected[kind] = .init(kind: kind, raw: String(index)) }
+            }
+        }
+        model.selectedTracks = selected
+        var caps = FlayerCapabilities(); caps.canSeek = avEngine.isSeekable; caps.canChangeRate = true
+        caps.canStepFrame = video != nil; caps.canSnapshot = video != nil; caps.canRecord = originalSource?.isLocalFile == true && BackendToolLocator.executable("ffmpeg") != nil
+        caps.canPictureInPicture = video != nil && PlaybackPictureInPictureBridge.supported
+        caps.supportsHDROutput = hdrPresentation.output.isEDR; caps.supportsThumbnails = source.isLocalFile
+        model.capabilities = caps
+        route.update(engine: .avfoundation, videoCodec: video?.codec, externalPlaybackActive: avEngine.isExternalPlaybackActive,
+                     isPlaying: avEngine.state == .playing)
+        _ = playbackRanges.onPlaybackUpdate()
+        saveResume()
+    }
+    private func selectAVTrack(_ track: FlayerTrackID?, kind: FlayerTrackKind) throws {
+        guard let item = avEngine.player.currentItem else { throw FlayerError(category: .unsupportedFormat, message: FL("没有已加载的媒体")) }
+        let characteristic: AVMediaCharacteristic = kind == .audio ? .audible : .legible
+        guard kind != .video, let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic) else { throw FlayerError(category: .unsupportedFormat, message: FL("当前媒体没有可切换的此类轨道")) }
+        if let track, let index = Int(track.raw), group.options.indices.contains(index) { item.select(group.options[index], in: group) }
+        else if track == nil { item.select(nil, in: group) }
+        else { throw FlayerError(category: .unsupportedFormat, message: FL("轨道编号无效")) }
+    }
+    /// Only libass renders styled subtitles, so subtitles attached to the open choose mpv, unless
+    /// the probe finds Dolby Vision that only the system engine shows in the right colours.
+    private func selectEngine(for source: MediaSource, preference: FlayerEngineKind?, attachedSubtitles: [URL], token: UInt64) async throws -> FlayerEngineKind {
+        automaticRouting = nil
+        let requested = Self.requestedEngine(preference: preference, configured: configuration.defaultEngine, hasSubtitles: !attachedSubtitles.isEmpty)
+        var input = routingInput(engine: requested.engine, source: source)
+        if input.explicitEngine != nil { return PlaybackRoutingPolicy.decide(input).engine }
+        // Only local MP4/MOV can go to the system engine; everything else needs no probe.
+        if !input.isVirtual, source.isLocalFile, PlaybackRoutingPolicy.systemContainers.contains(input.containerExtension.lowercased()) {
+            let metadata = try? await MediaProbe.metadata(for: source, network: NetworkSettings())
+            if let hook = didProbeRouting { await hook() }
+            // A newer open may have started meanwhile: nothing below may describe it.
+            try check(token)
+            if let metadata { input.hdr = metadata.hdr; input.videoCodec = metadata.videoTracks.first?.codec; input.avPlayable = metadata.isPlayable }
+        }
+        if requested.subtitlesChoose {
+            guard PlaybackRoutingPolicy.keepsSystemEngineForSubtitles(input) else { return .mpv }
+            subtitlesAwaitingMPV = (token, attachedSubtitles)
+            emit(.message(FL("杜比视界视频由系统内核播放以保持颜色正确；外挂字幕需要 mpv 内核，改用 mpv 内核即可加载（颜色将不正确）"), symbol: "captions.bubble"))
+        }
+        automaticRouting = input
+        return PlaybackRoutingPolicy.decide(input).engine
+    }
+    /// The engine an open asks routing for. mpv, asked for or configured as the default engine,
+    /// renders attached subtitles itself. Otherwise attached subtitles leave the choice to routing
+    /// (`subtitlesChoose`: mpv unless Dolby Vision keeps the system engine), also over a configured
+    /// system engine; an explicit preference always wins.
+    nonisolated static func requestedEngine(preference: FlayerEngineKind?, configured: FlayerEngineKind?,
+                                            hasSubtitles: Bool) -> (engine: FlayerEngineKind?, subtitlesChoose: Bool) {
+        if let preference { return (preference, false) }
+        if configured == .mpv || !hasSubtitles { return (configured, false) }
+        return (nil, true)
+    }
+    /// Subtitles that travel with this open (pending for its token) followed by the batch's own
+    /// subtitles of the file it plays.
+    private func attachedSubtitles(for source: MediaSource, token: UInt64) -> [URL] {
+        let pending = externalSubtitles(token: token, source: source)?.urls ?? []
+        guard source.isLocalFile else { return pending }
+        let known = Set(pending.map(\.standardizedFileURL))
+        return pending + batchSubtitles(for: source.url).filter { !known.contains($0.standardizedFileURL) }
+    }
+    /// The subtitles of a batch of opened files, by media file: whenever one of these files opens
+    /// (the first one, a playlist advance, a pick from the list, an engine switch, a retry) its own
+    /// attach. Each batch that brings subtitles replaces the previous one; close() forgets them.
+    /// Kept in memory only.
+    func setBatchSubtitles(_ subtitles: [URL: [URL]]) {
+        batchSubtitles = [:]
+        for (media, urls) in subtitles where media.isFileURL && !urls.isEmpty { batchSubtitles[Self.batchKey(media), default: []] += urls }
+    }
+    /// The batch subtitles that attach whenever `media` opens.
+    func batchSubtitles(for media: URL) -> [URL] {
+        batchSubtitles.isEmpty ? [] : batchSubtitles[Self.batchKey(media)] ?? []
+    }
+    private nonisolated static func batchKey(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
+    private func routingInput(engine: FlayerEngineKind?, source: MediaSource) -> PlaybackRoutingInput {
+        PlaybackRoutingInput(explicitEngine: engine, isVirtual: source.kind == .virtual, isLocalFile: source.isLocalFile,
+            isLive: source.isLiveStream == true, containerExtension: source.url.pathExtension,
+            decoders: configuration.decoderCapabilities, display: currentDisplayCapability(),
+            nativeHDR: configuration.hdrNativeDisplay, mpvEDRAllowed: mpvEDRAvailable)
+    }
+    /// The screen the video is on (the main screen while no window hosts it).
+    func currentDisplayCapability() -> HDRDisplayCapability {
+        configuration.displayCapabilityOverride ?? HDRDisplayCapability.current(for: container.window?.screen)
+    }
+    /// mpv runs on the float framebuffer it was asked for; before the backend exists, the setting decides.
+    private var mpvEDRAvailable: Bool {
+        guard let core = mpv else { return configuration.mpvEDROutput && !configuration.softwareRendering }
+        return core.configuration.floatFramebuffer && core.renderer.isFloatFramebuffer
+    }
+    /// What live/web resolution ranks with now: no hardware decoders while hardware decoding
+    /// is off, HDR on equal terms when mpv presents it in EDR on this screen, and the
+    /// preferred audio languages for a web video's separate audio track.
+    var liveRankingOptions: LiveRankingOptions {
+        var options = configuration.liveRanking
+        if !configuration.hardwareDecoding {
+            options.decoders = FlayerDecoderCapabilities(hardware: [], performanceCores: options.decoders.performanceCores)
+        }
+        if configuration.hdrNativeDisplay, mpvEDRAvailable, currentDisplayCapability().supportsEDR { options.sdrOutput = false }
+        options.preferredAudioLanguages = configuration.preferredAudioLanguages
+        // The system's default browser is looked up only when the option is on and confirmed.
+        let google = configuration.googleBrowserLogin
+        if google.enabled, google.isConfirmed { options.googleCookieBrowser = google.browser(defaultBrowser: google.chosen == nil ? DefaultBrowser.currentBrowser() : nil) }
+        return options
+    }
+
+    /// Recomputes how HDR is presented from what plays now and the current screen. On mpv
+    /// it also retags the layer and, when EDR output starts or stops, rewrites mpv's colour targets.
+    func refreshHDRPresentation() {
+        guard let source = originalSource, model.media != nil else {
+            if hdrPresentation.output != .sdr { hdrPresentation.output = .sdr }
+            if hdrPresentation.reason != nil { hdrPresentation.reason = nil }
+            return
+        }
+        // An automatic choice is re-evaluated with what the engine reports, so its reason ("cannot
+        // decode in hardware", "this format plays on mpv") survives; otherwise the engine is explicit.
+        var input = automaticRouting ?? routingInput(engine: model.engine, source: source)
+        input.hdr = sourceHDR; input.display = currentDisplayCapability()
+        input.nativeHDR = configuration.hdrNativeDisplay; input.mpvEDRAllowed = mpvEDRAvailable
+        var decision = PlaybackRoutingPolicy.decide(input)
+        if decision.engine != model.engine { input.explicitEngine = model.engine; decision = PlaybackRoutingPolicy.decide(input) }
+        if hdrPresentation.output != decision.output { hdrPresentation.output = decision.output }
+        if hdrPresentation.reason != decision.reason { hdrPresentation.reason = decision.reason }
+        if model.capabilities.supportsHDROutput != decision.output.isEDR { model.capabilities.supportsHDROutput = decision.output.isEDR }
+        if hdrPresentation.display != input.display { hdrPresentation.display = input.display }
+        guard model.engine == .mpv, !configuration.softwareRendering else { return }
+        if mpvEDRTarget != appliedEDRLayer {
+            // An open in progress applies it itself before replaying the colour settings.
+            if openTask == nil { launch { c in await c.syncMPVHDROutput(fallsBackOnFailure: true) } }
+        } else { updateMPVLayerOutput() }
+    }
+    /// The transfer mpv must write for EDR output; nil when the user's colour settings apply.
+    private var mpvEDRTarget: MPVLayerOutput? {
+        guard model.engine == .mpv, hdrPresentation.output == .mpvEDR else { return nil }
+        return MPVHDROutputPlan.layerOutput(output: .mpvEDR, sourceTransfer: sourceHDR.transferFunction, user: advancedMedia.color)
+    }
+    /// Output mode and source transfer the colour transaction composes with.
+    var mpvHDROutput: HDROutputMode { model.engine == .mpv ? hdrPresentation.output : .sdr }
+    var mpvSourceTransfer: String { sourceHDR.transferFunction }
+    /// Rewrites mpv's colour targets when EDR output starts or stops, keeping the colour settings
+    /// a transaction in flight asked for. When the rewrite fails, mpv keeps what it wrote before;
+    /// `fallsBackOnFailure` then shows a refused EDR start as tone mapping (an open replays the
+    /// colour settings itself, so its own sync does not).
+    func syncMPVHDROutput(fallsBackOnFailure: Bool = false) async {
+        let target = mpvEDRTarget
+        if target != appliedEDRLayer {
+            do { try await advancedMedia.applyColor(advancedMedia.requestedColor) }
+            catch where fallsBackOnFailure && mapError(error).category != .cancelled
+                && target != nil && mpvEDRTarget == target && appliedEDRLayer != target {
+                hdrPresentation.output = .mpvToneMapped
+                hdrPresentation.reason = FL("无法切换到 mpv EDR 输出，HDR 映射到 SDR")
+                model.capabilities.supportsHDROutput = false
+            } catch {}
+        }
+        updateMPVLayerOutput()
+    }
+    /// A colour transaction committed: records the EDR transfer it wrote (nil for the user's targets) and retags the layer.
+    func didWriteMPVColorTargets(edr layer: MPVLayerOutput?) {
+        appliedEDRLayer = layer
+        updateMPVLayerOutput()
+    }
+    /// Tags the mpv layer, and GPU readbacks, for what mpv's colour targets encode now (PQ, HLG or untagged SDR).
+    func updateMPVLayerOutput() {
+        guard model.engine == .mpv else { return }
+        let output = appliedEDRLayer ?? MPVHDROutputPlan.layerOutput(output: .sdr, sourceTransfer: nil, user: advancedMedia.color)
+        mpv?.renderer.outputEncoding = output
+        container.mpvLayer?.apply(output)
+    }
+    /// mpv's hwdec for the current preference and filter chain: CPU filters and deinterlacing need copy-back.
+    func mpvHWDec(deinterlace: AdvancedDeinterlaceMode) -> String {
+        let filters = PlaybackCoordinator.appendMPVFilter(PlaybackCoordinator.composeFilters(PlaybackFilterBuilder.videoFilters(currentVideoAdjustments),
+                                                         extra: auxiliaryVideoFilters), configuration.extraMPVVideoFilter)
+        return MPVDecoderPolicy.hwdec(enabled: configuration.hardwareDecoding,
+                                      renderMode: mpv?.renderer.mode ?? (configuration.softwareRendering ? .software : .openGL),
+                                      needsSoftwareFrames: !filters.isEmpty || deinterlace != .off)
+    }
+    /// 画质预设: applied now to a playing mpv source, otherwise at the next open.
+    public func setVideoQuality(_ preset: MPVVideoQualityPreset) {
+        configuration.videoQuality = preset
+        guard model.engine == .mpv, mpv != nil, originalSource != nil, !configuration.softwareRendering else { return }
+        launch { c in
+            try await c.advancedMedia.applyQualityPreset(preset)
+            c.commandRuntime?.videoService?.pictureEffects.qualityTierDidChange()
+        }
+    }
+    private func sources(for source: FlayerOpenRequest.Source, expandSimilar: Bool = true) async throws -> [MediaSource] {
+        try await plainSources(for: source, expandSimilar: expandSimilar).map(overridden).map(markingDriveFile)
+    }
+    /// A network file of a drive carries its `driveID`, taken from the queue item for the same URL (which
+    /// may outlive the drive) or else from the registry, so it persists and can report a removed drive.
+    private func markingDriveFile(_ source: MediaSource) -> MediaSource {
+        guard !source.url.isFileURL, source.kind != .virtual, source.driveID == nil else { return source }
+        var marked = source
+        marked.driveID = playlist.items.first { $0.url == source.url && $0.driveID != nil }?.driveID ?? drives.driveID(of: source.url)
+        return marked
+    }
+    /// Directory listings run off the main actor: a folder behind a system privacy prompt blocks `open()` until the
+    /// prompt is answered, and the interface must stay responsive meanwhile.
+    private func plainSources(for source: FlayerOpenRequest.Source, expandSimilar: Bool) async throws -> [MediaSource] {
+        switch source {
+        case .files(let urls):
+            let policy = configuration.similarFiles
+            if expandSimilar, urls.count == 1, urls[0].isFileURL, policy != .selected {
+                let file = urls[0]
+                let siblings = await Task.detached(priority: .userInitiated) { Self.similarFiles(to: file, policy: policy) }.value
+                try Task.checkCancellation()
+                if let siblings, siblings.count > 1 { return siblings.map { MediaSource(url: $0) } }
+            }
+            return urls.map { MediaSource(url: $0, kind: $0.isFileURL ? .file : .url) }
+        case .url(let url): return [virtualSources[url] ?? MediaSource(url: url, kind: url.isFileURL ? .file : .url)]
+        case .text(let text):
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { return [] }
+            // Typed, pasted or dropped text: the web address inside a shared sentence, a path or another scheme as before.
+            switch LinkExtractor.target(of: value) {
+            case .address(let url): return [MediaSource(url: url, kind: .url)]
+            case .refused(let error): throw FlayerError(category: .unsupportedFormat, message: error.localizedDescription)
+            case .other: break
+            }
+            if let url = URL(string: value), url.scheme != nil { return [MediaSource(url: url, kind: url.isFileURL ? .file : .url)] }
+            guard LinkExtractor.looksLikeLocation(value) else { throw FlayerError(category: .unsupportedFormat, message: LiveResolverError.noAddress.localizedDescription) }
+            return [MediaSource(url: URL(fileURLWithPath: (value as NSString).expandingTildeInPath))]
+        case .folder(let url):
+            guard url.isFileURL else { throw FlayerError(category: .unsupportedFormat, message: FL("文件夹必须是本地路径")) }
+            let files = await Task.detached(priority: .userInitiated) { Self.folderMediaFiles(in: url) }.value
+            try Task.checkCancellation()
+            return files.map { MediaSource(url: $0) }
+        case .playlist(let url): return try PlaylistCodec.parse(url: url).map(\.source)
+        }
+    }
+    /// What a folder open plays, in play order (recursive, by path); the first file plays first.
+    nonisolated static func folderMediaFiles(in url: URL) -> [URL] {
+        let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        return (files?.allObjects as? [URL] ?? []).filter { PlaylistStore.isMediaFile($0) }.sorted { $0.path < $1.path }
+    }
+    nonisolated static func isTransientLiveFailure(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let flayer = error as? FlayerError { return [.network, .timeout, .liveNoPlayableStream, .internalError].contains(flayer.category) }
+        if let url = error as? URLError {
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost, .notConnectedToInternet, .badServerResponse].contains(url.code)
+        }
+        return (error as NSError).domain == NSURLErrorDomain
+    }
+    /// Media files next to `file`: all of them, or those sharing its name stem (series episodes).
+    nonisolated static func similarFiles(to file: URL, policy: SimilarFilesPolicy) -> [URL]? {
+        let folder = file.deletingLastPathComponent()
+        guard let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
+        let media = items.filter { PlaylistStore.isMediaFile($0) && !PlaylistStore.isPlaylistFile($0) }
+        let selected: [URL]
+        switch policy {
+        case .selected: return [file]
+        case .all: selected = media
+        case .similar:
+            let stem = similarityStem(file.deletingPathExtension().lastPathComponent)
+            let kind = PlaylistStore.isAudioFile(file)
+            selected = media.filter { similarityStem($0.deletingPathExtension().lastPathComponent) == stem && PlaylistStore.isAudioFile($0) == kind }
+        }
+        return selected.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+    /// Name with digits, brackets and separators removed: "Show S01E03 [1080p]" → "show s e p".
+    nonisolated static func similarityStem(_ name: String) -> String {
+        name.lowercased()
+            .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|【[^】]*】"#, with: " ", options: .regularExpression)  // l10n-ignore
+            .replacingOccurrences(of: #"\d+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[\s._\-]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+    func registerVirtualSource(_ url: URL, title: String) { virtualSources[url] = MediaSource(url: url, kind: .virtual, title: title) }
+    /// A prepared source (media server stream) that plays as given: its headers, title and
+    /// subtitle are kept, it never goes to the webpage resolver and it is never persisted.
+    /// `subtitles` load unselected, tagged with `languages`, on every open of it; the subtitle
+    /// language preference then picks one.
+    func registerVirtualSource(_ source: MediaSource, subtitles: [URL] = [], languages: [URL: String] = [:]) {
+        var source = source; source.kind = .virtual; virtualSources[source.url] = source
+        virtualSubtitles[source.url] = subtitles.isEmpty ? nil : (subtitles, languages)
+    }
+    func unregisterVirtualSource(_ url: URL) { virtualSources.removeValue(forKey: url); virtualSubtitles.removeValue(forKey: url) }
+    /// The subtitles the open of `token` loads: those it was given, otherwise those registered with its virtual source.
+    private func externalSubtitles(token: UInt64, source: MediaSource) -> (urls: [URL], select: Bool, languages: [URL: String])? {
+        if let pending = pendingExternalSubtitles, pending.token == token { return (pending.urls, pending.select, pending.languages) }
+        guard source.kind == .virtual, let registered = virtualSubtitles[source.url] else { return nil }
+        return (registered.urls, false, registered.languages)
+    }
+    /// Registers launch details per URL. Every path that turns a URL into a MediaSource applies them,
+    /// so retry, auto-advance and engine switches keep them. An empty override removes the URL's
+    /// entry, so a later plain launch of the same URL does not reuse old headers. The table stays small:
+    /// past 256 entries it starts over.
+    func setSourceOverrides(_ overrides: [URL: PlaybackSourceOverride]) {
+        if sourceOverrides.count + overrides.values.filter({ !$0.isEmpty }).count > 256 { sourceOverrides.removeAll() }
+        for (url, override) in overrides {
+            if override.isEmpty { sourceOverrides.removeValue(forKey: Self.overrideKey(url)) }
+            else { sourceOverrides[Self.overrideKey(url)] = override }
+        }
+    }
+    private func overridden(_ source: MediaSource) -> MediaSource {
+        guard source.kind != .virtual, let override = sourceOverrides[Self.overrideKey(source.url)] else { return source }
+        return override.applied(to: source)
+    }
+    private static func overrideKey(_ url: URL) -> URL { url.isFileURL ? url.standardizedFileURL : url }
+    private func persistableSource(_ source: MediaSource) -> MediaSource? { MediaPersistence.source(source) }
+    /// Whether the position of `source` is remembered: local files, and the video pages of web platforms that the
+    /// history keeps (never a live room).
+    private func remembersPosition(_ source: MediaSource) -> Bool {
+        if source.isLocalFile { return true }
+        guard !source.url.isFileURL, source.kind != .virtual, source.driveID == nil, model.live == nil,
+              liveResolution?.room.isLive != true, let saved = persistableSource(source) else { return false }
+        return MediaPersistence.isVideoPage(saved.url)
+    }
+    private func noteSuccessfulOpen(_ source: MediaSource) {
+        if configuration.persistHistory, let saved = persistableSource(source) { library.noteOpened(source: saved) }
+    }
+    private func restoreBookmarks() {
+        guard let source = originalSource, source.isLocalFile else { return }; bookIDs.removeAll()
+        model.bookmarks = library.bookmarks(for: source.url).map { saved in
+            let id = UUID(); bookIDs[id] = saved.id; return .init(id: id, title: saved.title, time: saved.time)
+        }
+    }
+    /// Writes the resume position now (quit); nothing while history recording is off.
+    func flushResumePosition() { saveResume(force: true) }
+    private func saveResume(force: Bool = false) {
+        guard configuration.persistHistory, resumedGeneration == generation, force || Date().timeIntervalSince(lastSave) >= 5,
+              let source = originalSource, remembersPosition(source), model.position > 1 else { return }
+        // A finished file starts from the beginning next time.
+        let finished = model.phase == .ended || (model.duration.map { $0 > 0 && $0 - model.position < 5 } ?? false)
+        library.saveResumePosition(url: source.url, seconds: finished ? 0 : model.position); lastSave = Date()
+    }
+
+    /// Audio/subtitle language preferences; only fills in what the file and the user left unselected
+    /// (see `preferredSubtitle` for subtitles attached unselected).
+    private func applyTrackPreferences(_ core: MPVBackend, outrankingSubtitleSelection: Bool = false) async {
+        let tracks = await core.playbackSnapshot().tracks
+        let rank = Self.languageRank
+        let audio = tracks.filter { $0.kind == "audio" }
+        if !configuration.preferredAudioLanguages.isEmpty, audio.count > 1, !audio.contains(where: { $0.selected && $0.isDefault }),
+           let best = audio.min(by: { rank($0, configuration.preferredAudioLanguages) < rank($1, configuration.preferredAudioLanguages) }),
+           rank(best, configuration.preferredAudioLanguages) < configuration.preferredAudioLanguages.count, !best.selected {
+            try? await core.selectTrack(kind: "audio", id: best.id)
+        }
+        guard configuration.autoSelectSubtitles,
+              let best = Self.preferredSubtitle(among: tracks.filter { $0.kind == "sub" }, languages: configuration.preferredSubtitleLanguages,
+                                                outrankingSelection: outrankingSubtitleSelection), !best.selected else { return }
+        try? await core.selectTrack(kind: "sub", id: best.id)
+    }
+    /// Position of the track's language in `languages`; `languages.count` when it is not there.
+    nonisolated static func languageRank(_ track: MPVTrack, _ languages: [String]) -> Int {
+        let code = track.language.lowercased()
+        guard !code.isEmpty, let index = languages.firstIndex(where: { code == $0.lowercased() || code.hasPrefix($0.lowercased() + "-") }) else { return languages.count }
+        return index
+    }
+    /// The subtitle to select by language preference (text before image, external first), or nil to keep
+    /// the current one. A selection stays, unless `outrankingSelection` (subtitles were attached unselected)
+    /// and another track's language is strictly more preferred than the selected one's.
+    nonisolated static func preferredSubtitle(among subtitles: [MPVTrack], languages: [String], outrankingSelection: Bool) -> MPVTrack? {
+        let image: Set<String> = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"]
+        let best = subtitles.min { a, b in
+            let ka = (languageRank(a, languages), image.contains(a.codec.lowercased()) ? 1 : 0, a.external ? 0 : 1, a.id)
+            let kb = (languageRank(b, languages), image.contains(b.codec.lowercased()) ? 1 : 0, b.external ? 0 : 1, b.id)
+            return ka < kb
+        }
+        guard let best, let selected = subtitles.first(where: \.selected) else { return best }
+        guard outrankingSelection, languageRank(best, languages) < languageRank(selected, languages) else { return nil }
+        return best
+    }
+    private func check(_ token: UInt64) throws { try Task.checkCancellation(); guard token == generation else { throw CancellationError() } }
+    private func mergedHeaders(_ source: MediaSource) -> [String: String] {
+        var headers = source.headers
+        if let ua = source.userAgent, !headers.keys.contains(where: { $0.lowercased() == "user-agent" }) { headers["User-Agent"] = ua }
+        if let referer = source.referer, !headers.keys.contains(where: { $0.lowercased() == "referer" }) { headers["Referer"] = referer }
+        return headers
+    }
+    /// Remote drives: a file of one opens through `resolve`, which may swap in a transient URL and
+    /// headers. Tests replace it.
+    var drives: any RemoteDriveResolving = RemoteDriveRegistry.live
+
+    /// What the engine opens for `source`: the source itself, or the drive's transient resolution of it
+    /// (in memory only; everything else keeps the stable `source`). Called right before an engine gets the URL.
+    func engineSource(for source: MediaSource, token: UInt64) async throws -> MediaSource {
+        guard !source.url.isFileURL, source.kind != .virtual, drives.owns(source.url) else { return source }
+        var resolved = try await drives.resolve(source)
+        try check(token)
+        // The title is the stable file's name, never the name of a CDN address.
+        if resolved.url != source.url, resolved.title.isEmpty { resolved.title = source.displayTitle }
+        return resolved
+    }
+
+    /// mpv's `http-proxy` for a load: the configured proxy for network URLs, none for files, and none for
+    /// a drive file whose Authorization would travel over plain http (`RemoteDriveProxyPolicy`).
+    func mpvProxy(for engineSource: MediaSource, stable: MediaSource) -> String {
+        guard !engineSource.url.isFileURL else { return "" }
+        let carries = drives.owns(stable.url) && engineSource.headers.keys.contains { $0.lowercased() == "authorization" }
+        return RemoteDriveProxyPolicy.mayUseProxy(to: engineSource.url, carriesAuthorization: carries) ? (configuration.httpProxy ?? "") : ""
+    }
+
+    /// Tests: whether the system's proxy settings would route a request to this URL through a proxy.
+    var systemProxyApplies: (URL) -> Bool = { RemoteDriveProxyPolicy.systemProxyApplies(to: $0) }
+
+    /// Tests: replaces the check of whether the mpv diagnostic log is on.
+    var diagnosticLogEnabled: (() -> Bool)?
+
+    /// Whether mpv's diagnostic log is on for this coordinator: its own `mpvLogFile`, or FLAYER_MPV_LOG_FILE.
+    func mpvDiagnosticLogIsOn() -> Bool {
+        if let diagnosticLogEnabled { return diagnosticLogEnabled() }
+        return configuration.mpvLogFile != nil || FlayerSession.mpvDiagnosticLogEnabled
+    }
+
+    /// What AirPlay routing knows about `playable`; a drive's file needs a credential or a resolved
+    /// address that a receiver cannot get by itself.
+    func airPlayFacts(for playable: MediaSource, isLiveRoom: Bool) -> AirPlaySourceFacts {
+        var facts = AirPlaySourceFacts(source: playable, isLiveRoom: isLiveRoom)
+        if !playable.url.isFileURL, drives.owns(playable.url) { facts.requiresHeaders = true }
+        return facts
+    }
+    private func launch(_ body: @escaping @MainActor (PlaybackCoordinator) async throws -> Void) {
+        let id = UUID(), token = generation
+        commandTasks[id] = Task { [weak self] in
+            guard let self, token == self.generation else { return }
+            defer { self.commandTasks.removeValue(forKey: id) }
+            do { try await body(self) }
+            catch { if token == self.generation, !(error is CancellationError) { self.emit(.error(self.mapError(error))) } }
+        }
+    }
+    private func requestOpen(_ request: FlayerOpenRequest) {
+        Task { [weak self] in do { try await self?.open(request) } catch { } }
+    }
+    private func handlePlaybackEnded() {
+        guard openTask == nil, model.live == nil, model.phase == .ended, userWantsPlayback, originalSource != nil, endedGeneration != generation else { return }
+        let token = generation
+        endedGeneration = token
+        Task { [weak self] in
+            guard let self, token == self.generation, self.endedGeneration == token, self.model.phase == .ended, self.userWantsPlayback else { return }
+            let currentIsInQueue = self.playlist.currentItem?.url == self.originalSource?.url
+            let hasNext = self.playlist.repeatMode == .one || (currentIsInQueue &&
+                (self.playlist.repeatMode != .none || (self.playlist.items.count > 1 &&
+                    (self.playlist.shuffleEnabled || self.playlist.currentIndex + 1 < self.playlist.items.count))))
+            // End-of-playback policy (quit/sleep/close/delete) may take over; it
+            // receives whether the queue has another item before advancing.
+            if self.configuration.persistHistory, let finishedSource = self.originalSource, finishedSource.isLocalFile {
+                self.library.saveResumePosition(url: finishedSource.url, seconds: 0)
+            }
+            if let finished = self.onPlaybackFinished, finished(!hasNext) { return }
+            guard token == self.generation, self.userWantsPlayback else { return }
+            if self.configuration.autoAdvanceDelay > 0, self.playlist.repeatMode != .one, currentIsInQueue, hasNext {
+                // Announce what comes next and give the user time to stay on this item; the queue
+                // only moves when the countdown completes or "立即播放" is chosen.
+                let upcoming = self.playlist.upcomingItem
+                self.autoAdvance.begin(title: upcoming?.displayTitle, deadline: Date().addingTimeInterval(self.configuration.autoAdvanceDelay))
+                let proceed = await self.autoAdvance.wait()
+                guard proceed, token == self.generation, self.model.phase == .ended, self.userWantsPlayback else { return }
+            }
+            let source: MediaSource?
+            if self.playlist.repeatMode == .one { source = self.originalSource }
+            else if currentIsInQueue { source = self.playlist.next() }
+            else { source = nil }
+            guard let source else { return }
+            // An automatic system-engine choice is made again for the next item (its subtitles need
+            // mpv, its format may not play there); mpv (and its preloaded next item) and explicit choices stay.
+            let engine: FlayerEngineKind? = self.model.engine == .avfoundation && self.automaticRouting != nil ? nil : self.model.engine
+            do { try await self.open(.init(source: .url(source.url), startTime: 0, enginePreference: engine)) }
+            catch { }
+        }
+    }
+    func refreshNativePreload() {
+        guard preloadsNextItem || nativePreloadMayExist else { return }
+        guard model.engine == .mpv, mpv != nil, openTask == nil else { return }
+        if preloadsNextItem { nativePreloadMayExist = true }
+        let token = generation, previous = preloadTask
+        // Chained so two refreshes never interleave their native playlist edits.
+        preloadTask = Task { [weak self] in
+            await previous?.value
+            guard let self, token == self.generation, self.openTask == nil, self.model.engine == .mpv, let core = self.mpv else { return }
+            let next = self.preloadsNextItem ? self.nativePreloadCandidate() : nil
+            if (try? await core.setPreload(next)) != nil, next == nil, !self.preloadsNextItem { self.nativePreloadMayExist = false }
+        }
+    }
+    private func nativePreloadCandidate() -> URL? {
+        guard model.live == nil, playlist.repeatMode != .one, let current = originalSource,
+              playlist.currentItem?.url == current.url, let next = playlist.upcomingItem,
+              next.isLocalFile, !next.isImage, next.url != current.url, virtualSources[next.url] == nil else { return nil }
+        return next.url
+    }
+    /// A room that needs login gets "log in, then retry" in the built-in browser
+    /// rather than a bare settings link.
+    static func openFailure(_ error: FlayerError, request: FlayerOpenRequest) -> FlayerError {
+        guard error.category == .liveLoginRequired else { return error }
+        var page: URL?
+        switch request.source {
+        case .url(let url) where !url.isFileURL: page = url
+        case .text(let text): page = LinkExtractor.url(in: text)
+        default: page = nil
+        }
+        guard let page else { return error }
+        // The one place that decides what a login failure offers; the login window itself is a separate piece.
+        return FlayerError(category: error.category, message: error.message, detail: error.detail,
+                           recoveries: LinkFailure.loginRecoveries(page: page))
+    }
+    private func cancelPendingCommands() {
+        legacyVideoFence?.cancel(); legacyAudioFence?.cancel()
+        if legacyVideoPending { videoAdjustments = appliedVideoAdjustments }
+        pendingLegacyDeinterlaceIntent = nil
+        legacyVideoPending = false; legacyAudioPending = false
+        legacyVideoRevision &+= 1; legacyAudioRevision &+= 1
+        let tasks = commandTasks.values; commandTasks.removeAll(); tasks.forEach { $0.cancel() }
+    }
+    private func emit(_ event: FlayerEvent) { continuation.yield(event) }
+    /// One on-screen message with an optional SF Symbol (the audio-effect controller's device-switch notice).
+    func announceMessage(_ text: String, symbol: String?) { emit(.message(text, symbol: symbol)) }
+    private func mapError(_ error: Error) -> FlayerError {
+        if let error = error as? FlayerError { return error }
+        if let error = error as? NativeLiveError { return error.flayerError }
+        if let error = error as? LiveResolverError {
+            switch error {
+            case .cancelled: return .init(category: .cancelled, message: FL("操作已取消"))
+            case .timedOut: return .init(category: .timeout, message: error.localizedDescription, recoveries: [.retry])
+            case .shortLinkFailed, .redirectNotAllowed: return .init(category: .network, message: error.localizedDescription, recoveries: [.retry])
+            default: return .init(category: .unsupportedFormat, message: error.localizedDescription)
+            }
+        }
+        if let error = error as? PlaylistError {
+            if case .unreadable = error {
+                return .init(category: .fileNotFound, message: FL("无法读取播放列表"), detail: error.localizedDescription, recoveries: [.retry])
+            }
+            return .init(category: .unsupportedFormat, message: FL("播放列表格式无法识别"), detail: error.localizedDescription)
+        }
+        if error is CancellationError { return .init(category: .cancelled, message: FL("操作已取消")) }
+        if let error = error as? MPVBackendError {
+            switch error {
+            case .unavailable, .closed: return .init(category: .engineUnavailable, message: FL("mpv 内核不可用"), recoveries: [.installDependency("libmpv"), .switchEngine(.avfoundation)])
+            case .timedOut: return .init(category: .timeout, message: FL("播放操作超时"), recoveries: [.retry])
+            case .superseded: return .init(category: .cancelled, message: FL("操作已被新的播放请求替换"))
+            // mpv's reason ("loading failed", "unrecognized file format"…) is a fixed error string
+            // without addresses; keep it for 复制详情 and diagnostics.
+            default: return .init(category: .decoderFailure, message: FL("媒体无法播放或参数不受支持"), detail: error.localizedDescription, recoveries: [.retry])
+            }
+        }
+        return .init(category: .internalError, message: FL("后端操作失败，请重试"), recoveries: [.retry])
+    }
+    private func switchLegacyLive(variant: String?, line: String?) async throws {
+        guard model.engine == .mpv else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("直播画质与线路切换需要 mpv 内核"), recoveries: [.switchEngine(.mpv)])
+        }
+        guard let resolution = liveResolution, let core = mpv else {
+            throw FlayerError(category: .liveNoPlayableStream, message: FL("当前没有直播播放任务"))
+        }
+        let token = generation
+        let ranked = try LiveStreamSelector.rank(resolution.candidates, policy: livePolicy,
+            preferredVariantID: variant ?? model.live?.selectedVariantID,
+            preferredLineID: line, options: liveRankingOptions)
+        guard let candidate = ranked.first else { throw FlayerError(category: .liveNoPlayableStream, message: FL("指定画质或线路不可用")) }
+        try await loadLiveCandidate(candidate, core: core, token: token)
+        preferredLiveVariant = variant ?? preferredLiveVariant; preferredLiveLine = line ?? preferredLiveLine
+    }
+    private func loadLiveCandidate(_ candidate: LiveStreamCandidate, core: MPVBackend, token: UInt64, readyTimeout: TimeInterval = 35) async throws {
+        try check(token)
+        guard model.engine == .mpv else { throw CancellationError() }
+        advancedMedia.cancel()
+        if captureService.isRecording {
+            do { if try await captureService.stopRecording() != nil { emit(.message(FL("直播换线前的录制片段已保存"), symbol: nil)) } }
+            catch { emit(.error(mapError(error))) }
+        }
+        await captureService.cancelRecording()
+        try check(token)
+        avEngine.unload()
+        let shouldPlay = userWantsPlayback
+        try await liveStartupPolicy.configure(live: true, core: core)
+        try check(token)
+        let loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: shouldPlay)
+        try check(token); nativeGeneration = loaded
+        try await core.waitUntilReady(timeout: readyTimeout); try check(token)
+        if let audio = candidate.audioURL { try await core.performCommand(["audio-add", audio.absoluteString, "select"]) }
+        _ = try await advancedMedia.reapplyAfterOpen()
+        // mpv rebuilt every filter of the audio chain from its text: what the sound modes had changed by command is gone.
+        commandRuntime?.mediaService?.audioEffects.streamDidReload()
+        try check(token)
+        activeLiveCandidate = candidate
+        if let resolution = liveResolution { model.live = resolution.toFlayerState(selected: candidate) }
+        lastLiveProgress = Date(); lastLivePosition = 0
+        emit(.liveVariantChanged(candidate.label))
+    }
+    private func startLiveWatchdog(token: UInt64) {
+        lastLiveProgress = Date(); lastLivePosition = model.position
+        liveWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let self, token == self.generation, self.model.live != nil else { return }
+                if !self.userWantsPlayback { self.lastLiveProgress = Date(); continue }
+                if self.model.position > self.lastLivePosition + 0.01 {
+                    self.lastLivePosition = self.model.position; self.lastLiveProgress = Date()
+                    // Playback has held since the last recovery: a later failure starts a new episode.
+                    if Date().timeIntervalSince(self.lastLiveRecovery) > Self.liveRecoveryWindow / 2 { self.liveRecoveryEpisode = nil }
+                }
+                let expired = self.activeLiveCandidate?.expiresAt.map { $0.timeIntervalSinceNow < 300 } ?? false
+                // A frozen picture (no progress while the core reports buffering) switches lines after
+                // 3 s instead of waiting for the generic 12 s no-progress limit.
+                let buffering: Bool
+                if case .buffering = self.model.phase { buffering = true } else { buffering = false }
+                let idle = Date().timeIntervalSince(self.lastLiveProgress)
+                let stalled = idle > 12 || (buffering && idle > 3)
+                let failed: Bool
+                switch self.model.phase { case .failed, .ended: failed = true; default: failed = false }
+                if failed || stalled || (expired && Date().timeIntervalSince(self.lastLiveRefresh) > 60) {
+                    do { try await self.recoverLive(token: token, refreshOnly: expired && !failed && !stalled) }
+                    catch {
+                        guard token == self.generation, !Task.isCancelled else { return }
+                        self.model.live?.isReconnecting = false
+                        let mapped = self.mapError(error); self.model.phase = .failed(mapped); self.emit(.error(mapped))
+                        return
+                    }
+                }
+            }
+        }
+    }
+    /// How long one recovery episode may go without playback holding before it reports the failure.
+    nonisolated static let liveRecoveryWindow: TimeInterval = 60
+    /// Playback that progresses this long after a recovery counts as working again,
+    /// so a stream that keeps dropping but keeps recovering is never given up.
+    nonisolated static let liveRecoveryHold: TimeInterval = 10
+    /// Lines tried, room re-resolution back-off and deadline. The episode carries across
+    /// watchdog runs until playback holds for half the window, so a line that loads and
+    /// dies again within seconds cannot be retried forever without the room being resolved.
+    private struct LiveRecoveryEpisode {
+        var plan = LiveRecoveryPlan()
+        var nextResolution = Date.distantPast
+        var deadline: Date
+        init(now: Date = Date()) { deadline = now.addingTimeInterval(PlaybackCoordinator.liveRecoveryWindow) }
+    }
+    private func recoverLive(token: UInt64, refreshOnly: Bool) async throws {
+        guard model.engine == .mpv, let original = originalSource?.url, let core = mpv else { throw CancellationError() }
+        // Resolved lines are retried every LiveRecoveryPlan.pace seconds (no room-API traffic), so
+        // playback resumes about a second after the network does. Re-resolving the room is the only
+        // step that spends the sliding budget; its delay spaces resolutions instead of blocking lines.
+        // An expiry refresh replaces a working stream; if that fails, it continues as a recovery.
+        var refreshing = refreshOnly
+        func carriedEpisode() -> LiveRecoveryEpisode {
+            guard var episode = liveRecoveryEpisode else { return LiveRecoveryEpisode() }
+            // The last recovery really played: give this drop a full window, starting again from the
+            // active quality's other lines instead of walking down the qualities tried last time.
+            if lastLiveProgress.timeIntervalSince(lastLiveRecovery) >= Self.liveRecoveryHold {
+                episode.deadline = Date().addingTimeInterval(Self.liveRecoveryWindow)
+                episode.plan.restartCycle()
+            }
+            return episode
+        }
+        var episode = refreshing ? LiveRecoveryEpisode() : carriedEpisode()
+        if refreshing { lastLiveRefresh = Date() }
+        var attemptInRun = 0
+        do {
+            while true {
+                try check(token)
+                if !refreshing {
+                    let now = Date()
+                    let usable = liveResolution?.candidates.contains { $0.expiresAt.map { $0 > now } ?? true } ?? false
+                    // With no usable line, only a room resolution can help; give up once none can happen in time.
+                    let nextResolution = max(episode.nextResolution, retryBudget.availableAt(now: now))
+                    if now >= episode.deadline || (!usable && nextResolution >= episode.deadline) {
+                        throw FlayerError(category: .network, message: FL("近期直播重试次数已达上限，请稍后重试"), recoveries: [.retry])
+                    }
+                }
+                if attemptInRun > 0 { try await Task.sleep(nanoseconds: UInt64(LiveRecoveryPlan.pace * 1_000_000_000)) }
+                attemptInRun += 1
+                try check(token)
+                // The indicator and attempt count follow real network attempts only.
+                var announced = false
+                func announce() {
+                    guard !announced else { return }
+                    announced = true
+                    model.live?.isReconnecting = true; model.live?.reconnectAttempt += 1
+                    emit(.liveReconnecting(attempt: model.live?.reconnectAttempt ?? 1))
+                }
+                var candidate = refreshing ? nil : episode.plan.next(candidates: liveResolution?.candidates ?? [], active: activeLiveCandidate)
+                if candidate == nil, Date() >= episode.nextResolution, let spacing = retryBudget.nextDelay() {
+                    episode.nextResolution = Date().addingTimeInterval(spacing)
+                    if !refreshing { announce() }
+                    do {
+                        let fresh = try await liveResolver.resolve(url: original, policy: livePolicy,
+                            preferredVariantID: preferredLiveVariant, preferredLineID: preferredLiveLine, options: liveRankingOptions)
+                        try check(token); liveResolution = fresh; lastLiveRefresh = Date()
+                        episode.plan.restartCycle(); episode.plan.markTried(fresh.selected.id); candidate = fresh.selected
+                    } catch is CancellationError { throw CancellationError() }
+                    catch let error as NativeLiveError where [.liveOffline,.liveLoginRequired,.drmProtected,.liveRegionBlocked].contains(error.category) { throw error }
+                    catch { try check(token) }
+                }
+                if candidate == nil, !refreshing {
+                    // The room API is backing off: cycle the lines already resolved meanwhile.
+                    episode.plan.restartCycle()
+                    candidate = episode.plan.next(candidates: liveResolution?.candidates ?? [], active: activeLiveCandidate)
+                }
+                // Nothing to refresh with: the working stream keeps playing and the watchdog asks again later.
+                guard let candidate else { if refreshing { return }; continue }
+                announce()
+                do {
+                    try await loadLiveCandidate(candidate, core: core, token: token, readyTimeout: refreshing ? 35 : 12)
+                    model.live?.isReconnecting = false
+                    if !refreshing { liveRecoveryEpisode = episode }
+                    lastLiveRecovery = Date()
+                    return
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    try check(token)
+                    if refreshing {
+                        refreshing = false
+                        episode = carriedEpisode()
+                        episode.plan.markTried(candidate.id)
+                    }
+                }
+            }
+        } catch {
+            liveRecoveryEpisode = nil
+            throw error
+        }
+    }
+
+}
+
+/// Pending automatic advance: the ended card shows the countdown and can skip or cancel it.
+@MainActor @Observable
+public final class PlaybackAutoAdvance {
+    public private(set) var deadline: Date?
+    public private(set) var nextTitle: String?
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var timer: Task<Void, Never>?
+
+    public var isCounting: Bool { deadline != nil }
+
+    func begin(title: String?, deadline: Date) {
+        cancel()
+        self.deadline = deadline; nextTitle = title
+        timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.finish(true)
+        }
+    }
+    /// Resolves true when the countdown completes or is skipped, false when cancelled.
+    func wait() async -> Bool {
+        guard deadline != nil else { return false }
+        return await withCheckedContinuation { continuation = $0 }
+    }
+    public func advanceNow() { finish(true) }
+    public func cancel() { finish(false) }
+    private func finish(_ proceed: Bool) {
+        timer?.cancel(); timer = nil
+        deadline = nil; nextTitle = nil
+        continuation?.resume(returning: proceed); continuation = nil
+    }
+}
+
+@MainActor
+private final class CoordinatorVideoContainer: NSView {
+    private let avLayer: AVPlayerLayer
+    private let imageLayer = CALayer()
+    private var mpvView: NSView?
+    var playerLayer: AVPlayerLayer { avLayer }
+    var mpvLayer: MPVVideoLayer? { (mpvView as? MPVVideoView)?.videoLayer }
+    /// The screen under the video or its HDR capability changed.
+    var onDisplayChange: (@MainActor () -> Void)?
+    func installPiPSource(_ sample: CALayer) {
+        sample.frame = bounds.isEmpty ? CGRect(x: 0, y: 0, width: 854, height: 480) : bounds
+        sample.opacity = 1; sample.isHidden = false
+        if sample.superlayer !== layer { layer?.addSublayer(sample) }
+    }
+    init(player: AVPlayer) {
+        avLayer = AVPlayerLayer(player: player)
+        super.init(frame: .zero); wantsLayer = true; layer?.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(avLayer); layer?.addSublayer(imageLayer)
+        avLayer.videoGravity = .resizeAspect; imageLayer.contentsGravity = .resizeAspect
+        clear()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(displayDidChange(_:)), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        center.addObserver(self, selector: #selector(displayDidChange(_:)), name: AVPlayer.eligibleForHDRPlaybackDidChangeNotification, object: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let window { NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: window) }
+        if let newWindow { NotificationCenter.default.addObserver(self, selector: #selector(displayDidChange(_:)), name: NSWindow.didChangeScreenNotification, object: newWindow) }
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); onDisplayChange?() }
+    @objc nonisolated private func displayDidChange(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.onDisplayChange?() }
+    }
+    override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); avLayer.frame = bounds; imageLayer.frame = bounds; mpvView?.frame = bounds; CATransaction.commit() }
+    func installMPV(_ view: NSView) { mpvView?.removeFromSuperview(); mpvView = view; view.frame = bounds; view.autoresizingMask = [.width,.height]; addSubview(view) }
+    func showMPV() { avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = false }
+    func showAVFoundation() { avLayer.isHidden = false; imageLayer.isHidden = true; mpvView?.isHidden = true }
+    func showImage(_ image: NSImage) { avLayer.isHidden = true; mpvView?.isHidden = true; imageLayer.contents = image; imageLayer.isHidden = false }
+    func clear() { avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = true }
+}
+
+extension PlaybackCoordinator {
+    /// The style is kept even when no mpv core exists yet: it is written when the next mpv
+    /// core starts, so a saved style applied at launch is neither lost nor reported as an error.
+    public func setSubtitleStyle(_ style: FlayerSubtitleStyle) {
+        guard style.fontSize.isFinite, style.fontSize > 0, style.outlineWidth.isFinite,
+              style.shadowOffset.isFinite, style.bottomMarginPercent.isFinite else { return }
+        model.subtitleStyle = style
+        subtitleStyleStale = true
+        // mpv options are global: an idle core keeps them for its next file.
+        guard let core = mpv else { return }
+        launch { c in try await c.applySubtitleStyle(to: core) }
+    }
+    private func applySubtitleStyle(to core: MPVBackend) async throws {
+        let previous = subtitleStyleWrite
+        let write = Task { [weak self] in
+            _ = await previous?.result
+            try await self?.writeSubtitleStyle(to: core)
+        }
+        subtitleStyleWrite = write
+        try await write.value
+    }
+    private func writeSubtitleStyle(to core: MPVBackend) async throws {
+        let style = model.subtitleStyle
+        subtitleStyleStale = false
+        do {
+            let modes = assOverrideModes(overrideASS: style.overrideASS)
+            try await core.setProperty("sub-ass-override", string: modes.primary)
+            try await core.setProperty("secondary-sub-ass-override", string: modes.secondary)
+            if let font = style.fontName { try await core.setProperty("sub-font", string: font) }
+            try await core.setProperty("sub-font-size", double: style.fontSize * 2 / 3)
+            try await core.setProperty("sub-color", string: PlaybackFilterBuilder.mpvColor(style.textColorRGBA))
+            try await core.setProperty("sub-outline-color", string: PlaybackFilterBuilder.mpvColor(style.outlineColorRGBA))
+            try await core.setProperty("sub-back-color", string: PlaybackFilterBuilder.mpvColor(style.backgroundRGBA))
+            try await core.setProperty("sub-outline-size", double: max(0, style.outlineWidth * 2 / 3))
+            try await core.setProperty("sub-shadow-offset", double: max(0, style.shadowOffset * 2 / 3))
+            try await core.setProperty("sub-margin-y", string: String(Int((max(0, min(50, style.bottomMarginPercent)) * 7.2).rounded())))
+        } catch { subtitleStyleStale = true; throw error }
+    }
+    /// mpv `sub-ass-override` for the ASS animation switch and the style override:
+    /// "strip" drops every tag, "force" applies the user style, "scale" (mpv's default)
+    /// keeps all libass effects while sub-scale, margins and style overrides still work.
+    nonisolated static func assOverrideMode(animations: Bool, overrideASS: Bool) -> String {
+        guard animations else { return "strip" }
+        return overrideASS ? "force" : "scale"
+    }
+    /// Primary and secondary values. A secondary subtitle keeps its ASS styling only when
+    /// the user asks for it; otherwise it is plain text, mpv's default.
+    func assOverrideModes(overrideASS: Bool) -> (primary: String, secondary: String) {
+        let preferences = commandRuntime?.mediaService?.preferences
+        let primary = Self.assOverrideMode(animations: preferences?.assAnimations ?? true, overrideASS: overrideASS)
+        return (primary, preferences?.secondaryASSStyles == true ? primary : "strip")
+    }
+    /// Opens `request` and loads `subtitles` into it once it is ready. Without an explicit
+    /// engine preference the open uses mpv, the engine that renders styled subtitles.
+    /// `selecting` false loads them unselected, so the subtitle language preference picks one;
+    /// `languages` tags files whose language is known.
+    func open(_ request: FlayerOpenRequest, attachingSubtitles subtitles: [URL], selecting: Bool = true,
+              languages: [URL: String] = [:]) async throws {
+        guard !subtitles.isEmpty, !request.appendToPlaylist else { return try await open(request) }
+        let token = generation &+ 1
+        pendingExternalSubtitles = (token, subtitles, selecting, languages)
+        defer { if pendingExternalSubtitles?.token == token { pendingExternalSubtitles = nil } }
+        try await open(request)
+    }
+    private func reportSkippedFonts(_ core: MPVBackend) async {
+        guard let folder = await core.takeSkippedFontsDirectory() else { return }
+        emit(.message(FL("字体文件夹超过 512 MB，未加载：\(folder.lastPathComponent)"), symbol: "textformat"))
+    }
+    public func setVideoAdjustments(_ adjustments: FlayerVideoAdjustments) {
+        do {
+            try PlaybackFilterBuilder.validate(adjustments)
+            if model.engine == .mpv, configuration.softwareRendering,
+               adjustments.rotationDegrees != 0 || adjustments.aspectRatio != nil || adjustments.zoom != 1 {
+                throw FlayerError(category: .unsupportedFormat, message: FL("软件测试显示面不支持几何变换，请使用 OpenGL 显示面"))
+            }
+        } catch { emit(.error(mapError(error))); return }
+        // Keep an explicit boolean change across every later merged edit until
+        // the latest transaction settles, even if on -> off returns to the
+        // already-applied boolean before a brightness-only edit is queued.
+        if videoAdjustments.deinterlace != adjustments.deinterlace {
+            pendingLegacyDeinterlaceIntent = adjustments.deinterlace
+        }
+        let deinterlaceIntent = pendingLegacyDeinterlaceIntent
+        let token = generation
+        videoAdjustments = adjustments
+        legacyVideoRevision &+= 1
+        let revision = legacyVideoRevision, fence = MPVPropertyTransactionFence()
+        legacyVideoFence?.cancel(); legacyVideoFence = fence
+        legacyVideoPending = true
+        launch { c in
+            defer {
+                if c.legacyVideoRevision == revision {
+                    c.legacyVideoPending = false
+                    c.pendingLegacyDeinterlaceIntent = nil
+                }
+            }
+            do {
+                if c.model.engine == .mpv, let core = c.mpv {
+                    let deinterlace = deinterlaceIntent.map { $0 ? AdvancedDeinterlaceMode.on : .off }
+                        ?? c.advancedMedia.nativeDeinterlaceMode(base: adjustments.deinterlace)
+                    let filters = PlaybackCoordinator.appendMPVFilter(PlaybackCoordinator.composeFilters(PlaybackFilterBuilder.videoFilters(adjustments), extra: c.auxiliaryVideoFilters), c.configuration.extraMPVVideoFilter)
+                    let plannedDeband = c.commandRuntime?.videoService?.pictureEffects.plannedDeband
+                    c.commandRuntime?.videoService?.pictureEffects.noteDisturbance()    // the filter chain restarts: late frames are not the plan's doing
+                    var mutations: [MPVPropertyMutation] = [
+                        .number("brightness", adjustments.brightness), .number("contrast", adjustments.contrast),
+                        .number("saturation", adjustments.saturation), .number("hue", adjustments.hue), .number("gamma", adjustments.gamma),
+                        .string("video-rotate", String(adjustments.rotationDegrees)), .number("video-zoom", log2(adjustments.zoom)),
+                        .number("video-aspect-override", adjustments.aspectRatio ?? -1), .string("deinterlace", deinterlace.rawValue),
+                        .flag("deband", adjustments.deband || plannedDeband != nil), .string("vf", filters)]
+                    // The manual toggle uses the standard set, not mpv's defaults (grain 32); it wins over the
+                    // set picture-effect selection chose for the file.
+                    if adjustments.deband { mutations.append(contentsOf: MPVDebandSet.standard.mutations) }
+                    else if let plannedDeband { mutations.append(contentsOf: plannedDeband.mutations) }
+                    if !c.configuration.softwareRendering {
+                        mutations.append(.string("hwdec", MPVDecoderPolicy.hwdec(enabled: c.configuration.hardwareDecoding, renderMode: core.renderer.mode,
+                                                                                 needsSoftwareFrames: !filters.isEmpty || deinterlace != .off)))
+                    }
+                    let native = try await core.propertySnapshot([])
+                    guard c.generation == token, c.legacyVideoRevision == revision, !fence.isCancelled else { throw CancellationError() }
+                    _ = try await core.applyPropertyTransaction(mutations, expectedGeneration: native.generation,
+                        namespace: c.legacyPropertyNamespace, domain: "legacy-video", revision: revision, fence: fence)
+                } else {
+                let settings = PlaybackCoordinator.avVideoSettings(adjustments)
+                c.effects.apply(to: c.avEngine.player.currentItem, settings: settings, hdr: c.avEngine.metadata.hdr,
+                                stereoHint: c.avEngine.metadata.stereoHint)
+                if c.hdrPresentation.output == .systemEDR, c.avEngine.player.currentItem?.videoComposition != nil,
+                   c.noticedGeneration.adjustments != c.generation {
+                    c.noticedGeneration.adjustments = c.generation
+                    c.emit(.message(FL("画面调整期间 HDR 画面可能按 SDR 处理"), symbol: nil))
+                }
+                }
+                guard c.generation == token, c.legacyVideoRevision == revision, !fence.isCancelled else { throw CancellationError() }
+                if let deinterlaceIntent { c.advancedMedia.adoptLegacyDeinterlace(deinterlaceIntent) }
+                c.appliedVideoAdjustments = adjustments
+            } catch {
+                if c.generation == token, c.legacyVideoRevision == revision { c.videoAdjustments = c.appliedVideoAdjustments }
+                throw error
+            }
+        }
+    }
+    /// AVFoundation picture adjustments. The system engine presents HDR itself (EDR or its own
+    /// tone mapping), so the effect pipeline never adds its SDR tone-map cube: neutral
+    /// adjustments leave the item without a video composition.
+    nonisolated static func avVideoSettings(_ adjustments: FlayerVideoAdjustments) -> VideoSettings {
+        var settings = VideoSettings(); settings.brightness = adjustments.brightness / 100
+        settings.contrast = 1 + adjustments.contrast / 100; settings.saturation = 1 + adjustments.saturation / 100
+        settings.hue = adjustments.hue / 100 * .pi; settings.gamma = 1 + adjustments.gamma / 100
+        settings.rotate = adjustments.rotationDegrees; settings.flipHorizontal = adjustments.flipHorizontal
+        settings.flipVertical = adjustments.flipVertical; settings.sharpen = adjustments.sharpen / 100
+        settings.denoise = adjustments.denoise / 100
+        settings.hdrMode = .passthrough
+        return settings
+    }
+    public func setShaderPreset(_ preset: FlayerShaderPreset?) {
+        launch { c in
+            guard c.model.engine == .mpv, let core = c.mpv, !c.configuration.softwareRendering else {
+                throw FlayerError(category: .unsupportedFormat, message: FL("GPU 着色器需要 mpv OpenGL 显示面"), recoveries: [.switchEngine(.mpv)])
+            }
+            if let service = c.commandRuntime?.videoService {
+                try await service.setPreResizePreset(preset)
+            } else {
+                let urls = try (preset?.shaderIDs ?? []).map { try MPVShaderLibrary.resolve($0, tunables: MPVShaderLibrary.effectiveTunables($0, stored: nil)) }
+                try await core.setStringListProperty("glsl-shaders", values: urls.map(\.path))
+            }
+        }
+    }
+    /// Writes the base audio settings to the mpv core as one verified transaction. The `af` value is composed inside the
+    /// gate and after the native snapshot, so a slot or labelled instance set meanwhile is part of it.
+    private func writeAudioSettings(_ settings: FlayerAudioSettings, to core: MPVBackend, token: UInt64,
+                                    revision: UInt64, fence: MPVPropertyTransactionFence) async throws {
+        let device = settings.outputDeviceUID.map { $0.contains("/") ? $0 : "coreaudio/" + $0 } ?? "auto"
+        try await audioFilterGate.run {
+            let native = try await core.propertySnapshot([])
+            guard generation == token, legacyAudioRevision == revision, !fence.isCancelled else { throw CancellationError() }
+            let filters = try advancedMedia.composedAudioFilters(base: settings)
+            _ = try await core.applyPropertyTransaction([
+                .string("af", filters), .flag("audio-pitch-correction", settings.preservePitch),
+                .string("audio-device", device), .string("audio-spdif", settings.passthrough ? "ac3,dts,eac3,truehd,dts-hd" : "")],
+                expectedGeneration: native.generation, namespace: legacyPropertyNamespace,
+                domain: "legacy-audio", revision: revision, fence: fence)
+        }
+        if mpv === core { coreAudioSettings = settings }
+    }
+
+    /// The stored audio settings reach every mpv core before its first file: the preferences store pushes them at
+    /// launch (no core exists yet, so they went to the system engine only), and changes made while the system
+    /// engine played never touched an idle core. A failure is reported but never stops the open.
+    private func syncAudioSettings(to core: MPVBackend, token: UInt64) async {
+        guard coreAudioSettings != audioSettings else { return }
+        let settings = audioSettings
+        do {
+            _ = try advancedMedia.composedAudioFilters(base: settings)
+            legacyAudioRevision &+= 1
+            let revision = legacyAudioRevision, fence = MPVPropertyTransactionFence()
+            legacyAudioFence?.cancel(); legacyAudioFence = fence
+            try await writeAudioSettings(settings, to: core, token: token, revision: revision, fence: fence)
+            if generation == token { appliedAudioSettings = settings }
+        } catch is CancellationError { return }
+        catch { if generation == token { emit(.error(mapError(error))) } }
+    }
+
+    /// 允许系统空间音频 (the AVFoundation line): which source layouts the system may spatialise. See `SystemSpatialAudio`.
+    public func setSystemSpatialAudio(_ allowed: Bool) { avEngine.allowSystemSpatialAudio = allowed }
+
+    public func setAudioSettings(_ settings: FlayerAudioSettings) {
+        do {
+            // Validation only: the value that is written is composed again inside the gate.
+            _ = try advancedMedia.composedAudioFilters(base: settings)
+            if model.engine != .mpv, settings.outputDeviceUID != nil || settings.passthrough {
+                throw FlayerError(category: .unsupportedFormat, message: FL("当前内核不支持此输出设备或直通设置"), recoveries: [.switchEngine(.mpv)])
+            }
+        } catch { emit(.error(mapError(error))); return }
+        let previousSettings = audioSettings
+        audioSettings = settings
+        // The sound modes plan for the output the sound goes to and for passthrough: a change that does not come through the preferences store
+        // (the default-device command) tells them as well.
+        if previousSettings.outputDeviceUID != settings.outputDeviceUID || previousSettings.passthrough != settings.passthrough {
+            commandRuntime?.mediaService?.audioEffects.audioSettingsDidChange()
+        }
+        legacyAudioRevision &+= 1
+        let token = generation, revision = legacyAudioRevision, fence = MPVPropertyTransactionFence()
+        legacyAudioFence?.cancel(); legacyAudioFence = fence
+        legacyAudioPending = true
+        launch { c in
+            defer { if c.legacyAudioRevision == revision { c.legacyAudioPending = false } }
+            do {
+                if c.model.engine == .mpv, let core = c.mpv {
+                    try await c.writeAudioSettings(settings, to: core, token: token, revision: revision, fence: fence)
+                } else {
+                var audio = AudioSettings(); audio.equalizerEnabled = settings.equalizerEnabled
+                audio.equalizerBands = settings.equalizerGains.map(Float.init); audio.normalize = settings.normalize
+                c.audioProcessor.apply(to: c.avEngine.player.currentItem, settings: audio)
+                c.avEngine.player.currentItem?.audioTimePitchAlgorithm = settings.preservePitch ? .spectral : .varispeed
+                }
+                guard c.generation == token, c.legacyAudioRevision == revision, !fence.isCancelled else { throw CancellationError() }
+                c.appliedAudioSettings = settings
+            } catch {
+                if c.generation == token, c.legacyAudioRevision == revision { c.audioSettings = c.appliedAudioSettings }
+                throw error
+            }
+        }
+    }
+}

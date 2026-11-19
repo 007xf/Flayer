@@ -1,0 +1,392 @@
+{
+  "schemaVersion": 1,
+  "ports": [
+    {
+      "id": "anime4kClamp",
+      "name": "Anime4K 高光抑制",
+      "resource": "anime4kClamp.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Restore/Anime4K_Clamp_Highlights.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a",
+      "sourceSHA256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kRestoreM",
+      "name": "Anime4K CNN 复原 M",
+      "resource": "anime4kRestoreM.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Restore/Anime4K_Restore_CNN_M.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41",
+      "sourceSHA256": "67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kUpscaleM",
+      "name": "Anime4K CNN 2倍放大 M",
+      "resource": "anime4kUpscaleM.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e",
+      "sourceSHA256": "716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kUpscaleDenoiseM",
+      "name": "Anime4K CNN 降噪2倍放大 M",
+      "resource": "anime4kUpscaleDenoiseM.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Upscale+Denoise/Anime4K_Upscale_Denoise_CNN_x2_M.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "8c72b042e2301fe66a45c3089720459148e2504cd72af16f9c0d5017ff14181e",
+      "sourceSHA256": "8c72b042e2301fe66a45c3089720459148e2504cd72af16f9c0d5017ff14181e",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kUpscaleS",
+      "name": "Anime4K CNN 2倍放大 S",
+      "resource": "anime4kUpscaleS.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Upscale/Anime4K_Upscale_CNN_x2_S.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "4c53ec2e287908f7ee7bcb266b0170421626d663576468b7d7dafc62962649a4",
+      "sourceSHA256": "4c53ec2e287908f7ee7bcb266b0170421626d663576468b7d7dafc62962649a4",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kRestoreSoftM",
+      "name": "Anime4K CNN 柔和复原 M",
+      "resource": "anime4kRestoreSoftM.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "03 Anime4K MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Restore/Anime4K_Restore_CNN_Soft_M.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "a78a2c76898e08e09e442a9628c64208c26e8e15789649b8755223f009794c02",
+      "sourceSHA256": "a78a2c76898e08e09e442a9628c64208c26e8e15789649b8755223f009794c02",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K"
+    },
+    {
+      "id": "anime4kAutoDownscalePreX2",
+      "name": "Anime4K 自动缩小 x2",
+      "resource": "anime4kAutoDownscalePreX2.glsl",
+      "kind": "open-source",
+      "license": "Unlicense",
+      "licenseText": "in-file header (Unlicense)",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Upscale/Anime4K_AutoDownscalePre_x2.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "8c58291740146bd766a4d73f132775a797fe80f7d07919b5d767e27a5dc85656",
+      "sourceSHA256": "8c58291740146bd766a4d73f132775a797fe80f7d07919b5d767e27a5dc85656",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K",
+      "attributionNote": "The file header places it in the public domain (Unlicense); the repository's licence file (MIT) applies to the other Anime4K files."
+    },
+    {
+      "id": "anime4kAutoDownscalePreX4",
+      "name": "Anime4K 自动缩小 x4",
+      "resource": "anime4kAutoDownscalePreX4.glsl",
+      "kind": "open-source",
+      "license": "Unlicense",
+      "licenseText": "in-file header (Unlicense)",
+      "sourceURL": "https://raw.githubusercontent.com/bloc97/Anime4K/7684e9586f8dcc738af08a1cdceb024cc184f426/glsl/Upscale/Anime4K_AutoDownscalePre_x4.glsl",
+      "commit": "7684e9586f8dcc738af08a1cdceb024cc184f426",
+      "sha256": "5af62d8cd844916dc1126613e13bad3beab195787f93a71200b47c6ec78f2e41",
+      "sourceSHA256": "5af62d8cd844916dc1126613e13bad3beab195787f93a71200b47c6ec78f2e41",
+      "parameters": [],
+      "limitations": [],
+      "author": "bloc97",
+      "upstream": "https://github.com/bloc97/Anime4K",
+      "attributionNote": "The file header places it in the public domain (Unlicense); the repository's licence file (MIT) applies to the other Anime4K files."
+    },
+    {
+      "id": "artcnnC4F16",
+      "name": "ArtCNN C4F16",
+      "resource": "artcnnC4F16.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "04 ArtCNN MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/Artoriuz/ArtCNN/d842d656518df4c78062c4411b116264aeff243c/GLSL/ArtCNN_C4F16.glsl",
+      "commit": "d842d656518df4c78062c4411b116264aeff243c",
+      "sha256": "882f9b9721e29ee72b1fb2549dbb416cf90892c253edacba4b5feb3fab4fcc8d",
+      "sourceSHA256": "9bc1f5ba0f865e759672cab50f1d07973615225e0335f1262742755d2f30d4f4",
+      "parameters": [],
+      "limitations": [
+        "开销很大，仅适合 480p 及以下的片源"
+      ],
+      "patches": [
+        "最终 Depth-To-Space LUMA pass 的 COMPONENTS 从4改1；中间特征纹理保持4，数学公式与权重未修改。防止mpv OpenGL把4分量亮度与2分量色度合并时native assert。"
+      ],
+      "notes": [
+        "使用官方fragment版本以兼容macOS OpenGL；不使用compute版本"
+      ],
+      "author": "Joao Chrisostomo (Artoriuz)",
+      "upstream": "https://github.com/Artoriuz/ArtCNN"
+    },
+    {
+      "id": "ravuLiteR3",
+      "name": "RAVU Lite R3",
+      "resource": "ravuLiteR3.glsl",
+      "kind": "open-source",
+      "license": "LGPL-3.0-or-later",
+      "licenseText": "05 mpv-prescalers LGPL许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/bjin/mpv-prescalers/b3f0a59d68f33b7162051ea5970a5169558f0ea2/ravu-lite-r3.hook",
+      "commit": "b3f0a59d68f33b7162051ea5970a5169558f0ea2",
+      "sha256": "59e77e138444f23db718988b015b9f496b1517f79efeb75806066d7e7ba8e928",
+      "sourceSHA256": "59e77e138444f23db718988b015b9f496b1517f79efeb75806066d7e7ba8e928",
+      "parameters": [],
+      "limitations": [],
+      "author": "bjin (mpv-prescalers)",
+      "upstream": "https://github.com/bjin/mpv-prescalers",
+      "attributionNote": "The file header names no copyright holder; the repository's licence file is the GNU LGPL version 3."
+    },
+    {
+      "id": "fsrcnnx8",
+      "name": "FSRCNNX 8-0-4-1",
+      "resource": "fsrcnnx8.glsl",
+      "kind": "open-source",
+      "license": "LGPL-3.0-or-later",
+      "licenseText": "05 mpv-prescalers LGPL许可证.txt",
+      "sourceURL": "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_8-0-4-1.glsl",
+      "commit": "1.1",
+      "sha256": "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae",
+      "sourceSHA256": "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae",
+      "parameters": [],
+      "limitations": [],
+      "notes": [
+        "源内声明LGPL-3.0-or-later；上游仓库另附GPL-3.0 LICENSE，均随包保留"
+      ],
+      "author": "igv (Copyright (C) 2017-2021 igv, per the file header); network design by the FSRCNN authors (CUHK MMLab)",
+      "upstream": "https://github.com/igv/FSRCNN-TensorFlow/releases/tag/1.1",
+      "attributionNote": "The file header states LGPL version 3 or later. The repository's own licence file is MIT (Copyright (c) 2016 Drake Levy) at tag 1.1 and GPL version 3 on the master branch since 2021-04-12."
+    },
+    {
+      "id": "ssimSuperRes",
+      "name": "SSimSuperRes 放大细化",
+      "resource": "ssimSuperRes.glsl",
+      "kind": "open-source",
+      "license": "LGPL-3.0-or-later",
+      "licenseText": "05 mpv-prescalers LGPL许可证.txt",
+      "sourceURL": "https://gist.githubusercontent.com/igv/2364ffa6e81540f29cb7ab4c9bc05b6b/raw/15d93440d0a24fc4b8770070be6a9fa2af6f200b/SSimSuperRes.glsl",
+      "commit": "15d93440d0a24fc4b8770070be6a9fa2af6f200b",
+      "sha256": "a8b27115840c60045250411b375e0188000217258ad776eeb51724c97815460f",
+      "sourceSHA256": "a8b27115840c60045250411b375e0188000217258ad776eeb51724c97815460f",
+      "parameters": [],
+      "limitations": [
+        "仅在对应缩放或色度重建条件满足时运行"
+      ],
+      "author": "Shiandow (file header: SSimSuperRes by Shiandow); published as a gist by igv",
+      "upstream": "https://gist.github.com/igv/2364ffa6e81540f29cb7ab4c9bc05b6b"
+    },
+    {
+      "id": "ssimDownscaler",
+      "name": "SSimDownscaler 感知缩小",
+      "resource": "ssimDownscaler.glsl",
+      "kind": "open-source",
+      "license": "LGPL-3.0-or-later",
+      "licenseText": "05 mpv-prescalers LGPL许可证.txt",
+      "sourceURL": "https://gist.githubusercontent.com/igv/36508af3ffc84410fe39761d6969be10/raw/38992bce7f9ff844f800820df0908692b65bb74a/SSimDownscaler.glsl",
+      "commit": "38992bce7f9ff844f800820df0908692b65bb74a",
+      "sha256": "f46f4710a162d17058b9d82ed8610588b0c04d7be07cef6bf2a8c4077828f804",
+      "sourceSHA256": "f46f4710a162d17058b9d82ed8610588b0c04d7be07cef6bf2a8c4077828f804",
+      "parameters": [],
+      "limitations": [
+        "仅在对应缩放或色度重建条件满足时运行"
+      ],
+      "author": "published as a gist by igv; the file names no author",
+      "upstream": "https://gist.github.com/igv/36508af3ffc84410fe39761d6969be10"
+    },
+    {
+      "id": "cflLite",
+      "name": "CfL 色度预测 Lite",
+      "resource": "cflLite.glsl",
+      "kind": "open-source",
+      "license": "MIT",
+      "licenseText": "09 CfL MIT许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff964b83aa34e893de25d590874bf8c8e94f/CfL_Prediction_Lite.glsl",
+      "commit": "066dff964b83aa34e893de25d590874bf8c8e94f",
+      "sha256": "0ae27cc5d71d42893eaf54339a3c6032b5e3c2e1c595b7f0a9c661e8e9f16dc9",
+      "sourceSHA256": "159c1dad4daab10eddaae822a5d0fb0b94a38e85a2825fb7df9d7feb509ad4f7",
+      "parameters": [],
+      "limitations": [
+        "适合动画片源；个别照片会损失画质"
+      ],
+      "patches": [
+        "Brace array initialisers (quad_idx, pix_idx, dx, dy) rewritten as vec2[N](...) / int[N](...) constructors with the same values; chroma_quads[4][2] split into chroma_quads0[4] and chroma_quads1[4] with the same indexing. Needed because the macOS OpenGL 4.10 compiler rejects brace initialisers and arrays of arrays. Values and arithmetic unchanged."
+      ],
+      "author": "Joao Chrisostomo (Artoriuz)",
+      "upstream": "https://github.com/Artoriuz/glsl-chroma-from-luma-prediction"
+    },
+    {
+      "id": "nlmeansLightLQ",
+      "name": "非局部均值降噪（轻，LQ）",
+      "resource": "nlmeansLightLQ.glsl",
+      "kind": "open-source",
+      "license": "LGPL-2.1-or-later",
+      "licenseText": "10 LGPL-2.1许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/AN3223/dotfiles/4413db6c1b47aa70ffce40c5a91158e518881718/.config/mpv/shaders/LQ/nlmeans_light.glsl",
+      "commit": "4413db6c1b47aa70ffce40c5a91158e518881718",
+      "sha256": "3500e3cb73b876a33c6181bf030d4293cbbea57b08b6f973391fa1d5cfe770ee",
+      "sourceSHA256": "284d2e7f45faff753b5c812159e3d0a8cfb8a4b6bbb033da570fe8ad792c7e24",
+      "parameters": [],
+      "limitations": [
+        "仅用于有明显噪点的片源；干净的画面会被抹平"
+      ],
+      "patches": [
+        "Brace array initialisers (offsets_*) rewritten as ivec2[4](...) constructors with the same values; 'poi2.x - GET_GUIDE(r).x' rewritten as 'float(poi2) - float(GET_GUIDE(r))' because the macOS OpenGL 4.10 compiler rejects a swizzle on a scalar. Values unchanged."
+      ],
+      "author": "an3223 (Copyright (c) 2022), based on FFmpeg vf_nlmeans.c (Copyright (c) 2016 Clement Boesch)",
+      "upstream": "https://github.com/AN3223/dotfiles",
+      "attributionNote": "The file header states LGPL version 2.1 or later; the repository's licence file is an MIT-style text, which does not lower the terms of this file."
+    },
+    {
+      "id": "nlmeansLQ",
+      "name": "非局部均值降噪（强，LQ）",
+      "resource": "nlmeansLQ.glsl",
+      "kind": "open-source",
+      "license": "LGPL-2.1-or-later",
+      "licenseText": "10 LGPL-2.1许可证.txt",
+      "sourceURL": "https://raw.githubusercontent.com/AN3223/dotfiles/4413db6c1b47aa70ffce40c5a91158e518881718/.config/mpv/shaders/LQ/nlmeans.glsl",
+      "commit": "4413db6c1b47aa70ffce40c5a91158e518881718",
+      "sha256": "bfe0cd88f1d4e6a3baa6090000b01d5a194c12518df2cea36ae1ef2010e89925",
+      "sourceSHA256": "4cc14bf20554b3dab45987f4754676bf151d1bb1e611d660fb9d4d1e11d9d020",
+      "parameters": [],
+      "limitations": [
+        "仅用于有明显噪点的片源；干净的画面会被抹平"
+      ],
+      "patches": [
+        "Brace array initialisers (offsets_*) rewritten as ivec2[4](...) constructors with the same values; 'poi2.x - GET_GUIDE(r).x' rewritten as 'float(poi2) - float(GET_GUIDE(r))' because the macOS OpenGL 4.10 compiler rejects a swizzle on a scalar. Values unchanged."
+      ],
+      "author": "an3223 (Copyright (c) 2022), based on FFmpeg vf_nlmeans.c (Copyright (c) 2016 Clement Boesch)",
+      "upstream": "https://github.com/AN3223/dotfiles",
+      "attributionNote": "The file header states LGPL version 2.1 or later; the repository's licence file is an MIT-style text, which does not lower the terms of this file."
+    },
+    {
+      "id": "sharpenComplexOutput",
+      "name": "复合锐化（缩放后，防过冲）",
+      "resource": "sharpenComplexOutput.glsl",
+      "kind": "mpc-hc-derived",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "licenseText": "07 MPC-HC GPL许可证.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/SharpenComplex.psh",
+      "sourceSHA256": "9fd3bf15925c2dce229be12643b5165a05ff7a82cea17296e8a87b713fe677e5",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595",
+      "sha256": "b4b77c0ad32456c1e7ca7fa73709b88189abf7cf6c8b4fb85b4b3a78252c53c2",
+      "parameters": [],
+      "limitations": [],
+      "patches": [
+        "Derived from sharpenComplex: strength control and overshoot limiter (STRENGTH, LIMIT_MARGIN, LIMIT_SOFT) and the OUTPUT hook, so it runs after scaling. Has no Metal counterpart."
+      ],
+      "tunables": [
+        {
+          "define": "STRENGTH",
+          "default": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "强度（0 为无变化，1 为原版）"
+        },
+        {
+          "define": "LIMIT_MARGIN",
+          "default": -1.0,
+          "min": -1.0,
+          "max": 0.2,
+          "label": "过冲限制边距（-1 为关闭）"
+        },
+        {
+          "define": "LIMIT_SOFT",
+          "default": 1,
+          "min": 0,
+          "max": 1,
+          "integer": true,
+          "label": "平滑限幅（1 平滑，0 硬限幅）"
+        }
+      ],
+      "author": "the MPC-HC project authors",
+      "upstream": "https://github.com/mpc-hc/mpc-hc"
+    }
+  ],
+  "upstreams": [
+    {
+      "name": "MPC-HC",
+      "repository": "https://github.com/mpc-hc/mpc-hc",
+      "license": "GPL-3.0-or-later",
+      "licenseText": "07 MPC-HC GPL许可证.txt",
+      "commits": [
+        {
+          "tag": "release_v1_5_2_3456",
+          "commit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+        },
+        {
+          "tag": "1.6.8",
+          "commit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+        }
+      ],
+      "catalog": "01 着色器目录.json",
+      "kind": "mpc-hc-port",
+      "effectIDs": [
+        "contour",
+        "deinterlaceBlend",
+        "denoise",
+        "edgeSharpenJimRo",
+        "emboss",
+        "grayscale",
+        "invert",
+        "letterbox",
+        "levels",
+        "levels2",
+        "nightVision",
+        "procamp",
+        "sharpen",
+        "sharpenComplex",
+        "sharpenComplex2",
+        "sphere",
+        "spotlight",
+        "wave",
+        "yv12ChromaUpsampling"
+      ],
+      "note": "Ports of the MPC-HC pixel shaders to Metal and mpv GLSL. Each source file starts with its upstream path, commit and licence. bt601To709 is a Flayer original and is not derived from MPC-HC.",
+      "derivedEffectIDs": [
+        "sharpenComplexOutput"
+      ]
+    }
+  ],
+  "flayerOriginals": [
+    {
+      "effectID": "bt601To709",
+      "license": "GPL-3.0-or-later",
+      "note": "Implemented from the ITU-R BT.601 and BT.709 definitions; Metal source and GLSL are Flayer code."
+    }
+  ]
+}

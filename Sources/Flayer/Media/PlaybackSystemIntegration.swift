@@ -1,0 +1,206 @@
+import AppKit
+import AVKit
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import MediaPlayer
+import Observation
+import Accelerate
+
+@MainActor
+public final class PlaybackNowPlayingController {
+    private weak var controller: (any FlayerPlayerControlling)?
+    private var registrations: [(MPRemoteCommand, Any)] = []
+    private var active = true
+    /// Control Center artwork: one poster frame per media, fetched once off the main path.
+    private var artworkSource: URL?
+    private var artwork: MPMediaItemArtwork?
+    private var artworkTask: Task<Void, Never>?
+    nonisolated static let remoteRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+    public init(controller: any FlayerPlayerControlling) {
+        self.controller = controller
+        let remote = MPRemoteCommandCenter.shared()
+        add(remote.playCommand) { $0.play() }
+        add(remote.pauseCommand) { $0.pause() }
+        add(remote.togglePlayPauseCommand) { $0.togglePlayPause() }
+        add(remote.stopCommand) { $0.stop() }
+        add(remote.skipForwardCommand) { $0.seek(.relative(10)) }
+        add(remote.skipBackwardCommand) { $0.seek(.relative(-10)) }
+        // Media keys ⏮ / ⏭ step through the play queue like the 上一个 / 下一个 commands.
+        add(remote.nextTrackCommand) { $0.perform(.init(rawValue: "flayer.play.next")) }
+        add(remote.previousTrackCommand) { $0.perform(.init(rawValue: "flayer.play.previous")) }
+        remote.changePlaybackRateCommand.supportedPlaybackRates = Self.remoteRates.map { NSNumber(value: $0) }
+        let rateToken = remote.changePlaybackRateCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackRateCommandEvent, event.playbackRate > 0 else { return .commandFailed }
+            Task { @MainActor in self?.controller?.setRate(Double(event.playbackRate)) }
+            return .success
+        }
+        registrations.append((remote.changePlaybackRateCommand, rateToken))
+        let token = remote.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent, event.positionTime.isFinite else { return .commandFailed }
+            Task { @MainActor in self?.controller?.seek(.absolute(event.positionTime)) }
+            return .success
+        }
+        registrations.append((remote.changePlaybackPositionCommand, token))
+        observe()
+    }
+    private func add(_ command: MPRemoteCommand, action: @escaping @MainActor (any FlayerPlayerControlling) -> Void) {
+        let token = command.addTarget { [weak self] _ in
+            Task { @MainActor in if let controller = self?.controller { action(controller) } }
+            return .success
+        }
+        registrations.append((command, token))
+    }
+    private func observe() {
+        guard active, let controller else { return }
+        withObservationTracking {
+            let model = controller.model
+            guard let media = model.media else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
+            var info: [String: Any] = [MPMediaItemPropertyTitle: media.title,
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: model.position,
+                MPNowPlayingInfoPropertyPlaybackRate: model.phase == .playing ? model.rate : 0,
+                MPNowPlayingInfoPropertyIsLiveStream: media.isLive]
+            if let duration = model.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
+            if let subtitle = media.subtitle { info[MPMediaItemPropertyArtist] = subtitle }
+            info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
+            requestArtwork(for: media, duration: model.duration)
+            if let artwork, artworkSource == media.sourceURL { info[MPMediaItemPropertyArtwork] = artwork }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+            MPNowPlayingInfoCenter.default().playbackState = model.phase == .playing ? .playing : .paused
+        } onChange: { [weak self] in Task { @MainActor in self?.observe() } }
+    }
+    /// A poster frame (or an audio file's cover, which FFmpeg decodes as its picture) for
+    /// Control Center. Live streams have no stable frame and keep the app icon.
+    private func requestArtwork(for media: FlayerMediaInfo, duration: Double?) {
+        guard !media.isLive, let source = media.sourceURL, source != artworkSource else { return }
+        artworkSource = source; artwork = nil
+        artworkTask?.cancel()
+        let seconds = duration.map { min(max($0 * 0.1, 0), 30) } ?? 0
+        artworkTask = Task { @MainActor [weak self] in
+            guard let image = await self?.controller?.thumbnail(at: seconds, maxPixelWidth: 512),
+                  let self, !Task.isCancelled, self.artworkSource == source else { return }
+            let picture = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            self.artwork = MPMediaItemArtwork(boundsSize: picture.size) { _ in picture }
+            if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo { info[MPMediaItemPropertyArtwork] = self.artwork; MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        }
+    }
+
+    public func stop() {
+        artworkTask?.cancel(); artworkTask = nil
+        active = false
+        for (command, token) in registrations { command.removeTarget(token) }
+        registrations.removeAll(); MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+}
+
+/// Uses Apple's system PiP. mpv keeps decoding audio/video; its GPU image is
+/// downscaled/read back only while PiP is requested, then fed to a sample layer.
+/// The normal player surface never uses this readback path.
+@MainActor
+public final class PlaybackPictureInPictureBridge: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    private weak var owner: (any FlayerPlayerControlling)?
+    private var picture: AVPictureInPictureController?
+    private var frameTask: Task<Void, Never>?
+    public let sampleLayer = AVSampleBufferDisplayLayer()
+    private var targetSize = CGSize(width: 854, height: 480)
+    public static var supported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+    public init(owner: any FlayerPlayerControlling) {
+        self.owner = owner; super.init()
+        sampleLayer.videoGravity = .resizeAspect
+        var timebase: CMTimebase?
+        CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &timebase)
+        sampleLayer.controlTimebase = timebase
+    }
+    public func start(avLayer: AVPlayerLayer?, renderer: MPVRenderer?) async throws {
+        guard Self.supported, let owner, owner.model.media != nil else {
+            throw FlayerError(category: .unsupportedFormat, message: FL("当前设备或媒体不支持画中画"))
+        }
+        stop()
+        if let avLayer { picture = AVPictureInPictureController(playerLayer: avLayer) }
+        else if let renderer {
+            // Establish a valid image format/aspect before AVKit creates its
+            // host view; a zero-dimensional source can produce NaN geometry.
+            let first = try await Task.detached(priority: .userInitiated) { try renderer.readFrame(width: 854, height: 480) }.value
+            sampleLayer.isHidden = false
+            enqueue(first, position: owner.model.position, playing: owner.model.phase == .playing)
+            picture = AVPictureInPictureController(contentSource: .init(sampleBufferDisplayLayer: sampleLayer, playbackDelegate: self))
+            frameTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self, let owner = self.owner else { return }
+                    let size = self.targetSize
+                    let frame = await Task.detached(priority: .userInitiated) { try? renderer.readFrame(width: Int(size.width), height: Int(size.height)) }.value
+                    if Task.isCancelled { return }
+                    if let frame { self.enqueue(frame, position: owner.model.position, playing: owner.model.phase == .playing) }
+                    do { try await Task.sleep(nanoseconds: 33_333_333) } catch { return }
+                }
+            }
+        } else { throw FlayerError(category: .engineUnavailable, message: FL("当前显示面无法提供画中画帧")) }
+        picture?.delegate = self
+        do {
+            for _ in 0..<100 {
+                try Task.checkCancellation()
+                if picture?.isPictureInPicturePossible == true {
+                    picture?.startPictureInPicture()
+                    for _ in 0..<150 {
+                        try Task.checkCancellation()
+                        if picture?.isPictureInPictureActive == true { return }
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    break
+                }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        } catch { stop(); throw error }
+        stop()
+        throw FlayerError(category: .unsupportedFormat, message: FL("系统暂时不能启动画中画，请确保播放器窗口可见且没有其它画中画会话"))
+    }
+    public func stop() { frameTask?.cancel(); frameTask = nil; picture?.stopPictureInPicture(); picture = nil; sampleLayer.flushAndRemoveImage(); sampleLayer.isHidden = true }
+    public var isActive: Bool { picture?.isPictureInPictureActive == true }
+    private func enqueue(_ frame: MPVSoftwareFrame, position: Double, playing: Bool) {
+        guard sampleLayer.isReadyForMoreMediaData else { return }
+        var pixel: CVPixelBuffer?
+        let attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, frame.width, frame.height, kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &pixel) == kCVReturnSuccess, let pixel else { return }
+        CVPixelBufferLockBaseAddress(pixel, [])
+        frame.rgba.withUnsafeBytes { bytes in
+            var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes.baseAddress!), height: vImagePixelCount(frame.height), width: vImagePixelCount(frame.width), rowBytes: frame.width * 4)
+            var target = vImage_Buffer(data: CVPixelBufferGetBaseAddress(pixel)!, height: vImagePixelCount(frame.height), width: vImagePixelCount(frame.width), rowBytes: CVPixelBufferGetBytesPerRow(pixel))
+            let order: [UInt8] = [2,1,0,3]
+            _ = vImagePermuteChannels_ARGB8888(&source, &target, order, vImage_Flags(kvImageNoFlags))
+        }
+        CVPixelBufferUnlockBaseAddress(pixel, [])
+        frame.encoding.tag(pixel)
+        var description: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixel, formatDescriptionOut: &description) == noErr, let description else { return }
+        let timestamp = CMTime(seconds: max(0, position), preferredTimescale: 600)
+        if let clock = sampleLayer.controlTimebase { CMTimebaseSetTime(clock, time: timestamp); CMTimebaseSetRate(clock, rate: playing ? 1 : 0) }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30), presentationTimeStamp: timestamp, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixel, formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return }
+        if sampleLayer.status == .failed { sampleLayer.flush() }
+        sampleLayer.enqueue(sample)
+        picture?.invalidatePlaybackState()
+    }
+    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) { if playing { owner?.play() } else { owner?.pause() } }
+    public func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        guard let owner else { return .invalid }
+        return .init(start: .zero, duration: owner.model.duration.map { CMTime(seconds: $0, preferredTimescale: 600) } ?? .positiveInfinity)
+    }
+    public func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool { owner?.model.phase != .playing }
+    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        targetSize = CGSize(width: max(16,min(1280,Int(newRenderSize.width))), height: max(16,min(720,Int(newRenderSize.height))))
+    }
+    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion: @escaping () -> Void) {
+        guard let owner, skipInterval.seconds.isFinite else { completion(); return }
+        let target = max(0, owner.model.position + skipInterval.seconds)
+        owner.seek(.absolute(target))
+        Task { @MainActor in
+            for _ in 0..<100 { if abs(owner.model.position - target) < 0.5 { break }; try? await Task.sleep(nanoseconds: 20_000_000) }
+            if let clock = sampleLayer.controlTimebase { CMTimebaseSetTime(clock, time: CMTime(seconds: owner.model.position, preferredTimescale: 600)) }
+            completion()
+        }
+    }
+    public func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) { frameTask?.cancel(); frameTask = nil; sampleLayer.isHidden = true }
+}

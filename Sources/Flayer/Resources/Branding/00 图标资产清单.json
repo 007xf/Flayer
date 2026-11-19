@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 1,
+  "design": "Approved generated graphite glass with coral-orange to amber ribbon play mark; resized only with sips, no creative edits",
+  "sourceImage": {
+    "path": "01 Flayer图标.png",
+    "bytes": 1362746,
+    "sha256": "98524307a4356596536308e137d86ac20d9183345ebe8bf359c3fc12b293cdb8",
+    "width": 1254,
+    "height": 1254,
+    "mode": "RGBA",
+    "hasAlpha": true,
+    "alphaRange": [
+      0,
+      255
+    ],
+    "transparentPixelCount": 543326,
+    "rgbaSHA256": "3ac77ddd91c483f0342817213923dc367e0b427583df110dfddaf6a1ac004b1e"
+  },
+  "icon1024": {
+    "path": "02 Flayer.iconset/icon_512x512@2x.png",
+    "bytes": 990352,
+    "sha256": "005ea164f8085320186c685d8ccd8416726399420869cbde3d28d3756f55bed5",
+    "width": 1024,
+    "height": 1024,
+    "mode": "RGBA",
+    "hasAlpha": true,
+    "alphaRange": [
+      0,
+      255
+    ],
+    "transparentPixelCount": 362242,
+    "rgbaSHA256": "fc146f4922b3c057f33a1f9e548661444241036edf2e0dd8900fd9469e29f67e"
+  },
+  "iconset": [
+    {
+      "path": "02 Flayer.iconset/icon_16x16.png",
+      "bytes": 859,
+      "sha256": "e4cf5d3343b57a99f4976c6cdec11fe9a3ccc7f94f8e4b56f42b5684507c2b22",
+      "width": 16,
+      "height": 16,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 72,
+      "rgbaSHA256": "e452701fef091f9d1d565708056504a7147bbd8ec0604fbbe70ca3ffca9d9de4"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_16x16@2x.png",
+      "bytes": 2272,
+      "sha256": "dc4f63440bd14eaae46cf938dfdeb8c7a5e090fcf250cbaf1bf0f77d94810e94",
+      "width": 32,
+      "height": 32,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 362,
+      "rgbaSHA256": "127bdc7dbb477a832c1ce11d9953a78834dea1e981f19216dd6ec5484c583fbd"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_32x32.png",
+      "bytes": 2272,
+      "sha256": "dc4f63440bd14eaae46cf938dfdeb8c7a5e090fcf250cbaf1bf0f77d94810e94",
+      "width": 32,
+      "height": 32,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 362,
+      "rgbaSHA256": "127bdc7dbb477a832c1ce11d9953a78834dea1e981f19216dd6ec5484c583fbd"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_32x32@2x.png",
+      "bytes": 7037,
+      "sha256": "e0f0e20b5f1e28bab3df6ffe93d01d501f69084c781ffb94b22d5d2307e56985",
+      "width": 64,
+      "height": 64,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 1398,
+      "rgbaSHA256": "ed948af9872f9386ac4fb74dffe8fa01697893baf661aa7213f1e6483f0a257f"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_128x128.png",
+      "bytes": 22704,
+      "sha256": "519818c88f55604e5fd14b30b2ea2127437b703a5bd3310a9d1759ed1b5e2952",
+      "width": 128,
+      "height": 128,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 5730,
+      "rgbaSHA256": "c5ed241e7465bb1307ad68b0dfcd090638e3fec031074f2415b714401a868e4d"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_128x128@2x.png",
+      "bytes": 74440,
+      "sha256": "d9102f63233b95e3868d8b0204f225fb56d7faab58c1dc7976a0e1771f17a6a3",
+      "width": 256,
+      "height": 256,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 22936,
+      "rgbaSHA256": "4fa384c035e4665b86d184ab727f87b8310570ff312483e837e04f693609b9e4"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_256x256.png",
+      "bytes": 74440,
+      "sha256": "d9102f63233b95e3868d8b0204f225fb56d7faab58c1dc7976a0e1771f17a6a3",
+      "width": 256,
+      "height": 256,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 22936,
+      "rgbaSHA256": "4fa384c035e4665b86d184ab727f87b8310570ff312483e837e04f693609b9e4"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_256x256@2x.png",
+      "bytes": 261808,
+      "sha256": "8422324e6085b3f06461d834b16d941f767576f90ad1cdaa6ae68e015a22691a",
+      "width": 512,
+      "height": 512,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 91064,
+      "rgbaSHA256": "0b0ab66dc2d702231c05a3bfd817754183f4d28c2d05becf41b274b2f86641ce"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_512x512.png",
+      "bytes": 261808,
+      "sha256": "8422324e6085b3f06461d834b16d941f767576f90ad1cdaa6ae68e015a22691a",
+      "width": 512,
+      "height": 512,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 91064,
+      "rgbaSHA256": "0b0ab66dc2d702231c05a3bfd817754183f4d28c2d05becf41b274b2f86641ce"
+    },
+    {
+      "path": "02 Flayer.iconset/icon_512x512@2x.png",
+      "bytes": 990352,
+      "sha256": "005ea164f8085320186c685d8ccd8416726399420869cbde3d28d3756f55bed5",
+      "width": 1024,
+      "height": 1024,
+      "mode": "RGBA",
+      "hasAlpha": true,
+      "alphaRange": [
+        0,
+        255
+      ],
+      "transparentPixelCount": 362242,
+      "rgbaSHA256": "fc146f4922b3c057f33a1f9e548661444241036edf2e0dd8900fd9469e29f67e"
+    }
+  ],
+  "icns": {
+    "path": "03 Flayer.icns",
+    "bytes": 1698700,
+    "sha256": "4ea9e7df04125b4ddc0d998fcf3088bcf15a127fd506ee925f6ff23a8a843d8b"
+  },
+  "generation": {
+    "resize": "sips -z SIZE SIZE 01 Flayer图标.png --out 02 Flayer.iconset/NAME",
+    "encode": "iconutil -c icns 02 Flayer.iconset -o 03 Flayer.icns"
+  },
+  "sourcePreservedByteForByte": true
+}

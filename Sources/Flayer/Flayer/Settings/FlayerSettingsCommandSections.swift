@@ -1,0 +1,493 @@
+import SwiftUI
+
+// Settings sections for the "…设置" catalog commands whose options live in the
+// command services (3D, resolution, margins, aspect, image processing,
+// visualization, seamless playback, quick search, online subtitles). Every
+// control writes the service preference and applies it to the running engine.
+
+/// FlayerVideoCommandService is not observable; a local revision redraws after writes.
+@MainActor private final class VideoSettingsRevision: ObservableObject {
+    @Published var value = 0
+}
+
+private extension FlayerVideoCommandService {
+    func binding<T>(_ key: WritableKeyPath<Preferences, T>, revision: VideoSettingsRevision,
+                    apply: @escaping @MainActor (FlayerVideoCommandService) async throws -> Void) -> Binding<T> {
+        // `changes` also follows menu and shortcut changes made while Settings is open.
+        Binding(get: { _ = revision.value; _ = self.changes.count; return self.preferences[keyPath: key] },
+                set: { value in
+                    self.update { $0[keyPath: key] = value }
+                    revision.value &+= 1
+                    Task { @MainActor in try? await apply(self) }
+                })
+    }
+}
+
+enum FlayerStereoNames {
+    /// Labels for FlayerVideoCommandService.stereoOutputs, in the same order.
+    static let outputs = [FL("左右并排（左眼在前）"), FL("上下排列（左眼在前）"), FL("仅左眼"), FL("仅右眼"), FL("隔行交错"), FL("隔列交错"),
+                          FL("红青立体（灰度）"), FL("红青立体（半彩色）"), FL("红青立体（彩色）"), FL("红青立体（Dubois）"),
+                          FL("绿品立体（灰度）"), FL("绿品立体（半彩色）"), FL("绿品立体（彩色）"), FL("绿品立体（Dubois）"),
+                          FL("黄蓝立体（灰度）"), FL("黄蓝立体（半彩色）"), FL("黄蓝立体（彩色）"), FL("黄蓝立体（Dubois）"),
+                          FL("红蓝立体（灰度）"), FL("红绿立体（灰度）"), FL("逐帧交替")]
+    static let imageFilters: [String: String] = [
+        "soften": FL("柔化"), "autoLevel": FL("自动色阶"), "levels": FL("色阶扩展"), "deblock": FL("去块效应"), "gradualDenoise": FL("渐进降噪"),
+        "temporalDenoise": FL("时域降噪"), "offset": FL("画面偏移"), "warpSharp": FL("边缘锐化"), "frameDouble": FL("倍帧"),
+    ]
+}
+
+/// 视频输出、3D、分辨率、屏幕边距、宽高比与图像处理 (视频 pane).
+struct VideoCommandSettingsSections: View {
+    let video: FlayerVideoCommandService
+    @StateObject private var revision = VideoSettingsRevision()
+
+    var body: some View {
+        let _ = video.changes.count
+        Section(FL("视频输出与宽高比")) {
+            FlayerArrangementGroup {
+                SettingsPickerRow(title: FL("输出设备"), selection: video.binding(\.outputDevice, revision: revision) { try await $0.applyAspect() }, items: [
+                    (FlayerVideoCommandService.OutputDevice.auto, FL("自动")),
+                    (FlayerVideoCommandService.OutputDevice.monitor, FL("电脑显示器")),
+                    (FlayerVideoCommandService.OutputDevice.tv43, FL("4:3 电视")),
+                    (FlayerVideoCommandService.OutputDevice.tv169, FL("16:9 电视")),
+                ])
+                Toggle(FL("保持画面宽高比"), isOn: video.binding(\.keepAspect, revision: revision) { try await $0.applyAspect() })
+                Toggle(FL("调整窗口时保持宽高比"), isOn: video.binding(\.keepAspectWindow, revision: revision) { try await $0.applyAspect() })
+                SettingsPickerRow(title: FL("按宽高比自动旋转"), selection: video.binding(\.autoRotate, revision: revision) { try $0.applyAutoRotate() }, items: [
+                    (FlayerVideoCommandService.AutoRotate.none, FL("不旋转")),
+                    (FlayerVideoCommandService.AutoRotate.quarter, FL("竖屏视频顺时针 90°")),
+                    (FlayerVideoCommandService.AutoRotate.threeQuarter, FL("竖屏视频逆时针 90°")),
+                ])
+            }
+        }
+        Section(FL("分辨率与图像缩放")) {
+            SettingsPickerRow(title: FL("调整分辨率"), selection: video.binding(\.resize, revision: revision) { try await $0.applyResize() }, items: [
+                (FlayerVideoCommandService.Resize.none, FL("不调整")),
+                (FlayerVideoCommandService.Resize.below, FL("低于目标时放大")),
+                (FlayerVideoCommandService.Resize.above, FL("高于目标时缩小")),
+                (FlayerVideoCommandService.Resize.always, FL("始终缩放到目标")),
+            ])
+            HStack {
+                Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[0] },
+                                       set: { v in video.update { $0.resizeTarget[0] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
+                        in: 160...7680, step: 16) {
+                    LabeledContent(FL("目标宽度"), value: "\(video.preferences.resizeTarget[0])")
+                }
+                Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[1] },
+                                       set: { v in video.update { $0.resizeTarget[1] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
+                        in: 90...4320, step: 16) {
+                    LabeledContent(FL("目标高度"), value: "\(video.preferences.resizeTarget[1])")
+                }
+            }
+            .disabled(video.preferences.resize == .none)
+        }
+        Section(FL("屏幕边距")) {
+            // E3: four whole keys, each translated as a phrase ("Marge supérieure"), not "%@边距" composed with 上/左/下/右.
+            // The bottom title uses the context form because the plain 下边距 is a catalog (command title) key.
+            ForEach(Array([FL("上边距"), FL("左边距"), FL("下边距", context: "slider"), FL("右边距")].enumerated()), id: \.offset) { index, title in
+                SettingsSlider(title: title, value: Binding(get: { _ = revision.value; return video.preferences.screenMargins[index] },
+                                                                set: { v in video.update { $0.screenMargins[index] = v }; revision.value &+= 1; Task { try? await video.applyMargins() } }),
+                               range: 0...0.3, step: 0.01) { FlayerL10n.percent($0) }
+            }
+            Toggle(FL("仅在全屏时使用边距"), isOn: video.binding(\.screenMarginsFullscreenOnly, revision: revision) { try await $0.applyMargins() })
+            Toggle(FL("文字字幕保持在画面内"), isOn: video.binding(\.textSubtitlesInside, revision: revision) { try await $0.applyMargins() })
+            Toggle(FL("图形字幕可显示到黑边"), isOn: video.binding(\.bitmapSubtitlesOutside, revision: revision) { try await $0.applyMargins() })
+        }
+        Section(FL("3D 视频输出")) {
+            FlayerArrangementGroup {
+                SettingsPickerRow(title: FL("3D 模式"), selection: video.binding(\.stereoMode, revision: revision) { try await $0.applyStereo() }, items: [
+                    (FlayerVideoCommandService.StereoMode.off, FL("关闭")),
+                    (FlayerVideoCommandService.StereoMode.always, FL("始终开启")),
+                    (FlayerVideoCommandService.StereoMode.auto, FL("按文件名自动识别")),
+                ])
+                SettingsPickerRow(title: FL("片源格式"), selection: video.binding(\.stereoInput, revision: revision) { try await $0.applyStereo() }, items: [
+                    (FlayerVideoCommandService.StereoInput.sbs, FL("左右并排")),
+                    (FlayerVideoCommandService.StereoInput.tab, FL("上下排列")),
+                    (FlayerVideoCommandService.StereoInput.flat, FL("2D（不转换）")),
+                ])
+                SettingsPickerRow(title: FL("输出方式"), selection: video.binding(\.stereoOutput, revision: revision) { try await $0.applyStereo() },
+                                  items: FlayerStereoNames.outputs.enumerated().map { ($0.offset, $0.element) })
+                Toggle(FL("左右眼互换"), isOn: video.binding(\.stereoSwap, revision: revision) { try await $0.applyStereo() })
+                Toggle(FL("全分辨率片源"), isOn: video.binding(\.stereoFullResolution, revision: revision) { try await $0.applyStereo() })
+            }
+            Section(FL("图像处理")) {
+                SettingsPickerRow(title: FL("启用条件"), selection: video.binding(\.imageGate, revision: revision) { try await $0.applyImageFilters() }, items: [
+                    (FlayerVideoCommandService.ImageGate.always, FL("始终")),
+                    (FlayerVideoCommandService.ImageGate.conditional, FL("仅低分辨率片源")),
+                    (FlayerVideoCommandService.ImageGate.never, FL("从不")),
+                ])
+            }
+            ForEach(FlayerVideoCommandService.imageFilterOrder, id: \.self) { name in
+                Toggle(FlayerStereoNames.imageFilters[name] ?? name, isOn: Binding(
+                    get: { _ = revision.value; return video.preferences.imageFilters.contains(name) },
+                    set: { on in
+                        video.update { p in
+                            p.imageFilters.removeAll { $0 == name }
+                            if on { p.imageFilters.append(name) }
+                            p.imageFilters.sort { (FlayerVideoCommandService.imageFilterOrder.firstIndex(of: $0) ?? 0) < (FlayerVideoCommandService.imageFilterOrder.firstIndex(of: $1) ?? 0) }
+                        }
+                        revision.value &+= 1
+                        Task { try? await video.applyImageFilters() }
+                    }))
+            }
+        }
+    }
+}
+
+/// 3D 字幕 (字幕 pane).
+struct StereoSubtitleSettingsSection: View {
+    let video: FlayerVideoCommandService
+    @StateObject private var revision = VideoSettingsRevision()
+
+    var body: some View {
+        let _ = video.changes.count
+        Section(FL("3D 字幕")) {
+            SettingsPickerRow(title: FL("3D 字幕"), selection: video.binding(\.subtitleStereo, revision: revision) { try await $0.applyStereo() }, items: [
+                (FlayerVideoCommandService.SubtitleStereo.off, FL("关闭")),
+                (FlayerVideoCommandService.SubtitleStereo.sbs, FL("左右并排")),
+                (FlayerVideoCommandService.SubtitleStereo.tab, FL("上下排列")),
+            ])
+            Toggle(FL("按文件名自动识别"), isOn: video.binding(\.subtitleStereoFromFileName, revision: revision) { try await $0.applyStereo() })
+            Stepper(value: video.binding(\.subtitleDepth, revision: revision) { try await $0.applyStereo() }, in: -40...40) {
+                LabeledContent(FL("字幕深度"), value: "\(video.preferences.subtitleDepth) px")
+            }
+        }
+    }
+}
+
+/// 特效字幕 (字幕 pane): the ASS animation switch shared with the menu, and secondary subtitle styling.
+struct SubtitleRenderingSettingsSection: View {
+    let media: FlayerMediaCommandService
+    @StateObject private var revision = VideoSettingsRevision()
+
+    var body: some View {
+        Section(FL("特效字幕")) {
+            Toggle(FL("开启 ASS/SSA 动态字幕"), isOn: binding(\.assAnimations, default: true))
+            Toggle(FL("副字幕保留 ASS 样式"), isOn: binding(\.secondaryASSStyles, default: false))
+            SettingsNote(text: FL("关闭动态字幕时只显示 ASS/SSA 的文字。副字幕默认按纯文本显示，以免其定位与主字幕重叠。"))
+        }
+    }
+
+    private func binding(_ key: WritableKeyPath<FlayerMediaCommandService.Preferences, Bool?>, default fallback: Bool) -> Binding<Bool> {
+        Binding(get: { _ = revision.value; return media.preferences[keyPath: key] ?? fallback },
+                set: { on in
+                    media.update { $0[keyPath: key] = on }
+                    revision.value &+= 1
+                    Task { @MainActor in try? await media.applyASSOverride() }
+                })
+    }
+}
+
+/// 可视化 (音频 pane).
+struct VisualizationSettingsSection: View {
+    let video: FlayerVideoCommandService
+    @StateObject private var revision = VideoSettingsRevision()
+
+    var body: some View {
+        let _ = video.changes.count
+        Section(FL("纯音频画面")) {
+            Toggle(FL("显示音频频谱可视化"), isOn: video.binding(\.visualization, revision: revision) { try await $0.applyVisualization() })
+            Toggle(FL("显示专辑封面"), isOn: video.binding(\.albumArt, revision: revision) { try await $0.applyVisualization() })
+            SettingsNote(text: FL("只在播放纯音频文件时生效；可视化优先于封面。"))
+        }
+    }
+}
+
+/// 无缝播放 and playlist storage (播放 pane).
+struct SeamlessPlaybackSettingsSection: View {
+    let session: FlayerSession
+    let system: FlayerSystemCommandService
+    @ObservedObject var playlist: PlaylistStore
+
+    var body: some View {
+        Section(FL("无缝播放与播放列表")) {
+            SettingsPickerRow(label: FL("无缝播放"), selection: Binding(get: { system.preferences.seamless }, set: { mode in
+                Task { @MainActor in try? await system.setSeamless(mode) }
+            }), items: [
+                (FlayerSystemCommandService.Seamless.none, FL("不使用（推荐）")),
+                (FlayerSystemCommandService.Seamless.preload, FL("预读下一个文件")),
+                (FlayerSystemCommandService.Seamless.combine, FL("合并播放列表中的本地文件")),
+            ]) {
+                SettingsHelpLabel(FL("无缝播放"), help: SettingsHelpText.seamless)
+            }
+            Toggle(FL("自动保存播放列表"), isOn: Binding(get: { playlist.autosaveEnabled }, set: { playlist.autosaveEnabled = $0 }))
+            Toggle(FL("A-B 区间列表保存在媒体文件旁"), isOn: Binding(get: { system.preferences.abListInFolder }, set: { v in system.update { $0.abListInFolder = v } }))
+        }
+    }
+}
+
+/// 简索 (媒体库 pane).
+struct QuickSearchSettingsSection: View {
+    @Bindable var ui: FlayerUIState
+
+    var body: some View {
+        Section(FL("简索")) {
+            Toggle(FL("显示左侧分类栏"), isOn: $ui.options.quickSearchLeftPane)
+            Toggle(FL("显示右侧详情栏"), isOn: $ui.options.quickSearchRightPane)
+            Toggle(FL("显示预览"), isOn: $ui.options.quickSearchPreview)
+            Toggle(FL("使用大图标"), isOn: $ui.options.quickSearchLargeItems)
+        }
+    }
+}
+
+/// 在线字幕搜索 (字幕 pane): the OpenSubtitles key lives in the keychain, never in preferences.
+struct OnlineSubtitleSettingsSection: View {
+    @StateObject private var key = FlayerLocal("")
+    @StateObject private var status = FlayerLocal<String?>(nil)
+    @StateObject private var hasKey = FlayerLocal(false)
+    private let store = TranslationCredentialStore(service: "org.flayer.subtitles")
+    private let account = OpenSubtitlesRESTConfiguration().apiKeyAccount
+
+    var body: some View {
+        Section(FL("在线字幕搜索（OpenSubtitles）")) {
+            if FlayerUITestEnvironment.requested {
+                SettingsUnsupportedRow(title: "API Key", note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
+            } else {
+                LabeledContent("API Key", value: hasKey.value ? FL("已保存在钥匙串") : FL("未设置"))
+                HStack {
+                    SecureField("API Key", text: $key.value, prompt: Text(verbatim: FL("在 opensubtitles.com 免费申请后粘贴")))
+                    SettingsButton(FL("保存")) { save(key.value) }.disabled(key.value.isEmpty)
+                    if hasKey.value { SettingsButton(FL("移除")) { save(nil) } }
+                }
+                if let text = status.value { SettingsNote(text: text) }
+            }
+            SettingsNote(text: FL("按文件指纹和文件名搜索，指纹匹配的结果排在前面；在播放器的「字幕 › 在线字幕」面板中选择语言并下载。"))
+        }
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        guard !FlayerUITestEnvironment.requested else { return }
+        hasKey.value = ((try? store.token(for: account)) ?? nil)?.isEmpty == false
+    }
+
+    private func save(_ value: String?) {
+        do {
+            try OpenSubtitlesRESTClient().saveAPIKey(value)
+            key.value = ""
+            status.value = value == nil ? FL("已移除 API Key") : FL("API Key 已保存到钥匙串")
+            refresh()
+        } catch { status.value = FL("保存失败：\(error.localizedDescription)") }
+    }
+}
+
+/// 解析与解码组件 (直播 pane): which helper is used, where it comes from and its version,
+/// so a platform change can be traced to an outdated component. The parsing helpers can be
+/// updated from their GitHub releases on request.
+struct ComponentStatusSection: View {
+    let session: FlayerSession
+    @StateObject private var rows = FlayerLocal<[ComponentStatusRow]>([])
+    @StateObject private var updates = ComponentUpdateModel()
+    @Bindable private var store = FlayerPreferencesStore.shared
+
+    var body: some View {
+        Section(FL("解析与解码组件")) {
+            if rows.value.isEmpty {
+                ProgressView().controlSize(.small)
+            }
+            ForEach(rows.value) { row in
+                LabeledContent(row.name) {
+                    VStack(alignment: .trailing, spacing: FlayerSpace.xxs) {
+                        // libmpv has no version of its own to show: its row says where the library comes from.
+                        if row.reportsVersion {
+                            Text(row.version ?? (row.path == nil ? FL("未找到") : FL("版本未知")))
+                                .foregroundStyle(row.path == nil ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(FlayerPalette.textSecondary))
+                        }
+                        if let origin = row.origin { Text(origin).settingsCaption() }
+                    }
+                }
+                .help(row.path ?? "")
+                // A component with nothing to report or offer gets no second row (it would be an empty band).
+                if let descriptor = HelperComponentCatalog.descriptor(named: row.name), updates.hasControls(descriptor) {
+                    ComponentUpdateControls(descriptor: descriptor, updates: updates) { await reload() }
+                }
+            }
+            HStack(spacing: FlayerSpace.sm) {
+                SettingsButton(FL("检查更新")) { Task { @MainActor in await updates.checkAll() } }
+                    .disabled(updates.isBusy)
+                if updates.checking { ProgressView().controlSize(.small) }
+            }
+            Toggle(FL("每周检查一次（只提示，不自动安装）"), isOn: $store.value.componentUpdateWeeklyCheck)
+            SettingsNote(text: FL("仅在你点击时下载，按发布页校验文件 SHA-256，失败自动保留原版本"))
+            SettingsNote(text: FL("deno 为可选组件：安装后 yt-dlp 才能取得 YouTube 的最高画质格式。Streamlink 上游没有 macOS 程序，只提示新版本，随 Flayer 更新。"))
+        }
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        rows.value = await ComponentStatusRow.load(libmpv: session.controller.mpv?.libraryPath)
+        await updates.refresh()
+    }
+}
+
+/// Update state for the parsing helpers. Every network action starts from a button.
+@MainActor final class ComponentUpdateModel: ObservableObject {
+    @Published private(set) var statuses: [String: HelperComponentStatus] = [:]
+    @Published private(set) var releases: [String: HelperRelease] = [:]
+    @Published private(set) var activity: [String: String] = [:]
+    @Published private(set) var messages: [String: String] = [:]
+    @Published private(set) var checking = false
+    private var running: Set<String> = []
+    private let updater = HelperComponentUpdater.shared
+
+    var isBusy: Bool { checking || !running.isEmpty }
+
+    func refresh() async {
+        for descriptor in HelperComponentCatalog.all { statuses[descriptor.name] = await updater.status(descriptor) }
+    }
+
+    func checkAll() async {
+        guard !isBusy else { return }
+        checking = true
+        defer { checking = false }
+        for descriptor in HelperComponentCatalog.all {
+            do {
+                let release = try await updater.check(descriptor)
+                releases[descriptor.name] = release
+                messages[descriptor.name] = nil
+            } catch {
+                messages[descriptor.name] = error.localizedDescription
+            }
+        }
+        await refresh()
+        for descriptor in HelperComponentCatalog.all {
+            guard let release = releases[descriptor.name], let status = statuses[descriptor.name] else { continue }
+            let newer = HelperComponentUpdater.offersUpdate(release.version, state: status.state, bundledVersion: status.bundledVersion)
+            if !newer { messages[descriptor.name] = FL("已是最新版本（\(release.tag)）") }
+            else if !descriptor.installable { messages[descriptor.name] = FL("上游有新版本 \(release.tag)，将随 Flayer 更新提供") }
+        }
+    }
+
+    /// Whether the controls row of this component has anything in it: an activity or a message, an offered version,
+    /// or a downloaded version in use (which brings the roll-back and restore buttons).
+    func hasControls(_ descriptor: HelperComponentDescriptor) -> Bool {
+        let name = descriptor.name
+        return activity[name] != nil || messages[name] != nil || offeredVersion(descriptor) != nil
+            || statuses[name]?.activeExecutable != nil
+    }
+
+    /// The newest version this component could switch to, from this session's check or
+    /// the last recorded one.
+    func offeredVersion(_ descriptor: HelperComponentDescriptor) -> String? {
+        guard descriptor.installable, let status = statuses[descriptor.name],
+              let version = releases[descriptor.name]?.version ?? status.state.latestSeen,
+              HelperComponentUpdater.offersUpdate(version, state: status.state, bundledVersion: status.bundledVersion) else { return nil }
+        return releases[descriptor.name]?.tag ?? version
+    }
+
+    func install(_ descriptor: HelperComponentDescriptor, then reload: @escaping () async -> Void) async {
+        let name = descriptor.name, release = releases[name]
+        // A phase that arrives after the install finished must not resurrect the spinner.
+        let progress: @Sendable (HelperInstallPhase) -> Void = { phase in
+            Task { @MainActor in
+                guard self.running.contains(name) else { return }
+                self.activity[name] = phase.label
+            }
+        }
+        await perform(name, reload) { [updater] in
+            try await updater.install(descriptor, release: release, progress: progress)
+            return FL("已更新")
+        }
+    }
+
+    func rollback(_ name: String, then reload: @escaping () async -> Void) async {
+        await perform(name, reload) { [updater] in try await updater.rollback(name); return FL("已回退到上一版本") }
+    }
+
+    func useBundled(_ name: String, then reload: @escaping () async -> Void) async {
+        await perform(name, reload) { [updater] in try await updater.useBundled(name); return FL("已恢复随附版本") }
+    }
+
+    private func perform(_ name: String, _ reload: () async -> Void, _ action: () async throws -> String) async {
+        guard !isBusy else { return }
+        running.insert(name)
+        activity[name] = FL("正在处理…")
+        messages[name] = nil
+        do { messages[name] = try await action() } catch { messages[name] = error.localizedDescription }
+        running.remove(name)
+        activity[name] = nil
+        await reload()
+    }
+}
+
+private struct ComponentUpdateControls: View {
+    let descriptor: HelperComponentDescriptor
+    @ObservedObject var updates: ComponentUpdateModel
+    let reload: () async -> Void
+
+    var body: some View {
+        let name = descriptor.name
+        let status = updates.statuses[name]
+        let usingUpdate = status?.activeExecutable != nil
+        HStack(spacing: FlayerSpace.sm) {
+            if let activity = updates.activity[name] {
+                ProgressView().controlSize(.small)
+                Text(activity).settingsCaption()
+            } else if let message = updates.messages[name] {
+                Text(message).settingsCaption().fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let tag = updates.offeredVersion(descriptor) {
+                let install: () -> Void = { Task { @MainActor in await updates.install(descriptor, then: reload) } }
+                if status?.activeExecutable == nil && status?.bundledExecutable == nil {
+                    SettingsButton(FL("安装 \(tag)")) { install() }
+                } else {
+                    SettingsButton(FL("更新到 \(tag)")) { install() }
+                }
+            }
+            if usingUpdate, status?.state.previous != nil {
+                SettingsButton(FL("回退到上一版本")) { Task { @MainActor in await updates.rollback(name, then: reload) } }
+            }
+            if usingUpdate {
+                let restore: () -> Void = { Task { @MainActor in await updates.useBundled(name, then: reload) } }
+                if status?.bundledExecutable == nil {
+                    SettingsButton(FL("停用下载的版本")) { restore() }
+                } else {
+                    SettingsButton(FL("恢复随附版本")) { restore() }
+                }
+            }
+        }
+        .controlSize(.small)
+        .disabled(updates.isBusy)
+    }
+}
+
+struct ComponentStatusRow: Identifiable, Sendable {
+    let name: String
+    let path: String?
+    let version: String?
+    let origin: String?
+    var id: String { name }
+    /// False for libmpv, whose row only says where the library comes from.
+    var reportsVersion: Bool { name != "libmpv" }
+
+    static func load(libmpv: String?) async -> [ComponentStatusRow] {
+        let bundle = Bundle.main.bundleURL.path
+        let updates = HelperComponentPaths.standard.root.path + "/"
+        func origin(_ path: String?) -> String? {
+            guard let path else { return nil }
+            if path.hasPrefix(updates) { return FL("已更新（应用支持目录）") }
+            return path.hasPrefix(bundle) ? FL("随应用附带") : FL("系统路径：") + (path as NSString).deletingLastPathComponent
+        }
+        var rows: [ComponentStatusRow] = []
+        for (name, arguments) in [("ffmpeg", ["-version"]), ("ffprobe", ["-version"]), ("streamlink", ["--version"]), ("yt-dlp", ["--version"]), ("deno", ["--version"])] {
+            let tool = BackendToolLocator.executable(name)
+            var version: String?
+            if let tool, let result = try? await BackendProcess.run(executable: tool, arguments: arguments, timeout: 10, outputLimit: 64 * 1024),
+               result.status == 0 {
+                let line = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? ""
+                version = Self.version(from: line, tool: name)
+            }
+            rows.append(.init(name: name, path: tool?.path, version: version, origin: origin(tool?.path)))
+        }
+        rows.append(.init(name: "libmpv", path: libmpv, version: nil, origin: origin(libmpv) ?? FL("首次播放时加载")))
+        return rows
+    }
+
+    /// "ffmpeg version 9.0.2 Copyright…" → "9.0.2"; "streamlink 8.6.2" → "8.6.2"; "2026.10.26" stays.
+    static func version(from line: String, tool: String) -> String? {
+        let words = line.split(separator: " ").map(String.init)
+        if let index = words.firstIndex(of: "version"), index + 1 < words.count { return words[index + 1] }
+        return words.last { $0.first?.isNumber == true }
+    }
+}

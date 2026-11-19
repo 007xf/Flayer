@@ -1,0 +1,824 @@
+{
+  "schemaVersion": 1,
+  "project": "Flayer",
+  "description": "Flayer built-in Metal effect manifest",
+  "sourceOfTruth": "Media/Video/MetalEffectCatalog+Generated.swift and Resources/Shaders/*.metal.txt are generated together and must stay byte-identical",
+  "summary": {
+    "effects": 20,
+    "note": "Every effect is a runtime-compiled MSL fragment shader; standard VideoSettings controls are additionally served by Core Image filters."
+  },
+  "effects": [
+    {
+      "id": "bt601To709",
+      "displayName": "BT.601 to BT.709 matrix",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/bt601To709.metal.txt",
+      "parameters": [],
+      "notes": "Flayer original, GPL-3.0-or-later. Implemented from the ITU-R BT.601 and BT.709 luma coefficients; there is no upstream shader.",
+      "kind": "flayer-original",
+      "license": "GPL-3.0-or-later"
+    },
+    {
+      "id": "contour",
+      "displayName": "Contour (edge detect)",
+      "originalShaderFile": "contour.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/contour.metal.txt",
+      "parameters": [
+        {
+          "key": "offsetPixels",
+          "kind": "float",
+          "defaultValue": 4.0,
+          "minimum": 0.5,
+          "maximum": 16.0,
+          "displayName": "Neighbour offset in pixels"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader contour.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/apps/mplayerc/res/shaders/contour.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "deinterlaceBlend",
+      "displayName": "Deinterlace (blend)",
+      "originalShaderFile": "deinterlace (blend).psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/deinterlaceBlend.metal.txt",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader deinterlace (blend).psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Extra Flayer parameters default to the MPC-HC values.",
+      "originalFile": "src/apps/mplayerc/res/shaders/deinterlace (blend).psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "denoise",
+      "displayName": "Denoise",
+      "originalShaderFile": "denoise.psh",
+      "hlslProfile": "ps_3_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/denoise.metal.txt",
+      "parameters": [
+        {
+          "key": "startRadius",
+          "kind": "float",
+          "defaultValue": 0.1,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Initial tap radius in pixels"
+        },
+        {
+          "key": "radiusStep",
+          "kind": "float",
+          "defaultValue": 0.1,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Radius increment per iteration"
+        },
+        {
+          "key": "iterations",
+          "kind": "float",
+          "defaultValue": 16.0,
+          "minimum": 1.0,
+          "maximum": 32.0,
+          "displayName": "Number of averaging iterations"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader denoise.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Extra Flayer parameters default to the MPC-HC values.",
+      "originalFile": "src/apps/mplayerc/res/shaders/denoise.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "edgeSharpenJimRo",
+      "displayName": "EdgeSharpen v1.1 (jim.ro)",
+      "originalShaderFile": "EdgeSharpen.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/edgeSharpenJimRo.metal.txt",
+      "parameters": [
+        {
+          "key": "edgeThreshold",
+          "kind": "float",
+          "defaultValue": 0.2,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Prewitt edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Centre tap gain"
+        },
+        {
+          "key": "sharpenVal1",
+          "kind": "float",
+          "defaultValue": 0.125,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Neighbour tap gain"
+        },
+        {
+          "key": "nbPixel",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Kernel radius in pixels"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader EdgeSharpen.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence.",
+      "originalFile": "src/apps/mplayerc/res/shaders/EdgeSharpen.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "emboss",
+      "displayName": "Emboss",
+      "originalShaderFile": "emboss.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/emboss.metal.txt",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader emboss.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/apps/mplayerc/res/shaders/emboss.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "grayscale",
+      "displayName": "Grayscale",
+      "originalShaderFile": "grayscale.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/grayscale.metal.txt",
+      "parameters": [],
+      "notes": "Port of the MPC-HC shader grayscale.psh (1.6.8); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/mpc-hc/res/shaders/grayscale.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "invert",
+      "displayName": "Invert",
+      "originalShaderFile": "invert.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/invert.metal.txt",
+      "parameters": [],
+      "notes": "Port of the MPC-HC shader invert.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Extra Flayer parameters default to the MPC-HC values.",
+      "originalFile": "src/apps/mplayerc/res/shaders/invert.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "letterbox",
+      "displayName": "Letterbox",
+      "originalShaderFile": "letterbox.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/letterbox.metal.txt",
+      "parameters": [
+        {
+          "key": "targetAspectWidth",
+          "kind": "float",
+          "defaultValue": 16.0,
+          "minimum": 1.0,
+          "maximum": 64.0,
+          "displayName": "Target aspect width"
+        },
+        {
+          "key": "targetAspectHeight",
+          "kind": "float",
+          "defaultValue": 9.0,
+          "minimum": 1.0,
+          "maximum": 64.0,
+          "displayName": "Target aspect height"
+        },
+        {
+          "key": "imageWidth",
+          "kind": "imageW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input width in pixels"
+        },
+        {
+          "key": "imageHeight",
+          "kind": "imageH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input height in pixels"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader letterbox.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/apps/mplayerc/res/shaders/letterbox.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "levels",
+      "displayName": "Levels (16-235 remap)",
+      "originalShaderFile": "levels.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/levels.metal.txt",
+      "parameters": [
+        {
+          "key": "inputMin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Input black point"
+        },
+        {
+          "key": "inputMax",
+          "kind": "float",
+          "defaultValue": 0.9215686,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Input white point"
+        },
+        {
+          "key": "outputMin",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Output black point"
+        },
+        {
+          "key": "outputMax",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Output white point"
+        },
+        {
+          "key": "gamma",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.1,
+          "maximum": 4.0,
+          "displayName": "Gamma applied after the range remap"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader levels.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Extra Flayer parameters default to the MPC-HC values.",
+      "originalFile": "src/apps/mplayerc/res/shaders/levels.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "levels2",
+      "displayName": "Levels (SD only)",
+      "originalShaderFile": "levels2.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/levels2.metal.txt",
+      "parameters": [
+        {
+          "key": "inputMin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Input black point"
+        },
+        {
+          "key": "imageHeight",
+          "kind": "imageH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input height in pixels"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader levels2.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/apps/mplayerc/res/shaders/levels2.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "nightVision",
+      "displayName": "Night vision",
+      "originalShaderFile": "nightvision.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/nightVision.metal.txt",
+      "parameters": [],
+      "notes": "Port of the MPC-HC shader nightvision.psh (1.6.8); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/mpc-hc/res/shaders/nightvision.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "procamp",
+      "displayName": "ProcAmp",
+      "originalShaderFile": "procamp.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/procamp.metal.txt",
+      "parameters": [
+        {
+          "key": "brightness",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": -1.0,
+          "maximum": 1.0,
+          "displayName": "Luma brightness offset"
+        },
+        {
+          "key": "contrast",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 10.0,
+          "displayName": "Luma contrast"
+        },
+        {
+          "key": "hue",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": -180.0,
+          "maximum": 180.0,
+          "displayName": "Chroma hue rotation in degrees"
+        },
+        {
+          "key": "saturation",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 10.0,
+          "displayName": "Chroma saturation"
+        },
+        {
+          "key": "ymin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Luma black point (16/255)"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader procamp.psh (1.6.8); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/mpc-hc/res/shaders/procamp.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "sharpen",
+      "displayName": "Sharpen (3x3)",
+      "originalShaderFile": "sharpen.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/sharpen.metal.txt",
+      "parameters": [
+        {
+          "key": "effectWidth",
+          "kind": "float",
+          "defaultValue": 1.6,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Kernel radius in pixels"
+        },
+        {
+          "key": "val0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Centre tap gain"
+        },
+        {
+          "key": "val1",
+          "kind": "float",
+          "defaultValue": -0.125,
+          "minimum": -2.0,
+          "maximum": 0.0,
+          "displayName": "Neighbour tap gain (usually negative)"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader sharpen.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Extra Flayer parameters default to the MPC-HC values.",
+      "originalFile": "src/apps/mplayerc/res/shaders/sharpen.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "sharpenComplex",
+      "displayName": "SharpenComplex (jim.ro)",
+      "originalShaderFile": "SharpenComplex.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/sharpenComplex.metal.txt",
+      "parameters": [
+        {
+          "key": "edgeThreshold",
+          "kind": "float",
+          "defaultValue": 0.3,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sobel edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Sharpened centre gain"
+        },
+        {
+          "key": "sharpenVal1",
+          "kind": "float",
+          "defaultValue": 0.125,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sharpened neighbour gain"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader SharpenComplex.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence.",
+      "originalFile": "src/apps/mplayerc/res/shaders/SharpenComplex.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "sharpenComplex2",
+      "displayName": "SharpenComplex2",
+      "originalShaderFile": "SharpenComplex2.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/sharpenComplex2.metal.txt",
+      "parameters": [
+        {
+          "key": "mean",
+          "kind": "float",
+          "defaultValue": 0.6,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Blur radius scale"
+        },
+        {
+          "key": "coefBlur",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Blur subtraction gain"
+        },
+        {
+          "key": "sharpenEdge",
+          "kind": "float",
+          "defaultValue": 0.2,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sobel edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Sharpened centre gain"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader SharpenComplex2.psh (1.6.8); see the header of the source file for the upstream commit and licence.",
+      "originalFile": "src/mpc-hc/res/shaders/SharpenComplex2.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "sphere",
+      "displayName": "Sphere (ray-traced)",
+      "originalShaderFile": "sphere.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/sphere.metal.txt",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        },
+        {
+          "key": "radius",
+          "kind": "float",
+          "defaultValue": 0.65,
+          "minimum": 0.05,
+          "maximum": 1.5,
+          "displayName": "Sphere radius"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader sphere.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence.",
+      "originalFile": "src/apps/mplayerc/res/shaders/sphere.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "spotlight",
+      "displayName": "Spotlight",
+      "originalShaderFile": "spotlight.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/spotlight.metal.txt",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader spotlight.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence.",
+      "originalFile": "src/apps/mplayerc/res/shaders/spotlight.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "wave",
+      "displayName": "Wave",
+      "originalShaderFile": "wave.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/wave.metal.txt",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        },
+        {
+          "key": "amplitude",
+          "kind": "float",
+          "defaultValue": 0.05,
+          "minimum": 0.0,
+          "maximum": 0.5,
+          "displayName": "Wave amplitude in normalized units"
+        },
+        {
+          "key": "period",
+          "kind": "float",
+          "defaultValue": 0.3,
+          "minimum": 0.01,
+          "maximum": 10.0,
+          "displayName": "Clock time scale"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader wave.psh (release_v1_5_2_3456); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/apps/mplayerc/res/shaders/wave.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "yv12ChromaUpsampling",
+      "displayName": "YV12 chroma upsampling fix",
+      "originalShaderFile": "YV12ChromaUpsampling.psh",
+      "hlslProfile": "ps_2_0",
+      "implementation": "metal",
+      "status": "implemented",
+      "resource": "Resources/Shaders/yv12ChromaUpsampling.metal.txt",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "notes": "Port of the MPC-HC shader YV12ChromaUpsampling.psh (1.6.8); see the header of the source file for the upstream commit and licence. Output alpha follows the source.",
+      "originalFile": "src/mpc-hc/res/shaders/YV12ChromaUpsampling.psh",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    }
+  ],
+  "standardVideoPipeline": {
+    "brightness": "CIColorControls inputBrightness",
+    "contrast": "CIColorControls inputContrast",
+    "saturation": "CIColorControls inputSaturation",
+    "hue": "CIHueAdjust inputAngle (radians)",
+    "gamma": "CIGammaAdjust inputPower",
+    "sharpen": "CIUnsharpMask + CISharpenLuminance",
+    "denoise": "CINoiseReduction + CIMedianFilter",
+    "nightVision": "CIColorMatrix (green-weighted luma only)",
+    "levels": "CIColorControls range remap + CIGammaAdjust + CIColorMatrix output range",
+    "procamp": "CIColorControls + CIHueAdjust (YUV-domain Procamp.txt equivalent approximated in RGB)",
+    "deinterlaceBlend": "Metal effect deinterlaceBlend through MetalEffectLibrary CIImage bridge",
+    "deinterlaceYadif": "unsupported: motion-adaptive temporal deinterlace needs previous/next fields that AVVideoComposition's CI handler does not expose",
+    "rotateFlip": "CIImage.oriented / CGAffineTransform geometry inside the composition handler",
+    "aspectRatio": "letterbox/pillarbox composited over black inside the composition handler",
+    "scaling": "AVPlayerLayer.videoGravity + AVVideoComposition renderSize (bilinear/bicubic not exposed per-filter by AVFoundation)",
+    "hardwareAcceleration": "VideoToolbox-backed AVPlayer decode (platform-managed, no toggle)"
+  },
+  "unsupported": [
+    {
+      "feature": "custom pixel shaders as raw HLSL",
+      "reason": "macOS has no Direct3D 9 pixel-shader runtime; effects are ported to MSL ahead of time and user-supplied HLSL cannot be compiled by Metal."
+    },
+    {
+      "feature": "YADIF / motion-adaptive deinterlacing",
+      "reason": "requires temporal field history not provided to AVVideoComposition Core Image handlers; blend deinterlace is provided instead."
+    },
+    {
+      "feature": "GPU-accelerated 3D LUT (.3dl / .cube)",
+      "reason": "not part of the effect catalog; Core Image CIColorCube is available if a LUT file is supplied by a future UI."
+    },
+    {
+      "feature": "exact pixel-shader 'clock' register (p0[3]) animation",
+      "reason": "replaced by the composition time uniform; equivalent for the animated effects (sphere/spotlight/wave)."
+    }
+  ]
+}

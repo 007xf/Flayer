@@ -1,0 +1,26 @@
+{
+  "description": "Intended differences between the runtime Flayer 0.3.0 was packaged with (r2: Homebrew's FFmpeg 9.0.2 bottle with libmpv 0.41.0) and the runtime built by the project (r3: FFmpeg 9.0.2 with libmysofa, libmpv 0.41.0 patched and rebuilt against it). The version and configuration banner is not a compared item. This list is part of the gate: a runtime replacement may not edit it in the same commit that replaces the runtime without the owner's decision recorded in 'decided'.",
+  "from": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers | libmpv sha256:610b00dc6725a257c925b7334bc7c6179896c07c1b040aba7a725c2492272b51 | files sha256:f5bbba24e12385396060abf90ba8d051a883a3df6082b5933e213ce4a0cfc7f8",
+  "to": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers | libmpv sha256:90c0315cad9a54ff6a598777d6501ec53b402bfcf5389f8e717ce921a135bfa0 | files sha256:da4d68fd8a50474541469569be611d58cd3b42c66ebdded5a63ddb63eba7f6eb",
+  "allowed": [
+    {
+      "layer": "lists",
+      "case": "filters",
+      "change": "added",
+      "value": "sofalizer",
+      "reason": "The project builds FFmpeg with libmysofa; the surround binaural filter is the point of the new runtime.",
+      "decided": "2026-11-17, owner (runtime differential test specification)"
+    },
+    {
+      "layer": "lists",
+      "case": "filters",
+      "change": "removed",
+      "value": "yadif_videotoolbox",
+      "reason": "The Metal compiler is not available on the build machine, so the filter that needs it is left out of the project's FFmpeg build; the software yadif is unchanged.",
+      "decided": "2026-11-17, owner"
+    }
+  ],
+  "suiteArtefacts": [
+    "A nonexistent libmpv path must fail"
+  ]
+}

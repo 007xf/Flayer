@@ -1,0 +1,989 @@
+import Foundation
+
+/// What a file or folder name says about the title, as far as the name alone can tell.
+public enum MediaTitleKind: String, Sendable, Equatable {
+    case movie, episode, special, extra, seriesFolder, homeVideo, recording, unknown
+}
+
+/// The coarse guess a metadata lookup starts from.
+public enum MediaKindGuess: String, Sendable, Equatable {
+    case film, series, anime, unknown
+}
+
+/// Result of `MediaTitleParser`. Everything is derived from the name (and up to two parent folder names);
+/// nothing is looked up. `season` / `episode` are nil when the name does not say; the consumer decides what
+/// a missing season means (rule R6). `episodeEnd` / `seasonEnd` are set for ranges (rule R7).
+public struct ParsedMediaTitle: Equatable, Sendable {
+    public var title: String = ""
+    /// Second title of a dual-title name ("中文名 / English Name", "A AKA B").
+    public var alternateTitle: String?
+    public var year: Int?
+    /// A trailing number that looks like a year but is kept in the title (low confidence).
+    public var yearCandidate: Int?
+    public var season: Int?
+    public var seasonEnd: Int?
+    public var episode: Int?
+    public var episodeEnd: Int?
+    /// `YYYY-MM-DD` for daily shows.
+    public var airDate: String?
+    public var part: Int?
+    public var edition: String?
+    public var episodeTitle: String?
+    /// "全12集": how many episodes a pack folder says it holds.
+    public var episodeCount: Int?
+    public var kind: MediaTitleKind = .unknown
+    /// An episode number from anime style numbering ("Title - 142") with no season: needs an online mapping.
+    public var isAbsoluteEpisode = false
+    /// "剧场版": a film that belongs to a series.
+    public var isSeriesMovie = false
+    /// The name starts with a fansub style release group in brackets.
+    public var hasReleaseGroup = false
+    /// Explicit provider ids from the name: keys `tmdb`, `imdb`, `tvdb`, `bangumi`.
+    public var providerIDs: [String: String] = [:]
+    /// `YYYY-MM-DD` read from a camera or screen recording name.
+    public var recordedDate: String?
+    fileprivate var animeHint = false
+    fileprivate var animeNumbered = false
+
+    public var kindGuess: MediaKindGuess {
+        switch kind {
+        case .episode, .special, .seriesFolder: return animeHint ? .anime : .series
+        case .movie: return isSeriesMovie && animeHint ? .anime : .film
+        case .extra: return animeHint ? .anime : .unknown
+        case .homeVideo, .recording, .unknown: return .unknown
+        }
+    }
+
+    /// The key that groups episodes of one series (or identifies one film): the normalised title plus the
+    /// year when there is one. Empty when the name gave no title.
+    public var titleKey: String { MediaTitleParser.titleKey(title: title, year: year) }
+
+    public init() {}
+}
+
+/// An original, pure parser for video file names and the folders around them. It reads one name (and
+/// optionally the names of up to two parent folders) and returns a cleaned title with year, season,
+/// episode and a kind guess. No I/O, no network.
+///
+/// Rules (see the table test `MediaTitleParserTests`):
+/// - R1 a year is taken when parenthesised or bracketed, or when it follows the title and is followed by a
+///   technical tag; a bare year that is the last thing in a dot separated name is a year too (scene style).
+///   A bare trailing number in a space separated name stays in the title and is kept as `yearCandidate`.
+/// - A year candidate later than `maxYear` (by default the current year plus one) is never a year, in any rule.
+/// - R2 a name made only of digits is a title. R3 a title-initial number is never the year, except
+///   `(YYYY) Title`, `[YYYY] Title` and `YYYY - Title`.
+/// - R4 noise tags are removed only after the title has started. R5 "Episode" / "Season" without a number
+///   is not a marker. R6 episode without season leaves the season nil. R7 multi-episode names give the
+///   first and last number.
+public enum MediaTitleParser {
+    // MARK: Public entry points
+
+    /// `path` is split at "/"; the last component is the file (or the folder when the path ends with "/").
+    /// Up to two components before it are used as context.
+    public static func parse(path: String, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
+        let isFolder = path.hasSuffix("/")
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let leaf = parts.last else { return ParsedMediaTitle() }
+        return parse(name: leaf, isFolder: isFolder, parents: Array(parts.dropLast().suffix(2)), maxYear: maxYear)
+    }
+
+    /// For a local file: the file name and the names of its two parent folders.
+    public static func parse(url: URL, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
+        let parts = url.standardizedFileURL.pathComponents.filter { $0 != "/" }
+        guard let leaf = parts.last else { return ParsedMediaTitle() }
+        return parse(name: leaf, isFolder: false, parents: Array(parts.dropLast().suffix(2)), maxYear: maxYear)
+    }
+
+    /// `parents` is ordered from the farthest to the nearest folder.
+    public static func parse(name: String, isFolder: Bool = false, parents: [String] = [], maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
+        var result = parseLeaf(name, isFolder: isFolder, maxYear: maxYear)
+        // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
+        if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) { result.title = ""; result.alternateTitle = nil }
+        applyContext(to: &result, leafName: name, parents: parents, maxYear: maxYear)
+        finalizeKind(&result, isFolder: isFolder)
+        return result
+    }
+
+    /// The season a folder name stands for ("Season 02", "S2", "第二季", "Specials" -> 0), or nil when the
+    /// folder is not a bare season folder (a show folder such as "Night Shift S02 Complete" is not).
+    public static func seasonNumber(ofFolderName name: String, maxYear: Int = defaultMaxYear()) -> Int? {
+        if specialsFolderRegex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil { return 0 }
+        let parsed = parseLeaf(name, isFolder: true, maxYear: maxYear)
+        return parsed.title.isEmpty ? parsed.season : nil
+    }
+
+    /// Normalised grouping key: Unicode compatibility folded, case and diacritics folded, everything but
+    /// letters and digits removed. `"Night Shift", 2015` gives `nightshift|2015`.
+    public static func titleKey(title: String, year: Int?) -> String {
+        let folded = title.precomposedStringWithCompatibilityMapping
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        var key = ""
+        for scalar in folded.unicodeScalars where CharacterSet.letters.contains(scalar) || CharacterSet.decimalDigits.contains(scalar) {
+            key.unicodeScalars.append(scalar)
+        }
+        guard !key.isEmpty else { return "" }
+        if let year { key += "|\(year)" }
+        return key
+    }
+
+    // MARK: Leaf parsing
+
+    private struct Token {
+        var text: String
+        var bracket: Character?
+        var group: Int
+        var dotBefore: Bool
+    }
+
+    private struct Marker {
+        var consumed: Int
+        /// Only meaningful after the title has ended (a word such as "Complete" can be part of a title).
+        var tailOnly = false
+        /// An episode style marker: words that follow it can be the episode title.
+        var episodic = false
+        var apply: (inout Work) -> Void
+    }
+
+    private struct Work {
+        var result = ParsedMediaTitle()
+        var episodeTitleWords: [String] = []
+        var pack = false
+        var recap = false
+        var sawSeasonZeroMarker = false
+        var viaDash = false
+    }
+
+    private static let mediaExtensions: Set<String> = [
+        "mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "rmvb", "rm",
+        "3gp", "ogv", "vob", "iso", "divx", "asf", "mka", "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "strm"
+    ]
+
+    private static func parseLeaf(_ rawName: String, isFolder: Bool, maxYear: Int) -> ParsedMediaTitle {
+        // File names are at most 255 bytes; anything longer is not a name worth reading in full.
+        var name = String(rawName.prefix(512))
+        if !isFolder, let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].count <= 5,
+           mediaExtensions.contains(name[name.index(after: dot)...].lowercased()) {
+            name = String(name[..<dot])
+        }
+        if let special = parseDeviceName(name) { return special }
+
+        var work = Work()
+        var text = normalise(name)
+        // Broadcast-season tags that fansub names put before the title ("★4月新番").
+        text = seasonTagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+
+        // Explicit ids in the name.
+        for match in idRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: text),
+                  let kindRange = Range(match.range(at: 1), in: text), let valueRange = Range(match.range(at: 2), in: text) else { continue }
+            let provider = String(text[kindRange]).lowercased()
+            let key: String
+            switch provider {
+            case "tmdb", "tmdbid": key = "tmdb"
+            case "imdb", "imdbid": key = "imdb"
+            case "tvdb", "tvdbid": key = "tvdb"
+            case "tvmaze": key = "tvmaze"
+            default: key = "bangumi"
+            }
+            work.result.providerIDs[key] = String(text[valueRange]).lowercased()
+            text.replaceSubrange(range, with: " ")
+        }
+
+        // Extras suffix: "-trailer".
+        var isExtra = false
+        if let match = extraSuffixRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), let range = Range(match.range, in: text) {
+            isExtra = true
+            text.removeSubrange(range)
+        }
+
+        // Dates (daily shows) and H.264 style codec names, before dots turn into separators.
+        text = protectDates(text)
+        text = codecDotRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2")
+
+        var tokens = tokenise(text)
+        var leadingYear: Int?
+
+        // Leading release group, leading year forms.
+        if let first = tokens.first, first.bracket == "[" || first.bracket == "{" {
+            let group = tokens.prefix { $0.group == first.group }
+            if !(group.count == 1 && bareYear(first.text, maxYear: maxYear) != nil) && tokens.count > group.count {
+                tokens.removeFirst(group.count)
+                work.result.hasReleaseGroup = true
+                // "[Group][Title][05]": the second bracket is the title when more brackets follow.
+                if let second = tokens.first, second.bracket == "[", titleLike(tokens.prefix { $0.group == second.group }.map(\.text)) {
+                    let count = tokens.prefix { $0.group == second.group }.count
+                    if tokens.count > count, tokens[count].bracket != nil {
+                        for index in 0..<count { tokens[index].bracket = nil; tokens[index].group = -1 }
+                    }
+                }
+            }
+        }
+        if tokens.count > 2, tokens[1].text == "-", tokens[1].bracket == nil, let year = bareYear(tokens[0].text, maxYear: maxYear), tokens[0].bracket == nil {
+            leadingYear = year
+            tokens.removeFirst(2)
+        }
+        if let leadingYear { work.result.year = leadingYear }
+
+        var titleTokens: [Token] = []
+        var titleDone = false
+        var collecting = false
+        var index = 0
+
+        func markerAt(_ i: Int) -> Marker? { classify(tokens, i, titleEmpty: titleTokens.isEmpty, isFolder: isFolder, hasGroup: work.result.hasReleaseGroup, maxYear: maxYear) }
+        func tagLike(_ i: Int) -> Bool {
+            guard i < tokens.count else { return false }
+            return noiseLevel(tokens[i].text) != .none || markerAt(i) != nil
+        }
+
+        while index < tokens.count {
+            let token = tokens[index]
+            if !titleDone {
+                // Bracket groups before any title text.
+                if titleTokens.isEmpty, token.bracket != nil {
+                    let group = tokens[index...].prefix { $0.group == token.group }
+                    let words = group.map(\.text)
+                    if group.count == 1, let year = bareYear(words[0], maxYear: maxYear) {
+                        work.result.year = year
+                        index += 1
+                        continue
+                    }
+                    if titleLike(words), markerAt(index) == nil {
+                        for var item in group { item.bracket = nil; item.group = -1; titleTokens.append(item) }
+                        index += group.count
+                        continue
+                    }
+                    index += group.count
+                    continue
+                }
+                if token.bracket == nil || !titleTokens.isEmpty {
+                    var stops = false
+                    if token.bracket != nil {
+                        stops = true
+                    } else if let marker = markerAt(index), !marker.tailOnly {
+                        stops = true
+                    } else if bareYearQualifies(tokens, index, titleTokens: titleTokens, hasYear: work.result.year != nil, maxYear: maxYear, tagLike: tagLike) {
+                        stops = true
+                    } else {
+                        switch noiseLevel(token.text) {
+                        case .strong:
+                            stops = !(titleTokens.isEmpty && isCJKTag(token.text))
+                        case .weak:
+                            stops = !titleTokens.isEmpty && (index + 1 >= tokens.count || tagLike(index + 1))
+                        case .ultraWeak:
+                            stops = !titleTokens.isEmpty && index + 1 < tokens.count && noiseLevel(tokens[index + 1].text) == .strong
+                        case .none:
+                            stops = false
+                        }
+                    }
+                    if !stops {
+                        titleTokens.append(token)
+                        index += 1
+                        continue
+                    }
+                    titleDone = true
+                }
+            }
+
+            // After the title: markers, years, editions, then episode title words.
+            if token.bracket != nil {
+                let group = Array(tokens[index...].prefix { $0.group == token.group })
+                if let marker = markerAt(index) {
+                    marker.apply(&work)
+                    collecting = marker.episodic
+                    index += max(1, marker.consumed)
+                    continue
+                }
+                collecting = false
+                let words = group.map(\.text)
+                if group.count == 1, let year = bareYear(words[0], maxYear: maxYear) {
+                    work.result.year = year
+                } else if let edition = editionText(words), work.result.edition == nil {
+                    work.result.edition = edition
+                }
+                index += group.count
+                continue
+            }
+            if let marker = markerAt(index) {
+                marker.apply(&work)
+                collecting = marker.episodic
+                index += max(1, marker.consumed)
+                continue
+            }
+            if !collecting, work.result.year == nil, let year = bareYear(token.text, maxYear: maxYear),
+               (token.dotBefore || tagLike(index + 1) || index + 1 >= tokens.count
+                || (index + 1 < tokens.count && languageTags.contains(tokens[index + 1].text.lowercased()))) {
+                work.result.year = year
+                index += 1
+                continue
+            }
+            if index + 1 < tokens.count, ["director's", "directors"].contains(token.text.lowercased()), tokens[index + 1].text.lowercased() == "cut" {
+                if work.result.edition == nil { work.result.edition = token.text + " " + tokens[index + 1].text }
+                collecting = false
+                index += 2
+                continue
+            }
+            if editionWords.contains(token.text.lowercased()) {
+                if work.result.edition == nil { work.result.edition = token.text }
+                collecting = false
+                index += 1
+                continue
+            }
+            if noiseLevel(token.text) != .none {
+                collecting = false
+                index += 1
+                continue
+            }
+            if collecting, token.text != "-" || !work.episodeTitleWords.isEmpty {
+                work.episodeTitleWords.append(token.text)
+            }
+            index += 1
+        }
+
+        // A trailing number that was not taken as a year stays in the title; remember it.
+        if work.result.year == nil, let last = titleTokens.last, titleTokens.count > 1, !last.dotBefore, let candidate = bareYear(last.text, maxYear: maxYear) {
+            work.result.yearCandidate = candidate
+        }
+
+        // Title text.
+        var words = titleTokens
+        while let last = words.last, isDash(last.text) { words.removeLast() }
+        while let first = words.first, isDash(first.text) { words.removeFirst() }
+        let (primary, alternate) = splitTitles(words)
+        work.result.title = primary
+        work.result.alternateTitle = alternate
+        var episodeTitle = work.episodeTitleWords.joined(separator: " ")
+        episodeTitle = episodeTitle.trimmingCharacters(in: CharacterSet(charactersIn: " -:"))
+        if !episodeTitle.isEmpty { work.result.episodeTitle = restorePlaceholders(episodeTitle) }
+
+        var result = work.result
+        if isExtra { result.kind = .extra }
+        if work.pack, result.episode == nil { result.kind = isFolder ? .seriesFolder : result.kind }
+        if work.recap || (result.season == 0) { if result.kind != .extra { result.kind = .special } }
+        if result.hasReleaseGroup, result.episode != nil || result.kind == .special || result.kind == .extra { result.animeHint = true }
+        result.animeNumbered = work.viaDash
+        return result
+    }
+
+    // MARK: Normalisation and tokenising
+
+    private static let cjkPlaceholder: [Character: Character] = ["：": "\u{E000}", "！": "\u{E001}", "？": "\u{E002}"]  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let cjkRestore: [Character: Character] = ["\u{E000}": "：", "\u{E001}": "！", "\u{E002}": "？"]  // l10n-ignore: file name vocabulary, matched against names, never shown
+
+    private static func isLatinAlnum(_ c: Character?) -> Bool {
+        guard let c, let scalar = c.unicodeScalars.first else { return false }
+        return scalar.isASCII && (c.isLetter || c.isNumber)
+    }
+
+    private static func isCJKChar(_ c: Character?) -> Bool {
+        guard let scalar = c?.unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xAC00...0xD7AF, 0x20000...0x2FA1F: return true
+        default: return false
+        }
+    }
+
+    private static func normalise(_ input: String) -> String {
+        var chars = Array(input)
+        // Full-width ！？，：；: after a Latin word they are ASCII plus a space, between CJK characters the
+        // full-width mark survives (it is shown in the title, but never part of a match key).
+        var staged: [Character] = []
+        var index = 0
+        while index < chars.count {
+            let c = chars[index]
+            let previous = staged.last
+            let next = index + 1 < chars.count ? chars[index + 1] : nil
+            if "！？，：；".contains(c) {  // l10n-ignore: file name vocabulary, matched against names, never shown
+                if isLatinAlnum(previous) {
+                    let ascii: Character = ["！": "!", "？": "?", "，": ",", "：": ":", "；": ";"][c]!  // l10n-ignore: file name vocabulary, matched against names, never shown
+                    staged.append(ascii)
+                    if isLatinAlnum(next) { staged.append(" ") }
+                } else if let placeholder = cjkPlaceholder[c], isCJKChar(previous) || isCJKChar(next) {
+                    staged.append(placeholder)
+                } else {
+                    staged.append(c)
+                }
+            } else {
+                staged.append(c)
+            }
+            index += 1
+        }
+        chars = staged
+        var text = String(chars).precomposedStringWithCompatibilityMapping
+        for (from, to) in [("【", "["), ("】", "]"), ("〔", "["), ("〕", "]"), ("「", " "), ("」", " "), ("『", " "), ("』", " "),  // l10n-ignore: file name vocabulary, matched against names, never shown
+                           ("《", " "), ("》", " "), ("–", "-"), ("—", "-"), ("―", "-"), ("‐", "-"), ("\u{3000}", " ")] {  // l10n-ignore: file name vocabulary, matched against names, never shown
+            text = text.replacingOccurrences(of: from, with: to)
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func restorePlaceholders(_ text: String) -> String {
+        String(text.map { cjkRestore[$0] ?? $0 })
+    }
+
+    private static func protectDates(_ text: String) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        return dateRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1-$2-$3")
+    }
+
+    private static func flatSplit(_ text: String) -> [(String, Bool)] {
+        var pieces: [(String, Bool)] = []
+        var current = ""
+        var dot = false
+        var pendingDot = false
+        let chars = Array(text)
+        func flush() {
+            if !current.isEmpty { pieces.append((current, dot)); current = "" }
+        }
+        for (i, c) in chars.enumerated() {
+            if c == " " || c == "\t" || c == "_" {
+                flush()
+                pendingDot = c == "_"
+            } else if c == "." {
+                let before = i > 0 ? chars[i - 1] : nil
+                let after = i + 1 < chars.count ? chars[i + 1] : nil
+                // "5.1" and "2.0" are one token; "14.720p" and "2021.03" are not.
+                let leftSingle = !(i >= 2 && chars[i - 2].isASCII && chars[i - 2].isNumber)
+                let rightSingle = !(i + 2 < chars.count && chars[i + 2].isASCII && chars[i + 2].isNumber)
+                if let before, let after, before.isASCII, after.isASCII, before.isNumber, after.isNumber, leftSingle, rightSingle, !current.isEmpty {
+                    current.append(c)
+                } else {
+                    flush()
+                    pendingDot = true
+                }
+            } else {
+                if current.isEmpty { dot = pendingDot; pendingDot = false }
+                current.append(c)
+            }
+        }
+        flush()
+        return pieces
+    }
+
+    private static func tokenise(_ text: String) -> [Token] {
+        var tokens: [Token] = []
+        var group = 0
+        var outside = ""
+        let chars = Array(text)
+        var i = 0
+        func flushOutside() {
+            for (piece, dot) in flatSplit(outside) {
+                for part in splitChineseMarkers(piece) { tokens.append(Token(text: part, bracket: nil, group: -1, dotBefore: dot)) }
+            }
+            outside = ""
+        }
+        while i < chars.count {
+            let c = chars[i]
+            if c == "[" || c == "(" || c == "{" {
+                let closer: Character = c == "[" ? "]" : c == "(" ? ")" : "}"
+                if let j = chars[(i + 1)...].firstIndex(of: closer) {
+                    flushOutside()
+                    group += 1
+                    for (piece, _) in flatSplit(String(chars[(i + 1)..<j])) {
+                        for part in splitChineseMarkers(piece) { tokens.append(Token(text: part, bracket: c, group: group, dotBefore: false)) }
+                    }
+                    i = j + 1
+                    continue
+                }
+                outside.append(" ")
+            } else if c == "]" || c == ")" || c == "}" {
+                outside.append(" ")
+            } else {
+                outside.append(c)
+            }
+            i += 1
+        }
+        flushOutside()
+        return tokens
+    }
+
+    /// "暗夜值班第05集" becomes "暗夜值班", "第05集".
+    private static func splitChineseMarkers(_ piece: String) -> [String] {
+        guard piece.contains("第") else { return [piece] }  // l10n-ignore: file name vocabulary, matched against names, never shown
+        let range = NSRange(piece.startIndex..., in: piece)
+        guard let match = chineseGluedRegex.firstMatch(in: piece, range: range), let marker = Range(match.range, in: piece) else { return [piece] }
+        var parts: [String] = []
+        let before = String(piece[..<marker.lowerBound])
+        let after = String(piece[marker.upperBound...])
+        if !before.isEmpty { parts.append(before) }
+        parts.append(String(piece[marker]))
+        if !after.isEmpty { parts += splitChineseMarkers(after) }
+        return parts
+    }
+
+    // MARK: Token classes
+
+    private enum NoiseLevel { case none, ultraWeak, weak, strong }
+
+    private static let strongTags: Set<String> = [
+        "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "bdmv", "web-dl", "webdl", "webrip", "web-rip", "hdtv", "pdtv", "tvrip",
+        "dvdrip", "dvdscr", "hdrip", "hdcam", "camrip", "remux", "uhd", "fhd", "hevc", "avc", "xvid", "divx", "av1", "vc1", "vc-1",
+        "10bit", "8bit", "10-bit", "hi10p", "hi10", "hdr10", "hdr10+", "hdr10plus", "dovi", "hlg", "eac3", "ac3", "dts", "dts-hd", "dtshd",
+        "dts-x", "truehd", "flac", "aac", "opus", "lpcm", "atmos", "hevc-10bit"
+    ]
+    private static let weakTags: Set<String> = ["hd", "3d", "hdr", "sdr", "sbs", "hsbs", "fsbs", "htab", "hou", "imax", "remastered", "extended",
+                                                  "unrated", "uncut", "proper", "repack", "internal", "theatrical", "criterion", "dd", "ddp"]
+    private static let ultraWeakTags: Set<String> = ["web", "dvd", "bd", "dv", "ma", "cam"]
+    private static let editionWords: Set<String> = ["remastered", "extended", "unrated", "uncut", "imax", "theatrical", "criterion"]
+
+    private static let cjkTags: [String] = [
+        "国粤双语", "简繁中字", "简繁内封", "中英字幕", "国语中字", "日语中字", "中文字幕", "内嵌字幕", "特效字幕", "未删减", "修复版",  // l10n-ignore: file name vocabulary, matched against names, never shown
+        "国粤", "国语", "粤语", "日语", "英语", "韩语", "双语", "中字", "简繁", "简体", "繁体", "内封", "内嵌", "外挂", "高清", "超清", "蓝光", "无水印"  // l10n-ignore: file name vocabulary, matched against names, never shown
+    ]
+
+    private static func isCJKTag(_ token: String) -> Bool {
+        var rest = Substring(token)
+        guard !rest.isEmpty else { return false }
+        outer: while !rest.isEmpty {
+            for tag in cjkTags where rest.hasPrefix(tag) {
+                rest = rest.dropFirst(tag.count)
+                continue outer
+            }
+            return false
+        }
+        return true
+    }
+
+    private static func noiseLevel(_ token: String) -> NoiseLevel {
+        let lower = token.lowercased()
+        if lower.isEmpty { return .none }
+        if strongTags.contains(lower) { return .strong }
+        if isCJKTag(token) { return .strong }
+        if resolutionRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
+        if codecRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
+        if audioRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
+        if crcRegex.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)) != nil { return .strong }
+        if weakTags.contains(lower) { return .weak }
+        if channelRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .weak }
+        if ultraWeakTags.contains(lower) { return .ultraWeak }
+        // "x264-GRP", "HEVC-10bit", "5.1-GRP": a tag with a release group or flavour glued on.
+        if let hyphen = lower.firstIndex(of: "-"), hyphen != lower.startIndex {
+            let head = String(lower[..<hyphen])
+            if strongTags.contains(head) || codecRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
+                || audioRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
+                || resolutionRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
+                || channelRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil { return .strong }
+        }
+        return .none
+    }
+
+    private static func isDash(_ text: String) -> Bool { text == "-" || text == ":" }
+
+    /// The latest year a name may carry: next year, for films announced ahead of their release.
+    public static func defaultMaxYear(now: Date = Date()) -> Int {
+        Calendar(identifier: .gregorian).component(.year, from: now) + 1
+    }
+
+    /// A four-digit number is a year when it lies in 1900...maxYear; a later number is never one.
+    private static func bareYear(_ text: String, maxYear: Int) -> Int? {
+        guard text.count == 4, text.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(text), (1900...2099).contains(value), value <= maxYear else { return nil }
+        return value
+    }
+
+    private static func titleLike(_ words: [String]) -> Bool {
+        guard !words.isEmpty else { return false }
+        let joined = words.joined(separator: " ")
+        if joined.allSatisfy({ $0.isNumber || $0 == " " }) { return false }
+        if words.allSatisfy({ noiseLevel($0) != .none }) { return false }
+        return joined.contains { $0.isLetter }
+    }
+
+    private static func editionText(_ words: [String]) -> String? {
+        let joined = words.joined(separator: " ")
+        let lower = joined.lowercased()
+        for key in ["cut", "extended", "imax", "remaster", "unrated", "uncut", "theatrical", "criterion"] where lower.contains(key) { return joined }
+        return nil
+    }
+
+    private static func bareYearQualifies(_ tokens: [Token], _ index: Int, titleTokens: [Token], hasYear: Bool, maxYear: Int, tagLike: (Int) -> Bool) -> Bool {
+        let token = tokens[index]
+        guard token.bracket == nil, !titleTokens.isEmpty, !hasYear, bareYear(token.text, maxYear: maxYear) != nil else { return false }
+        let isLast = index + 1 >= tokens.count
+        if tagLike(index + 1) { return true }
+        // "Title.2019.KOREAN.1080p": a language word right after the year ends the title.
+        if index + 1 < tokens.count, languageTags.contains(tokens[index + 1].text.lowercased()) { return true }
+        // "Title - 2019": the year after a dash that closes the name.
+        if isLast, index > 0, isDash(tokens[index - 1].text) { return true }
+        // Scene style: "Title.2019.mkv".
+        return token.dotBefore && isLast
+    }
+
+    // MARK: Markers
+
+    private static func number(_ text: String) -> Int? {
+        if let value = Int(text) { return value }
+        return chineseNumber(text)
+    }
+
+    private static func chineseNumber(_ text: String) -> Int? {
+        let digits: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]  // l10n-ignore: file name vocabulary, matched against names, never shown
+        guard !text.isEmpty else { return nil }
+        if text.allSatisfy({ digits[$0] != nil }) && !text.contains("十") {  // l10n-ignore: file name vocabulary, matched against names, never shown
+            // positional: 二三 -> 23
+            var value = 0
+            for c in text { value = value * 10 + digits[c]! }
+            return value
+        }
+        var total = 0
+        var current = 0
+        for c in text {
+            if let d = digits[c] { current = d }
+            else if c == "十" { total += (current == 0 ? 1 : current) * 10; current = 0 }  // l10n-ignore: file name vocabulary, matched against names, never shown
+            else if c == "百" { total += (current == 0 ? 1 : current) * 100; current = 0 }  // l10n-ignore: file name vocabulary, matched against names, never shown
+            else { return nil }
+        }
+        return total + current
+    }
+
+    private static func ints(in text: String) -> [Int] {
+        let range = NSRange(text.startIndex..., in: text)
+        return digitsRegex.matches(in: text, range: range).compactMap { Range($0.range, in: text).flatMap { Int(text[$0]) } }
+    }
+
+    private static func classify(_ tokens: [Token], _ i: Int, titleEmpty: Bool, isFolder: Bool, hasGroup: Bool, maxYear: Int) -> Marker? {
+        let token = tokens[i]
+        let text = token.text
+        let lower = text.lowercased()
+        let range = NSRange(text.startIndex..., in: text)
+        let next: Token? = i + 1 < tokens.count ? tokens[i + 1] : nil
+        let nextIsPlain = next.map { $0.bracket == nil } ?? false
+
+        if token.bracket == nil, lower == "-" {
+            // "Title - 05": anime style episode number.
+            if let next, nextIsPlain, next.text.range(of: #"^\d{1,4}(v\d)?$"#, options: .regularExpression) != nil,
+               let value = Int(next.text.prefix { $0.isNumber }),
+               // A year-shaped number is not an episode number, whether or not it is a plausible release year.
+               bareYear(String(next.text.prefix { $0.isNumber }), maxYear: 2099) == nil {
+                return Marker(consumed: 2, episodic: false) { work in
+                    work.result.episode = value
+                    work.viaDash = true
+                }
+            }
+            return nil
+        }
+
+        if let m = seasonEpisodeRegex.firstMatch(in: text, range: range), let season = group(m, 1, text).flatMap(Int.init), let episode = group(m, 2, text).flatMap(Int.init) {
+            let tail = group(m, 3, text).map { ints(in: $0) } ?? []
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.season = season
+                work.result.episode = episode
+                if let last = tail.last, last != episode { work.result.episodeEnd = last }
+            }
+        }
+        if let m = seasonOnlyRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)), let season = group(m, 1, lower).flatMap(Int.init) {
+            if let next, nextIsPlain, let e = episodeOnlyRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
+               let episode = group(e, 1, next.text).flatMap(Int.init) {
+                let tail = group(e, 2, next.text).flatMap(Int.init)
+                return Marker(consumed: 2, episodic: true) { work in
+                    work.result.season = season
+                    work.result.episode = episode
+                    if let tail, tail != episode { work.result.episodeEnd = tail }
+                }
+            }
+            return Marker(consumed: 1) { work in work.result.season = season }
+        }
+        if let m = seasonRangeRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let first = group(m, 1, lower).flatMap(Int.init), let last = group(m, 2, lower).flatMap(Int.init) {
+            return Marker(consumed: 1) { work in work.result.season = first; if last != first { work.result.seasonEnd = last } }
+        }
+        if let m = crossRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let season = group(m, 1, lower).flatMap(Int.init), let episode = group(m, 2, lower).flatMap(Int.init) {
+            let end = group(m, 3, lower).flatMap(Int.init)
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.season = season
+                work.result.episode = episode
+                if let end, end != episode { work.result.episodeEnd = end }
+            }
+        }
+        if let m = episodeOnlyRegex.firstMatch(in: text, range: range), let episode = group(m, 1, text).flatMap(Int.init) {
+            let end = group(m, 2, text).flatMap(Int.init)
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.episode = episode
+                if let end, end != episode { work.result.episodeEnd = end }
+            }
+        }
+        if token.bracket == nil, ["ep", "e", "episode"].contains(lower), let next, nextIsPlain,
+           let m = rangeNumberRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
+           let first = group(m, 1, next.text).flatMap(Int.init) {
+            let last = group(m, 2, next.text).flatMap(Int.init)
+            return Marker(consumed: 2, episodic: true) { work in
+                work.result.episode = first
+                if let last, last != first { work.result.episodeEnd = last }
+            }
+        }
+        if token.bracket == nil, ["season", "series"].contains(lower), let next, nextIsPlain,
+           let m = rangeNumberRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
+           let first = group(m, 1, next.text).flatMap(Int.init) {
+            let last = group(m, 2, next.text).flatMap(Int.init)
+            return Marker(consumed: 2) { work in
+                work.result.season = first
+                if let last, last != first { work.result.seasonEnd = last }
+            }
+        }
+        if let m = chineseEpisodeRegex.firstMatch(in: text, range: range), let first = group(m, 1, text).flatMap(number) {
+            let last = group(m, 2, text).flatMap(number)
+            return Marker(consumed: 1, episodic: false) { work in
+                work.result.episode = first
+                if let last, last != first { work.result.episodeEnd = last }
+            }
+        }
+        if let m = chineseSeasonRegex.firstMatch(in: text, range: range), let season = group(m, 1, text).flatMap(number) {
+            return Marker(consumed: 1) { work in work.result.season = season }
+        }
+        if let m = specialRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) {
+            let glued = group(m, 2, lower).flatMap(Int.init)
+            var value = glued
+            var consumed = 1
+            if value == nil, let next, nextIsPlain, next.text.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil,
+               ["ova", "oad", "ovas"].contains(group(m, 1, lower) ?? "") {
+                value = Int(next.text)
+                consumed = 2
+            }
+            let isOVA = group(m, 1, lower) != "sp"
+            if !(group(m, 1, lower) == "sp") || value != nil {
+                let numberValue = value
+                return Marker(consumed: consumed) { work in
+                    work.result.season = 0
+                    work.result.episode = numberValue
+                    work.result.animeHint = isOVA || work.result.animeHint
+                    work.sawSeasonZeroMarker = true
+                }
+            }
+        }
+        if let m = creditlessRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) {
+            _ = m
+            return Marker(consumed: 1) { work in work.result.kind = .extra; work.result.animeHint = true }
+        }
+        if let m = partGluedRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)), let part = group(m, 2, lower).flatMap(Int.init) {
+            return Marker(consumed: 1) { work in work.result.part = part }
+        }
+        if token.bracket == nil, ["part", "pt"].contains(lower), let next, nextIsPlain, next.text.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil,
+           let part = Int(next.text) {
+            return Marker(consumed: 2) { work in work.result.part = part }
+        }
+        if token.bracket == "[", hasGroup, !titleEmpty,
+           (i + 1 >= tokens.count || tokens[i + 1].group != token.group), (i == 0 || tokens[i - 1].group != token.group),
+           text.range(of: #"^\d{1,3}(v\d)?$"#, options: .regularExpression) != nil, let value = Int(text.prefix { $0.isNumber }) {
+            return Marker(consumed: 1) { work in
+                if work.result.episode == nil { work.result.episode = value; work.viaDash = true }
+            }
+        }
+        if token.bracket == nil {
+            if lower == "complete" || text == "完结" || text == "完結" {  // l10n-ignore: file name vocabulary, matched against names, never shown
+                return Marker(consumed: 1, tailOnly: true) { work in work.pack = true }
+            }
+            if text == "全集" || text == "全季" || text == "合集" {  // l10n-ignore: file name vocabulary, matched against names, never shown
+                return Marker(consumed: 1) { work in work.pack = true }
+            }
+            if let m = packCountRegex.firstMatch(in: text, range: range), let count = group(m, 2, text).flatMap(Int.init) {
+                return Marker(consumed: 1) { work in work.pack = true; work.result.episodeCount = count }
+            }
+            if ["剧场版", "电影版", "劇場版"].contains(text) {  // l10n-ignore: file name vocabulary, matched against names, never shown
+                return Marker(consumed: 1) { work in work.result.isSeriesMovie = true; work.result.animeHint = true }
+            }
+            if text == "总集篇" || text == "總集篇" {  // l10n-ignore: file name vocabulary, matched against names, never shown
+                return Marker(consumed: 1) { work in work.recap = true }
+            }
+            if text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                return Marker(consumed: 1, episodic: false) { work in work.result.airDate = text }
+            }
+            if ["director's", "directors"].contains(lower), let next, next.text.lowercased() == "cut" {
+                let edition = text + " " + next.text
+                return Marker(consumed: 2) { work in if work.result.edition == nil { work.result.edition = edition } }
+            }
+        }
+        return nil
+    }
+
+    private static func group(_ match: NSTextCheckingResult, _ index: Int, _ text: String) -> String? {
+        guard index < match.numberOfRanges, let range = Range(match.range(at: index), in: text), !range.isEmpty else { return nil }
+        return String(text[range])
+    }
+
+    // MARK: Dual titles
+
+    private static func containsCJK(_ text: String) -> Bool { text.contains { isCJKChar($0) } }
+
+    private static func joinTitle(_ tokens: [Token]) -> String {
+        var pieces: [String] = []
+        var i = 0
+        while i < tokens.count {
+            // "A.B.C." acronyms: single letters that were separated by dots.
+            if tokens[i].text.count == 1, tokens[i].text.first?.isLetter == true, tokens[i].text.first?.isASCII == true {
+                var j = i
+                while j + 1 < tokens.count, tokens[j + 1].dotBefore, tokens[j + 1].text.count == 1, tokens[j + 1].text.first?.isASCII == true, tokens[j + 1].text.first?.isLetter == true { j += 1 }
+                if j > i {
+                    pieces.append(tokens[i...j].map(\.text).joined(separator: ".") + ".")
+                    i = j + 1
+                    continue
+                }
+            }
+            pieces.append(tokens[i].text)
+            i += 1
+        }
+        return restorePlaceholders(pieces.joined(separator: " ")).trimmingCharacters(in: CharacterSet(charactersIn: " -"))
+    }
+
+    private static func splitTitles(_ words: [Token]) -> (String, String?) {
+        guard !words.isEmpty else { return ("", nil) }
+        // Explicit separators.
+        if let split = words.firstIndex(where: { $0.text == "/" || ["aka", "a.k.a"].contains($0.text.lowercased()) }), split > 0, split + 1 < words.count {
+            return (joinTitle(Array(words[..<split])), joinTitle(Array(words[(split + 1)...])))
+        }
+        // CJK run followed by a Latin run (or the other way round).
+        let flags = words.map { containsCJK($0.text) }
+        if flags.contains(true), flags.contains(false) {
+            var changes = 0
+            for k in 1..<flags.count where flags[k] != flags[k - 1] { changes += 1 }
+            if changes == 1, let cut = (1..<flags.count).first(where: { flags[$0] != flags[$0 - 1] }) {
+                let first = Array(words[..<cut]), second = Array(words[cut...])
+                let latin = flags[0] ? second : first
+                if latin.contains(where: { $0.text.filter(\.isLetter).count >= 2 }) {
+                    return (joinTitle(first), joinTitle(second))
+                }
+            }
+        }
+        return (joinTitle(words), nil)
+    }
+
+    // MARK: Camera and screen recording names
+
+    private static func parseDeviceName(_ name: String) -> ParsedMediaTitle? {
+        let range = NSRange(name.startIndex..., in: name)
+        if let m = cameraRegex.firstMatch(in: name, range: range), let digits = group(m, 1, name), digits.count >= 8 {
+            var result = ParsedMediaTitle()
+            result.kind = .homeVideo
+            let year = digits.prefix(4), month = digits.dropFirst(4).prefix(2), day = digits.dropFirst(6).prefix(2)
+            result.recordedDate = "\(year)-\(month)-\(day)"
+            return result
+        }
+        if genericCameraRegex.firstMatch(in: name, range: range) != nil || appExportRegex.firstMatch(in: name, range: range) != nil {
+            var result = ParsedMediaTitle()
+            result.kind = .homeVideo
+            return result
+        }
+        if let m = screenRecordingRegex.firstMatch(in: name, range: range) {
+            var result = ParsedMediaTitle()
+            result.kind = .recording
+            if let date = group(m, 1, name) { result.recordedDate = date }
+            return result
+        }
+        return nil
+    }
+
+    // MARK: Context from parent folders
+
+    private static func isUnusableStem(_ stem: String) -> Bool {
+        let lower = stem.lowercased()
+        if lower.count >= 8, lower.allSatisfy({ $0.isHexDigit }), lower.contains(where: { $0.isNumber }), lower.contains(where: { $0.isLetter }) { return true }
+        if lower.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#, options: .regularExpression) != nil { return true }
+        return lower.range(of: #"^(video|movie|film|main|index|untitled|output|clip|file)$"#, options: .regularExpression) != nil
+    }
+
+    private static func applyContext(to result: inout ParsedMediaTitle, leafName: String, parents: [String], maxYear: Int) {
+        guard result.kind != .homeVideo, result.kind != .recording else { return }
+        let nearest = parents.last
+        let farther = parents.count >= 2 ? parents[parents.count - 2] : nil
+        let nearestParsed = nearest.map { parseLeaf($0, isFolder: true, maxYear: maxYear) }
+        let isSpecialsFolder = nearest.map { specialsFolderRegex.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil } ?? false
+        let nearestIsSeasonFolder = (nearestParsed.map { $0.title.isEmpty && $0.season != nil } ?? false) || isSpecialsFolder
+        var seriesFolder: ParsedMediaTitle?
+        var folderSeason: Int?
+        if nearestIsSeasonFolder {
+            folderSeason = isSpecialsFolder ? 0 : nearestParsed?.season
+            seriesFolder = farther.map { parseLeaf($0, isFolder: true, maxYear: maxYear) }
+        } else if let nearestParsed, !nearestParsed.title.isEmpty {
+            let leafNeedsSeries = result.episode != nil || result.season != nil || (result.title.isEmpty && nearestParsed.year != nil)
+            if leafNeedsSeries {
+                seriesFolder = nearestParsed
+                if nearestParsed.season != nil { folderSeason = nearestParsed.season }
+            } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: nearestParsed.title, year: nil) {
+                result.year = nearestParsed.year
+            }
+        }
+
+        if let folderSeason {
+            if result.season == nil { result.season = folderSeason }
+            // A file name with no number in a season folder names the episode (R2: a name made only of digits
+            // is text, never an episode number).
+            if result.episode == nil, result.airDate == nil, !result.title.isEmpty, result.kind == .movie || result.kind == .unknown {
+                if result.episodeTitle == nil { result.episodeTitle = result.title }
+                result.title = ""
+                result.alternateTitle = nil
+            }
+            if folderSeason == 0 { result.kind = .special }
+        }
+        if let seriesFolder, !seriesFolder.title.isEmpty {
+            if result.title.isEmpty {
+                result.title = seriesFolder.title
+                result.alternateTitle = result.alternateTitle ?? seriesFolder.alternateTitle
+                if result.year == nil { result.year = seriesFolder.year }
+                if result.providerIDs.isEmpty { result.providerIDs = seriesFolder.providerIDs }
+                if seriesFolder.hasReleaseGroup { result.animeHint = result.animeHint || seriesFolder.animeHint }
+            } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: seriesFolder.title, year: nil) {
+                result.year = seriesFolder.year
+            }
+        }
+    }
+
+    private static func finalizeKind(_ result: inout ParsedMediaTitle, isFolder: Bool) {
+        result.isAbsoluteEpisode = result.animeNumbered && result.season == nil && result.episode != nil
+        switch result.kind {
+        case .homeVideo, .recording, .extra, .seriesFolder: return
+        default: break
+        }
+        if result.kind == .special { return }
+        if result.season == 0 { result.kind = .special; return }
+        if result.episode != nil || result.airDate != nil || (result.season != nil && !isFolder) {
+            result.kind = .episode
+        } else if result.season != nil, isFolder {
+            result.kind = .seriesFolder
+        } else if result.title.isEmpty {
+            result.kind = .unknown
+        } else {
+            result.kind = .movie
+        }
+    }
+
+    // MARK: Regular expressions
+
+    private static func rx(_ pattern: String, _ options: NSRegularExpression.Options = [.caseInsensitive]) -> NSRegularExpression {
+        // swiftlint:disable:next force_try
+        try! NSRegularExpression(pattern: pattern, options: options)
+    }
+
+    private static let idRegex = rx(#"[\[\{\(]\s*(tmdbid|tmdb|imdbid|imdb|tvdbid|tvdb|tvmaze|bangumi|bgm)\s*[-=:]\s*(tt\d+|\d+)\s*[\]\}\)]"#)
+    private static let extraSuffixRegex = rx(#"(?:-(?:trailer|sample|featurette|behindthescenes|deleted|deletedscene|interview|scene|short)|\.(?:trailer|sample))\s*$"#)
+    private static let dateRegex = rx(#"(?<!\d)((?:19|20)\d{2})[.\-]((?:0[1-9]|1[0-2]))[.\-]((?:0[1-9]|[12]\d|3[01]))(?!\d)"#)
+    private static let codecDotRegex = rx(#"\b([hx])\.(26[45])\b"#)
+    private static let digitsRegex = rx(#"\d+"#)
+    private static let resolutionRegex = rx(#"^(?:hd)?\d{3,4}[pi]$|^[248]k$"#)
+    private static let codecRegex = rx(#"^(?:[hx]26[45]|hevc|10bit|8bit)$"#)
+    private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
+    private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
+    private static let crcRegex = rx(#"^(?=.*[A-F])(?=.*\d)[0-9A-F]{8}$"#, [])
+    private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*)$"#)
+    private static let seasonOnlyRegex = rx(#"^(?:s|season)(\d{1,2})$"#)
+    private static let seasonRangeRegex = rx(#"^s(\d{1,2})-s?(\d{1,2})$"#)
+    private static let crossRegex = rx(#"^(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?$"#)
+    private static let episodeOnlyRegex = rx(#"^e(?:p(?:isode)?)?(\d{1,4})(?:v\d)?(?:-e?(\d{1,4}))?$"#)
+    private static let rangeNumberRegex = rx(#"^(\d{1,4})(?:-(\d{1,4}))?$"#)
+    private static let chineseNum = "0-9零〇一二三四五六七八九十百两"  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseEpisodeRegex = rx("^第([\(chineseNum)]+)(?:[-~到至]([\(chineseNum)]+))?[集话話期回]$")  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseSeasonRegex = rx("^第([\(chineseNum)]+)季$")  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseGluedRegex = rx("第[\(chineseNum)]+(?:[-~到至][\(chineseNum)]+)?[集话話期回季]")  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let specialRegex = rx(#"^(ova|oad|ovas|sp)(\d{1,3})?$"#)
+    private static let creditlessRegex = rx(#"^(?:ncop|nced)\d{0,2}(?:v\d)?$"#)
+    private static let partGluedRegex = rx(#"^(cd|disc|disk|part|pt)(\d{1,2})$"#)
+    private static let packCountRegex = rx(#"^(?:全|(\d{1,3})-)(\d{1,3})集$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let cameraRegex = rx(#"^(?:vid|img|mov|pxl|dsc|mvi|pano|wp|dji)[_-](\d{8})(?:[_-]\d{6})?"#)
+    /// Camera counter names without a date: IMG_4821, DSC_0033, MVI_1234, GOPR0123, DJI_0042.
+    private static let genericCameraRegex = rx(#"^(?:img|dsc|dscn|dscf|mvi|mov|vid|pxl|gopr|gh|gx|dji|pano|wp)[_ -]?\d{3,8}(?:[_-]\d+)*$"#)
+    /// Names that chat and short-video apps give to exported clips: WeChat_2024..., mmexport1700..., wx_camera_..., douyin_...
+    private static let appExportRegex = rx(#"^(?:wechat|wx[_-]?camera|mmexport|微信视频|qq[_-]?video|douyin|tiktok|kuaishou|snaptube|trim)[_ -]?\d{4,}"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let seasonTagRegex = rx(#"[★☆]\s*(?:\d{1,2}\s*月\s*(?:新番组|新番|番组|番)?|新番|连载|完结)\s*|\d{1,2}\s*月\s*(?:新番组|新番|番组)\s*"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let languageTags: Set<String> = ["korean", "french", "german", "spanish", "italian", "russian", "japanese", "chinese", "english",
+                                                      "multi", "dual", "vostfr", "truefrench", "hindi", "thai", "swedish", "danish", "norwegian",
+                                                      "dutch", "polish", "turkish", "portuguese", "cantonese", "mandarin"]
+    private static let screenRecordingRegex = rx(#"^(?:screen ?recording|屏幕录制|录屏|screen_recording)[ _-]*(\d{4}-\d{2}-\d{2})?"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let specialsFolderRegex = rx(#"^(?:specials?|sps?|特别篇|特典|特别篇|番外)$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+}

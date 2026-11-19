@@ -1,0 +1,42 @@
+// Flayer - port of the MPC-HC shader "levels2.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/da6407dd4522973ce5e6b152b4264d88acac7595/src/apps/mplayerc/res/shaders/levels2.psh  (MPC-HC release_v1_5_2_3456)
+// Copyright (C) the MPC-HC project authors (author list: src/apps/mplayerc/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: levels2
+// Flayer adaptation: output alpha is kept from the source (opaque for generated pixels); MPC-HC's Direct3D 9 path ignored alpha.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    // The MPC-HC body has no height limit or input maximum parameters; none are exposed.
+    float const_1 = params[0].x;   // inputMin, default 16.0/255.0
+    float const_2 = 255.0 / 219.0;
+    float height = params[0].y;    // p0[1], input height in pixels
+
+    // original pixel
+    float4 c0 = source.sample(smp, in.texCoord);
+
+    /* ATI driver only looks at the height */
+    if (height >= 720.0) {
+        return c0;
+    } else {
+        return float4(((c0 - const_1) * const_2).rgb, c0.a);
+    }
+}

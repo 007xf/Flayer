@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+*.xcodeproj
+DerivedData/
+.DS_Store
+.app-bundle/
+
+__pycache__/
+*.pyc
+
+# Release output
+*.dmg
+*.zip
+*.log
+.env*
+dist/

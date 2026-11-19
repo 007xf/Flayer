@@ -1,0 +1,9 @@
+TMDB-logo-blue-short.svg is the "blue short" logo of The Movie Database (TMDB), published by TMDB at
+https://www.themoviedb.org/about/logos-attribution (unmodified).
+
+The TMDB name and logo are trademarks of TMDB. Flayer shows the logo only to say that it uses the TMDB API, under the
+logo and attribution terms in TMDB's API Terms of Use. It is shown smaller than Flayer's own mark, with its colours and
+proportions unchanged, and it does not mean that TMDB endorses or certifies Flayer.
+
+This file is not covered by the licence of the Flayer project (GNU General Public License, version 3 or later); no
+licence to TMDB's trademark or logo is granted by it.

@@ -1,0 +1,4 @@
+module CFlayerMPV {
+    header "CFlayerMPV.h"
+    export *
+}

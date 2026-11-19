@@ -1,0 +1,246 @@
+import AppKit
+
+/// The library the home surfaces are photographed with: its own session and database (so that the other surfaces keep the small
+/// fixture library they have), filled with invented titles. Which of them are "played" is decided per scene by writing the rows
+/// again before each picture. Posters are drawn in code and seeded into the (passive) poster store; nothing is read from the
+/// user's library and nothing is asked of a service.
+@MainActor
+final class FlayerRenderHomeFixture {
+    /// One played file: its name decides the title, season and episode the way a real file name does.
+    struct Spec {
+        let file: String
+        let duration: Double
+        let resume: Double
+        let watched: Bool
+        let hoursAgo: Double
+    }
+
+    enum Scene {
+        /// Many titles: a hero, the 接着看 strip and a wall of 23.
+        case many
+        /// A few titles: a hero and three tiles.
+        case few
+        /// Nothing played.
+        case first
+    }
+
+    // Invented names. Chinese ones carry the marker the localisation check expects on a literal that is data, not text.
+    static let many: [Spec] = [
+        Spec(file: "夜班医生 S02E05.mkv", duration: 2700, resume: 1980, watched: false, hoursAgo: 1),  // l10n-ignore
+        Spec(file: "春日列车 S01E03.mkv", duration: 2700, resume: 1500, watched: false, hoursAgo: 5),  // l10n-ignore
+        Spec(file: "第七号站台 (2020).mkv", duration: 7200, resume: 3480, watched: false, hoursAgo: 9),  // l10n-ignore
+        Spec(file: "白塔档案 S01E09.mkv", duration: 2700, resume: 2340, watched: false, hoursAgo: 13),  // l10n-ignore
+        Spec(file: "雾港 (2019).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 20),  // l10n-ignore
+        Spec(file: "群星之下 S01E01.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 26),  // l10n-ignore
+        Spec(file: "群星之下 S01E02.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 27),  // l10n-ignore
+        Spec(file: "群星之下 S01E03.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 28),  // l10n-ignore
+        Spec(file: "群星之下 S01E04.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 29),  // l10n-ignore
+        Spec(file: "纸鸢 (2016).mkv", duration: 5400, resume: 2376, watched: false, hoursAgo: 34),  // l10n-ignore
+        Spec(file: "长夏 S02E04.mkv", duration: 2700, resume: 1620, watched: false, hoursAgo: 40),  // l10n-ignore
+        Spec(file: "Night Harbor (2022).mkv", duration: 6600, resume: 0, watched: true, hoursAgo: 46),
+        Spec(file: "灰烬与盐 (2018).mkv", duration: 5400, resume: 648, watched: false, hoursAgo: 52),  // l10n-ignore
+        Spec(file: "北纬线 S01E06.mkv", duration: 2700, resume: 1971, watched: false, hoursAgo: 60),  // l10n-ignore
+        Spec(file: "小镇来信 (2020).mkv", duration: 5100, resume: 0, watched: true, hoursAgo: 70),  // l10n-ignore
+        Spec(file: "The Quiet Tide (2017).mkv", duration: 5700, resume: 0, watched: true, hoursAgo: 80),
+        Spec(file: "Glass Orchard (2015).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 90),
+        Spec(file: "Winter Signal (2023).mkv", duration: 6300, resume: 2000, watched: false, hoursAgo: 100),
+        Spec(file: "Copper Hills (2014).mkv", duration: 5200, resume: 0, watched: true, hoursAgo: 110),
+        Spec(file: "Red Lantern Road (2013).mkv", duration: 5000, resume: 0, watched: true, hoursAgo: 120),
+        Spec(file: "Tidewater (2012).mkv", duration: 5400, resume: 0, watched: true, hoursAgo: 130),
+        Spec(file: "Silent Meridian (2011).mkv", duration: 6100, resume: 0, watched: true, hoursAgo: 140),
+        Spec(file: "Harvest Moon (2010).mkv", duration: 5200, resume: 0, watched: true, hoursAgo: 150),
+        Spec(file: "Blue Hour (2009).mkv", duration: 4800, resume: 0, watched: true, hoursAgo: 160),
+        Spec(file: "Iron Garden (2008).mkv", duration: 5600, resume: 0, watched: true, hoursAgo: 170),
+        Spec(file: "Salt Lines (2007).mkv", duration: 5900, resume: 0, watched: true, hoursAgo: 180),
+        Spec(file: "落日大道 (2006).mkv", duration: 5400, resume: 0, watched: true, hoursAgo: 190),  // l10n-ignore
+    ]
+
+    static let few: [Spec] = [
+        Spec(file: "深海灯塔 (2021).mkv", duration: 5400, resume: 2520, watched: false, hoursAgo: 2),  // l10n-ignore
+        Spec(file: "纸鸢 (2016).mkv", duration: 5400, resume: 0, watched: true, hoursAgo: 30),  // l10n-ignore
+        Spec(file: "雾港 (2019).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 50),  // l10n-ignore
+        Spec(file: "Night Harbor (2022).mkv", duration: 6600, resume: 0, watched: true, hoursAgo: 70),
+    ]
+
+    let library: MediaLibrary
+    let playlist: PlaylistStore
+    let coordinator: PlaybackCoordinator
+    let session: FlayerSession
+    private let files: [String: URL]
+
+    init(work: URL) throws {
+        let folder = work.appendingPathComponent("home-fixture", isDirectory: true)
+        let media = folder.appendingPathComponent("media", isDirectory: true)
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        let defaults = FlayerUITestEnvironment.defaults ?? .standard
+        library = MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite"))
+        playlist = PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json"), defaults: defaults)
+        coordinator = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
+                                          playlist: playlist, library: library, commandDefaults: defaults)
+        session = FlayerSession(controller: coordinator)
+        var urls: [String: URL] = [:]
+        for spec in Self.many + Self.few where urls[spec.file] == nil {
+            let url = media.appendingPathComponent(spec.file)
+            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: Data()) }
+            urls[spec.file] = url
+        }
+        files = urls
+        for url in urls.values.sorted(by: { $0.path < $1.path }) { library.noteOpened(source: MediaSource(url: url, kind: .file)) }
+        // Let the background metadata probes of the placeholder files finish before their values are written.
+        RunLoop.main.run(until: Date().addingTimeInterval(2))
+    }
+
+    // MARK: Scenes
+
+    /// Back to a clean session: no overlay, no error, default preferences (the first-time notice is shown or not by the scene).
+    func reset() {
+        session.ui.overlay = .none
+        session.ui.lastError = nil
+        session.ui.osd = nil
+        session.ui.chromeVisible = true
+        session.model.phase = .idle
+        session.model.media = nil
+        FlayerPreferencesStore.shared.value = FlayerPreferences()
+        FlayerPreferencesStore.shared.value.interfaceTextSize = .standard
+    }
+
+    /// Writes the rows of a scene: the files of the scene are played at the given times, every other file is not played at all.
+    func install(_ scene: Scene) {
+        let specs: [Spec]
+        switch scene {
+        case .many: specs = Self.many
+        case .few: specs = Self.few
+        case .first: specs = []
+        }
+        // The notice about online matching is part of the few-titles picture only.
+        FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = scene != .few
+        let now = Date().timeIntervalSince1970
+        let chosen = Dictionary(specs.map { ($0.file, $0) }, uniquingKeysWith: { first, _ in first })
+        for (file, url) in files {
+            guard let id = library.item(for: url)?.id else { continue }
+            if let spec = chosen[file] {
+                _ = try? library.database?.run("UPDATE media SET duration = ?, resume_position = ?, watched = ?, last_played = ? WHERE id = ?",
+                                               [.real(spec.duration), .real(spec.resume), .integer(spec.watched ? 1 : 0), .real(now - spec.hoursAgo * 3600), .integer(id)])
+            } else {
+                _ = try? library.database?.run("UPDATE media SET duration = 0, resume_position = 0, watched = 0, last_played = NULL WHERE id = ?", [.integer(id)])
+            }
+        }
+        library.refreshAll()
+    }
+}
+
+/// Builds the home model of a session and gives every title a poster drawn in code, so that a picture shows the page as it looks once
+/// the posters have arrived. With `keyArt` the hero, the 接着看 strip and a few tiles of the wall get bright, saturated pictures
+/// that look like real key art (the rest keep the generated style), so that the hero is judged over posters of both kinds.
+@MainActor
+enum FlayerRenderHome {
+    private final class Flag: @unchecked Sendable { var done = false }
+
+    /// Waits (spinning the run loop) until the model reflects the library, then seeds the posters. `whiteHero` gives the hero's title a
+    /// plain white poster (the contrast check).
+    static func prepare(_ session: FlayerSession, whiteHero: Bool = false, keyArt: Bool = false) {
+        let store = session.home.model
+        let flag = Flag()
+        Task { @MainActor in
+            await store.refreshAndWait()
+            flag.done = true
+        }
+        var spins = 0
+        while !flag.done && spins < 600 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            spins += 1
+        }
+        let model = store.model
+        var special: [String: Int] = [:]
+        if keyArt {
+            if let hero = model.hero { special[hero.key] = 0 }
+            for (index, title) in model.continueWatching.enumerated() { special[title.key] = 1 + index % (KeyArt.allCases.count - 1) }
+            for (index, title) in model.wall.enumerated() where index % 3 == 1 && special[title.key] == nil { special[title.key] = index / 3 % KeyArt.allCases.count }
+        }
+        for title in model.allTitles {
+            let image: NSImage?
+            if whiteHero, title.key == model.hero?.key {
+                image = NSImage(size: NSSize(width: 324, height: 486), flipped: false) { rect in NSColor.white.setFill(); rect.fill(); return true }
+            } else if let index = special[title.key], let art = KeyArt(rawValue: index) {
+                image = art.image(title: title.displayTitle)
+            } else {
+                image = poster(for: title)
+            }
+            if let image { session.home.posters.seed(image, forKey: title.key) }
+        }
+    }
+
+    /// Four bright, saturated posters drawn in code (no third-party artwork): a sunset with a dark silhouette, a teal and orange diagonal
+    /// split, a pale poster with a large dark circle, and a neon gradient with stripes. The title is lettered on each.
+    enum KeyArt: Int, CaseIterable {
+        case sunset, tealOrange, paleCircle, neon
+
+        func image(title: String) -> NSImage {
+            NSImage(size: NSSize(width: 324, height: 486), flipped: false) { rect in
+                let w = rect.width, h = rect.height
+                func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> NSColor {
+                    NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+                }
+                var ink = NSColor.white
+                switch self {
+                case .sunset:
+                    NSGradient(colors: [color(0x3B1C6B), color(0xC2386E), color(0xFF8A3D), color(0xFFD36B)], atLocations: [0, 0.4, 0.72, 1], colorSpace: .sRGB)?
+                        .draw(in: rect, angle: 90)
+                    color(0xFFF1B8).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: w * 0.30, y: h * 0.40, width: w * 0.40, height: w * 0.40)).fill()
+                    let ridge = NSBezierPath()
+                    ridge.move(to: NSPoint(x: 0, y: 0)); ridge.line(to: NSPoint(x: 0, y: h * 0.30))
+                    ridge.curve(to: NSPoint(x: w * 0.45, y: h * 0.36), controlPoint1: NSPoint(x: w * 0.12, y: h * 0.40), controlPoint2: NSPoint(x: w * 0.30, y: h * 0.30))
+                    ridge.curve(to: NSPoint(x: w, y: h * 0.27), controlPoint1: NSPoint(x: w * 0.65, y: h * 0.44), controlPoint2: NSPoint(x: w * 0.85, y: h * 0.22))
+                    ridge.line(to: NSPoint(x: w, y: 0)); ridge.close()
+                    color(0x1A0E2B).setFill(); ridge.fill()
+                    let figure = NSBezierPath(ovalIn: NSRect(x: w * 0.47, y: h * 0.395, width: w * 0.06, height: w * 0.06))
+                    figure.append(NSBezierPath(roundedRect: NSRect(x: w * 0.465, y: h * 0.30, width: w * 0.07, height: h * 0.10), xRadius: 6, yRadius: 6))
+                    color(0x1A0E2B).setFill(); figure.fill()
+                case .tealOrange:
+                    color(0x0E8F9C).setFill(); rect.fill()
+                    let split = NSBezierPath()
+                    split.move(to: NSPoint(x: w, y: 0)); split.line(to: NSPoint(x: w, y: h)); split.line(to: NSPoint(x: w * 0.25, y: h)); split.line(to: NSPoint(x: w * 0.75, y: 0)); split.close()
+                    NSGradient(colors: [color(0xFF7A1A), color(0xFFB347)], atLocations: [0, 1], colorSpace: .sRGB)?.draw(in: split, angle: 60)
+                    color(0x0B1F2A).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: w * 0.36, y: h * 0.50, width: w * 0.28, height: w * 0.28)).fill()
+                    NSBezierPath(roundedRect: NSRect(x: w * 0.30, y: h * 0.18, width: w * 0.40, height: h * 0.34), xRadius: 40, yRadius: 40).fill()
+                case .paleCircle:
+                    color(0xF1EBDD).setFill(); rect.fill()
+                    color(0x15161B).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: w * 0.10, y: h * 0.26, width: w * 0.80, height: w * 0.80)).fill()
+                    color(0xE4572E).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: w * 0.62, y: h * 0.70, width: w * 0.16, height: w * 0.16)).fill()
+                    ink = color(0x15161B)
+                case .neon:
+                    NSGradient(colors: [color(0x1B1464), color(0x7B2FF7), color(0xFF2E93), color(0xFFB000)], atLocations: [0, 0.35, 0.7, 1], colorSpace: .sRGB)?
+                        .draw(in: rect, angle: 70)
+                    color(0xFFFFFF, 0.22).setFill()
+                    for index in 0..<7 { NSBezierPath(rect: NSRect(x: 0, y: h * 0.18 + CGFloat(index) * 14, width: w, height: 5)).fill() }
+                    color(0x0B0B1E).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: w * 0.28, y: h * 0.42, width: w * 0.44, height: w * 0.44)).fill()
+                }
+                let style = NSMutableParagraphStyle(); style.alignment = .left
+                let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 30, weight: .heavy), .foregroundColor: ink, .paragraphStyle: style]
+                (title as NSString).draw(in: NSRect(x: 22, y: 26, width: w - 44, height: 80), withAttributes: attributes)
+                return true
+            }
+        }
+    }
+
+    /// A generated poster, drawn in code with the app's own generator (seeded with the title's key, as the app seeds it; no text on it).
+    static func poster(for title: HomeTitle) -> NSImage? {
+        guard let image = GeneratedPosterRenderer.render(GeneratedPosterContent(title: title.displayTitle, seed: title.key), width: FlayerMetrics.posterPixelWidth) else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+}
+
+extension FlayerRenderFixture {
+    /// The home fixture, made on first use.
+    func homeFixture() throws -> FlayerRenderHomeFixture {
+        if let existing = homeFixtureStorage { return existing }
+        let made = try FlayerRenderHomeFixture(work: work)
+        homeFixtureStorage = made
+        return made
+    }
+}

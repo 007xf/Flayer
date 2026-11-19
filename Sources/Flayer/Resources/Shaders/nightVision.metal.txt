@@ -1,0 +1,31 @@
+// Flayer - port of the MPC-HC shader "nightvision.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/f7c5f5ef244a771d2c796f1db29c6f2826a63084/src/mpc-hc/res/shaders/nightvision.psh  (MPC-HC 1.6.8)
+// Copyright (C) the MPC-HC project authors (author list: docs/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: nightVision
+// Flayer adaptation: output alpha is kept from the source (opaque for generated pixels); MPC-HC's Direct3D 9 path ignored alpha.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 s = source.sample(smp, in.texCoord);
+    float c = dot(s, float4(0.2, 0.6, 0.1, 0.1));
+    return float4(0.0, c, 0.0, s.a);
+}

@@ -1,0 +1,102 @@
+import AppKit
+import SwiftUI
+
+extension FlayerRenderSurfaces {
+    /// A dialog the way FlayerDialog presents it: the dark panel, its content width, the height the content asks for.
+    static func dialog<Content: View>(_ env: FlayerRenderEnv, width: CGFloat = FlayerMetrics.dialogWidth, @ViewBuilder _ content: () -> Content) -> FlayerRenderBuilt {
+        env.fixture.apply(.playing)
+        let hosting = FlayerDialog.hostingView(width: width, content: env.decorate(content()))
+        let size = hosting.fittingSize
+        var built = FlayerRenderBuilt(view: hosting)
+        built.size = CGSize(width: ceil(size.width), height: ceil(size.height))
+        built.titled = true
+        built.configureWindow = { window in
+            FlayerDialog.configure(window)
+            // A sheet has no window buttons.
+            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(button)?.isHidden = true }
+        }
+        built.notes.append("Shown as a stand-alone panel; in the app it is a sheet on the player window.")
+        return built
+    }
+
+    private static func shaderChain(_ env: FlayerRenderEnv, initial: (inout [MPVShaderChoice]) -> [String]) -> FlayerRenderBuilt {
+        var choices = MPVShaderLibrary.choices(userRoot: env.fixture.work.appendingPathComponent("shaders", isDirectory: true))
+        let ids = initial(&choices)
+        return dialog(env, width: FlayerMetrics.dialogWideWidth) {
+            FlayerShaderChainDialog(title: FL("缩放前着色器"), initial: ids, levels: [:], presets: MPVShaderLibrary.presets, choices: choices, finish: { _ in })
+        }
+    }
+
+    static let dialogs: [FlayerRenderSurface] = [
+        .init(name: "dialog-text", group: "dialog") { env in
+            dialog(env) {
+                FlayerTextDialog(title: FL("跳转到时间"), message: FL("格式：时:分:秒，或直接输入秒数"), symbol: "clock", initial: "0:18:42", finish: { _ in })
+            }
+        },
+        .init(name: "dialog-text-rename", group: "dialog") { env in
+            dialog(env) {
+                FlayerTextDialog(title: FL("重命名文件"), message: FL("修改磁盘上的文件名（扩展名请保留）"), symbol: "pencil", initial: "Alpine Trail 4K.mkv", finish: { _ in })
+            }
+        },
+        .init(name: "dialog-choice", group: "dialog") { env in
+            dialog(env) {
+                FlayerChoiceDialog(title: FL("应用 A-B 区间"), message: nil, symbol: "repeat",
+                                   options: ["Intro  0:00:12–0:01:05", "Chorus  0:10:30–0:11:10", "Outro  0:41:00–0:43:55"], finish: { _ in })
+            }
+        },
+        .init(name: "dialog-recording-video", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordVideo, baseName: "Alpine Trail 4K", folder: env.fixture.work, finish: { _ in }) }
+        },
+        .init(name: "dialog-recording-audio", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordAudio, baseName: "Alpine Trail 4K", folder: env.fixture.work, finish: { _ in }) }
+        },
+        .init(name: "dialog-snapshot", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) {
+                FlayerSnapshotDialog(renderedDisplay: false, fileName: "Alpine Trail 4K 0-18-42.png", folder: env.fixture.work, includeSubtitles: true, finish: { _ in })
+            }
+        },
+        .init(name: "dialog-snapshot-display", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) {
+                FlayerSnapshotDialog(renderedDisplay: true, fileName: "Alpine Trail 4K 0-18-42.png", folder: env.fixture.work, includeSubtitles: true, finish: { _ in })
+            }
+        },
+        .init(name: "dialog-frame-export", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerFrameExportDialog(duration: 2650, position: 1122, folder: env.fixture.work, finish: { _ in }) }
+        },
+        .init(name: "dialog-timeline", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerTimelineDialog(initial: Array(env.fixture.recentFiles.prefix(3)), finish: { _ in }) }
+        },
+        .init(name: "dialog-subtitle-timing", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWideWidth) {
+                FlayerSubtitleTimingDialog(destination: env.fixture.work.appendingPathComponent("Alpine Trail 4K.retimed.srt"), finish: { _ in })
+            }
+        },
+        .init(name: "dialog-skip-ranges", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) {
+                FlayerSkipRangesDialog(initial: PlaybackRangeSettings(enabled: true, introSeconds: 85, outroSeconds: 120), position: 1122, finish: { _ in })
+            }
+        },
+        .init(name: "dialog-ab-presets", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWideWidth) {
+                FlayerABPresetsDialog(initial: [PlaybackABPreset(title: "Intro", start: 12, end: 65), PlaybackABPreset(title: "Chorus", start: 630, end: 670)], finish: { _ in })
+            }
+        },
+        .init(name: "dialog-named-preset", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) {
+                FlayerNamedPresetDialog(title: FL("帧位预置"), message: FL("点按已保存的预置立即应用，或输入新名称保存当前帧位（缩放与偏移）。"),
+                                        names: ["Fit width", "Zoom 1.2x"], finish: { _ in })
+            }
+        },
+        .init(name: "dialog-shutdown-task", group: "dialog") { env in
+            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerShutdownTaskDialog(minutes: 60, finish: { _ in }) }
+        },
+        .init(name: "dialog-shader-chain-levels", group: "dialog") { env in
+            shaderChain(env) { choices in
+                let withLevels = choices.first { $0.hasLevels && $0.unavailableReason == nil }
+                let others = choices.filter { !$0.hasLevels && $0.unavailableReason == nil }.prefix(2).map(\.id)
+                return [withLevels?.id].compactMap { $0 } + others
+            }
+        },
+        .init(name: "dialog-shader-chain-empty", group: "dialog") { env in shaderChain(env) { _ in [] } },
+    ]
+}

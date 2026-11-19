@@ -1,0 +1,983 @@
+{
+  "description": "The filter graphs Flayer writes into mpv's af and vf (lavfi=[...] form), run by scripts/compare-runtimes.py in the filters layer on both runtimes. Audio output is compared as raw 32-bit float samples (rounding tolerance of a lossy decoder: within the limits of the audio rule in docs/BUILD.md), video output frame by frame (exact), ebur128 by its printed summary. A filter that only one runtime lists is run only there, its output is recorded as information, and the missing filter is a difference of the lists layer; when both runtimes list it (sofalizer, for example) its output is compared like any other. {surroundData} is replaced by the script with the surround data file (default: the repository's SADIE file). {hrirDir} is replaced by a folder of impulse-response files that the script makes itself with the old runtime's ffmpeg (stereo FL, FR, FC, BL, BR, SL, SR and the multichannel multich6 and multich8, 48 kHz), because the application reads them from a data folder this tree does not ship; an entry that uses it says needsHrirData. Each entry names the Swift files that write its graph in sourceFiles (an empty list: no file of the tree writes it); scripts/tests/test_compare_runtimes.py checks the graphs against those files and against the rendered texts the Swift tests pin (docs/BUILD.md, 'The filter table and the application').",
+  "sourceNote": "The audio graphs are the ones Sources/Flayer/Media/MPV/AudioEffectRecipes.swift renders: the loudness modes, night, voice, the stereo downmixes, the loudness meter, the final limiter (ceiling -1 dBFS and the Bluetooth ceiling), the taste equaliser presets (also their Bluetooth variants), the per-device curves, and the headphone surround graphs (sofalizer, and the headphone fallback in its multichannel and per-speaker forms), each with the sample rate and channel count the application passes. The sample-rate and channel-layout graphs come from PlaybackAdvancedMedia.swift, the equalizer and normalizer from PlaybackFilterBuilder.swift, the audio effects from FlayerMediaCommandService.swift, the picture graphs from FlayerVideoCommandService.swift. Graphs the application assembles from parts are checked by name against the sources and verbatim against the rendered texts of its own tests. lut3d is not used anywhere in this tree and is not in the table. The bundled ffmpeg has no libass (no ass or subtitles filter), so burned-in subtitles are not in the table; mpv renders subtitles with its own libass, outside this layer. Not in the table: the pan, stereotools, extrastereo, bass, treble, acompressor, aecho and asoftclip graphs of the advanced audio settings (PlaybackAdvancedMedia.swift) and the per-label wrapping of the chain (AudioFilterChain.swift writes '@label:lavfi=[...]', which is mpv syntax and is not run by ffmpeg).",
+  "filters": [
+    {
+      "name": "dynaudnorm-250",
+      "kind": "audio",
+      "graph": "dynaudnorm=f=250:g=9:p=0.9:m=8:r=0.1",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1",
+        "eac3-5.1",
+        "dts-5.1",
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.loudness, light)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true,
+      "requires": [
+        "dynaudnorm"
+      ]
+    },
+    {
+      "name": "dynaudnorm-150",
+      "kind": "audio",
+      "graph": "dynaudnorm=f=150:g=5:p=0.9:m=15:r=0.1",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1",
+        "eac3-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.loudness, strong)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "dynaudnorm-normalize",
+      "kind": "audio",
+      "graph": "dynaudnorm=f=150:g=15",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackFilterBuilder.swift (PlaybackFilterBuilder.audioFilters / videoFilters)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackFilterBuilder.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "loudnorm-18",
+      "kind": "audio",
+      "graph": "loudnorm=I=-18:LRA=12:TP=-2,aresample=48000",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.loudness, precise, sample rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "loudnorm-18-44k",
+      "kind": "audio",
+      "graph": "loudnorm=I=-18:LRA=12:TP=-2,aresample=44100",
+      "samples": [
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.loudness, precise, the content's own sample rate 44100)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true,
+      "runtimeValues": [
+        "44100"
+      ]
+    },
+    {
+      "name": "loudnorm-18-bluetooth",
+      "kind": "audio",
+      "graph": "loudnorm=I=-18:LRA=12:TP=-2.5,aresample=48000",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.loudness, precise, Bluetooth ceiling)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "equalizer-chain",
+      "kind": "audio",
+      "graph": "equalizer=f=31.25:t=q:w=1:g=3,equalizer=f=125:t=q:w=1:g=-2,equalizer=f=1000:t=q:w=1:g=4,equalizer=f=8000:t=q:w=1:g=-3",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo",
+        "flac-stereo-96k"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackFilterBuilder.swift (PlaybackFilterBuilder.audioFilters / videoFilters)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackFilterBuilder.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "night-light",
+      "kind": "audio",
+      "graph": "acompressor=threshold=0.063:ratio=2.5:attack=20:release=300:knee=3:makeup=1.8",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.night, light)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "night-medium",
+      "kind": "audio",
+      "graph": "acompressor=threshold=0.045:ratio=3.5:attack=15:release=275:knee=3:makeup=2.4",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.night, medium)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "night-strong",
+      "kind": "audio",
+      "graph": "acompressor=threshold=0.03:ratio=5:attack=10:release=250:knee=3:makeup=3.2",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.night, strong)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "alimiter",
+      "kind": "audio",
+      "graph": "alimiter=limit=0.891:level=0:attack=5:release=50:latency=1",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.limiter, ceiling limiterCeiling)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "alimiter-bluetooth",
+      "kind": "audio",
+      "graph": "alimiter=limit=0.794:level=0:attack=5:release=50:latency=1",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.limiter, ceiling limiterCeilingBluetooth)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "crystalizer",
+      "kind": "audio",
+      "graph": "crystalizer=i=2",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Core/FlayerMediaCommandService.swift (audioFXFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerMediaCommandService.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "denoise",
+      "kind": "audio",
+      "graph": "afftdn=nr=12:nf=-40",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Core/FlayerMediaCommandService.swift (audioFXFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerMediaCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "reverb",
+      "kind": "audio",
+      "graph": "aecho=0.8:0.85:40|70:0.25|0.18",
+      "samples": [
+        "aac-stereo",
+        "alac-stereo"
+      ],
+      "source": "Sources/Flayer/Core/FlayerMediaCommandService.swift (audioFXFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerMediaCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "voice",
+      "kind": "audio",
+      "graph": "volume=-3.5dB,equalizer=f=150:t=o:w=1.5:g=-2,equalizer=f=1000:t=o:w=1:g=1.5,equalizer=f=2800:t=o:w=1:g=3,acompressor=threshold=0.1:ratio=1.8:attack=15:release=200:knee=4:makeup=1.2",
+      "samples": [
+        "aac-stereo",
+        "vorbis-stereo"
+      ],
+      "source": "Sources/Flayer/Core/FlayerMediaCommandService.swift (voiceFragment, the voice effect of audioFXFragment); the same text as AudioEffectRecipes.voice, medium, in AudioEffectRecipes.swift",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerMediaCommandService.swift",
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "voice-light",
+      "kind": "audio",
+      "graph": "volume=-2dB,equalizer=f=150:t=o:w=1.5:g=-1.2,equalizer=f=1000:t=o:w=1:g=0.9,equalizer=f=2800:t=o:w=1:g=1.8,acompressor=threshold=0.14:ratio=1.4:attack=15:release=200:knee=4:makeup=1.1",
+      "samples": [
+        "aac-stereo",
+        "vorbis-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.voice, light)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "voice-strong",
+      "kind": "audio",
+      "graph": "volume=-4.5dB,equalizer=f=150:t=o:w=1.5:g=-3,equalizer=f=1000:t=o:w=1:g=2.2,equalizer=f=2800:t=o:w=1:g=4.2,acompressor=threshold=0.08:ratio=2.2:attack=15:release=200:knee=4:makeup=1.4",
+      "samples": [
+        "aac-stereo",
+        "vorbis-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.voice, strong)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "pan-5.1-to-stereo",
+      "kind": "audio",
+      "graph": "pan=stereo|FL=0.55*c0+0.55*c2+0.28*c4|FR=0.55*c1+0.55*c2+0.28*c5",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1",
+        "eac3-5.1",
+        "dts-5.1",
+        "opus-5.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.downmix, dialogue first)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "pan-5.1-voice",
+      "kind": "audio",
+      "graph": "pan=stereo|FL=0.45*c0+0.75*c2+0.25*c4|FR=0.45*c1+0.75*c2+0.25*c5",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.downmix, voice)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "pan-7.1-to-stereo",
+      "kind": "audio",
+      "graph": "pan=stereo|FL=0.52*c0+0.52*c2+0.18*c4+0.18*c6|FR=0.52*c1+0.52*c2+0.18*c5+0.18*c7",
+      "samples": [
+        "truehd-7.1",
+        "flac-7.1",
+        "pcm24-7.1",
+        "opus-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.downmix, dialogue first)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "pan-7.1-voice",
+      "kind": "audio",
+      "graph": "pan=stereo|FL=0.42*c0+0.72*c2+0.16*c4+0.16*c6|FR=0.42*c1+0.72*c2+0.16*c5+0.16*c7",
+      "samples": [
+        "truehd-7.1",
+        "flac-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.downmix, voice)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true
+    },
+    {
+      "name": "aresample-44k-to-48k",
+      "kind": "audio",
+      "graph": "aresample=48000",
+      "samples": [
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackAdvancedMedia.swift (the sample rate setting: aresample=\\(rate))",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackAdvancedMedia.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "aresample-96k-to-48k",
+      "kind": "audio",
+      "graph": "aresample=48000",
+      "samples": [
+        "flac-stereo-96k"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackAdvancedMedia.swift (the sample rate setting: aresample=\\(rate))",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackAdvancedMedia.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "aformat-stereo",
+      "kind": "audio",
+      "graph": "aformat=channel_layouts=stereo",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackAdvancedMedia.swift (the channel setting)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackAdvancedMedia.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "aformat-rate-stereo",
+      "kind": "audio",
+      "graph": "aformat=sample_rates=44100:channel_layouts=stereo",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.surroundTail, content rate 44100)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "runtimeValues": [
+        "44100"
+      ]
+    },
+    {
+      "name": "aformat-fltp-pin",
+      "kind": "audio",
+      "graph": "aformat=sample_fmts=fltp",
+      "samples": [
+        "alac-stereo",
+        "flac-7.1",
+        "aac-5.1",
+        "aac-stereo"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.formatPin, written by AudioFilterChain in front of the first stateful instance)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "ebur128",
+      "kind": "audio",
+      "graph": "ebur128=metadata=1",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo",
+        "flac-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.meter)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "output": "ebur128"
+    },
+    {
+      "name": "ebur128-true-peak",
+      "kind": "audio",
+      "graph": "ebur128=peak=true",
+      "samples": [
+        "aac-5.1",
+        "aac-stereo",
+        "flac-7.1"
+      ],
+      "source": "not sent by the application (it sends ebur128=metadata=1, entry ebur128); kept to compare the true-peak measurement of the two runtimes",
+      "sourceFiles": [],
+      "mpv": false,
+      "output": "ebur128"
+    },
+    {
+      "name": "taste-bass",
+      "kind": "audio",
+      "graph": "volume=-5.5dB,equalizer=f=31.25:t=o:w=1:g=4,equalizer=f=62.5:t=o:w=1:g=4,equalizer=f=125:t=o:w=1:g=3,equalizer=f=250:t=o:w=1:g=1.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, bass)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-bass-bluetooth",
+      "kind": "audio",
+      "graph": "volume=-3.5dB,equalizer=f=31.25:t=o:w=1:g=2.5,equalizer=f=62.5:t=o:w=1:g=2.5,equalizer=f=125:t=o:w=1:g=2,equalizer=f=250:t=o:w=1:g=1",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, bass, Bluetooth variant)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-bright",
+      "kind": "audio",
+      "graph": "volume=-5dB,equalizer=f=2000:t=o:w=1:g=1,equalizer=f=4000:t=o:w=1:g=2.5,equalizer=f=8000:t=o:w=1:g=3.5,equalizer=f=16000:t=o:w=1:g=3",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, bright)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-bright-bluetooth",
+      "kind": "audio",
+      "graph": "volume=-2.5dB,equalizer=f=2000:t=o:w=1:g=0.5,equalizer=f=4000:t=o:w=1:g=1.5,equalizer=f=8000:t=o:w=1:g=2",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, bright, Bluetooth variant)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-warm",
+      "kind": "audio",
+      "graph": "volume=-3.5dB,equalizer=f=62.5:t=o:w=1:g=2,equalizer=f=125:t=o:w=1:g=2.5,equalizer=f=250:t=o:w=1:g=1.5,equalizer=f=4000:t=o:w=1:g=-1,equalizer=f=8000:t=o:w=1:g=-2,equalizer=f=16000:t=o:w=1:g=-2.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, warm)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-warm-bluetooth",
+      "kind": "audio",
+      "graph": "volume=-2dB,equalizer=f=62.5:t=o:w=1:g=1.2,equalizer=f=125:t=o:w=1:g=1.5,equalizer=f=250:t=o:w=1:g=0.9,equalizer=f=4000:t=o:w=1:g=-1,equalizer=f=8000:t=o:w=1:g=-2,equalizer=f=16000:t=o:w=1:g=-2.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, warm, Bluetooth variant)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-cinema",
+      "kind": "audio",
+      "graph": "volume=-6dB,equalizer=f=31.25:t=o:w=1:g=5,equalizer=f=62.5:t=o:w=1:g=4,equalizer=f=125:t=o:w=1:g=2.5,equalizer=f=250:t=o:w=1:g=1,equalizer=f=4000:t=o:w=1:g=1,equalizer=f=8000:t=o:w=1:g=2,equalizer=f=16000:t=o:w=1:g=2",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, cinema)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "taste-cinema-bluetooth",
+      "kind": "audio",
+      "graph": "volume=-5dB,equalizer=f=31.25:t=o:w=1:g=4,equalizer=f=62.5:t=o:w=1:g=3,equalizer=f=125:t=o:w=1:g=2,equalizer=f=250:t=o:w=1:g=0.5,equalizer=f=4000:t=o:w=1:g=0.5,equalizer=f=8000:t=o:w=1:g=1.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.taste, cinema, Bluetooth variant)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "device-speakers",
+      "kind": "audio",
+      "graph": "volume=-2.5dB,highpass=f=100:poles=2,equalizer=f=200:t=o:w=1:g=2.5,equalizer=f=3500:t=o:w=1:g=1.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.deviceCurve, builtInSpeakers)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "device-headphones",
+      "kind": "audio",
+      "graph": "volume=-2dB,equalizer=f=80:t=o:w=1.5:g=2,equalizer=f=3000:t=o:w=1:g=-1.5",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.deviceCurve, headphones)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "device-bluetooth",
+      "kind": "audio",
+      "graph": "volume=-1.5dB,equalizer=f=80:t=o:w=1.5:g=1.2,equalizer=f=3000:t=o:w=1:g=-1",
+      "samples": [
+        "aac-stereo",
+        "mp3-stereo-44k"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.deviceCurve, bluetoothHeadphones)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "sofalizer",
+      "kind": "audio",
+      "graph": "sofalizer=sofa={surroundData}:type=freq:gain=13.2:lfegain=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.sofalizer, 6 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true,
+      "requires": [
+        "sofalizer"
+      ],
+      "needsSurroundData": true
+    },
+    {
+      "name": "sofalizer-7.1",
+      "kind": "audio",
+      "graph": "sofalizer=sofa={surroundData}:type=freq:gain=18.7:lfegain=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "flac-7.1",
+        "truehd-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.sofalizer, 8 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": true,
+      "requires": [
+        "sofalizer"
+      ],
+      "needsSurroundData": true
+    },
+    {
+      "name": "headphone-multich-5.1",
+      "kind": "audio",
+      "graph": "amovie=filename={hrirDir}/multich6.wav[h];[in]aresample=48000[a];[a][h]headphone=map=FL|FR|FC|LFE|BL|BR:hrir=multich:gain=12.8:lfe=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.headphoneFallback, 6 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "requires": [
+        "headphone",
+        "amovie",
+        "aresample"
+      ],
+      "needsHrirData": true
+    },
+    {
+      "name": "headphone-speakers-5.1",
+      "kind": "audio",
+      "graph": "amovie=filename={hrirDir}/FL.wav[h0];amovie=filename={hrirDir}/FR.wav[h1];amovie=filename={hrirDir}/FC.wav[h2];amovie=filename={hrirDir}/FC.wav[h3];amovie=filename={hrirDir}/BL.wav[h4];amovie=filename={hrirDir}/BR.wav[h5];[in]aresample=48000[a];[a][h0][h1][h2][h3][h4][h5]headphone=map=FL|FR|FC|LFE|BL|BR:hrir=stereo:gain=12.8:lfe=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "aac-5.1",
+        "ac3-5.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.headphoneSpeakers, 6 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "requires": [
+        "headphone",
+        "amovie",
+        "aresample"
+      ],
+      "needsHrirData": true
+    },
+    {
+      "name": "headphone-multich-7.1",
+      "kind": "audio",
+      "graph": "amovie=filename={hrirDir}/multich8.wav[h];[in]aresample=48000[a];[a][h]headphone=map=FL|FR|FC|LFE|BL|BR|SL|SR:hrir=multich:gain=18.3:lfe=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "flac-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.headphoneFallback, 8 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "requires": [
+        "headphone",
+        "amovie",
+        "aresample"
+      ],
+      "needsHrirData": true
+    },
+    {
+      "name": "headphone-speakers-7.1",
+      "kind": "audio",
+      "graph": "amovie=filename={hrirDir}/FL.wav[h0];amovie=filename={hrirDir}/FR.wav[h1];amovie=filename={hrirDir}/FC.wav[h2];amovie=filename={hrirDir}/FC.wav[h3];amovie=filename={hrirDir}/BL.wav[h4];amovie=filename={hrirDir}/BR.wav[h5];amovie=filename={hrirDir}/SL.wav[h6];amovie=filename={hrirDir}/SR.wav[h7];[in]aresample=48000[a];[a][h0][h1][h2][h3][h4][h5][h6][h7]headphone=map=FL|FR|FC|LFE|BL|BR|SL|SR:hrir=stereo:gain=18.3:lfe=-6,aformat=sample_rates=48000:channel_layouts=stereo",
+      "samples": [
+        "flac-7.1"
+      ],
+      "source": "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift (AudioEffectRecipes.headphoneSpeakers, 8 channels, content rate 48000)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/MPV/AudioEffectRecipes.swift"
+      ],
+      "mpv": false,
+      "requires": [
+        "headphone",
+        "amovie",
+        "aresample"
+      ],
+      "needsHrirData": true
+    },
+    {
+      "name": "yadif",
+      "kind": "video",
+      "graph": "yadif=mode=0:parity=auto:deint=all",
+      "samples": [
+        "h264-interlaced"
+      ],
+      "source": "deinterlace choice of the video settings (Sources/Flayer/Core/Settings.swift DeinterlaceMode.yadif)",
+      "sourceFiles": [],
+      "note": "The Settings.swift of this tree defines DeinterlaceMode.yadif but writes no yadif graph text (VideoEffectPipeline falls back to a blend shader for it); the graph is a representative one for the filter, not a copy of an application string.",
+      "mpv": false,
+      "requires": [
+        "yadif"
+      ]
+    },
+    {
+      "name": "yadif-double-rate",
+      "kind": "video",
+      "graph": "yadif=mode=1:parity=auto:deint=all",
+      "samples": [
+        "h264-interlaced"
+      ],
+      "source": "deinterlace choice of the video settings (double rate)",
+      "sourceFiles": [],
+      "mpv": false,
+      "requires": [
+        "yadif"
+      ]
+    },
+    {
+      "name": "bwdif",
+      "kind": "video",
+      "graph": "bwdif=mode=send_frame:parity=auto:deint=all",
+      "samples": [
+        "h264-interlaced"
+      ],
+      "source": "deinterlace choice of the video settings",
+      "sourceFiles": [],
+      "mpv": false,
+      "requires": [
+        "bwdif"
+      ]
+    },
+    {
+      "name": "scale-lanczos",
+      "kind": "video",
+      "graph": "scale=w=160:h=90:force_original_aspect_ratio=decrease:flags=lanczos",
+      "samples": [
+        "h264-8bit-aac",
+        "hevc-main",
+        "vp9-opus"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (resizeFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "crop-half",
+      "kind": "video",
+      "graph": "crop=iw/2:ih:0:0",
+      "samples": [
+        "h264-8bit-aac",
+        "mpeg2-mp2"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (stereoFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "stereo-split",
+      "kind": "video",
+      "graph": "split[fs_a][fs_b];[fs_a]crop=iw/2:ih:0:0[fs_l];[fs_b]crop=iw/2:ih:iw/2:0[fs_r];[fs_l][fs_r]hstack",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (stereoFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "transpose",
+      "kind": "video",
+      "graph": "transpose=1",
+      "samples": [
+        "h264-8bit-aac",
+        "mjpeg"
+      ],
+      "source": "rotation in the video adjustments (FlayerVideoCommandService.toggleRotation)",
+      "sourceFiles": [],
+      "note": "FlayerVideoCommandService.toggleRotation of this tree sets an angle and writes no transpose graph text; the graph is a representative one for the filter, not a copy of an application string.",
+      "mpv": false
+    },
+    {
+      "name": "hflip",
+      "kind": "video",
+      "graph": "hflip",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackFilterBuilder.swift (PlaybackFilterBuilder.audioFilters / videoFilters)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackFilterBuilder.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "vflip",
+      "kind": "video",
+      "graph": "vflip",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackFilterBuilder.swift (PlaybackFilterBuilder.audioFilters / videoFilters)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackFilterBuilder.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "eq",
+      "kind": "video",
+      "graph": "eq=brightness=0.06:contrast=1.2:saturation=1.3:gamma=1.1",
+      "samples": [
+        "h264-8bit-aac",
+        "hevc-main10"
+      ],
+      "source": "colour adjustments of the video settings",
+      "sourceFiles": [],
+      "mpv": false
+    },
+    {
+      "name": "format-10bit",
+      "kind": "video",
+      "graph": "format=yuv420p10le",
+      "samples": [
+        "h264-8bit-aac",
+        "av1"
+      ],
+      "source": "pixel format conversion in the filter chain",
+      "sourceFiles": [],
+      "mpv": false
+    },
+    {
+      "name": "unsharp",
+      "kind": "video",
+      "graph": "unsharp=5:5:1.0:5:5:0",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Media/PlaybackFilterBuilder.swift (PlaybackFilterBuilder.audioFilters / videoFilters)",
+      "sourceFiles": [
+        "Sources/Flayer/Media/PlaybackFilterBuilder.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "hqdn3d",
+      "kind": "video",
+      "graph": "hqdn3d=2:1.5:3:2.25",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment gradualDenoise)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "gblur",
+      "kind": "video",
+      "graph": "gblur=sigma=0.8",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment soften)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "atadenoise",
+      "kind": "video",
+      "graph": "atadenoise",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment temporalDenoise)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "deblock",
+      "kind": "video",
+      "graph": "deblock=filter=weak:block=8",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "normalize",
+      "kind": "video",
+      "graph": "normalize=blackpt=black:whitept=white:smoothing=30",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment autoLevel)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "colorlevels",
+      "kind": "video",
+      "graph": "colorlevels=rimin=0.0627:gimin=0.0627:bimin=0.0627:rimax=0.922:gimax=0.922:bimax=0.922",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment levels)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "chromashift",
+      "kind": "video",
+      "graph": "chromashift=cbh=-1:crh=-1",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment offset)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "cas",
+      "kind": "video",
+      "graph": "cas=strength=0.6",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment warpSharp)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    },
+    {
+      "name": "framerate-double",
+      "kind": "video",
+      "graph": "framerate=fps=50",
+      "samples": [
+        "h264-8bit-aac"
+      ],
+      "source": "Sources/Flayer/Core/FlayerVideoCommandService.swift (imageFragment frameDouble)",
+      "sourceFiles": [
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift"
+      ],
+      "mpv": false
+    }
+  ]
+}

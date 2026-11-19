@@ -1,0 +1,70 @@
+import Foundation
+
+/// The only things an online provider is ever told about a title. No path, no raw file name, no hash of the
+/// file, no account detail.
+public struct ArtworkQuery: Equatable, Sendable {
+    public var title: String
+    /// The second title of a dual-title name ("中文名 / English Name"). Matched against a candidate's names like the
+    /// first, and asked for once when the first title finds nothing.
+    public var alternateTitle: String?
+    public var year: Int?
+    public var kind: MediaKindGuess
+    /// Explicit ids from the name or an NFO file (`tmdb`, `imdb`, `tvdb`, `bangumi`).
+    public var providerIDs: [String: String]
+
+    public init(title: String, alternateTitle: String? = nil, year: Int? = nil, kind: MediaKindGuess = .unknown, providerIDs: [String: String] = [:]) {
+        self.title = title
+        self.alternateTitle = alternateTitle
+        self.year = year
+        self.kind = kind
+        self.providerIDs = providerIDs
+    }
+}
+
+/// A picture an online provider found (the raw bytes; the resolver validates and scales them like any other image).
+public struct ProviderPoster: Sendable {
+    public var data: Data
+    public var provider: String
+    public var providerID: String
+    /// When the picture must be fetched again (TMDB allows six months at most); nil keeps it.
+    public var expiresAt: Date?
+    /// What the provider's answer said about the title (TMDB: movie / tv flag and genre ids); nil for the others.
+    public var contentFacts: PosterContentFacts?
+
+    public init(data: Data, provider: String, providerID: String, expiresAt: Date? = nil, contentFacts: PosterContentFacts? = nil) {
+        self.data = data
+        self.provider = provider
+        self.providerID = providerID
+        self.expiresAt = expiresAt
+        self.contentFacts = contentFacts
+    }
+}
+
+/// The contract of the online providers (`BangumiClient`, `TVmazeClient`, `TMDBClient`). The resolver and the producer are
+/// built with none, so by default they cannot make a request.
+public protocol ArtworkProvider: Sendable {
+    /// Stable short name stored in the artwork record (`bangumi`, `tvmaze`, `tmdb`).
+    var identifier: String { get }
+    /// False when the provider cannot be asked at the moment (TMDB after a 401 in this session). Such a provider is
+    /// skipped without being counted as a miss.
+    var isAvailable: Bool { get }
+    /// The best match above the provider's own confidence rule, or nil for "no match". A thrown error means the
+    /// answer is unknown (network trouble, rate limit) and is not remembered as a miss. `ArtworkOnlineError.unavailable`
+    /// and `.disabled` mean "skipped": nothing was asked.
+    func poster(for query: ArtworkQuery) async throws -> ProviderPoster?
+}
+
+public extension ArtworkProvider {
+    var isAvailable: Bool { true }
+}
+
+/// Which providers are asked, in which order (brief section 4). Providers that are not installed are skipped.
+public enum ArtworkProviderChain {
+    public static func order(for kind: MediaKindGuess) -> [String] {
+        switch kind {
+        case .anime: return ["bangumi", "tmdb"]
+        case .film: return ["tmdb", "bangumi"]
+        case .series, .unknown: return ["tmdb", "tvmaze", "bangumi"]
+        }
+    }
+}

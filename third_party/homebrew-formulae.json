@@ -1,0 +1,601 @@
+{
+  "description": "The Homebrew components of exactly one release of Flayer (bottle tag arm64_sequoia, one bottle per formula with its published SHA-256 and storage address, except the components listed under \"sourceBuilt\"): the version of each, the revision of Homebrew/homebrew-core whose formula is the one the bottle was built from (every bottle carries a copy in .brew/<formula>.rb; for rubberband that copy differs from the recorded revision only by the name of a build tool and a compiler exclusion), the upstream source and the patches the formula applies. scripts/package-flayer.py checks it against the libraries it bundles; scripts/generate-sources-table.py renders it into docs/SOURCES.md. \"buildOnly\" lists formulae that are needed to configure libmpv and are not bundled; their tap revision is the tap head of the formula API when the bottle was looked up. \"runtimeRoots\" are the files libmpv and the ffmpeg helpers load directly; the bundle is their dependency closure. \"sourceBuilt\" lists the components the project builds itself from a pinned source archive with scripts/build-ffmpeg.py (FFmpeg, with libmysofa linked in statically): the recipe is the Homebrew formula named under \"recipeBasis\" plus the changes listed there, and the result is installed into the runtime prefix by the second stage of scripts/fetch-runtime-libraries.py.",
+  "release": "0.3.0",
+  "tap": "https://github.com/Homebrew/homebrew-core",
+  "runtimeRoots": [
+    "opt/ffmpeg/bin/ffmpeg",
+    "opt/ffmpeg/bin/ffprobe",
+    "opt/ffmpeg/lib/libavcodec.63.dylib",
+    "opt/ffmpeg/lib/libavdevice.63.dylib",
+    "opt/ffmpeg/lib/libavfilter.12.dylib",
+    "opt/ffmpeg/lib/libavformat.63.dylib",
+    "opt/ffmpeg/lib/libavutil.61.dylib",
+    "opt/ffmpeg/lib/libswresample.7.dylib",
+    "opt/ffmpeg/lib/libswscale.10.dylib",
+    "opt/libass/lib/libass.9.dylib",
+    "opt/libplacebo/lib/libplacebo.360.dylib",
+    "opt/mujs/lib/libmujs.dylib",
+    "opt/little-cms2/lib/liblcms2.2.dylib",
+    "opt/libarchive/lib/libarchive.13.dylib",
+    "opt/luajit/lib/libluajit-5.1.2.dylib",
+    "opt/rubberband/lib/librubberband.3.dylib",
+    "opt/uchardet/lib/libuchardet.0.dylib",
+    "opt/zimg/lib/libzimg.2.dylib",
+    "opt/jpeg-turbo/lib/libjpeg.8.dylib",
+    "opt/vulkan-loader/lib/libvulkan.1.dylib"
+  ],
+  "formulae": {
+    "brotli": {
+      "version": "1.2.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "7b92f3978056e44ac3f4bb6f5fc1ec31278a6b5972706236e8988e7c255cb3d4",
+        "url": "https://ghcr.io/v2/homebrew/core/brotli/blobs/sha256:7b92f3978056e44ac3f4bb6f5fc1ec31278a6b5972706236e8988e7c255cb3d4"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "62b56d1ba43fd195950eded4820ad56f94f1a515",
+      "source": "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz",
+      "patches": []
+    },
+    "dav1d": {
+      "version": "1.5.4",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "5f573db161c0685ba7e8d27bd3b6a494e6952e47c7c99355a0d090b253b566af",
+        "url": "https://ghcr.io/v2/homebrew/core/dav1d/blobs/sha256:5f573db161c0685ba7e8d27bd3b6a494e6952e47c7c99355a0d090b253b566af"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "e82156599049e9669d722858ee759f0c3b73ebaf",
+      "source": "https://code.videolan.org/videolan/dav1d/-/archive/1.5.4/dav1d-1.5.4.tar.bz2",
+      "patches": []
+    },
+    "freetype": {
+      "version": "2.15.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "7e7a7bb07a484cf6fccb168587d697ed24b98cce52e6ac735debb22adb422237",
+        "url": "https://ghcr.io/v2/homebrew/core/freetype/blobs/sha256:7e7a7bb07a484cf6fccb168587d697ed24b98cce52e6ac735debb22adb422237"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "9d1e43a4ba267202c13efccec89604dd1f8b0ecd",
+      "source": "https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz",
+      "patches": []
+    },
+    "fribidi": {
+      "version": "1.0.18",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "a6b2601a1cfa7c14ecc0b98a2018a5ec1b11a8ca939918442b770964abf601ca",
+        "url": "https://ghcr.io/v2/homebrew/core/fribidi/blobs/sha256:a6b2601a1cfa7c14ecc0b98a2018a5ec1b11a8ca939918442b770964abf601ca"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "4bbb7d5319ece58ef5207ac1ee17cf4067dc1b13",
+      "source": "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz",
+      "patches": []
+    },
+    "gettext": {
+      "version": "1.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "982f3a3cc24df4f552efc1b6ed6303d2920b2d5b1c1975fe3d9bd7418b8fa532",
+        "url": "https://ghcr.io/v2/homebrew/core/gettext/blobs/sha256:982f3a3cc24df4f552efc1b6ed6303d2920b2d5b1c1975fe3d9bd7418b8fa532"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "eac1e879d4867c10e7116ea4ce08fa82eeb9ed3a",
+      "source": "https://ftpmirror.gnu.org/gnu/gettext/gettext-1.0.tar.gz",
+      "patches": []
+    },
+    "glib": {
+      "version": "2.90.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "2c6049f0cc0592ea0967143a0256914dfe11f240b7aee2a5cd8b801dd1f3173f",
+        "url": "https://ghcr.io/v2/homebrew/core/glib/blobs/sha256:2c6049f0cc0592ea0967143a0256914dfe11f240b7aee2a5cd8b801dd1f3173f"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "f6b034ed7f503e13018ed834d7e64f6e4b03545b",
+      "source": "https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz",
+      "patches": [
+        "formula patch file [`Patches/glib/hardcoded-paths.diff`](https://github.com/Homebrew/homebrew-core/blob/f6b034ed7f503e13018ed834d7e64f6e4b03545b/Patches/glib/hardcoded-paths.diff)"
+      ]
+    },
+    "graphite2": {
+      "version": "1.3.15",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "bcbf8282acc59c6ed6a0c9a7cf076935735c21de1495bb4e22c3d6bf32f31ee0",
+        "url": "https://ghcr.io/v2/homebrew/core/graphite2/blobs/sha256:bcbf8282acc59c6ed6a0c9a7cf076935735c21de1495bb4e22c3d6bf32f31ee0"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "21ea270a44c701fca93cd909b07bfcf22b91e4fc",
+      "source": "https://github.com/silnrsi/graphite/releases/download/1.3.15/graphite2-1.3.15.tgz",
+      "patches": []
+    },
+    "harfbuzz": {
+      "version": "15.1.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "91c3542c8e6b0e7b1b35af3d24118a0c3f2fd29cef8013e279861ae8f108547d",
+        "url": "https://ghcr.io/v2/homebrew/core/harfbuzz/blobs/sha256:91c3542c8e6b0e7b1b35af3d24118a0c3f2fd29cef8013e279861ae8f108547d"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "1c99ca0cbeb0327621bea46d4c46c15e01cecb1b",
+      "source": "https://github.com/harfbuzz/harfbuzz/releases/download/15.1.0/harfbuzz-15.1.0.tar.xz",
+      "patches": []
+    },
+    "jpeg-turbo": {
+      "version": "3.2.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "802413c7772789ae8c9d0444042e9a766bcff1beae3919ea5716022aa9dafce7",
+        "url": "https://ghcr.io/v2/homebrew/core/jpeg-turbo/blobs/sha256:802413c7772789ae8c9d0444042e9a766bcff1beae3919ea5716022aa9dafce7"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "6779726fba9b58481fd2c205c83e13d0f14f4d9b",
+      "source": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
+      "patches": []
+    },
+    "lame": {
+      "version": "4.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "552d24d56ff0d3255e9a3519a368d0ce45de86b5b2967b338209c1a22cd12969",
+        "url": "https://ghcr.io/v2/homebrew/core/lame/blobs/sha256:552d24d56ff0d3255e9a3519a368d0ce45de86b5b2967b338209c1a22cd12969"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "1e54175aedbfd22d92812aeaf0bf386ff72b9124",
+      "source": "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz",
+      "patches": []
+    },
+    "libarchive": {
+      "version": "3.8.11",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "93fd0ff4cb92c465817383520120baae8d404fb1c97e7bd1c48ed2d23687ab4e",
+        "url": "https://ghcr.io/v2/homebrew/core/libarchive/blobs/sha256:93fd0ff4cb92c465817383520120baae8d404fb1c97e7bd1c48ed2d23687ab4e"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "aad97f7eb946b68afbbd9fab131503cba9d1945e",
+      "source": "https://www.libarchive.org/downloads/libarchive-3.8.11.tar.xz",
+      "patches": []
+    },
+    "libass": {
+      "version": "0.17.5_1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "b893a0f114554c1b9ea3e046d8102d59c6cf98106936da144835310cab2878f3",
+        "url": "https://ghcr.io/v2/homebrew/core/libass/blobs/sha256:b893a0f114554c1b9ea3e046d8102d59c6cf98106936da144835310cab2878f3"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "0af9aec4ecc2b5b04ff91aa444f5f74e61375019",
+      "source": "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz",
+      "patches": []
+    },
+    "libb2": {
+      "version": "0.98.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "cc4304b760722128b914944f85788795f1f02de3072d1fd8e921b836b508776f",
+        "url": "https://ghcr.io/v2/homebrew/core/libb2/blobs/sha256:cc4304b760722128b914944f85788795f1f02de3072d1fd8e921b836b508776f"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "3316df50efc60bde1868fc9bf89262b455f14d6a",
+      "source": "https://github.com/BLAKE2/libb2/releases/download/v0.98.1/libb2-0.98.1.tar.gz",
+      "patches": [
+        "formula patch [`libtool/configure-big_sur.diff`](https://raw.githubusercontent.com/Homebrew/formula-patches/03cf8088210822aa2c1ab544ed58ea04c897d9c4/libtool/configure-big_sur.diff)"
+      ]
+    },
+    "libplacebo": {
+      "version": "7.360.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "1fd6531a9de50d0121d1ff4ec67163dfb1dcb8c682d96c6587b960f04be0fe34",
+        "url": "https://ghcr.io/v2/homebrew/core/libplacebo/blobs/sha256:1fd6531a9de50d0121d1ff4ec67163dfb1dcb8c682d96c6587b960f04be0fe34"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "1a7b3c970a982a51b2ef3d527b627156c76b1b5a",
+      "source": "https://code.videolan.org/videolan/libplacebo/-/archive/v7.360.1/libplacebo-v7.360.1.tar.bz2",
+      "patches": []
+    },
+    "libpng": {
+      "version": "1.6.59",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "6461c4dde6a693b559c531357b32126bd649ab67f53db5a5b70c25a5c12de4f1",
+        "url": "https://ghcr.io/v2/homebrew/core/libpng/blobs/sha256:6461c4dde6a693b559c531357b32126bd649ab67f53db5a5b70c25a5c12de4f1"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "a317d04ca484b78425ae0ec9d35ba0f13b6ec495",
+      "source": "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz",
+      "patches": []
+    },
+    "libsamplerate": {
+      "version": "0.2.2",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "d51907988e3ab62f6e49ddd1253a723fd5964b78a0361453e8d9b75a2106b4e7",
+        "url": "https://ghcr.io/v2/homebrew/core/libsamplerate/blobs/sha256:d51907988e3ab62f6e49ddd1253a723fd5964b78a0361453e8d9b75a2106b4e7"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "6081e1a64cb0635bcd4e6083e4bef1a9e71e296e",
+      "source": "https://github.com/libsndfile/libsamplerate/archive/refs/tags/0.2.2.tar.gz",
+      "patches": []
+    },
+    "libunibreak": {
+      "version": "8.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "fdd04ab1291384622b07b5409786fd297ddb2ceec4715074f9f35c807649ff50",
+        "url": "https://ghcr.io/v2/homebrew/core/libunibreak/blobs/sha256:fdd04ab1291384622b07b5409786fd297ddb2ceec4715074f9f35c807649ff50"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "1e44cd75d12cf965374905388cb8d758ef2337c8",
+      "source": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz",
+      "patches": []
+    },
+    "libvmaf": {
+      "version": "3.2.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "d3cf35724639ceb6d9d92ee25a7fa4953f7ff952dc4be90aa83eb006910248b4",
+        "url": "https://ghcr.io/v2/homebrew/core/libvmaf/blobs/sha256:d3cf35724639ceb6d9d92ee25a7fa4953f7ff952dc4be90aa83eb006910248b4"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "ee3a23be6f4b076e40497d7317db8c296ad96a16",
+      "source": "https://github.com/Netflix/vmaf/archive/refs/tags/v3.2.1.tar.gz",
+      "patches": []
+    },
+    "libvpx": {
+      "version": "1.17.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "dd7924c0a05fa5f840f17ab9f5fac72d8672d75b2a7d44dbbf811274f70d17d6",
+        "url": "https://ghcr.io/v2/homebrew/core/libvpx/blobs/sha256:dd7924c0a05fa5f840f17ab9f5fac72d8672d75b2a7d44dbbf811274f70d17d6"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "19dd3026586969205c326599841afec6553eadfc",
+      "source": "https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz",
+      "patches": [
+        "patch inside the formula (`patch :DATA`): accepts darwin 26 and 27 build targets in `build/make/configure.sh` and `configure`"
+      ]
+    },
+    "little-cms2": {
+      "version": "2.19.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "d70483a699a4b0aca8000d6affd41b2fda320c0c9388bf5bf46e7b3e3472229f",
+        "url": "https://ghcr.io/v2/homebrew/core/little-cms2/blobs/sha256:d70483a699a4b0aca8000d6affd41b2fda320c0c9388bf5bf46e7b3e3472229f"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "d862babb72a86f5d526428841c4960dc18e5321d",
+      "source": "https://downloads.sourceforge.net/project/lcms/lcms/2.19.1/lcms2-2.19.1.tar.gz",
+      "patches": []
+    },
+    "luajit": {
+      "version": "2.1.1793383622",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "be7795d3cf7196053e93774dd559260ad02cdb9d6025e95ff0b2685494c6729a",
+        "url": "https://ghcr.io/v2/homebrew/core/luajit/blobs/sha256:be7795d3cf7196053e93774dd559260ad02cdb9d6025e95ff0b2685494c6729a"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "68514d2d918ddaf671a5558a1e5be60ab8227be6",
+      "source": "https://github.com/LuaJIT/LuaJIT/archive/ea9eb7edb5eac4a9d175d74523db34fac0fa5180.tar.gz",
+      "patches": []
+    },
+    "lz4": {
+      "version": "1.11.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "8c311d5e93bca17d53f8225dd8fabbb2626fa6ade09ff5713e3b85d428fec3bf",
+        "url": "https://ghcr.io/v2/homebrew/core/lz4/blobs/sha256:8c311d5e93bca17d53f8225dd8fabbb2626fa6ade09ff5713e3b85d428fec3bf"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "b20b4d40a2d50e5c607c198038f049bb8bd4b8de",
+      "source": "https://github.com/lz4/lz4/archive/refs/tags/v1.11.0.tar.gz",
+      "patches": []
+    },
+    "mpg123": {
+      "version": "1.33.7",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "9c77394d85530cafc6a0a753e98fa2a7f00e8df87e3e3c57411a7b896ce2e0f4",
+        "url": "https://ghcr.io/v2/homebrew/core/mpg123/blobs/sha256:9c77394d85530cafc6a0a753e98fa2a7f00e8df87e3e3c57411a7b896ce2e0f4"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "72abca8e23d21277ddd6212fba005a710a9cc14b",
+      "source": "https://www.mpg123.de/download/mpg123-1.33.7.tar.bz2",
+      "patches": []
+    },
+    "mujs": {
+      "version": "1.3.11",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "aa9870c50c9719b443e085dc8391d133971b66702d69752f1ecb48e71355e640",
+        "url": "https://ghcr.io/v2/homebrew/core/mujs/blobs/sha256:aa9870c50c9719b443e085dc8391d133971b66702d69752f1ecb48e71355e640"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "2241d5436cc833debc596929987171054e9a5edb",
+      "source": "https://mujs.com/downloads/mujs-1.3.11.tar.gz",
+      "patches": [
+        "upstream commit [`e21c6bfdce`](https://github.com/ccxvii/mujs/commit/e21c6bfdce374e19800f2455f45828a90fce39da)"
+      ]
+    },
+    "openssl@4": {
+      "version": "4.1.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "6fcbad388ef13f6f9481e91676e2ec1b49f0a3dbd473e838297a3c8850283978",
+        "url": "https://ghcr.io/v2/homebrew/core/openssl/4/blobs/sha256:6fcbad388ef13f6f9481e91676e2ec1b49f0a3dbd473e838297a3c8850283978"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "053fd40afd0c5c60d4b60341fc565acaa651c907",
+      "source": "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz",
+      "patches": []
+    },
+    "opus": {
+      "version": "1.6.1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "85d6f1e885117016478e468f92033f648d9bab05210708fe195cacefe5be8266",
+        "url": "https://ghcr.io/v2/homebrew/core/opus/blobs/sha256:85d6f1e885117016478e468f92033f648d9bab05210708fe195cacefe5be8266"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "bf4632e221b310995603957ae96e8c2c4a0909d9",
+      "source": "https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz",
+      "patches": []
+    },
+    "pcre2": {
+      "version": "10.49",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "0ec47d18c50f5770db2b3f07b5b85644284cc6ee8e07e23b11d2727e95932b77",
+        "url": "https://ghcr.io/v2/homebrew/core/pcre2/blobs/sha256:0ec47d18c50f5770db2b3f07b5b85644284cc6ee8e07e23b11d2727e95932b77"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "151cba496ddaff3a48177a9ce01078efe8f3bd0b",
+      "source": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
+      "patches": []
+    },
+    "rubberband": {
+      "version": "4.0.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "5ac29718f68b181de61e81dd42bc85cc74cb1fc4ed5fdca541a94224bc43feaa",
+        "url": "https://ghcr.io/v2/homebrew/core/rubberband/blobs/sha256:5ac29718f68b181de61e81dd42bc85cc74cb1fc4ed5fdca541a94224bc43feaa"
+      },
+      "licenceClass": "GPL",
+      "tapRevision": "a84a6e19bc5910fd168e5d7d4eb7f64e3c8df186",
+      "source": "https://breakfastquay.com/files/releases/rubberband-4.0.0.tar.bz2",
+      "patches": []
+    },
+    "shaderc": {
+      "version": "2026.4",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "1313ffbae9ac1559f7160cc89657ecd5fc324895ff46e15a4bd198ec3bbebec0",
+        "url": "https://ghcr.io/v2/homebrew/core/shaderc/blobs/sha256:1313ffbae9ac1559f7160cc89657ecd5fc324895ff46e15a4bd198ec3bbebec0"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "b24798157db4d8d43fde3cf7f65042329d172f15",
+      "source": "https://github.com/google/shaderc/archive/refs/tags/v2026.4.tar.gz",
+      "patches": []
+    },
+    "svt-av1": {
+      "version": "4.3.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "99c39895e407e8a344ceb3d4139b102cab2c35e1b380051b19b3896ad82975bc",
+        "url": "https://ghcr.io/v2/homebrew/core/svt-av1/blobs/sha256:99c39895e407e8a344ceb3d4139b102cab2c35e1b380051b19b3896ad82975bc"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "dfaa52661944c3a011cf55e094dd2b6c5d764186",
+      "source": "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.bz2",
+      "patches": []
+    },
+    "uchardet": {
+      "version": "0.0.8",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "171e31b14ade23db98fd45f32cebdd1c278ce5b5d629d4e3be7c81a56bee03a7",
+        "url": "https://ghcr.io/v2/homebrew/core/uchardet/blobs/sha256:171e31b14ade23db98fd45f32cebdd1c278ce5b5d629d4e3be7c81a56bee03a7"
+      },
+      "licenceClass": "LGPL",
+      "tapRevision": "578955ecb4fe3bd7333706cbc7a0dd00de33d878",
+      "source": "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz",
+      "patches": []
+    },
+    "vulkan-loader": {
+      "version": "1.4.363.0",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "4b99cecb4fe7115a6faf770cfa9e8f14426c24baa6e4566e2473fe5beedad5af",
+        "url": "https://ghcr.io/v2/homebrew/core/vulkan-loader/blobs/sha256:4b99cecb4fe7115a6faf770cfa9e8f14426c24baa6e4566e2473fe5beedad5af"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "75fb606a9ab3ad2faafd9d41354437221c7dbb72",
+      "source": "https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz",
+      "patches": []
+    },
+    "x264": {
+      "version": "r3222",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "a613d44ead5d3999270970f41283eadfad8001061faf063945def6b8fb5145f4",
+        "url": "https://ghcr.io/v2/homebrew/core/x264/blobs/sha256:a613d44ead5d3999270970f41283eadfad8001061faf063945def6b8fb5145f4"
+      },
+      "licenceClass": "GPL",
+      "tapRevision": "9ecddc07a2c404f80ded336430c69b3679136505",
+      "source": "https://code.videolan.org/videolan/x264.git",
+      "patches": [],
+      "sourceRevision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
+    },
+    "x265": {
+      "version": "4.3",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "d7a29d4ca9769865867553e82966934fa9bc28c82e28a5b3c7a58aab1b198aed",
+        "url": "https://ghcr.io/v2/homebrew/core/x265/blobs/sha256:d7a29d4ca9769865867553e82966934fa9bc28c82e28a5b3c7a58aab1b198aed"
+      },
+      "licenceClass": "GPL",
+      "tapRevision": "08bf4d0526dd2d20dce1f1e0eb513e484713a87a",
+      "source": "https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz",
+      "patches": []
+    },
+    "xz": {
+      "version": "5.8.4",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "c2724c0db0398134694b8366d30d14f4de376115fb54c559c331d5fd0474af76",
+        "url": "https://ghcr.io/v2/homebrew/core/xz/blobs/sha256:c2724c0db0398134694b8366d30d14f4de376115fb54c559c331d5fd0474af76"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "4ca805e1d96c7dfb40689ba0f975cc439d73ba30",
+      "source": "https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz",
+      "patches": []
+    },
+    "zimg": {
+      "version": "3.0.6",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "ee8314ce01c48102e3f977540d6095a444ceb8bce71f1868199c47cad4ce12e4",
+        "url": "https://ghcr.io/v2/homebrew/core/zimg/blobs/sha256:ee8314ce01c48102e3f977540d6095a444ceb8bce71f1868199c47cad4ce12e4"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "d84e00b5445a07a3b751b88415f7609fd18e0bf8",
+      "source": "https://github.com/sekrit-twc/zimg/archive/refs/tags/release-3.0.6.tar.gz",
+      "patches": []
+    },
+    "zstd": {
+      "version": "1.5.7_1",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "d72adf48460a8384b256f88061cd7b9df4977df7fa2e0794051d427db754a565",
+        "url": "https://ghcr.io/v2/homebrew/core/zstd/blobs/sha256:d72adf48460a8384b256f88061cd7b9df4977df7fa2e0794051d427db754a565"
+      },
+      "licenceClass": "permissive",
+      "tapRevision": "23f2c8d3be8ba7061d749d8827d5f26e838e8cbf",
+      "source": "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz",
+      "patches": []
+    }
+  },
+  "buildOnly": {
+    "vapoursynth": {
+      "version": "82",
+      "bottle": {
+        "tag": "arm64_sequoia",
+        "sha256": "498f5462de067440786390f281c8be2470adc1957cf89ae25cd6692ec5201a3a",
+        "url": "https://ghcr.io/v2/homebrew/core/vapoursynth/blobs/sha256:498f5462de067440786390f281c8be2470adc1957cf89ae25cd6692ec5201a3a"
+      },
+      "licenceClass": "LGPL",
+      "apiTapHead": "15bc123f63aa3862b5d38d31fa72b8e6d25e4ee7",
+      "source": "https://files.pythonhosted.org/packages/25/2e/1a5cb192ce26077c5afe9056a11b3a2d936c4e413b4fec5eee74d45bdb01/vapoursynth-82.tar.gz",
+      "patches": [],
+      "use": "headers and pkg-config file only, to configure libmpv (the VapourSynth integration of mpv is loaded at run time); not bundled",
+      "extract": [
+        "include",
+        "lib/pkgconfig",
+        "libexec/lib/*/site-packages/vapoursynth/include",
+        "libexec/lib/*/site-packages/vapoursynth/pkgconfig"
+      ]
+    },
+    "vulkan-headers": {
+      "version": "1.4.363.0",
+      "bottle": {
+        "tag": "all",
+        "sha256": "64cb4ed61848cac6cbe070562d383f6d50a402524dee42f2a19ec0546736fe10",
+        "url": "https://ghcr.io/v2/homebrew/core/vulkan-headers/blobs/sha256:64cb4ed61848cac6cbe070562d383f6d50a402524dee42f2a19ec0546736fe10"
+      },
+      "licenceClass": "permissive",
+      "apiTapHead": "15bc123f63aa3862b5d38d31fa72b8e6d25e4ee7",
+      "source": "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz",
+      "patches": [],
+      "extract": [
+        "include"
+      ],
+      "use": "Vulkan headers that the vulkan-loader pkg-config file points to, to configure libmpv; not bundled"
+    }
+  },
+  "sourceBuilt": {
+    "ffmpeg": {
+      "version": "9.0.2_flayer1",
+      "upstreamVersion": "9.0.2",
+      "kind": "source",
+      "licenceClass": "GPL",
+      "source": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+      "sourceSHA256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+      "sourceBytes": 12040788,
+      "signature": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz.asc",
+      "signingKeyFingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+      "recipeBasis": {
+        "formula": "ffmpeg",
+        "tapRevision": "e1b76dede00f5b34ee6488722499c7de7964daf1",
+        "formulaRevision": 1,
+        "bottle": "9.0.2_1"
+      },
+      "buildPrefix": "/opt/flayer-ffmpeg-build",
+      "configure": [
+        "--prefix=/opt/flayer-ffmpeg-build",
+        "--enable-shared",
+        "--enable-pthreads",
+        "--enable-version3",
+        "--cc=clang",
+        "--host-cflags=",
+        "--host-ldflags=",
+        "--disable-ffplay",
+        "--disable-doc",
+        "--disable-debug",
+        "--enable-gpl",
+        "--enable-libsvtav1",
+        "--enable-libopus",
+        "--enable-libx264",
+        "--enable-libmp3lame",
+        "--enable-libdav1d",
+        "--enable-libvmaf",
+        "--enable-libvpx",
+        "--enable-libx265",
+        "--enable-openssl",
+        "--enable-videotoolbox",
+        "--enable-audiotoolbox",
+        "--enable-neon",
+        "--enable-libmysofa"
+      ],
+      "deviationsFromBottle": [
+        "--disable-ffplay (needs SDL2, which is not bundled)",
+        "--disable-doc",
+        "--disable-debug",
+        "--enable-libmysofa",
+        "neutral --prefix",
+        "yadif_videotoolbox is not built (needs the Metal compiler of Xcode, which the build machine does not have)"
+      ],
+      "patches": [],
+      "embedded": [
+        {
+          "name": "libmysofa",
+          "version": "1.3.5",
+          "licence": "BSD-3-Clause (as written in its LICENSE; the Speex resampler, the Xiph.org-derived headers and a kd-tree carry their own BSD-3-Clause notices)",
+          "source": "https://github.com/hoene/libmysofa/archive/refs/tags/v1.3.5.tar.gz",
+          "sourceSHA256": "f29508c335c83d8703f943ffc9ca783ac39aca84e851357f13a55af0f8143137",
+          "sourceBytes": 208427964,
+          "sourceCommit": "6cc5b15a73e9bd97810d03767082edda7f315881",
+          "linking": "static, into libavfilter"
+        }
+      ],
+      "linkedBottles": [
+        "dav1d",
+        "lame",
+        "libvmaf",
+        "libvpx",
+        "openssl@4",
+        "opus",
+        "svt-av1",
+        "x264",
+        "x265",
+        "xz"
+      ],
+      "requiredFilters": [
+        "sofalizer"
+      ]
+    }
+  }
+}

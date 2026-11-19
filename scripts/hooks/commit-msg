@@ -1,0 +1,199 @@
+#!/bin/sh
+# Verification stamp gate for commit messages. See CLAUDE.md, sections 2.10 and 3.1.
+#
+# Every commit message carries exactly one line saying how the change was verified:
+#
+#     Verified: <what was actually run and how it went>
+#     Verified: none (<reason>)
+#
+# Mode comes from `git config flayer.verifyGate`:
+#     off      do nothing
+#     observe  (default) never block; record commits that would have been blocked
+#     enforce  block a commit without a valid stamp. After two blocks in a row in the
+#              same working tree the next attempt is let through and recorded, so a
+#              session cannot dead-lock on the gate. If the block counter cannot be
+#              stored (<git dir>/flayer-verify-gate.blocks is unwritable, or a
+#              directory), the attempt is let through at once and recorded.
+#
+# Exempt from the stamp (never blocked, and the block counter is left alone):
+#     merge commits   a merge being concluded (MERGE_HEAD exists in this working tree's
+#                     git dir); the merged commits carry their own stamps
+#     fixup!/squash!/amend! subjects   meant to be folded into another commit
+#     Both are recorded with outcome "exempt" (detail "merge commit" or "fixup/squash
+#     commit") unless the message carries a valid stamp, so that a fixup that was never
+#     squashed can be found afterwards.
+#
+# The "none" form. The stamp counts as the "none" form only when its lower-cased text is
+# exactly "none" (trailing white space ignored), or "none" followed by optional white space
+# and then "(". In that form a reason in a closed pair of parentheses is required, and the
+# reason must contain at least one character that is neither white space nor a parenthesis:
+# "none", "none ()", "none (  )", "none (docs", "none (()", "none (())" and "none ( ( )" are
+# refused; "none (a) b", "None (docs only)" and "none(x)" are accepted. Anything else that merely
+# begins with "none" is an ordinary stamp: "none of the 12 tests failed", "nonexistent-file
+# case passes", "none-ish edge", and also "none." , "none - docs" and "none: because"
+# (none of these is "none" + optional white space + "("), so they are accepted as written.
+#
+# Comment lines are dropped using core.commentChar (a single character; "auto", an empty
+# value or anything longer counts as "#"), and so is everything from the scissors line
+# "<char> ------------------------ >8 ------------------------" on.
+#
+# Record: <git common dir>/flayer-verify-gate.log, one line per event, tab separated:
+#     UTC time, mode, outcome, branch, detail, subject
+# Outcomes: would-block (observe), blocked, passed-through, exempt.
+#
+# What the gate does not see
+#     git runs the commit-msg hook only for commits that go through `git commit` or
+#     `git merge`. Observed with git version 2.54.0 (Apple Git-157), in a throw-away
+#     repository, a hook that logs every run:
+#       git revert            hook NOT run: with --no-edit, with the default (editor
+#                             answering at once), with -e, and for a range of two commits
+#       git cherry-pick       hook NOT run: with --no-edit, default, -e, -x, and for a range
+#       git rebase            hook NOT run for replayed commits (plain `git rebase <upstream>`)
+#                             nor for `rebase -i` pick, squash or fixup (the squashed result
+#                             had the text of both messages, so it can carry two Verified:
+#                             lines, and nothing checks it); the hook IS run for the
+#                             `reword` step of `rebase -i` (a plain `git commit --amend`
+#                             also runs it)
+#       git commit --no-verify   hook NOT run (also skips pre-commit); same for
+#                             `git merge --no-verify`
+#     These commits are neither blocked nor recorded, so the log cannot show them. Squash
+#     and fixup results from the editor were observed only with the editor answering at
+#     once (GIT_EDITOR=true); a hand-edited message there is not checked either.
+#     Commits without a stamp, whatever way they were made, are listed by:
+#         git log --format='%h %s' --invert-grep --grep='^Verified:' <base>..HEAD
+#     (a commit is listed when no line of its message starts with "Verified:"; an invalid
+#     stamp such as an empty one is not listed. Needs git 2.4 or later.)
+#
+# Install (always from the base branch, never from the change under review):
+#     git show <base>:scripts/hooks/commit-msg > "$(git rev-parse --git-common-dir)/hooks/commit-msg"
+#     chmod +x "$(git rev-parse --git-common-dir)/hooks/commit-msg"
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+message_file=${1:-}
+if [ -z "$message_file" ] || [ ! -f "$message_file" ]; then
+    echo "flayer verify gate: no commit message file given" >&2
+    exit 0
+fi
+
+mode=$(git config --get flayer.verifyGate 2>/dev/null || true)
+[ -n "$mode" ] || mode=observe
+case "$mode" in
+    off) exit 0 ;;
+    observe | enforce) ;;
+    *)
+        echo "flayer verify gate: unknown mode '$mode' in flayer.verifyGate; treating it as observe" >&2
+        mode=observe
+        ;;
+esac
+
+common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || exit 0
+git_dir=$(git rev-parse --git-dir 2>/dev/null) || exit 0
+log_file="$common_dir/flayer-verify-gate.log"
+state_file="$git_dir/flayer-verify-gate.blocks"
+
+comment_char=$(git config --get core.commentChar 2>/dev/null || true)
+case "$comment_char" in
+    '' | auto | ' ' | '	') comment_char='#' ;;
+esac
+[ "${#comment_char}" -eq 1 ] || comment_char='#'
+
+# The message without comment lines and without the diff that `git commit -v` appends.
+# Carriage returns (a message written with CRLF line endings) are dropped first.
+body=$(tr -d '\r' <"$message_file" | COMMENT_CHAR=$comment_char awk '
+    BEGIN { c = ENVIRON["COMMENT_CHAR"] }
+    substr($0, 1, 1) == c && substr($0, 2) ~ /^ -+ >8 -+$/ { exit }
+    substr($0, 1, 1) == c { next }
+    { print }
+')
+subject=$(printf '%s\n' "$body" | sed -n '/[^[:space:]]/{p;q;}' | tr '\t' ' ')
+
+# Exempt kinds: a merge being concluded, and commits meant to be folded into another one.
+exempt=
+if [ -f "$git_dir/MERGE_HEAD" ]; then
+    exempt="merge commit"
+else
+    case "$subject" in
+        'fixup! '* | 'squash! '* | 'amend! '*) exempt="fixup/squash commit" ;;
+    esac
+fi
+
+stamp=$(printf '%s\n' "$body" | sed -n 's/^Verified:[[:space:]]*//p' | sed -n '1p')
+stamp_lines=$(printf '%s\n' "$body" | grep -c '^Verified:' || true)
+
+problem=
+if [ "$stamp_lines" -eq 0 ]; then
+    problem="no 'Verified:' line"
+elif [ "$stamp_lines" -gt 1 ]; then
+    problem="more than one 'Verified:' line"
+elif [ -z "$(printf '%s' "$stamp" | tr -d '[:space:]')" ]; then
+    problem="the 'Verified:' line is empty"
+else
+    lowered=$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')
+    trimmed=$(printf '%s' "$lowered" | sed 's/[[:space:]]*$//')
+    none_form=
+    if [ "$trimmed" = none ] || printf '%s' "$lowered" | grep -Eq '^none[[:space:]]*\('; then
+        none_form=1
+    fi
+    if [ -n "$none_form" ]; then
+        reason=
+        if printf '%s' "$lowered" | grep -Eq '^none[[:space:]]*\(.*\)'; then
+            reason=$(printf '%s' "$stamp" | sed -e 's/^[^(]*(//' -e 's/)[^)]*$//' | tr -d '[:space:]()')
+        fi
+        [ -n "$reason" ] || problem="'Verified: none' needs a reason in parentheses"
+    fi
+fi
+
+record() {
+    # $1 = outcome word, $2 = detail
+    stamp_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$stamp_time" "$mode" "$1" "$branch" "$2" "$subject" >>"$log_file" 2>/dev/null || true
+}
+
+if [ -z "$problem" ]; then
+    # A valid stamp resets the count, except on exempt commits, which never touch it.
+    [ -n "$exempt" ] || rm -f "$state_file" 2>/dev/null
+    exit 0
+fi
+
+if [ -n "$exempt" ]; then
+    record exempt "$exempt"
+    echo "flayer verify gate ($mode): $exempt, not checked; recorded as exempt." >&2
+    exit 0
+fi
+
+if [ "$mode" = observe ]; then
+    record would-block "$problem"
+    echo "flayer verify gate (observe): $problem. This commit would be blocked in enforce mode." >&2
+    echo "  Add a line 'Verified: <what was run and how it went>' or 'Verified: none (<reason>)'." >&2
+    exit 0
+fi
+
+blocks=0
+if [ -f "$state_file" ]; then
+    blocks=$(sed -n '1p' "$state_file" 2>/dev/null | tr -cd '0-9')
+    [ -n "$blocks" ] || blocks=0
+fi
+
+if [ "$blocks" -ge 2 ]; then
+    rm -f "$state_file" 2>/dev/null
+    record passed-through "$problem"
+    echo "flayer verify gate (enforce): $problem. Blocked twice already, so this attempt is let through and recorded." >&2
+    exit 0
+fi
+
+next=$((blocks + 1))
+if ! { printf '%s\n' "$next" >"$state_file"; } 2>/dev/null; then
+    reason="the block count could not be stored in $state_file"
+    record passed-through "$reason; $problem"
+    echo "flayer verify gate (enforce): $problem. Not blocked, because $reason; this attempt is let through and recorded." >&2
+    exit 0
+fi
+record blocked "$problem"
+echo "flayer verify gate (enforce): commit blocked: $problem." >&2
+echo "  Add a line 'Verified: <what was run and how it went>' or 'Verified: none (<reason>)'." >&2
+echo "  See CLAUDE.md, section 3.1. Block $next of 2 before the gate lets an attempt through." >&2
+exit 1

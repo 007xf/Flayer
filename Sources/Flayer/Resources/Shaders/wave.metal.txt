@@ -1,0 +1,42 @@
+// Flayer - port of the MPC-HC shader "wave.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/da6407dd4522973ce5e6b152b4264d88acac7595/src/apps/mplayerc/res/shaders/wave.psh  (MPC-HC release_v1_5_2_3456)
+// Copyright (C) the MPC-HC project authors (author list: src/apps/mplayerc/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: wave
+// Flayer adaptation: output alpha is kept from the source (opaque for generated pixels); MPC-HC's Direct3D 9 path ignored alpha.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float clock = params[0].x;
+    float amplitude = params[0].y;   // MPC-HC: 1/20 (literal "/20")
+    float period = params[0].z;      // MPC-HC: 0.3 (literal "/0.3")
+    float2 tex = in.texCoord;
+    float4 c0 = float4(0.0, 0.0, 0.0, 1.0);
+
+    tex.x += sin(tex.x + clock / period) * amplitude;
+    tex.y += sin(tex.x + clock / period) * amplitude;
+
+    if (tex.x >= 0.0 && tex.x <= 1.0 && tex.y >= 0.0 && tex.y <= 1.0) {
+        c0 = source.sample(smp, tex);
+    }
+
+    return c0;
+}

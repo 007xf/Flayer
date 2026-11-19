@@ -1,0 +1,864 @@
+{
+  "schemaVersion": 1,
+  "ports": [
+    {
+      "id": "bt601To709",
+      "name": "BT.601 to BT.709 matrix",
+      "source": "bt601To709.metal.txt",
+      "sha256": "57b3d6007d2b48516a2a711b99be7a2a766e88aa727754fa6dde9011f9716fe5",
+      "resource": "bt601To709.glsl",
+      "kind": "flayer-original",
+      "license": "GPL-3.0-or-later",
+      "parameters": [],
+      "limitations": []
+    },
+    {
+      "id": "contour",
+      "name": "Contour (edge detect)",
+      "source": "contour.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/contour.psh",
+      "sourceSHA256": "5c64def6973221aa290b38a57798ec0f6c0c859b5000e4936bb14fc3327cea8a",
+      "sha256": "8f2a59500a9850f1a88684265eee66eb0308e2eb965c918646baeee1c8df7a9f",
+      "resource": "contour.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "offsetPixels",
+          "kind": "float",
+          "defaultValue": 4.0,
+          "minimum": 0.5,
+          "maximum": 16.0,
+          "displayName": "Neighbour offset in pixels"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "deinterlaceBlend",
+      "name": "Deinterlace (blend)",
+      "source": "deinterlaceBlend.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/deinterlace (blend).psh",
+      "sourceSHA256": "da356aa48daa031da9bb439514844a3f5d441b9db5546edc423af5d9fba4baab",
+      "sha256": "2a77ee3918c86d17cffbf84bce37e353e2c81af426e6e9a36880fd64dc3b8566",
+      "resource": "deinterlaceBlend.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "denoise",
+      "name": "Denoise",
+      "source": "denoise.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/denoise.psh",
+      "sourceSHA256": "6d45f026fb413270c27372aa8d8c05807dbde00e3fc2a39f5b044ba4a566968d",
+      "sha256": "8c2c795b6975b99be47739a74a492f1a301b020d023b06f5cf6228ee56ccdf2e",
+      "resource": "denoise.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "startRadius",
+          "kind": "float",
+          "defaultValue": 0.1,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Initial tap radius in pixels"
+        },
+        {
+          "key": "radiusStep",
+          "kind": "float",
+          "defaultValue": 0.1,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Radius increment per iteration"
+        },
+        {
+          "key": "iterations",
+          "kind": "float",
+          "defaultValue": 16.0,
+          "minimum": 1.0,
+          "maximum": 32.0,
+          "displayName": "Number of averaging iterations"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "edgeSharpenJimRo",
+      "name": "EdgeSharpen v1.1 (jim.ro)",
+      "source": "edgeSharpenJimRo.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/EdgeSharpen.psh",
+      "sourceSHA256": "5644a4c80728f61483fc128bb7d39c5613ea1d77b0f9d85f34e3d0bd4522d40a",
+      "sha256": "255216fd7714a14aa710b9a4a45226430e7da42b6d68f9c435bf0b8f679cdc73",
+      "resource": "edgeSharpenJimRo.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "edgeThreshold",
+          "kind": "float",
+          "defaultValue": 0.2,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Prewitt edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Centre tap gain"
+        },
+        {
+          "key": "sharpenVal1",
+          "kind": "float",
+          "defaultValue": 0.125,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Neighbour tap gain"
+        },
+        {
+          "key": "nbPixel",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Kernel radius in pixels"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595",
+      "tunables": [
+        {
+          "define": "STRENGTH",
+          "default": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "强度（0 为无变化，1 为原版）"
+        },
+        {
+          "define": "LIMIT_MARGIN",
+          "default": -1.0,
+          "min": -1.0,
+          "max": 0.2,
+          "label": "过冲限制边距（-1 为关闭）"
+        },
+        {
+          "define": "LIMIT_SOFT",
+          "default": 1,
+          "min": 0,
+          "max": 1,
+          "integer": true,
+          "label": "平滑限幅（1 平滑，0 硬限幅）"
+        }
+      ]
+    },
+    {
+      "id": "emboss",
+      "name": "Emboss",
+      "source": "emboss.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/emboss.psh",
+      "sourceSHA256": "b2fb4b8a50144e2d826f5e7ae17dd9f04da38ef8968c9901d7d996c73c9783f3",
+      "sha256": "b038cafc878dbd1411873f1a40b8e9a16fa75e76ae5d5fe8a07c86444551cffc",
+      "resource": "emboss.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "grayscale",
+      "name": "Grayscale",
+      "source": "grayscale.metal.txt",
+      "originalFile": "src/mpc-hc/res/shaders/grayscale.psh",
+      "sourceSHA256": "f96a99fa68b1348230848c00421260158a121869b0c54e3ccfc08c1252c96fdb",
+      "sha256": "cbbc9734192278be7ceebce8c0cbd9d4b9acf61272590a721b1ad44feb58577f",
+      "resource": "grayscale.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [],
+      "limitations": [],
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "invert",
+      "name": "Invert",
+      "source": "invert.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/invert.psh",
+      "sourceSHA256": "6286cb02f9b5a530d87a7a18871cd3abe929f14c0508cb8d1472db7d06c9dd65",
+      "sha256": "1b9ac5ffda88b810cdb9cfb4d79928e1063d5188ea3438f0c7573b76797a67ec",
+      "resource": "invert.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "letterbox",
+      "name": "Letterbox",
+      "source": "letterbox.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/letterbox.psh",
+      "sourceSHA256": "af83a6f58e8d86f30767cc92b95faa653de2c9da5d856237a3fffaef5b136aeb",
+      "sha256": "a788e4b2967f006c14fce5d48522e1459793119e51772e0f14e42de0eabffce6",
+      "resource": "letterbox.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "targetAspectWidth",
+          "kind": "float",
+          "defaultValue": 16.0,
+          "minimum": 1.0,
+          "maximum": 64.0,
+          "displayName": "Target aspect width"
+        },
+        {
+          "key": "targetAspectHeight",
+          "kind": "float",
+          "defaultValue": 9.0,
+          "minimum": 1.0,
+          "maximum": 64.0,
+          "displayName": "Target aspect height"
+        },
+        {
+          "key": "imageWidth",
+          "kind": "imageW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input width in pixels"
+        },
+        {
+          "key": "imageHeight",
+          "kind": "imageH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input height in pixels"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "levels",
+      "name": "Levels (16-235 remap)",
+      "source": "levels.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/levels.psh",
+      "sourceSHA256": "d634197b92ab3c907ec963b0aaa401e1d3cb21ac8a3894c9fda146e7fc72d969",
+      "sha256": "150d6497281d777b835b70ea9540ac38121849ee85c954e5c18ca70617229ef8",
+      "resource": "levels.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "inputMin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Input black point"
+        },
+        {
+          "key": "inputMax",
+          "kind": "float",
+          "defaultValue": 0.9215686,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Input white point"
+        },
+        {
+          "key": "outputMin",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Output black point"
+        },
+        {
+          "key": "outputMax",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Output white point"
+        },
+        {
+          "key": "gamma",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.1,
+          "maximum": 4.0,
+          "displayName": "Gamma applied after the range remap"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "levels2",
+      "name": "Levels (SD only)",
+      "source": "levels2.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/levels2.psh",
+      "sourceSHA256": "4297ac6ea9fdfc8973d8175dabd632ab798f726e19a1aaced1e4c93eb9de0b3d",
+      "sha256": "dbdfdb8257963fa83246e429644b0f5017e6e3a9ff49cc8122b0c2e81cc46472",
+      "resource": "levels2.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "inputMin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Input black point"
+        },
+        {
+          "key": "imageHeight",
+          "kind": "imageH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: input height in pixels"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "nightVision",
+      "name": "Night vision",
+      "source": "nightVision.metal.txt",
+      "originalFile": "src/mpc-hc/res/shaders/nightvision.psh",
+      "sourceSHA256": "174182f92c2000e56d05d9856b0cf05c3206aefec8ee4bbf141ccb7ab23808c8",
+      "sha256": "677f04f3823261fdac599801f01aacfeaff4a635b06f6371a76912ac54717722",
+      "resource": "nightVision.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [],
+      "limitations": [],
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "procamp",
+      "name": "ProcAmp",
+      "source": "procamp.metal.txt",
+      "originalFile": "src/mpc-hc/res/shaders/procamp.psh",
+      "sourceSHA256": "20afe38ecd65c769b32725bdb64823bc0b07e764c35fd1ecdc6bde01ffa3d06e",
+      "sha256": "c38e2b13fd7ae16d0551ac4717080464a9a333f2ba3468b49de7868466112e80",
+      "resource": "procamp.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "brightness",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": -1.0,
+          "maximum": 1.0,
+          "displayName": "Luma brightness offset"
+        },
+        {
+          "key": "contrast",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 10.0,
+          "displayName": "Luma contrast"
+        },
+        {
+          "key": "hue",
+          "kind": "float",
+          "defaultValue": 0.0,
+          "minimum": -180.0,
+          "maximum": 180.0,
+          "displayName": "Chroma hue rotation in degrees"
+        },
+        {
+          "key": "saturation",
+          "kind": "float",
+          "defaultValue": 1.0,
+          "minimum": 0.0,
+          "maximum": 10.0,
+          "displayName": "Chroma saturation"
+        },
+        {
+          "key": "ymin",
+          "kind": "float",
+          "defaultValue": 0.0627451,
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "displayName": "Luma black point (16/255)"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    },
+    {
+      "id": "sharpen",
+      "name": "Sharpen (3x3)",
+      "source": "sharpen.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/sharpen.psh",
+      "sourceSHA256": "bc417a18bfb878a309d5b999ef40002291128ec2eb2aedccb8a914d2a176dc97",
+      "sha256": "b1908a87c9ed42dad2d086e28411258ad1fa2920940db537db94d102d4491b75",
+      "resource": "sharpen.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "effectWidth",
+          "kind": "float",
+          "defaultValue": 1.6,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Kernel radius in pixels"
+        },
+        {
+          "key": "val0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Centre tap gain"
+        },
+        {
+          "key": "val1",
+          "kind": "float",
+          "defaultValue": -0.125,
+          "minimum": -2.0,
+          "maximum": 0.0,
+          "displayName": "Neighbour tap gain (usually negative)"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595",
+      "tunables": [
+        {
+          "define": "STRENGTH",
+          "default": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "强度（0 为无变化，1 为原版）"
+        },
+        {
+          "define": "LIMIT_MARGIN",
+          "default": -1.0,
+          "min": -1.0,
+          "max": 0.2,
+          "label": "过冲限制边距（-1 为关闭）"
+        },
+        {
+          "define": "LIMIT_SOFT",
+          "default": 1,
+          "min": 0,
+          "max": 1,
+          "integer": true,
+          "label": "平滑限幅（1 平滑，0 硬限幅）"
+        }
+      ]
+    },
+    {
+      "id": "sharpenComplex",
+      "name": "SharpenComplex (jim.ro)",
+      "source": "sharpenComplex.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/SharpenComplex.psh",
+      "sourceSHA256": "9fd3bf15925c2dce229be12643b5165a05ff7a82cea17296e8a87b713fe677e5",
+      "sha256": "6f81d30ebc8ff3b16cecb791d00530709f217704ecfcd69e0da8c261e8e83d7f",
+      "resource": "sharpenComplex.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "edgeThreshold",
+          "kind": "float",
+          "defaultValue": 0.3,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sobel edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Sharpened centre gain"
+        },
+        {
+          "key": "sharpenVal1",
+          "kind": "float",
+          "defaultValue": 0.125,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sharpened neighbour gain"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595",
+      "tunables": [
+        {
+          "define": "STRENGTH",
+          "default": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "强度（0 为无变化，1 为原版）"
+        },
+        {
+          "define": "LIMIT_MARGIN",
+          "default": -1.0,
+          "min": -1.0,
+          "max": 0.2,
+          "label": "过冲限制边距（-1 为关闭）"
+        },
+        {
+          "define": "LIMIT_SOFT",
+          "default": 1,
+          "min": 0,
+          "max": 1,
+          "integer": true,
+          "label": "平滑限幅（1 平滑，0 硬限幅）"
+        }
+      ]
+    },
+    {
+      "id": "sharpenComplex2",
+      "name": "SharpenComplex2",
+      "source": "sharpenComplex2.metal.txt",
+      "originalFile": "src/mpc-hc/res/shaders/SharpenComplex2.psh",
+      "sourceSHA256": "0e65a687d51151b83baad94d9ece8746f864091dd1466f8e5db3505a44f32ebf",
+      "sha256": "1cedbd48298c255eccfb4575cba3ff4a7bdd9ea64ac2163d463610ef9e28ac46",
+      "resource": "sharpenComplex2.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "mean",
+          "kind": "float",
+          "defaultValue": 0.6,
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "displayName": "Blur radius scale"
+        },
+        {
+          "key": "coefBlur",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Blur subtraction gain"
+        },
+        {
+          "key": "sharpenEdge",
+          "kind": "float",
+          "defaultValue": 0.2,
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "displayName": "Sobel edge threshold"
+        },
+        {
+          "key": "sharpenVal0",
+          "kind": "float",
+          "defaultValue": 2.0,
+          "minimum": 0.0,
+          "maximum": 8.0,
+          "displayName": "Sharpened centre gain"
+        },
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084",
+      "tunables": [
+        {
+          "define": "STRENGTH",
+          "default": 1.0,
+          "min": 0.0,
+          "max": 2.0,
+          "label": "强度（0 为无变化，1 为原版）"
+        },
+        {
+          "define": "LIMIT_MARGIN",
+          "default": -1.0,
+          "min": -1.0,
+          "max": 0.2,
+          "label": "过冲限制边距（-1 为关闭）"
+        },
+        {
+          "define": "LIMIT_SOFT",
+          "default": 1,
+          "min": 0,
+          "max": 1,
+          "integer": true,
+          "label": "平滑限幅（1 平滑，0 硬限幅）"
+        }
+      ]
+    },
+    {
+      "id": "sphere",
+      "name": "Sphere (ray-traced)",
+      "source": "sphere.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/sphere.psh",
+      "sourceSHA256": "c16da9b5b67d32ea0b94f1da6db51743782a634ad9b4b9cbd668fb8ba3aed704",
+      "sha256": "f90fd2c774f52f1e46bb80c9e43a0fb9da5fd33a58c03af8a3119cbb97adaebb",
+      "resource": "sphere.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        },
+        {
+          "key": "radius",
+          "kind": "float",
+          "defaultValue": 0.65,
+          "minimum": 0.05,
+          "maximum": 1.5,
+          "displayName": "Sphere radius"
+        }
+      ],
+      "limitations": [
+        "Animation uses frame/60, not source PTS"
+      ],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "spotlight",
+      "name": "Spotlight",
+      "source": "spotlight.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/spotlight.psh",
+      "sourceSHA256": "ea7ca52a8e6baafba9af89367e8afd4cccc35f53c693564349c243465416ba6a",
+      "sha256": "ea0e658c8b69932232fc66c86c9cff1e28acc01c18d93255090ddcb93888c410",
+      "resource": "spotlight.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        }
+      ],
+      "limitations": [
+        "Animation uses frame/60, not source PTS"
+      ],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "wave",
+      "name": "Wave",
+      "source": "wave.metal.txt",
+      "originalFile": "src/apps/mplayerc/res/shaders/wave.psh",
+      "sourceSHA256": "3435766982d78cf73f477b7e711884dc117f142f1e6a83d4eb00d5b93a0d6bf7",
+      "sha256": "70c6d2f974fde6505cf1f99da67970bc7d51b387c5a1da68f4c894045458c49d",
+      "resource": "wave.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "time",
+          "kind": "time",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: composition time in seconds"
+        },
+        {
+          "key": "amplitude",
+          "kind": "float",
+          "defaultValue": 0.05,
+          "minimum": 0.0,
+          "maximum": 0.5,
+          "displayName": "Wave amplitude in normalized units"
+        },
+        {
+          "key": "period",
+          "kind": "float",
+          "defaultValue": 0.3,
+          "minimum": 0.01,
+          "maximum": 10.0,
+          "displayName": "Clock time scale"
+        }
+      ],
+      "limitations": [
+        "Animation uses frame/60, not source PTS"
+      ],
+      "upstreamCommit": "da6407dd4522973ce5e6b152b4264d88acac7595"
+    },
+    {
+      "id": "yv12ChromaUpsampling",
+      "name": "YV12 chroma upsampling fix",
+      "source": "yv12ChromaUpsampling.metal.txt",
+      "originalFile": "src/mpc-hc/res/shaders/YV12ChromaUpsampling.psh",
+      "sourceSHA256": "fb2aaf531c601dadd0c832693211bfb43491856c7ae7466d4bfebe3d5111b14c",
+      "sha256": "bddfbde9d3ee62fd0705e70214a1af6a4e825746a668f2f8875a2873b99c6aae",
+      "resource": "yv12ChromaUpsampling.glsl",
+      "kind": "mpc-hc-port",
+      "license": "GPL-3.0-or-later (MPC-HC)",
+      "parameters": [
+        {
+          "key": "texelWidth",
+          "kind": "texelW",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input width"
+        },
+        {
+          "key": "texelHeight",
+          "kind": "texelH",
+          "defaultValue": 0.0,
+          "minimum": 0.0,
+          "maximum": 0.0,
+          "displayName": "auto: 1 / input height"
+        }
+      ],
+      "limitations": [],
+      "upstreamCommit": "f7c5f5ef244a771d2c796f1db29c6f2826a63084"
+    }
+  ]
+}

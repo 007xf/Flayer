@@ -1,0 +1,68 @@
+// Flayer - port of the MPC-HC shader "SharpenComplex2.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/f7c5f5ef244a771d2c796f1db29c6f2826a63084/src/mpc-hc/res/shaders/SharpenComplex2.psh  (MPC-HC 1.6.8)
+// Copyright (C) the MPC-HC project authors (author list: docs/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: sharpenComplex2
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float mean = params[0].x;
+    float coefBlur = params[0].y;
+    float sharpenEdge = params[0].z;
+    float sval0 = params[0].w;
+    float texelW = params[1].x;
+    float texelH = params[1].y;
+    float dx = mean * texelW;
+    float dy = mean * texelH;
+    float2 uv = in.texCoord;
+
+    float4 orig = source.sample(smp, uv);
+    float4 c1 = source.sample(smp, uv + float2(-dx, -dy));
+    float4 c2 = source.sample(smp, uv + float2(0.0, -dy));
+    float4 c3 = source.sample(smp, uv + float2(dx, -dy));
+    float4 c4 = source.sample(smp, uv + float2(-dx, 0.0));
+    float4 c5 = source.sample(smp, uv + float2(dx, 0.0));
+    float4 c6 = source.sample(smp, uv + float2(-dx, dy));
+    float4 c7 = source.sample(smp, uv + float2(0.0, dy));
+    float4 c8 = source.sample(smp, uv + float2(dx, dy));
+
+    float4 flou = (c1 + c3 + c6 + c8 + 2.0 * (c2 + c4 + c5 + c7) + 4.0 * orig) * 0.0625;
+    float4 corrected = (1.0 + coefBlur) * orig - coefBlur * flou;
+
+    c1 = source.sample(smp, uv + float2(-texelW, -texelH));
+    c2 = source.sample(smp, uv + float2(0.0, -texelH));
+    c3 = source.sample(smp, uv + float2(texelW, -texelH));
+    c4 = source.sample(smp, uv + float2(-texelW, 0.0));
+    c5 = source.sample(smp, uv + float2(texelW, 0.0));
+    c6 = source.sample(smp, uv + float2(-texelW, texelH));
+    c7 = source.sample(smp, uv + float2(0.0, texelH));
+    c8 = source.sample(smp, uv + float2(texelW, texelH));
+
+    float d1 = ((c3 + 2.0 * c5 + c8) - (c1 + 2.0 * c4 + c6)).x;
+    c1 += c3;
+    c6 += c8;
+    float d2 = ((c6 + 2.0 * c7) - (c1 + 2.0 * c2)).x;
+    float sval1 = (sval0 - 1.0) / 8.0;
+    if (sqrt(d1 * d1 + d2 * d2) > sharpenEdge) {
+        return orig * sval0 - (c1 + c2 + c4 + c5 + c6 + c7) * sval1;
+    }
+    return corrected;
+}

@@ -1,0 +1,288 @@
+import AppKit
+import SwiftUI
+
+extension FlayerRenderSurfaces {
+    private static let narrow700 = CGSize(width: 700, height: 720)
+    private static let narrow520 = CGSize(width: 520, height: 720)
+
+    /// The home screen in the main window: the real chrome view over the video stand-in, on the home fixture's library.
+    static func homeStage(_ env: FlayerRenderEnv, _ scene: FlayerRenderHomeFixture.Scene, whiteHero: Bool = false, dropTargeted: Bool = false,
+                          scrolled: Bool = false, recentsPage: Bool = false, launchProgress: Double? = nil, configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
+        guard let fixture = try? env.fixture.homeFixture() else { return FlayerRenderBuilt(view: NSView()) }
+        fixture.reset()
+        fixture.install(scene)
+        configure(fixture.session)
+        FlayerRenderHome.prepare(fixture.session, whiteHero: whiteHero, keyArt: scene == .many)
+        let root = FlayerCanvasView(frame: NSRect(origin: .zero, size: env.size))
+        root.showsMedia = false
+        pin(videoLayer(env), in: root)
+        let session = fixture.session
+        let context = FlayerSnapshotContext(standInGlass: true, legacyMaterials: env.options.legacyMaterials, launchProgress: launchProgress,
+                                            homeScrolled: scrolled, dropTargeted: dropTargeted, homeRecentsPage: recentsPage)
+        let chrome = NSHostingView(rootView: AnyView(PlayerChromeView(session: session)
+            .environment(\.flayerKeyboardFocus, session.ui.keyboardFocus)
+            .flayerTextScaleRoot()
+            .flayerHostedRoot()
+            .environment(\.flayerSnapshot, context)
+            .environment(\.flayerAccessibility, env.options.accessibilityOverride)))
+        chrome.sizingOptions = []
+        pin(chrome, in: root)
+        var built = FlayerRenderBuilt(view: root)
+        built.configureWindow = { FlayerWindowController.configureWindow($0, showsMedia: false) }
+        built.notes.append("Titles, files and posters are invented; the posters are drawn in code. The library is the home fixture's own.")
+        return built
+    }
+
+    static let home: [FlayerRenderSurface] = [
+        .init(name: "home-many", group: "home", usesWindowSize: true) { homeStage($0, .many) },
+        .init(name: "home-few", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .few)
+            built.notes.append("Three titles on the wall, the first-time online-matching notice and the opening actions beside the wall.")
+            return built
+        },
+        .init(name: "home-first-launch", group: "home", usesWindowSize: true) { homeStage($0, .first) },
+        .init(name: "home-first-launch-wrap", group: "home", size: CGSize(width: 968, height: 720)) { env in
+            var built = homeStage(env, .first)
+            built.notes.append("A 968 pt window, the narrowest one with the sidebar: the caption of one action card wraps to two lines; the three cards keep one height.")
+            return built
+        },
+        .init(name: "home-action-cards-wrap", group: "home", size: CGSize(width: 640, height: 220)) { env in
+            // The real captions fit on one line at every window width in this font, so the wrapping case is built from a
+            // fixture caption (not a user-visible string): the three cards must still share one height.
+            let cards = FlayerEqualHeightRow(spacing: FlayerMetrics.homeCardRowGap) {
+                FlayerActionCard(symbol: "folder", title: "Open", caption: "Short caption", layout: .vertical, fillsHeight: true) {}
+                FlayerActionCard(symbol: "link", title: "Paste", caption: "A caption long enough that it has to wrap onto a second line in a card this narrow", layout: .vertical, fillsHeight: true) {}
+                FlayerActionCard(symbol: "dot.radiowaves.left.and.right", title: "Live", caption: "Another short caption", layout: .vertical, fillsHeight: true) {}
+            }
+            .padding(FlayerSpace.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(FlayerPalette.Surface.background)
+            .flayerFamilyRoot(.surface)
+            .flayerTextScaleRoot()
+            var built = FlayerRenderBuilt(view: env.host(cards))
+            built.notes.append("Fixture captions: one wraps to two lines, and all three cards share the taller height.")
+            return built
+        },
+        .init(name: "home-drag-over", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .many, dropTargeted: true)
+            built.notes.append("The drag-over state is forced; in the app it shows only while something is dragged over the window.")
+            return built
+        },
+        .init(name: "home-narrow-700", group: "home", size: narrow700) { homeStage($0, .many) },
+        .init(name: "home-narrow-520", group: "home", size: narrow520) { homeStage($0, .many) },
+        .init(name: "home-narrow-700-recents", group: "home", size: narrow700) { env in
+            var built = homeStage(env, .many, recentsPage: true)
+            built.notes.append("The Recently Played page in a window with no sidebar: the top row carries the Home / Recently Played switch, left of the four open buttons.")
+            return built
+        },
+        .init(name: "home-narrow-520-recents", group: "home", size: narrow520) { env in
+            var built = homeStage(env, .many, recentsPage: true)
+            built.notes.append("As the 700 pt picture, at the narrowest window: the switch, the search field and the four buttons share one row.")
+            return built
+        },
+        .init(name: "home-narrow-520-drag-over", group: "home", size: narrow520) { env in
+            var built = homeStage(env, .many, dropTargeted: true)
+            built.notes.append("The drag-over state over the stacked hero; the line is centred in the window's content and sits on an opaque capsule.")
+            return built
+        },
+        .init(name: "home-strip-3", group: "home", size: CGSize(width: 1068, height: 720)) { env in
+            var built = homeStage(env, .many)
+            built.notes.append("A 860 pt content column: the Up Next strip shows three posters, each with a one-line caption.")
+            return built
+        },
+        .init(name: "home-strip-4", group: "home", size: CGSize(width: 1208, height: 720)) { env in
+            var built = homeStage(env, .many)
+            built.notes.append("A 1000 pt content column: four posters in the strip.")
+            return built
+        },
+        .init(name: "home-strip-5", group: "home", size: CGSize(width: 1348, height: 720)) { env in
+            var built = homeStage(env, .many)
+            built.notes.append("A 1140 pt content column: five posters in the strip.")
+            return built
+        },
+        .init(name: "home-scrolled", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .many, scrolled: true)
+            built.notes.append("The content is scrolled to its wall so that the top row shows its hairline and material.")
+            return built
+        },
+        .init(name: "home-recents-page", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .many, recentsPage: true)
+            built.notes.append("The Recently Played page of the sidebar: the wall alone, with its section header.")
+            return built
+        },
+        .init(name: "home-hero-contrast", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .many, whiteHero: true)
+            built.notes.append("The hero's poster is plain white: the worst case for the white text on the banner.")
+            return built
+        },
+        .init(name: "home-launch", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .many, launchProgress: env.options.launchProgress)
+            built.notes.append("The launch moment is frozen at \(env.options.launchProgress) of its length (--launch-progress); the curves are approximations of the live ones.")
+            return built
+        },
+        .init(name: "home-generated-posters", group: "home", size: CGSize(width: 1120, height: 1290)) { env in
+            var built = FlayerRenderBuilt(view: env.host(HomeGeneratedPosterWall().flayerTextScaleRoot()))
+            built.notes.append("24 titles of the home fixture with posters from the app's own generator (no text on them; the title and year are under each tile), six columns; three tiles carry the fixture's drawn key art, as real posters would sit beside them.")
+            return built
+        },
+        .init(name: "home-tile-menu", group: "home", size: CGSize(width: 760, height: 420)) { env in
+            var built = FlayerRenderBuilt(view: env.host(HomeMenuGallery().flayerTextScaleRoot()))
+            // A real menu is as wide as its longest item: the stand-ins are too, and wrap onto a second row (taller picture) when the
+            // four do not fit side by side in 760 pt.
+            let rows = HomeMenuGallery.rowCount(available: 760)
+            if rows > 1 { built.size = CGSize(width: 760, height: 420 + CGFloat(rows - 1) * 300) }
+            built.notes.append("The context menu cannot be opened offscreen: this lists what it holds for four kinds of title, each as wide as its longest item (the real menu is an NSMenu and sizes itself).")
+            return built
+        },
+        .init(name: "match-dialog-results", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.results), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-off", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.matchingOff), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-history-off", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.historyOff), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-empty", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.empty), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-error", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.failed), autoSearch: false) { _ in } }
+        },
+    ]
+}
+
+/// Candidates for the match dialog's pictures: invented titles with posters drawn in code and addresses that are never requested.
+@MainActor
+enum HomeMatchFixture {
+    static func model(_ phase: HomeMatchModel.Phase) -> HomeMatchModel {
+        let rows: [(String, Int, ArtworkService, MediaKindGuess)] = [
+            ("Night Shift", 2021, .tmdb, .series), ("Night Shift: Origins", 2023, .tmdb, .series), ("夜班医生", 2021, .bangumi, .series),  // l10n-ignore
+            ("Night Shift (Special)", 2019, .tvmaze, .series), ("The Night Shift Files", 2016, .tvmaze, .series),
+        ]
+        let candidates = rows.enumerated().compactMap { index, row -> ArtworkSearchCandidate? in
+            URL(string: "https://example.invalid/poster/\(index)").map { ArtworkSearchCandidate(service: row.2, providerID: "fixture-\(index)", title: row.0, year: row.1, kind: row.3, posterURL: $0) }
+        }
+        var images: [String: NSImage] = [:]
+        for candidate in candidates {
+            if let image = GeneratedPosterRenderer.render(GeneratedPosterContent(title: candidate.title), width: 120) {
+                images[candidate.id] = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            }
+        }
+        let backend = HomeMatchModel.Backend(search: { _, _, _ in ArtworkCandidateSearch(state: .searched, candidates: [], failedServices: []) },
+                                             poster: { _ in nil }, choose: { _ in .success(()) }, turnOnMatching: {})
+        switch phase {
+        case .results: return HomeMatchModel(title: "Night Shift", year: 2021, kind: .series, phase: .results, candidates: candidates, images: images, backend: backend)
+        case .matchingOff: return HomeMatchModel(title: "Night Shift", year: 2021, kind: .series, phase: .matchingOff, backend: backend)
+        case .empty: return HomeMatchModel(title: "Night Shift Zero", year: nil, kind: .film, phase: .empty, backend: backend)
+        case .failed: return HomeMatchModel(title: "Night Shift", year: 2021, kind: .series, phase: .failed, failedServices: [.tmdb, .tvmaze], backend: backend)
+        default: return HomeMatchModel(title: "Night Shift", year: 2021, kind: .series, phase: phase, backend: backend)
+        }
+    }
+}
+
+/// What the tile menu holds for four kinds of title, drawn as lists in the surface style.
+private struct HomeMenuGallery: View {
+    private struct Case {
+        let name: String
+        let title: HomeTitle
+        let userPoster: Bool
+    }
+
+    private static func title(_ name: String, unfinished: Bool, local: Bool) -> HomeTitle {
+        let item = HomeItem(id: 1, url: URL(fileURLWithPath: "/fixture/\(name).mkv"), title: name, season: nil, episode: nil, duration: 5400,
+                            resumePosition: unfinished ? 2000 : 0, watched: !unfinished, lastPlayed: Date())
+        return HomeTitle(key: name, memberKeys: [name], displayTitle: name, kind: .film, guess: .film, year: 2021, items: [item], resumeItem: item,
+                         lastPlayed: Date(), progress: unfinished ? 0.37 : 1, isFinished: !unfinished, isUnfinished: unfinished, remainingSeconds: unfinished ? 3400 : nil,
+                         caption: .year(2021), canReveal: local)
+    }
+
+    private let cases = [
+        Case(name: "Unfinished title on this Mac", title: title("a", unfinished: true, local: true), userPoster: false),
+        Case(name: "Finished title on this Mac", title: title("b", unfinished: false, local: true), userPoster: false),
+        Case(name: "Title with a poster the user chose", title: title("c", unfinished: false, local: true), userPoster: true),
+        Case(name: "Title on a remote drive", title: title("d", unfinished: true, local: false), userPoster: false),
+    ]
+
+    /// The width of the stand-in menu: as wide as the longest item and its padding, at least the 150 pt of the Chinese menus.
+    static func menuWidth() -> CGFloat {
+        let font = FlayerFit.nsFont(.rowLabel)
+        let widest = HomeTitleAction.allCases.map { FlayerFit.textWidth($0.title, font: font) }.max() ?? 0
+        return max(150, ceil(widest) + FlayerSpace.control * 2 + FlayerSpace.xs * 2 + 2)
+    }
+
+    /// How many rows the four menus take in `available` points (each a menu wide, `xl` apart, `xl` of margin each side).
+    static func rowCount(available: CGFloat) -> Int {
+        let width = menuWidth()
+        let usable = available - FlayerSpace.xl * 2
+        let perRow = max(Int((usable + FlayerSpace.xl) / (width + FlayerSpace.xl)), 1)
+        return (4 + perRow - 1) / perRow
+    }
+
+    var body: some View {
+        let menuWidth = Self.menuWidth()
+        FlayerFlowLayout(spacing: FlayerSpace.xl) {
+            ForEach(cases, id: \.name) { item in
+                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                    Text(item.name).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textTertiary).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        let groups = HomeTitleAction.groups(for: item.title, hasUserPoster: item.userPoster)
+                        ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                            if index > 0 { Rectangle().fill(FlayerPalette.hairline).frame(height: 1).padding(.vertical, FlayerSpace.xs) }
+                            ForEach(group) { action in
+                                Text(action.title).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
+                                    .padding(.horizontal, FlayerSpace.control).frame(height: FlayerMetrics.sidebarRowHeight - FlayerSpace.sm, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(FlayerSpace.xs)
+                    .frame(width: menuWidth, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.raised))
+                    .overlay(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).strokeBorder(FlayerPalette.hairline))
+                    .flayerShadow(.popover)
+                }
+                .frame(width: menuWidth, alignment: .topLeading)
+            }
+        }
+        .padding(FlayerSpace.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(FlayerPalette.Surface.background)
+    }
+}
+
+/// Twenty-four fixture titles in a six-column wall, with the generator's posters (and three drawn key-art ones among them).
+@MainActor
+private struct HomeGeneratedPosterWall: View {
+    private struct Tile: Identifiable {
+        let id: String
+        let title: String
+        let caption: String
+        let image: NSImage?
+    }
+
+    private static func tiles() -> [Tile] {
+        let rows = FlayerRenderHomeFixture.many.enumerated().map { index, spec in
+            HomeMediaRow(mediaID: Int64(index + 1), url: URL(fileURLWithPath: "/fixture/\(spec.file)"), libraryTitle: (spec.file as NSString).deletingPathExtension,
+                         duration: spec.duration, lastPlayed: Date(timeIntervalSince1970: 1_800_000_000 - spec.hoursAgo * 3600), resumePosition: spec.resume,
+                         watched: spec.watched, identity: nil)
+        }
+        let titles = HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }).build(rows: rows).allTitles.prefix(24)
+        let keyArt: [Int: FlayerRenderHome.KeyArt] = [2: .tealOrange, 9: .paleCircle, 14: .sunset]
+        return titles.enumerated().map { index, title in
+            let image = keyArt[index]?.image(title: title.displayTitle) ?? FlayerRenderHome.poster(for: title)
+            return Tile(id: title.key, title: title.displayTitle, caption: title.captionText, image: image)
+        }
+    }
+
+    var body: some View {
+        let width: CGFloat = 159
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(width), spacing: FlayerMetrics.homeTileGap), count: 6), alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
+            ForEach(Self.tiles()) { tile in
+                FlayerPosterTile(title: tile.title, caption: tile.caption.isEmpty ? nil : tile.caption, image: tile.image, progress: nil, isFinished: false, help: tile.title) {}
+            }
+        }
+        .padding(FlayerMetrics.homeMargin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(FlayerPalette.Surface.background)
+    }
+}

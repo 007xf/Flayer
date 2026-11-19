@@ -1,0 +1,38 @@
+// Flayer - port of the MPC-HC shader "levels.psh"
+// Upstream: https://github.com/mpc-hc/mpc-hc/blob/da6407dd4522973ce5e6b152b4264d88acac7595/src/apps/mplayerc/res/shaders/levels.psh  (MPC-HC release_v1_5_2_3456)
+// Copyright (C) the MPC-HC project authors (author list: src/apps/mplayerc/Authors.txt at the commit above)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Effect id: levels
+// Flayer extensions: inputMax, outputMin, outputMax and gamma parameters with clamping, and the source alpha is kept; with default values the colour result equals the MPC-HC shader.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+vertex VSOut vs_passthrough(uint vid [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VSOut out;
+    out.position = float4(positions[vid], 0.0, 1.0);
+    out.texCoord = texcoords[vid];
+    return out;
+}
+
+fragment float4 fs_main(VSOut in [[stage_in]],
+                        texture2d<float> source [[texture(0)]],
+                        constant float4 *params [[buffer(0)]]) {
+    constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float inputMin = params[0].x;
+    float inputMax = params[0].y;
+    float outputMin = params[0].z;
+    float outputMax = params[0].w;
+    float gamma = params[1].x;
+
+    float4 c = source.sample(smp, in.texCoord);
+    float3 v = clamp((c.rgb - float3(inputMin)) / max(inputMax - inputMin, 1e-5), 0.0, 1.0);
+    v = pow(v, float3(max(gamma, 0.05)));
+    return float4(v * (outputMax - outputMin) + outputMin, c.a);
+}
