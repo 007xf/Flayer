@@ -131,7 +131,52 @@ enum TitleDetailFormat {
     }
 
     static func fileName(of url: URL) -> String {
-        url.isFileURL ? url.lastPathComponent : (url.host ?? url.absoluteString)
+        if url.isFileURL { return url.lastPathComponent }
+        let leaf = (url.path as NSString).lastPathComponent
+        if !leaf.isEmpty, leaf != "/" { return leaf }
+        return url.host ?? url.absoluteString
+    }
+
+    static func displayFileName(of file: TitleDetailFile) -> String {
+        if file.url.isFileURL { return file.url.lastPathComponent }
+        let trimmed = file.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return fileName(of: file.url)
+    }
+
+    /// Secondary location shown under a Home file row: the folder for a local file, or the drive display name for a drive URL.
+    static func secondaryLocation(of url: URL, drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String? {
+        if url.isFileURL { return folder(of: url) }
+        guard let name = drives.displayName(of: url), !name.isEmpty else { return nil }
+        return name
+    }
+
+    private static let bootVolumeName: String? = {
+        guard let name = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeNameKey]).volumeName,
+              !name.isEmpty else { return nil }
+        return name
+    }()
+
+    /// Volume name of a local file without per-row disk I/O: extracts `/Volumes/<name>` directly,
+    /// otherwise uses the cached startup volume name.
+    static func defaultVolumeName(of url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        let components = url.standardizedFileURL.pathComponents
+        if components.count >= 3, components[0] == "/", components[1] == "Volumes", !components[2].isEmpty {
+            return components[2]
+        }
+        return bootVolumeName
+    }
+
+    /// Human-readable source name for a copy (drive display name for a drive URL, volume name for a local file).
+    static func sourceName(of url: URL, drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+                           volumeName: (URL) -> String? = defaultVolumeName) -> String {
+        if url.isFileURL {
+            if let name = volumeName(url), !name.isEmpty { return name }
+            return FL("本地文件")
+        }
+        if let label = drives.sourceLabel(for: url), !label.isEmpty { return label }
+        return url.host ?? url.absoluteString
     }
 
     static func episodeLabel(_ file: TitleDetailFile) -> String? {
@@ -212,7 +257,8 @@ enum TitleDetailCard {
 
     /// TMDB: up to three genres and `导演 X` (film) or `主创 X` (series). Without TMDB (or when it says none of that): the local facts,
     /// resolution, codecs and the folder.
-    static func metaLine(local: TitleDetailLocal, tmdb: TMDBTitleDetails?) -> String {
+    static func metaLine(local: TitleDetailLocal, tmdb: TMDBTitleDetails?,
+                         drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String {
         if let tmdb {
             var parts = tmdb.genres.prefix(3).map(\.name).filter { !$0.isEmpty }
             if local.kind == .series {
@@ -222,16 +268,20 @@ enum TitleDetailCard {
             }
             if !parts.isEmpty { return parts.joined(separator: " · ") }
         }
-        return localFacts(local)
+        return localFacts(local, drives: drives)
     }
 
-    static func localFacts(_ local: TitleDetailLocal) -> String {
+    static func localFacts(_ local: TitleDetailLocal, drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String {
         guard let file = local.playbackFile else { return "" }
         var parts: [String] = []
         if let text = TitleDetailFormat.resolution(file.technical) { parts.append(text) }
         if let codec = file.technical.videoCodec, !codec.isEmpty { parts.append(codec) }
         if let codec = file.technical.audioCodec, !codec.isEmpty { parts.append(codec) }
-        if let folder = TitleDetailFormat.folder(of: file.url) { parts.append(FL("位于 \(verbatim: folder)")) }
+        if let folder = TitleDetailFormat.folder(of: file.url) {
+            parts.append(FL("位于 \(verbatim: folder)"))
+        } else if let driveName = drives.displayName(of: file.url), !driveName.isEmpty {
+            parts.append(driveName)
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -397,14 +447,19 @@ enum TitleDetailFiles {
         var isPinned = false
         var isDrive = false
         var isWatched = false
+        var canRemoveFromRecent = false
     }
 
-    static func rows(local: TitleDetailLocal, missing: Set<Int64>) -> [Row] {
+    static func rows(local: TitleDetailLocal, missing: Set<Int64>,
+                     drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> [Row] {
         local.files.map { file in
-            Row(id: file.id, name: local.isDrive ? file.title : TitleDetailFormat.fileName(of: file.url), folder: local.isDrive ? nil : TitleDetailFormat.folder(of: file.url),
-                badges: TitleDetailFormat.badges(file, skipsUnknown: local.isDrive), isMissing: missing.contains(file.id),
-                canReveal: !local.isDrive && file.url.isFileURL && !missing.contains(file.id),
-                isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: file.watched && !file.isResumable)
+            let hasLibraryState = !file.allMediaIDs.isEmpty || file.watched || file.isResumable || file.lastPlayed != nil
+            return Row(id: file.id, name: local.isDrive ? file.title : TitleDetailFormat.displayFileName(of: file),
+                       folder: local.isDrive ? nil : TitleDetailFormat.secondaryLocation(of: file.url, drives: drives),
+                       badges: TitleDetailFormat.badges(file, skipsUnknown: true), isMissing: missing.contains(file.id),
+                       canReveal: !local.isDrive && file.url.isFileURL && !missing.contains(file.id),
+                       isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: file.watched && !file.isResumable,
+                       canRemoveFromRecent: !local.isDrive && hasLibraryState)
         }
     }
 
@@ -422,19 +477,42 @@ enum TitleDetailFiles {
 
 /// The entries of the context menu of an episode or file row, in order. The menu key opens the same list.
 enum TitleDetailRowMenu {
-    enum Entry: Hashable { case play, playFromStart, reveal, markWatched, markUnwatched, copyName }
+    struct Alternate: Hashable, Sendable {
+        var url: URL
+        var label: String
+    }
 
-    /// Nothing for a file that is missing. 从头播放 is offered when `offersFromStart`; the Finder entry when the file can be revealed.
-    /// A drive item (`marking` given) has no Finder entry (the caller passes `canReveal: false`); it offers the marking entry for the way the
-    /// file is marked now, then 拷贝文件名.
-    static func entries(isMissing: Bool, offersFromStart: Bool, canReveal: Bool, marking: Marking? = nil) -> [Entry] {
-        guard !isMissing else { return [] }
-        var entries: [Entry] = [.play]
-        if offersFromStart { entries.append(.playFromStart) }
-        if canReveal { entries.append(.reveal) }
-        if let marking {
+    enum Entry: Hashable {
+        case play
+        case playFromStart
+        case playAlternate(url: URL, label: String)
+        case reveal
+        case markWatched
+        case markUnwatched
+        case removeFromRecent
+        case copyName
+    }
+
+    /// Nothing for a file that is missing (unless alternate copies or library removal apply).
+    /// 从头播放 is offered when `offersFromStart`; the Finder entry when the file can be revealed.
+    /// `marking` adds 标记为已看 / 标记为未看 (and 拷贝文件名 when `includesCopyName` is true).
+    static func entries(isMissing: Bool, offersFromStart: Bool, canReveal: Bool, marking: Marking? = nil,
+                        alternates: [Alternate] = [], canRemoveFromRecent: Bool = false) -> [Entry] {
+        var entries: [Entry] = []
+        if !isMissing {
+            entries.append(.play)
+            if offersFromStart { entries.append(.playFromStart) }
+        }
+        for alternate in alternates {
+            entries.append(.playAlternate(url: alternate.url, label: alternate.label))
+        }
+        if !isMissing, canReveal { entries.append(.reveal) }
+        if !isMissing || !alternates.isEmpty, let marking {
             entries.append(marking.isWatched ? .markUnwatched : .markWatched)
-            entries.append(.copyName)
+            if marking.includesCopyName { entries.append(.copyName) }
+        }
+        if canRemoveFromRecent {
+            entries.append(.removeFromRecent)
         }
         return entries
     }
@@ -442,15 +520,20 @@ enum TitleDetailRowMenu {
     static func isMarking(_ entry: Entry) -> Bool { entry == .markWatched || entry == .markUnwatched }
 
     /// What the marking entry needs to know: whether the file reads as watched now.
-    struct Marking: Equatable { var isWatched: Bool }
+    struct Marking: Equatable {
+        var isWatched: Bool
+        var includesCopyName = true
+    }
 
     static func title(of entry: Entry) -> String {
         switch entry {
         case .play: return FL("播放")
         case .playFromStart: return TitleDetailText.playFromStart
+        case .playAlternate(_, let label): return FL("从 \(verbatim: label) 播放")
         case .reveal: return FL("在访达中显示")
         case .markWatched: return FL("标记为已看")
         case .markUnwatched: return FL("标记为未看")
+        case .removeFromRecent: return FL("从最近播放中移除")
         case .copyName: return FL("拷贝文件名")
         }
     }
@@ -501,6 +584,10 @@ enum TitleDetailEpisodes {
         var isWatched = false
         /// Position in the episode group (used as ascending request order on drive detail pages).
         var order = 0
+        /// Alternate copies of the same episode on other drives or volumes (Home pages only).
+        var alternates: [TitleDetailRowMenu.Alternate] = []
+        /// Whether this Home row has a library record that can be removed from recent.
+        var canRemoveFromRecent = false
     }
 
     static func seasonID(of file: TitleDetailFile) -> TitleDetailSeason.ID {
@@ -544,20 +631,71 @@ enum TitleDetailEpisodes {
         return parts.joined(separator: " · ")
     }
 
+    /// Where an episode number of the unnumbered group sits in TMDB. Most anime releases name episodes without a season
+    /// (`[Group][Title][01]`): the number is taken as season 1 when that season has it, else counted on across the regular seasons in
+    /// order (absolute numbering). A season whose episode count TMDB does not give takes every number that reaches it. nil when the
+    /// title has no regular season (a film) or the number lies beyond the last one.
+    static func tmdbPosition(ofUnnumbered episode: Int, seasons: [TMDBSeasonSummary]) -> (season: Int, episode: Int)? {
+        guard episode > 0 else { return nil }
+        let regular = seasons.filter { $0.seasonNumber > 0 }.sorted { $0.seasonNumber < $1.seasonNumber }
+        var remaining = episode
+        for season in regular {
+            guard let count = season.episodeCount, count > 0 else { return (season.seasonNumber, remaining) }
+            if remaining <= count { return (season.seasonNumber, remaining) }
+            remaining -= count
+        }
+        return nil
+    }
+
+    /// The TMDB seasons the unnumbered group's episodes fall in (each asked for once).
+    static func tmdbSeasons(forUnnumbered group: TitleDetailSeason, seasons: [TMDBSeasonSummary]) -> [Int] {
+        guard group.id == .unnumbered else { return [] }
+        let numbers = group.episodes.flatMap { file in [file.episode, file.episodeEnd].compactMap { $0 } }
+        return Array(Set(numbers.compactMap { tmdbPosition(ofUnnumbered: $0, seasons: seasons)?.season })).sorted()
+    }
+
     /// One row per file of the group. TMDB data (name, overview, air date, runtime, still) is joined by episode number when the season's
     /// data is there; a row without a TMDB entry stays local (file name and badges).
+    ///
+    /// The unnumbered group (file names without a season) is joined through `tmdbPosition(ofUnnumbered:seasons:)` with the seasons in
+    /// `unnumberedSeasons`, when the caller passes TMDB's season list.
     static func rows(group: TitleDetailSeason, local: TitleDetailLocal, season: TMDBSeasonDetails?, tmdbReady: Bool, missing: Set<Int64>,
-                     locale: Locale = FlayerL10n.locale, driveFacts: (Int64) -> String? = { _ in nil }) -> [Row] {
+                     unnumberedSeasons: [Int: TMDBSeasonDetails] = [:], tmdbSeasons: [TMDBSeasonSummary] = [],
+                     locale: Locale = FlayerL10n.locale, driveFacts: (Int64) -> String? = { _ in nil },
+                     drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+                     volumeName: (URL) -> String? = TitleDetailFormat.defaultVolumeName) -> [Row] {
         let numberedGroup = group.seasonNumber != nil
+        let unnumberedJoin = group.id == .unnumbered && !tmdbSeasons.isEmpty
+        /// The TMDB season data an episode number of this group is looked up in, and its number there.
+        func place(_ number: Int) -> (data: TMDBSeasonDetails?, episode: Int)? {
+            if numberedGroup { return (season, number) }
+            guard unnumberedJoin, let position = tmdbPosition(ofUnnumbered: number, seasons: tmdbSeasons) else { return nil }
+            return (unnumberedSeasons[position.season], position.episode)
+        }
+        func lookup(_ number: Int) -> TMDBEpisodeDetails? {
+            guard let place = place(number) else { return nil }
+            return place.data?.episodes.first { $0.number == place.episode }
+        }
         return group.episodes.enumerated().map { index, file in
-            let remote = numberedGroup ? file.episode.flatMap { number in season?.episodes.first { $0.number == number } } : nil
+            let remote = file.episode.flatMap(lookup)
+            let hasSeasonData = file.episode.flatMap(place)?.data != nil
             let isMissing = missing.contains(file.id)
             let label = TitleDetailFormat.episodeLabel(file)
             let range = TitleDetailFormat.isRange(file)
+            let driveName = (!local.isDrive && !file.url.isFileURL) ? drives.displayName(of: file.url).flatMap { $0.isEmpty ? nil : $0 } : nil
+            let alternates: [TitleDetailRowMenu.Alternate] = local.isDrive ? [] : file.alternateSources.map { alt in
+                TitleDetailRowMenu.Alternate(
+                    url: alt.url,
+                    label: TitleDetailFormat.sourceName(of: alt.url, drives: drives, volumeName: volumeName)
+                )
+            }
+            var seenAlternateNames = Set<String>()
+            let alternateNames = alternates.map(\.label).filter { !$0.isEmpty && seenAlternateNames.insert($0).inserted }
+            let alsoOnText: String? = alternateNames.isEmpty ? nil : FL("另存于 \(verbatim: alternateNames.joined(separator: ", "))")
             var remoteNames: [String] = []
             if let remote {
                 remoteNames = [remote.name].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                if range, let last = file.episodeEnd, let end = season?.episodes.first(where: { $0.number == last }),
+                if range, let last = file.episodeEnd, let end = lookup(last),
                    let name = end.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, !remoteNames.contains(name) {
                     remoteNames.append(name)
                 }
@@ -587,17 +725,20 @@ enum TitleDetailEpisodes {
                     if let date = TitleDetailFormat.date(remote.airDate, locale: locale) { parts.append(date) }
                     if range { parts.append(FL("一个文件")) }
                     if let resolution = TitleDetailFormat.resolution(file.technical) { parts.append(resolution) }
+                    if let driveName { parts.append(driveName) }
+                    if let alsoOnText { parts.append(alsoOnText) }
                     caption = parts.joined(separator: " · ")
                     if caption.isEmpty, local.isDrive { caption = file.title }
                 }
             } else {
-                caption = local.isDrive ? file.title : TitleDetailFormat.fileName(of: file.url)
-                badges = TitleDetailFormat.badges(file, includesDuration: true, skipsUnknown: local.isDrive)
+                let baseName = local.isDrive ? file.title : TitleDetailFormat.displayFileName(of: file)
+                caption = [baseName, driveName, alsoOnText].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                badges = TitleDetailFormat.badges(file, includesDuration: true, skipsUnknown: true)
             }
             let overview: OverviewLine
             if let text = remote?.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                 overview = .text(text)
-            } else if tmdbReady, season != nil, !local.isDrive {
+            } else if tmdbReady, hasSeasonData, !local.isDrive {
                 overview = .placeholder
             } else {
                 overview = .none
@@ -616,12 +757,15 @@ enum TitleDetailEpisodes {
                 if let remaining { value.append(remaining) }
             }
             let spoken = rowTitle.replacingOccurrences(of: " · ", with: ", ")
+            let hasLibraryState = !file.allMediaIDs.isEmpty || file.watched || file.isResumable || file.lastPlayed != nil
             return Row(id: file.id, title: rowTitle, caption: caption, badges: badges, overview: overview, still: remote?.still,
                        localFrame: file.frameThumbnailFile, progress: file.isResumable && file.duration > 0 ? min(file.resumePosition / file.duration, 1) : nil,
                        status: status, isNextUp: nextUp, isMissing: isMissing, isResumable: file.isResumable,
-                       canReveal: !local.isDrive && file.url.isFileURL && !isMissing, folder: local.isDrive ? nil : TitleDetailFormat.folder(of: file.url),
+                       canReveal: !local.isDrive && file.url.isFileURL && !isMissing,
+                       folder: local.isDrive ? nil : TitleDetailFormat.secondaryLocation(of: file.url, drives: drives),
                        accessibilityLabel: nextUp ? TitleDetailText.nextUp + ", " + spoken : spoken, accessibilityValue: value.joined(separator: ", "),
-                       isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: status == .watched, order: index)
+                       isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: status == .watched, order: index,
+                       alternates: alternates, canRemoveFromRecent: !local.isDrive && hasLibraryState)
         }
     }
 

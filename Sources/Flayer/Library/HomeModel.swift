@@ -234,9 +234,42 @@ public struct HomeModelBuilder: Sendable {
                         episode: nil, isSeries: false, guess: .unknown)
     }
 
+    static let networkKeyPrefix = "network-"
+
+    static func isNetworkKey(_ key: String) -> Bool {
+        key.hasPrefix(networkKeyPrefix)
+    }
+
+    /// Whether `storedKey` is a legitimate alias of `parsed` (exact key, `#film` collision suffix for a non-series,
+    /// or a year-less series folded into a dated series key).
+    static func isLegitimateSeriesKeyAlias(storedKey: String, parsed: ParsedMediaTitle) -> Bool {
+        let freshKey = parsed.titleKey
+        guard !freshKey.isEmpty, !storedKey.isEmpty, !isNetworkKey(storedKey) else { return false }
+        if storedKey == freshKey { return true }
+        let isSeries = [.episode, .special, .seriesFolder].contains(parsed.kind)
+        if !isSeries, storedKey == freshKey + filmKeySuffix { return true }
+        if isSeries, !freshKey.contains("|"), storedKey.hasPrefix(freshKey + "|") {
+            let suffix = storedKey.dropFirst(freshKey.count + 1)
+            if suffix.count == 4, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) { return true }
+        }
+        return false
+    }
+
+    /// True when a stored `media_identity` row should be replaced by a fresh parse of the file name.
+    /// Identities from an NFO file, another non-name source, or locked by the user keep their key,
+    /// unless the stored key is a transient `network-…` key on a URL that is now owned.
+    static func shouldHealStoredIdentity(storedKey: String, sourceRaw: String, userLocked: Bool, parsed: ParsedMediaTitle) -> Bool {
+        if isNetworkKey(storedKey) { return true }
+        guard !userLocked, sourceRaw == IdentitySource.name.rawValue else { return false }
+        guard !parsed.titleKey.isEmpty else { return false }
+        return !isLegitimateSeriesKeyAlias(storedKey: storedKey, parsed: parsed)
+    }
+
     private static func prepare(_ row: HomeMediaRow) -> Prepared {
         let fallbackTitle = row.libraryTitle.isEmpty ? row.url.deletingPathExtension().lastPathComponent : row.libraryTitle
-        if let identity = row.identity {
+        let parsed = row.url.isFileURL ? MediaTitleParser.parse(url: row.url) : MediaTitleParser.parse(path: row.url.path)
+        if let identity = row.identity,
+           !shouldHealStoredIdentity(storedKey: identity.seriesKey, sourceRaw: identity.source, userLocked: identity.userLocked, parsed: parsed) {
             let title = identity.title.isEmpty ? fallbackTitle : identity.title
             var key = identity.seriesKey
             if key.isEmpty { key = MediaTitleParser.titleKey(title: title, year: identity.year) }
@@ -244,7 +277,6 @@ public struct HomeModelBuilder: Sendable {
             return Prepared(row: row, key: key, title: title, year: identity.year, season: identity.season, episode: identity.episode,
                             isSeries: [.episode, .special, .seriesFolder].contains(identity.kind), guess: identity.guess)
         }
-        let parsed = row.url.isFileURL ? MediaTitleParser.parse(url: row.url) : MediaTitleParser.parse(path: row.url.path)
         let title = parsed.title.isEmpty ? fallbackTitle : parsed.title
         var key = parsed.titleKey
         if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: title) }

@@ -9,7 +9,7 @@ private typealias SampleText = FlayerRenderSampleText
 enum FlayerRenderDetail {
     enum Scene {
         case film, filmFewCast, filmLongOverview, filmOverviewExpanded
-        case series, series60, noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
+        case series, series60, seriesSources, noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
     }
 
     private static var folder: String { SampleText.pick("/Volumes/Shelf/影片", latin: "/Volumes/Shelf/Films") }  // l10n-ignore
@@ -37,6 +37,7 @@ enum FlayerRenderDetail {
             return value
         case .series: return series(title)
         case .series60: return series60(title)
+        case .seriesSources: return seriesSources(title)
         case .noMatch: return localOnly(title, state: .none(.noMatch))
         case .matchingOff: return localOnly(title, state: .none(.matchingOff))
         case .unavailable: return localOnly(title, state: .unavailable)
@@ -262,6 +263,94 @@ enum FlayerRenderDetail {
         return fixture
     }
 
+    private struct FixtureDrives: RemoteDriveResolving {
+        let namesByHost: [String: String]
+
+        func owns(_ url: URL) -> Bool {
+            guard let host = url.host else { return false }
+            return namesByHost[host] != nil
+        }
+
+        func driveID(of url: URL) -> String? {
+            guard let host = url.host, namesByHost[host] != nil else { return nil }
+            return "fixture-\(host)"
+        }
+
+        func displayName(of url: URL) -> String? {
+            guard let host = url.host else { return nil }
+            return namesByHost[host]
+        }
+
+        func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+    }
+
+    /// One season of six episodes mixing local files, remote drives, merged alternate copies, zero/known track counts and
+    /// listed-but-never-played in-memory entries, with no file-system or drive access.
+    private static func seriesSources(_ title: HomeTitle) -> TitleDetailFixture {
+        let names = episodeNames
+        let titles = [names[0], names[1], names[2], names[3], names[4], names[9]]
+        let archiveHost = "archive-drive.example.invalid"
+        let cloudHost = "cloud-box.example.invalid"
+        let drives = FixtureDrives(namesByHost: [archiveHost: "Archive Drive", cloudHost: "Cloud Box"])
+        func localURL(_ episode: Int) -> URL {
+            URL(fileURLWithPath: "\(folder)/\(title.displayTitle)/\(title.displayTitle).S01E\(String(format: "%02d", episode)).1080p.mkv")
+        }
+        func driveURL(host: String, _ episode: Int) -> URL {
+            URL(string: "https://\(host)/dav/ep\(String(format: "%02d", episode)).mkv")!
+        }
+
+        let ep4URL = driveURL(host: archiveHost, 4)
+        let ep5URL = localURL(5)
+        let files: [TitleDetailFile] = [
+            // 1: watched, local file, 2 audio / 3 subtitles
+            TitleDetailFile(id: 501, url: localURL(1), title: "\(title.displayTitle).S01E01.1080p", season: 1, episode: 1, episodeTitle: titles[0],
+                            duration: 2700, watched: true, lastPlayed: Date(timeIntervalSince1970: 1_799_000_501),
+                            technical: .init(container: "mkv", videoCodec: "H.264", audioCodec: "AAC",
+                                             resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 3),
+                            frameThumbnailFile: URL(fileURLWithPath: "/fixture/frames/501.jpg")),
+            // 2: part-way through, local primary + alternate on Archive Drive
+            TitleDetailFile(id: 502, url: localURL(2), title: "\(title.displayTitle).S01E02.1080p", season: 1, episode: 2, episodeTitle: titles[1],
+                            duration: 2700, resumePosition: 1500, watched: false, lastPlayed: Date(timeIntervalSince1970: 1_799_000_502),
+                            technical: .init(container: "mkv", videoCodec: "H.264", audioCodec: "AAC",
+                                             resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 2),
+                            frameThumbnailFile: URL(fileURLWithPath: "/fixture/frames/502.jpg")),
+            TitleDetailFile(id: 512, url: driveURL(host: archiveHost, 2), title: "\(title.displayTitle) S01E02", season: 1, episode: 2,
+                            episodeTitle: titles[1], duration: 2700),
+            // 3: drive file only (Archive Drive), played, 1 audio / 0 subtitles
+            TitleDetailFile(id: 503, url: driveURL(host: archiveHost, 3), title: "\(title.displayTitle) S01E03", season: 1, episode: 3,
+                            episodeTitle: titles[2], duration: 2700, watched: true, lastPlayed: Date(timeIntervalSince1970: 1_799_000_503),
+                            technical: .init(container: "mkv", videoCodec: "HEVC", audioCodec: "AAC",
+                                             resolution: .init(width: 1920, height: 1080), audioTrackCount: 1, subtitleTrackCount: 0),
+                            frameThumbnailFile: URL(fileURLWithPath: "/fixture/frames/503.jpg")),
+            // 4: drive file only (Archive Drive), listed but never played (in-memory id, no track counts)
+            TitleDetailFile(id: TitleDetailFile.ephemeralID(for: ep4URL), url: ep4URL, title: "\(title.displayTitle) S01E04", season: 1, episode: 4,
+                            episodeTitle: titles[3], technical: .init(container: "mkv")),
+            // 5: local file, listed but never played (in-memory id, no track counts)
+            TitleDetailFile(id: TitleDetailFile.ephemeralID(for: ep5URL), url: ep5URL, title: "\(title.displayTitle).S01E05.1080p", season: 1, episode: 5,
+                            episodeTitle: titles[4], technical: .init(container: "mkv")),
+            // 6: local primary + alternate on Cloud Box, watched, 1 audio / 0 subtitles
+            TitleDetailFile(id: 506, url: localURL(6), title: "\(title.displayTitle).S01E06.1080p", season: 1, episode: 6, episodeTitle: titles[5],
+                            duration: 2700, watched: true, lastPlayed: Date(timeIntervalSince1970: 1_799_000_506),
+                            technical: .init(container: "mkv", videoCodec: "H.264", audioCodec: "AAC",
+                                             resolution: .init(width: 1920, height: 1080), audioTrackCount: 1, subtitleTrackCount: 0),
+                            frameThumbnailFile: URL(fileURLWithPath: "/fixture/frames/506.jpg")),
+            TitleDetailFile(id: 516, url: driveURL(host: cloudHost, 6), title: "\(title.displayTitle) S01E06", season: 1, episode: 6,
+                            episodeTitle: titles[5], duration: 2700),
+        ]
+        let local = TitleDetailLocal(titleKey: title.key, displayTitle: title.displayTitle, year: 2019, kind: .series, files: files,
+                                     preferredFileID: 502, fileExists: { _ in true })
+        var fixture = TitleDetailFixture(local: local, enrichment: .none(.noMatch))
+        fixture.backdrop = backdrop(seed: 5)
+        fixture.selectedSeason = .numbered(1)
+        fixture.drives = drives
+        for file in local.files {
+            if let frame = file.frameThumbnailFile {
+                fixture.frames[frame] = FlayerRenderImages.poster(seed: Int(file.id) % 40 + 9, size: NSSize(width: 320, height: 180), playMark: false)
+            }
+        }
+        return fixture
+    }
+
     /// A title TMDB knows nothing of: the local frames, the file names and the technical facts carry the page.
     private static func localOnly(_ title: HomeTitle, state: TitleDetailEnrichment<TMDBTitleDetails>) -> TitleDetailFixture {
         var files: [TitleDetailFile] = []
@@ -321,6 +410,7 @@ extension FlayerRenderSurfaces {
         detailSurface("detail-film-overview-expanded", .filmOverviewExpanded, note: "The same overview expanded: the card grows and the buttons move down with it."),
         detailSurface("detail-series", .series, note: "Specials, two seasons and an unnumbered file; S1E4 is partly watched and next up; S1E7-8 is one file; E6 has no still and no synopsis."),
         detailSurface("detail-series-60", .series60, note: "A 60-episode season, scrolled so that the pinned header shows under the top row."),
+        detailSurface("detail-series-sources", .seriesSources, size: CGSize(width: 1180, height: 1280), note: "One season of six episodes across local files and two remote drives (Archive Drive, Cloud Box): merged alternate copies with also-on text, drive-only rows with drive display names, listed-but-never-played rows without track badges, and known track counts including zero."),
         detailSurface("detail-no-match", .noMatch, note: "No TMDB match: local frames, file names and technical facts, and the inline match-poster action."),
         detailSurface("detail-matching-off", .matchingOff, note: "Online matching is off: one quiet line in place of the overview."),
         detailSurface("detail-loading", .loading, note: "TMDB loading: skeleton bars for the overview and skeleton avatars in the cast slot; the local content is complete."),

@@ -3152,7 +3152,9 @@
   "无法更新观看状态": "Wiedergabestatus konnte nicht aktualisiert werden",
   "标为已看": "Als gesehen",
   "标为未看": "Als ungesehen",
-  "未命名": "Ohne Titel"
+  "未命名": "Ohne Titel",
+  "另存于 %@": "auch auf %@",
+  "从 %@ 播放": "Von %@ abspielen"
  },
  "catalog": {
   "打开文件...": "Dateien öffnen…",

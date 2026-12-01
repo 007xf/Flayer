@@ -28,6 +28,9 @@ final class FlayerSession {
     /// The home screen's data and actions (prepared model, posters, per-title actions); created on first use.
     lazy var home = FlayerHomeService(library: controller.library, online: FlayerHomeService.defaultOnlineService(),
                                       opener: { [weak self] request in self?.open(request) },
+                                      queueWidener: { [weak self] title, detail, playingURL, queue in
+                                          self?.widenTileQueue(title: title, detail: detail, playingURL: playingURL, queue: queue)
+                                      },
                                       thumbnailCacheClearer: { FlayerThumbnailCache.shared.clear() },
                                       transcriptCache: .shared,
                                       translationCacheDirectory: { [weak controller] in controller?.translationService.configuration.cacheDirectory },
@@ -40,6 +43,34 @@ final class FlayerSession {
 
     /// True once `driveBrowser` has been created or replaced (lets window/menu hooks skip lazy creation at launch).
     var hasDriveBrowserLoaded: Bool { driveBrowserStorage != nil }
+
+    /// Widens the playlist and return origin when tile-play discovery finishes while `playingURL`'s open request
+    /// is still active (including the gap between `lastOpenRequest` being recorded and `phase` becoming `.opening`,
+    /// or while tearing down an earlier media item). Rejects when the request changed, failed, or playback was closed.
+    @discardableResult
+    func widenTileQueue(title: HomeTitle, detail: TitleDetailLocal, playingURL: URL, queue: [MediaSource]) -> Bool {
+        guard case .url(let requestedURL)? = controller.lastOpenRequest?.source,
+              TitleDetailQueueBuilder.urlsMatch(requestedURL, playingURL) else {
+            return false
+        }
+        switch controller.item.stage {
+        case .none, .failed:
+            return false
+        case .resolving, .loading:
+            break
+        case .ready:
+            if let current = model.media?.sourceURL,
+               !TitleDetailQueueBuilder.urlsMatch(current, playingURL) {
+                return false
+            }
+        }
+        guard FlayerHomeService.applyWidenedQueue(queue, playingURL: playingURL,
+                                                  to: controller.playlist, activeURL: playingURL) else {
+            return false
+        }
+        ui.navigation.widenOrigin(key: title.key, urls: TitleDetailQueueBuilder.originURLs(for: detail))
+        return true
+    }
 
     func disarmDriveDoubleClick() { driveBrowserStorage?.disarmDoubleClick() }
 

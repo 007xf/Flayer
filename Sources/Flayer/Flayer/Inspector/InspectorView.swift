@@ -194,7 +194,7 @@ struct PlaylistTab: View {
     /// name says little, and the thumbnail rows carry the full path).
     private func rowSubtitle(_ item: MediaSource) -> String? {
         let duration = playlist.duration(for: item).flatMap { $0 > 0 ? FlayerFormat.time($0) : nil }
-        let source = item.url.isFileURL ? nil : item.url.host
+        let source = item.url.isFileURL ? nil : RemoteDriveRegistry.live.sourceLabel(for: item.url)
         let parts = [duration, source].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -279,7 +279,10 @@ private struct PlaylistThumbnailRow: View {
 
     private var details: [String] {
         let url = item.url
-        guard url.isFileURL else { return [url.host ?? "", url.absoluteString] }
+        guard url.isFileURL else {
+            let label = RemoteDriveRegistry.live.sourceLabel(for: url) ?? ""
+            return RemoteDriveRegistry.live.owns(url) ? [label] : [label, url.absoluteString]
+        }
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return [
             duration.flatMap { $0 > 0 ? FL("时长 ") + FlayerFormat.time($0) : nil },
@@ -872,7 +875,7 @@ struct InfoTab: View {
         if let media = model.media {
             FlayerSectionHeader(title: FL("媒体"))
             info(FL("标题"), media.title)
-            info(FL("来源"), media.sourceURL.map { $0.isFileURL ? $0.path : ($0.host ?? FL("网络")) })
+            info(FL("来源"), media.sourceURL.map { $0.isFileURL ? $0.path : (RemoteDriveRegistry.live.sourceLabel(for: $0) ?? FL("网络")) })
             info(FL("容器"), media.container)
             info(FL("时长"), model.duration.map(FlayerFormat.time))
             let video = Self.videoRows(media), audio = Self.audioRows(media)

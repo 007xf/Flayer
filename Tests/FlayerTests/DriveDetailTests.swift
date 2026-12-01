@@ -91,7 +91,8 @@ private func detailInput(_ entries: [NetworkShareEntry], clicked: Int, watch: [U
     @Test func fileIDsAreStableAndFitInSixtyThreeBits() {
         let url = URL(string: detailBase + "a.mp4")!
         #expect(DriveTitleDetailSource.fileID(for: url) == DriveTitleDetailSource.fileID(for: url))
-        #expect(DriveTitleDetailSource.fileID(for: url) >= 0)
+        #expect(DriveTitleDetailSource.fileID(for: url) < 0)
+        #expect(DriveTitleDetailSource.fileID(for: url) == TitleDetailFile.ephemeralID(for: url))
         #expect(DriveTitleDetailSource.fileID(for: url) != DriveTitleDetailSource.fileID(for: URL(string: detailBase + "b.mp4")!))
     }
 
@@ -535,12 +536,13 @@ private func detailInput(_ entries: [NetworkShareEntry], clicked: Int, watch: [U
         _ = await staleLookupTask.value
     }
 
-    @Test func markWatchedAccessibilityActionIsAttachedOnlyOnDriveRows() throws {
+    @Test func markWatchedAccessibilityActionIsAttachedOnlyWhenRowMarkingIsEnabled() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let source = try String(contentsOf: root.appendingPathComponent("Sources/Flayer/Flayer/Chrome/TitleDetailRows.swift"), encoding: .utf8)
         let occurrences = source.components(separatedBy: "FL(\"标记为未看\") : FL(\"标记为已看\")").count - 1
-        #expect(occurrences == 1, "only the drive-gated DriveRowMarkAccessibilityAction registers the mark-watched accessibility action")
-        #expect(source.contains("private struct DriveRowMarkAccessibilityAction: ViewModifier") && source.contains("if isDrive {"))
+        #expect(occurrences == 1, "only RowMarkAccessibilityAction registers the mark-watched accessibility action")
+        #expect(source.contains("private struct RowMarkAccessibilityAction: ViewModifier") && source.contains("if enabled {"))
+        #expect(source.contains("(row.isDrive || markingOn)"), "Home rows do not offer the VoiceOver mark-watched action while history recording is off")
     }
 
     @Test func detailRowPicturesObey250MsDelaySharedGateCancelOnDisappearAndStayBounded() async throws {

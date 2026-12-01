@@ -14,6 +14,8 @@ struct TitleDetailScreen: View {
     @StateObject private var model: TitleDetailModel
     @StateObject private var sticky = FlayerLocal(false)
     @StateObject private var expanded: FlayerLocal<Bool>
+    /// Observed only for `decisions`: a poster or match chosen for this title restarts the loading.
+    @ObservedObject private var posters: FlayerPosterStore
     @Environment(\.flayerReduceMotion) private var reduceMotion
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
     @Environment(\.flayerSnapshot) private var snapshot
@@ -30,6 +32,7 @@ struct TitleDetailScreen: View {
         self.height = height
         self.selectPage = selectPage
         _model = StateObject(wrappedValue: TitleDetailModel(title: title, home: session.home, fixture: fixture))
+        _posters = ObservedObject(wrappedValue: session.home.posters)
         _expanded = StateObject(wrappedValue: FlayerLocal(fixture?.overviewExpanded ?? false))
     }
 
@@ -37,17 +40,22 @@ struct TitleDetailScreen: View {
     private var compact: Bool { TitleDetailLayout.isCompact(innerWidth: layout.innerWidth) }
     private var from: HomePage { session.ui.navigation.route.page }
 
-    /// What restarts the loading: the title, the language and the two preferences that decide whether TMDB is asked at all.
-    private struct LoadKey: Equatable {
+    /// What restarts the loading: the title, the language, the two preferences that decide whether TMDB is asked at all, and a
+    /// poster or match chosen by hand for this title (the TMDB match may have changed with it).
+    struct LoadKey: Equatable {
         var key: String
         var language: String
         var matching: Bool
         var history: Bool
+        var decision: Int
     }
 
-    private var loadKey: LoadKey {
-        LoadKey(key: title.key, language: FlayerL10n.current.rawValue, matching: home.preferences.value.onlinePosterMatching, history: home.preferences.value.persistHistory)
+    static func loadKey(for title: HomeTitle, posters: FlayerPosterStore, preferences: FlayerPreferences) -> LoadKey {
+        LoadKey(key: title.key, language: FlayerL10n.current.rawValue, matching: preferences.onlinePosterMatching,
+                history: preferences.persistHistory, decision: posters.decisions[title.key] ?? 0)
     }
+
+    private var loadKey: LoadKey { Self.loadKey(for: title, posters: posters, preferences: home.preferences.value) }
 
     private var primary: TitleDetailCard.Primary { TitleDetailCard.primary(local: model.local, missing: model.missing) }
 
@@ -179,7 +187,7 @@ struct TitleDetailCardView: View {
     }
 
     private func texts(name: String, eyebrow: String) -> some View {
-        let meta = model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb)
+        let meta = model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb, drives: model.drives)
         let area = model.enrichment.map(TitleDetailCard.overviewArea) ?? .none
         return VStack(alignment: .leading, spacing: 0) {
             if !eyebrow.isEmpty { Text(eyebrow).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }

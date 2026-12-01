@@ -339,11 +339,20 @@ public actor ArtworkResolver {
 
     /// Writes what was identified for each media row that has an id.
     private func remember(_ title: PreparedTitle, generation: Int) {
+        guard !HomeModelBuilder.isNetworkKey(title.key) else { return }
+        let overrideLocked = store.record(forKey: title.key)?.userLocked == true
         for identified in title.items {
             guard let mediaID = identified.item.mediaID else { continue }
             var record = MediaIdentityRecord(mediaID: mediaID, parsed: identified.parsed, source: identified.usedNFO ? .nfo : .name,
                                              identifiedAt: clock(), fileSize: identified.fileSize, fileModified: identified.fileModified)
-            record.seriesKey = title.key
+            let nameKey = identified.nameParsed.titleKey
+            if overrideLocked || !identified.hasNameTitle || nameKey.isEmpty
+                || HomeModelBuilder.isLegitimateSeriesKeyAlias(storedKey: title.key, parsed: identified.nameParsed) {
+                record.seriesKey = title.key
+            } else {
+                record.seriesKey = nameKey
+            }
+            guard !HomeModelBuilder.isNetworkKey(record.seriesKey) else { continue }
             try? store.saveIdentity(record, ifGeneration: generation)
         }
     }

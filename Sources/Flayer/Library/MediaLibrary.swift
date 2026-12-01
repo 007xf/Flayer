@@ -412,9 +412,9 @@ public final class MediaLibrary: ObservableObject {
         recordOpened(resumeSource)
     }
 
-    /// Saves the embedded track counts reported by the engine for an opened drive file.
+    /// Saves the embedded track counts reported by the engine for an opened local or drive file.
     func recordTrackCounts(for source: MediaSource, tracks: [FlayerTrack]) {
-        guard !source.url.isFileURL, source.driveID != nil, !source.isLiveStream,
+        guard (source.url.isFileURL || source.driveID != nil), !source.isLiveStream, !source.isImage, !tracks.isEmpty,
               let saved = MediaPersistence.source(source), let database,
               let mediaID = mediaID(forPath: Self.playbackPath(for: saved)) else { return }
         let embedded = tracks.lazy.filter { !$0.isExternal }
@@ -968,7 +968,9 @@ public final class MediaLibrary: ObservableObject {
     private func storeTrackCounts(in database: SQLiteDatabase, mediaID: Int64, audio: Int?, subtitle: Int?) throws {
         try database.run("""
             INSERT INTO media_track_counts (media_id, audio_count, subtitle_count) VALUES (?, ?, ?)
-            ON CONFLICT(media_id) DO UPDATE SET audio_count=excluded.audio_count, subtitle_count=excluded.subtitle_count
+            ON CONFLICT(media_id) DO UPDATE SET
+                audio_count = COALESCE(excluded.audio_count, media_track_counts.audio_count),
+                subtitle_count = COALESCE(excluded.subtitle_count, media_track_counts.subtitle_count)
             """, [.integer(mediaID), audio.map { .integer(Int64($0)) } ?? .null,
                   subtitle.map { .integer(Int64($0)) } ?? .null])
     }

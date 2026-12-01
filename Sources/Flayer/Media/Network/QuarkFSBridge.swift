@@ -531,7 +531,8 @@ public struct QuarkFSBridge: Sendable {
                 }
             },
             isQuarkFS: true,
-            quarkFSVersion: { bridge.version })
+            quarkFSVersion: { bridge.version },
+            isReadyPassively: { bridge.isRunning })
     }
 }
 

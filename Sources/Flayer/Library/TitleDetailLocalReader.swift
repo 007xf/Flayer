@@ -3,8 +3,14 @@ import Foundation
 /// Reads just one title and its identified files over a separate library connection so page assembly can run off the main actor.
 public struct TitleDetailLocalReader: Sendable {
     private let databaseURL: URL
-    private let fileExists: @Sendable (URL) -> Bool
+    let fileExists: @Sendable (URL) -> Bool
     private let acceptsRemote: @Sendable (URL) -> Bool
+
+    struct RawRead: Sendable {
+        let local: TitleDetailLocal
+        let rawFiles: [TitleDetailFile]
+        let preferredFileID: Int64?
+    }
 
     public init(databaseURL: URL,
                 fileExists: @escaping @Sendable (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
@@ -15,6 +21,10 @@ public struct TitleDetailLocalReader: Sendable {
     }
 
     public func read(title: HomeTitle, posterFile: URL?) -> TitleDetailLocal {
+        readWithRawFiles(title: title, posterFile: posterFile).local
+    }
+
+    func readWithRawFiles(title: HomeTitle, posterFile: URL?) -> RawRead {
         let keys = Set(title.memberKeys + [title.key])
         let suffix = HomeModelBuilder.filmKeySuffix
         // A film can acquire the wall's collision suffix after it has already been identified.
@@ -29,7 +39,8 @@ public struct TitleDetailLocalReader: Sendable {
         let files = entries?.map(\.file) ?? title.items.filter { accepts($0.url) }.map { item in
             let parsed = Self.parse(item.url)
             return TitleDetailFile(id: item.id, url: item.url, title: item.title, season: item.season, seasonEnd: parsed.seasonEnd,
-                                   episode: item.episode, episodeEnd: parsed.episodeEnd, isSpecial: parsed.kind == .special,
+                                   episode: item.episode, episodeEnd: parsed.episodeEnd, episodeTitle: parsed.episodeTitle,
+                                   isSpecial: parsed.kind == .special,
                                    duration: item.duration, resumePosition: item.resumePosition, watched: item.watched,
                                    lastPlayed: item.lastPlayed, technical: .init(container: Self.text(item.url.pathExtension.lowercased())))
         }
@@ -44,8 +55,10 @@ public struct TitleDetailLocalReader: Sendable {
         let preferredFileID = files.contains { $0.id == title.resumeItem.id }
             ? title.resumeItem.id
             : (files.first(where: \.isResumable)?.id ?? files.first?.id)
-        return TitleDetailLocal(titleKey: title.key, displayTitle: title.displayTitle, year: title.year, kind: kind,
-                                posterFile: posterFile, files: files, preferredFileID: preferredFileID)
+        let local = TitleDetailLocal(titleKey: title.key, displayTitle: title.displayTitle, year: title.year, kind: kind,
+                                     posterFile: posterFile, files: files, preferredFileID: preferredFileID,
+                                     fileExists: fileExists)
+        return RawRead(local: local, rawFiles: files, preferredFileID: preferredFileID)
     }
 
     private func accepts(_ url: URL) -> Bool {
@@ -63,6 +76,9 @@ public struct TitleDetailLocalReader: Sendable {
         let includesCounts = database.tableExists("media_track_counts")
         let countsFields = includesCounts ? ", t.audio_count, t.subtitle_count" : ""
         let countsJoin = includesCounts ? "LEFT JOIN media_track_counts t ON t.media_id = m.id" : ""
+        let includesArtwork = database.tableExists("artwork")
+        let artworkFields = includesArtwork ? ", a.user_locked AS artwork_user_locked" : ""
+        let artworkJoin = includesArtwork ? "LEFT JOIN artwork a ON a.title_key = i.series_key AND i.series_key != ''" : ""
         return try? database.query("""
             WITH home_files AS (SELECT id, folder_id FROM media WHERE id IN (\(idParameters))),
                  title_files AS (
@@ -72,10 +88,11 @@ public struct TitleDetailLocalReader: Sendable {
                         WHERE candidate.folder_id IN (SELECT folder_id FROM home_files)
                         AND NOT EXISTS (SELECT 1 FROM media_identity WHERE media_id = candidate.id)
                  )
-            SELECT m.*, i.media_id AS identity_id, i.kind AS identity_kind, i.series_key,
-                   i.season, i.season_end, i.episode, i.episode_end\(countsFields)
+            SELECT m.*, i.media_id AS identity_id, i.kind AS identity_kind, i.series_key, i.source AS identity_source,
+                   i.season, i.season_end, i.episode, i.episode_end\(artworkFields)\(countsFields)
             FROM title_files f JOIN media m ON m.id = f.id
             LEFT JOIN media_identity i ON i.media_id = m.id
+            \(artworkJoin)
             \(countsJoin)
             ORDER BY m.last_played DESC, m.id DESC
             """, ids.map(SQLiteValue.integer) + keys.map(SQLiteValue.text))
@@ -107,9 +124,14 @@ public struct TitleDetailLocalReader: Sendable {
             guard let id = row["id"]?.intValue, let path = row["path"]?.stringValue else { return nil }
             let url = MediaLibrary.url(fromStored: path)
             let hasIdentity = row["identity_id"]?.intValue != nil
-            let parsed = hasIdentity ? nil : TitleDetailLocalReader.parse(url)
-            kind = row["identity_kind"]?.stringValue.flatMap(MediaTitleKind.init(rawValue:)) ?? parsed?.kind ?? .unknown
-            key = TitleDetailLocalReader.text(row["series_key"]?.stringValue) ?? parsed?.titleKey ?? ""
+            let parsed = TitleDetailLocalReader.parse(url)
+            let storedKey = TitleDetailLocalReader.text(row["series_key"]?.stringValue) ?? ""
+            let identitySource = row["identity_source"]?.stringValue ?? IdentitySource.name.rawValue
+            let userLocked = (row["artwork_user_locked"]?.intValue ?? 0) != 0
+            let useStoredIdentity = hasIdentity && !HomeModelBuilder.shouldHealStoredIdentity(
+                storedKey: storedKey, sourceRaw: identitySource, userLocked: userLocked, parsed: parsed)
+            kind = useStoredIdentity ? (row["identity_kind"]?.stringValue.flatMap(MediaTitleKind.init(rawValue:)) ?? parsed.kind) : parsed.kind
+            key = useStoredIdentity ? (storedKey.isEmpty ? parsed.titleKey : storedKey) : parsed.titleKey
             let width = row["width"]?.intValue ?? 0
             let height = row["height"]?.intValue ?? 0
             let resolution = width > 0 && height > 0
@@ -130,12 +152,17 @@ public struct TitleDetailLocalReader: Sendable {
             let lastPlayed = row["last_played"]?.doubleValue.flatMap { seconds -> Date? in
                 seconds.isFinite && seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
             }
+            let season = useStoredIdentity ? row["season"]?.intValue.map(Int.init) : parsed.season
+            let seasonEnd = useStoredIdentity ? row["season_end"]?.intValue.map(Int.init) : parsed.seasonEnd
+            let episode = useStoredIdentity ? row["episode"]?.intValue.map(Int.init) : parsed.episode
+            let episodeEnd = useStoredIdentity ? row["episode_end"]?.intValue.map(Int.init) : parsed.episodeEnd
             file = TitleDetailFile(id: id, url: url,
                                    title: TitleDetailLocalReader.text(row["title"]?.stringValue) ?? url.deletingPathExtension().lastPathComponent,
-                                   season: row["season"]?.intValue.map(Int.init) ?? parsed?.season,
-                                   seasonEnd: row["season_end"]?.intValue.map(Int.init) ?? parsed?.seasonEnd,
-                                   episode: row["episode"]?.intValue.map(Int.init) ?? parsed?.episode,
-                                   episodeEnd: row["episode_end"]?.intValue.map(Int.init) ?? parsed?.episodeEnd,
+                                   season: season,
+                                   seasonEnd: seasonEnd,
+                                   episode: episode,
+                                   episodeEnd: episodeEnd,
+                                   episodeTitle: parsed.episodeTitle,
                                    isSpecial: kind == .special, duration: row["duration"]?.doubleValue ?? 0,
                                    resumePosition: row["resume_position"]?.doubleValue ?? 0, watched: row["watched"]?.boolValue ?? false,
                                    lastPlayed: lastPlayed, technical: technical, frameThumbnailFile: frame)

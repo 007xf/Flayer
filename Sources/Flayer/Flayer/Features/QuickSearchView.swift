@@ -331,8 +331,13 @@ private final class QuickSearchState: ObservableObject {
             }
             var seen = Set<String>()
             var items = entries.filter { seen.insert($0.url.absoluteString).inserted }.map { entry in
-                QuickSearchItem(id: "u" + entry.url.absoluteString, title: entry.title.isEmpty ? (entry.url.host ?? entry.url.absoluteString) : entry.title,
-                                subtitle: entry.url.absoluteString, subtitleIsPath: true, symbol: scope.symbol) { s in
+                let isDrive = RemoteDriveRegistry.live.owns(entry.url)
+                let title = entry.title.isEmpty
+                    ? (isDrive ? TitleDetailFormat.fileName(of: entry.url) : (entry.url.host ?? entry.url.absoluteString))
+                    : entry.title
+                let subtitle = isDrive ? RemoteDriveRegistry.live.sourceLabel(for: entry.url) : entry.url.absoluteString
+                return QuickSearchItem(id: "u" + entry.url.absoluteString, title: title,
+                                       subtitle: subtitle, subtitleIsPath: !isDrive, symbol: scope.symbol) { s in
                     s.open(.init(source: .url(entry.url)))
                 }
             }
@@ -377,8 +382,8 @@ private final class QuickSearchState: ObservableObject {
         case .playing:
             return session.controller.playlist.items.enumerated().filter { matches($0.element.displayTitle) }.map { index, source in
                 QuickSearchItem(id: "q" + source.id.uuidString, title: source.displayTitle,
-                                subtitle: source.url.isFileURL ? (source.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath : source.url.host,
-                                subtitleIsPath: true,
+                                subtitle: source.url.isFileURL ? (source.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath : RemoteDriveRegistry.live.sourceLabel(for: source.url),
+                                subtitleIsPath: source.url.isFileURL,
                                 symbol: index == session.controller.playlist.currentIndex ? "play.fill" : "film",
                                 previewURL: source.url.isFileURL ? source.url : nil) { s in
                     s.controller.playlist.play(at: index)

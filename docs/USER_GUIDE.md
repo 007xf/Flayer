@@ -1,6 +1,6 @@
 # Flayer User Guide
 
-The detailed companion of the [README](../README.md): features, privacy and network use, known limits of 0.5.6, and the full install, disclaimer and licence text.
+The detailed companion of the [README](../README.md): features, privacy and network use, known limits of 0.6.0, and the full install, disclaimer and licence text.
 
 [简体中文](USER_GUIDE.zh-CN.md) | English
 
@@ -152,7 +152,7 @@ The table lists every case in which Flayer contacts a host by itself or sends so
 - **Clearing the play history** (Settings › Playlist & Library) removes the recent list with its playback positions, watched marks and play counts, recent live rooms, history addresses, preview thumbnails, frames read from network drives, downloaded online subtitles, the subtitle-translation cache, cached AI subtitles, automatic posters (images you chose stay), the automatically saved current playlist, the resolved web-video addresses and the network video cache. A played file's row in the local library database is deleted too, unless the file has another reason to be there (it is in an indexed folder, has a rating, is a favorite or has a bookmark, has a subtitle you loaded yourself, or is in the playlist); such a row only loses its playback data. Favorites and bookmarks stay. The system log is not touched.
 - **Where things are stored.** Most preferences, the playlist, the library database, speech models and your own shaders are in `~/Library/Application Support/Flayer`; a few settings (the translation addresses and model names, and the interface language choice) are in the app's macOS preferences file in `~/Library/Preferences`; caches (thumbnails, the remote byte cache, AI subtitles, downloaded subtitles, the translation cache and others) are in `~/Library/Caches/Flayer`. Passwords and keys (WebDAV passwords, Jellyfin and Emby tokens, translation keys, the OpenSubtitles key, the dandanplay credentials, your TMDB key) are in the macOS Keychain.
 
-## Known limits of 0.5.6
+## Known limits of 0.6.0
 
 - Apple Silicon only. The released app needs macOS 15.0 or later, was run and tested on macOS 27.2 only, and is ad-hoc signed and not notarized, so Gatekeeper blocks the first launch (see [Install](../README.md#install)). It has no hardened runtime and is not sandboxed: it runs with your full user rights, like any program you start yourself.
 - The public edition has 20 built-in picture effects; 14 optional effects and two legacy language tables are not part of it, and the effects that depend on them are not offered.

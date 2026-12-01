@@ -30,7 +30,7 @@ final class FlayerUpdateStatusModel {
         self.openPage = openPage
     }
 
-    /// The version of the running application ("0.5.6"); the package's constant when run unbundled.
+    /// The version of the running application ("0.6.0"); the package's constant when run unbundled.
     nonisolated static var bundleVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? AppInfo.version
     }

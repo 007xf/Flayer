@@ -123,7 +123,7 @@ struct HomeModelTitleTests {
             #expect(HomeCaption.episode(season: nil, episode: nil).text.isEmpty && HomeCaption.none.text.isEmpty)
         }
         // A series whose files carry no numbers is captioned by the number of files, not by an empty line.
-        let identity = HomeIdentity(title: "Harbour Lights", kind: .episode, guess: .series, seriesKey: "harbourlights")
+        let identity = HomeIdentity(title: "Harbour Lights", kind: .episode, guess: .series, seriesKey: "harbourlights", source: .nfo)
         let bare = F.model([F.row(1, "a.mkv", daysAgo: 1, duration: 1_400, position: 300, identity: identity), F.row(2, "b.mkv", daysAgo: 2, duration: 1_400, watched: true, identity: identity)]).allTitles[0]
         #expect(bare.kind == .series && bare.isUnfinished && bare.caption == .episodeCount(2))
     }
@@ -194,7 +194,7 @@ struct HomeModelTitleTests {
     }
 
     @Test func storedIdentificationDecidesTheKeyAndTheSeasonAndEpisode() {
-        let identity = HomeIdentity(title: "Night Shift", year: 2015, season: 4, episode: 9, kind: .episode, guess: .series, seriesKey: "nightshift|2015")
+        let identity = HomeIdentity(title: "Night Shift", year: 2015, season: 4, episode: 9, kind: .episode, guess: .series, seriesKey: "nightshift|2015", source: .nfo)
         let model = F.model([F.row(1, "whatever.mkv", daysAgo: 1, duration: 1_400, position: 700, identity: identity)])
         let title = model.allTitles[0]
         #expect(title.key == "nightshift|2015" && title.displayTitle == "Night Shift" && title.kind == .series && title.guess == .series)
@@ -255,6 +255,47 @@ struct HomeModelTitleTests {
         ]).allTitles[0]
         #expect(title.artworkItems.map(\.mediaID) == [2, 1] && title.mediaIDs == [1, 2])
     }
+
+    @Test func fullyBracketedEpisodesDirectlyUnderYearPrefixedSeriesFolderShareOneHomeTitle() throws {
+        let folder = "动漫/（2007）晴空物语"
+        let ep1Name = "【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv"
+        let ep2Name = "【S01】【02】【努力的结果】【HEVC 3840×2160 FLAC】.mkv"
+
+        // Local paths
+        let localModel = F.model([
+            F.row(1, ep1Name, daysAgo: 2, duration: 1_400, watched: true, folder: "/Volumes/Shelf/" + folder),
+            F.row(2, ep2Name, daysAgo: 1, duration: 1_400, position: 500, folder: "/Volumes/Shelf/" + folder),
+        ])
+        #expect(localModel.allTitles.count == 1)
+        let localTitle = try #require(localModel.allTitles.first)
+        #expect(localTitle.key == "晴空物语|2007")
+        #expect(localTitle.displayTitle == "晴空物语" && localTitle.year == 2007 && localTitle.kind == .series)
+        #expect(localTitle.items.map(\.episode) == [2, 1])
+
+        // Remote drive URLs (percent-encoded HTTP URL)
+        func remoteURL(_ relPath: String) throws -> URL {
+            var components = URLComponents()
+            components.scheme = "http"
+            components.host = "127.0.0.1"
+            components.port = 18686
+            components.path = "/" + relPath
+            return try #require(components.url)
+        }
+        let remote1 = try remoteURL(folder + "/" + ep1Name)
+        let remote2 = try remoteURL(folder + "/" + ep2Name)
+        let remoteBuilder = HomeModelBuilder(fileExists: { _ in false }, acceptsRemote: { $0.host == "127.0.0.1" })
+        let remoteModel = remoteBuilder.build(rows: [
+            HomeMediaRow(mediaID: 12, url: remote2, libraryTitle: (ep2Name as NSString).deletingPathExtension, duration: 1_400,
+                         lastPlayed: F.epoch.addingTimeInterval(-86_400), resumePosition: 500),
+            HomeMediaRow(mediaID: 11, url: remote1, libraryTitle: (ep1Name as NSString).deletingPathExtension, duration: 1_400,
+                         lastPlayed: F.epoch.addingTimeInterval(-2 * 86_400), watched: true),
+        ])
+        #expect(remoteModel.allTitles.count == 1)
+        let remoteTitle = try #require(remoteModel.allTitles.first)
+        #expect(remoteTitle.key == "晴空物语|2007")
+        #expect(remoteTitle.displayTitle == "晴空物语" && remoteTitle.year == 2007 && remoteTitle.kind == .series)
+        #expect(remoteTitle.items.map(\.episode) == [2, 1])
+    }
 }
 
 @MainActor
@@ -302,13 +343,238 @@ struct HomeModelStoreTests {
         let first = try rig.insert("misc-0001.mkv", daysAgo: 1, duration: 1_400, position: 300)
         var parsed = ParsedMediaTitle()
         parsed.title = "Night Shift"; parsed.year = 2015; parsed.season = 3; parsed.episode = 8; parsed.kind = .episode
-        try #require(rig.library.artworkStore).saveIdentity(MediaIdentityRecord(mediaID: first.id, parsed: parsed))
+        try #require(rig.library.artworkStore).saveIdentity(MediaIdentityRecord(mediaID: first.id, parsed: parsed, source: .nfo))
         let store = FlayerHomeModelStore(library: rig.library, builder: HomeFixtures.builder)
         defer { store.reader.close() }
         await store.refreshAndWait()
         let title = try #require(store.model.hero)
         #expect(title.key == "nightshift|2015" && title.displayTitle == "Night Shift" && title.caption == .episode(season: 3, episode: 8))
         #expect(store.reader.queryCount == 1)
+    }
+
+    @Test func stalePerEpisodeKeysHealAndPosterPipelineWritesSeriesKey() async throws {
+        let rig = try HomeLibraryRig(label: "heal-shape-a")
+        defer { rig.finish() }
+        let database = try #require(rig.library.database)
+        let artworkStore = try #require(rig.library.artworkStore)
+        func remoteURL(_ relPath: String) throws -> URL {
+            var components = URLComponents()
+            components.scheme = "http"
+            components.host = "127.0.0.1"
+            components.port = 18686
+            components.path = "/" + relPath
+            return try #require(components.url)
+        }
+        let ep1URL = try remoteURL("动漫/（2007）晴空物语/【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv")
+        let ep2URL = try remoteURL("动漫/（2007）晴空物语/【S01】【02】【努力的结果】【HEVC 3840×2160 FLAC】.mkv")
+        let t1 = HomeFixtures.epoch.addingTimeInterval(-2 * 86_400).timeIntervalSince1970
+        let t2 = HomeFixtures.epoch.addingTimeInterval(-86_400).timeIntervalSince1970
+        try database.run("""
+            INSERT INTO media (path, title, kind, container, file_size, date_added, last_played, duration, resume_position, watched)
+            VALUES (?, '【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】', 'url', 'mkv', 1, ?, ?, 1440, 0, 1)
+            """, [.text(ep1URL.absoluteString), .real(t1), .real(t1)])
+        let id1 = database.lastInsertRowID
+        try database.run("""
+            INSERT INTO media (path, title, kind, container, file_size, date_added, last_played, duration, resume_position, watched)
+            VALUES (?, '【S01】【02】【努力的结果】【HEVC 3840×2160 FLAC】', 'url', 'mkv', 1, ?, ?, 1440, 500, 0)
+            """, [.text(ep2URL.absoluteString), .real(t2), .real(t2)])
+        let id2 = database.lastInsertRowID
+
+        // Seed stale per-episode keys (source = 'name', right parsed fields, wrong series_key).
+        var p1 = ParsedMediaTitle(); p1.title = "晴空物语"; p1.year = 2007; p1.season = 1; p1.episode = 1; p1.kind = .episode
+        var r1 = MediaIdentityRecord(mediaID: id1, parsed: p1, source: .name)
+        r1.seriesKey = "起跑的少女"
+        try artworkStore.saveIdentity(r1)
+        var p2 = ParsedMediaTitle(); p2.title = "晴空物语"; p2.year = 2007; p2.season = 1; p2.episode = 2; p2.kind = .episode
+        var r2 = MediaIdentityRecord(mediaID: id2, parsed: p2, source: .name)
+        r2.seriesKey = "努力的结果"
+        try artworkStore.saveIdentity(r2)
+
+        let builder = HomeModelBuilder(fileExists: { _ in false }, acceptsRemote: { $0.host == "127.0.0.1" })
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: builder)
+        defer { homeStore.reader.close() }
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.count == 1)
+        let title = try #require(homeStore.model.allTitles.first)
+        #expect(title.key == "晴空物语|2007" && title.items.count == 2)
+
+        // Running the poster pipeline (even if given a stale key) stores the real series key, never the stale key.
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        _ = await resolver.resolve(seriesKey: "起跑的少女", items: [ArtworkItem(mediaID: id1, url: ep1URL)], onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: id1)?.seriesKey == "晴空物语|2007")
+        _ = await resolver.resolve(seriesKey: title.key, items: title.artworkItems, onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: id1)?.seriesKey == "晴空物语|2007")
+        #expect(artworkStore.identity(mediaID: id2)?.seriesKey == "晴空物语|2007")
+    }
+
+    @Test func networkKeyIsNotPersistedAndIsIgnoredOnceURLIsOwned() async throws {
+        let rig = try HomeLibraryRig(label: "network-key-heal")
+        defer { rig.finish() }
+        let database = try #require(rig.library.database)
+        let artworkStore = try #require(rig.library.artworkStore)
+        var components = URLComponents()
+        components.scheme = "http"; components.host = "127.0.0.1"; components.port = 18686
+        components.path = "/动漫/（2007）晴空物语/【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv"
+        let remoteURL = try #require(components.url)
+        let played = HomeFixtures.epoch.addingTimeInterval(-86_400).timeIntervalSince1970
+        try database.run("""
+            INSERT INTO media (path, title, kind, container, file_size, date_added, last_played, duration, resume_position)
+            VALUES (?, 'ep1', 'url', 'mkv', 1, ?, ?, 1440, 300)
+            """, [.text(remoteURL.absoluteString), .real(played), .real(played)])
+        let mediaID = database.lastInsertRowID
+
+        // Poster resolver never writes a network-… key into media_identity.
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        _ = await resolver.resolve(seriesKey: "network-\(mediaID)", items: [ArtworkItem(mediaID: mediaID, url: remoteURL)], onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: mediaID) == nil)
+
+        // Even if an older version persisted a network-… key, Home ignores it once the URL is owned.
+        var stale = MediaIdentityRecord(mediaID: mediaID, parsed: ParsedMediaTitle(), source: .name)
+        stale.title = "ep1"
+        stale.seriesKey = "network-\(mediaID)"
+        try artworkStore.saveIdentity(stale)
+        let builder = HomeModelBuilder(fileExists: { _ in false }, acceptsRemote: { $0.host == "127.0.0.1" })
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: builder)
+        defer { homeStore.reader.close() }
+        await homeStore.refreshAndWait()
+        let title = try #require(homeStore.model.allTitles.first)
+        #expect(title.key == "晴空物语|2007" && title.displayTitle == "晴空物语")
+    }
+
+    @Test func userLockedMatchAndLegitimateKeyOverridesKeepTheirKeys() async throws {
+        let rig = try HomeLibraryRig(label: "locked-and-aliases")
+        defer { rig.finish() }
+        let artworkStore = try #require(rig.library.artworkStore)
+        let ep1 = try rig.insert("【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv", daysAgo: 1, duration: 1_440, position: 300,
+                                 folder: rig.root.appendingPathComponent("动漫/（2007）晴空物语").path)
+        var stale = ParsedMediaTitle(); stale.title = "起跑的少女"; stale.kind = .movie
+        var staleRecord = MediaIdentityRecord(mediaID: ep1.id, parsed: stale, source: .name)
+        staleRecord.seriesKey = "起跑的少女"
+        try artworkStore.saveIdentity(staleRecord)
+        try artworkStore.lockMatch(key: "起跑的少女", provider: "tmdb", providerID: "42")
+
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: HomeFixtures.builder)
+        defer { homeStore.reader.close() }
+        await homeStore.refreshAndWait()
+        let lockedTitle = try #require(homeStore.model.allTitles.first)
+        #expect(lockedTitle.key == "起跑的少女", "a user-locked match keeps its key")
+
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        _ = await resolver.resolve(seriesKey: "起跑的少女", items: [ArtworkItem(mediaID: ep1.id, url: ep1.url)], onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: ep1.id)?.seriesKey == "起跑的少女")
+
+        // Legitimate overrides: year-less series folded into a dated series key, and film collision suffix.
+        let seriesEp = try rig.insert("Harbour Lights S01E02.mkv", daysAgo: 2, duration: 1_400, position: 400)
+        _ = await resolver.resolve(seriesKey: "harbourlights|2018", items: [ArtworkItem(mediaID: seriesEp.id, url: seriesEp.url)], onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: seriesEp.id)?.seriesKey == "harbourlights|2018")
+
+        let film = try rig.insert("Dune.mkv", daysAgo: 3, duration: 6_000, position: 400)
+        _ = await resolver.resolve(seriesKey: "dune#film", items: [ArtworkItem(mediaID: film.id, url: film.url)], onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: film.id)?.seriesKey == "dune#film")
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.contains { $0.key == "harbourlights|2018" })
+        #expect(homeStore.model.allTitles.contains { $0.key == "dune#film" })
+    }
+
+    @Test func nfoWithDifferentTitleKeepsLargeSeriesAndFilmUnderTheirHomeKeys() async throws {
+        let rig = try HomeLibraryRig(label: "nfo-home-keys")
+        defer { rig.finish() }
+        let artworkStore = try #require(rig.library.artworkStore)
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+
+        // 1. Local series with 20 episodes (> ArtworkIdentifier.maximumItems == 16) and a tvshow.nfo with a different title.
+        let seriesDir = rig.root.appendingPathComponent("Harbor Lights", isDirectory: true)
+        try FileManager.default.createDirectory(at: seriesDir, withIntermediateDirectories: true)
+        try """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <tvshow><title>港湾灯火</title><year>2021</year></tvshow>
+            """.write(to: seriesDir.appendingPathComponent("tvshow.nfo"), atomically: true, encoding: .utf8)
+
+        var inserted: [(id: Int64, url: URL)] = []
+        for ep in 1...20 {
+            let name = String(format: "Harbor Lights S01E%02d.mkv", ep)
+            let fileURL = seriesDir.appendingPathComponent(name)
+            try Data([0x00]).write(to: fileURL)
+            let row = try rig.insert(name, daysAgo: Double(21 - ep), duration: 1_440, position: 300, folder: seriesDir.path)
+            inserted.append(row)
+        }
+
+        let builder = HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false })
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: builder)
+        defer { homeStore.reader.close() }
+        await homeStore.refreshAndWait()
+        let seriesBefore = try #require(homeStore.model.allTitles.first { $0.kind == .series })
+        #expect(homeStore.model.allTitles.count == 1)
+        #expect(seriesBefore.items.count == 20)
+        let originalSeriesKey = seriesBefore.key
+
+        let seriesItems = seriesBefore.items.map { ArtworkItem(mediaID: $0.id, url: $0.url, libraryTitle: $0.title) }
+        _ = await resolver.resolve(seriesKey: originalSeriesKey, items: seriesItems, onlineAllowed: false)
+        // First 16 items got NFO identities, yet every stored seriesKey stays on Home's name key.
+        let firstStored = try #require(artworkStore.identity(mediaID: seriesItems[0].mediaID!))
+        #expect(firstStored.source == .nfo)
+        #expect(firstStored.seriesKey == originalSeriesKey)
+
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.count == 1, "series with >16 episodes and differing tvshow.nfo stays one Home title")
+        #expect(homeStore.model.allTitles[0].key == originalSeriesKey)
+        #expect(homeStore.model.allTitles[0].items.count == 20)
+
+        // 2. Film with a movie.nfo whose title differs keeps its Home key and artwork row.
+        let filmDir = rig.root.appendingPathComponent("Silent Harbor (2019)", isDirectory: true)
+        try FileManager.default.createDirectory(at: filmDir, withIntermediateDirectories: true)
+        try """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <movie><title>寂静港湾</title><year>2019</year></movie>
+            """.write(to: filmDir.appendingPathComponent("movie.nfo"), atomically: true, encoding: .utf8)
+        let filmName = "Silent Harbor (2019).mkv"
+        try Data([0x00]).write(to: filmDir.appendingPathComponent(filmName))
+        let filmRow = try rig.insert(filmName, daysAgo: 1, duration: 5_400, position: 600, folder: filmDir.path)
+
+        await homeStore.refreshAndWait()
+        let filmBefore = try #require(homeStore.model.allTitles.first { $0.mediaIDs.contains(filmRow.id) })
+        let originalFilmKey = filmBefore.key
+
+        _ = await resolver.resolve(seriesKey: originalFilmKey,
+                                   items: [ArtworkItem(mediaID: filmRow.id, url: filmRow.url, libraryTitle: filmBefore.displayTitle)],
+                                   onlineAllowed: false)
+        let filmIdentity = try #require(artworkStore.identity(mediaID: filmRow.id))
+        #expect(filmIdentity.source == .nfo)
+        #expect(filmIdentity.seriesKey == originalFilmKey)
+        #expect(artworkStore.record(forKey: originalFilmKey) != nil)
+
+        await homeStore.refreshAndWait()
+        let filmAfter = try #require(homeStore.model.allTitles.first { $0.mediaIDs.contains(filmRow.id) })
+        #expect(filmAfter.key == originalFilmKey, "film with differing movie.nfo keeps its Home key")
+    }
+
+    @Test func unusableStemWithoutNameTitleKeepsUntitledHomeKey() async throws {
+        let rig = try HomeLibraryRig(label: "unusable-stem-key")
+        defer { rig.finish() }
+        let dir = rig.root.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("video.mkv")
+        try Data([0x00]).write(to: fileURL)
+        let row = try rig.insert("video.mkv", daysAgo: 1, duration: 1_200, position: 200, folder: dir.path)
+
+        let builder = HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false })
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: builder)
+        defer { homeStore.reader.close() }
+        await homeStore.refreshAndWait()
+        let before = try #require(homeStore.model.allTitles.first)
+        #expect(before.key.hasPrefix("untitled-"))
+
+        let artworkStore = try #require(rig.library.artworkStore)
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        _ = await resolver.resolve(seriesKey: before.key,
+                                   items: [ArtworkItem(mediaID: row.id, url: row.url, libraryTitle: before.displayTitle)],
+                                   onlineAllowed: false)
+        #expect(artworkStore.identity(mediaID: row.id)?.seriesKey == before.key)
+        #expect(artworkStore.record(forKey: before.key) != nil)
+
+        await homeStore.refreshAndWait()
+        let after = try #require(homeStore.model.allTitles.first)
+        #expect(after.key == before.key, "unusable stem keeps its untitled- Home key and artwork row")
     }
 
     @Test func theModelFollowsChangesOfTheLibrary() async throws {

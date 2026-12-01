@@ -251,7 +251,7 @@ struct FavoritesView: View {
                         ForEach(library.favoriteItems) { item in
                             let resume = session.ui.options.favoritesShowResume ? library.resumePosition(for: item.url) : nil
                             FlayerRow(title: item.title.isEmpty ? item.url.lastPathComponent : item.title,
-                                      subtitle: [resume.map { FL("播放记忆点 ") + FlayerFormat.time($0) }, item.url.isFileURL ? item.url.deletingLastPathComponent().path : item.url.host]
+                                      subtitle: [resume.map { FL("播放记忆点 ") + FlayerFormat.time($0) }, item.url.isFileURL ? item.url.deletingLastPathComponent().path : RemoteDriveRegistry.live.sourceLabel(for: item.url)]
                                         .compactMap { $0 }.joined(separator: " · "),
                                       symbol: "star.fill") {
                                 session.ui.overlay = .none

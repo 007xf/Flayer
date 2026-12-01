@@ -27,6 +27,8 @@ struct TitleDetailFixture {
     var driveNoData = false
     /// A drive page: the matched poster (else the generated one).
     var poster: NSImage?
+    /// Snapshot drive lookup for Home detail rows; nil falls back to `home?.drives` and `RemoteDriveRegistry.live`.
+    var drives: (any RemoteDriveResolving)? = nil
 }
 
 private struct TitleDetailFixtureKey: EnvironmentKey {
@@ -75,6 +77,11 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private var children: [Task<Void, Never>] = []
+    private var missingTask: Task<Void, Never>?
+    private var runGeneration = 0
+    private var localReloadGeneration = 0
+    /// In-flight Home local reload task (DB-only first, then folder discovery); exposed for tests to await discovery completion.
+    private(set) var localReloadTask: Task<Void, Never>?
     private var requestedSeasons = Set<Int>()
     private var requestedImages = Set<TMDBDetailImage>()
     private var requestedFrames = Set<URL>()
@@ -91,6 +98,7 @@ final class TitleDetailModel: ObservableObject {
     }
 
     var isFixture: Bool { fixture != nil }
+    var drives: any RemoteDriveResolving { fixture?.drives ?? home?.drives ?? RemoteDriveRegistry.live }
 
     init(title: HomeTitle, home: FlayerHomeService?, fixture: TitleDetailFixture? = nil) {
         self.title = title
@@ -153,11 +161,14 @@ final class TitleDetailModel: ObservableObject {
     /// A reading built from the wall's own title: the files it knows, with no technical facts. It is replaced by the real one.
     static func provisional(_ title: HomeTitle) -> TitleDetailLocal {
         let files = title.items.map { item in
-            TitleDetailFile(id: item.id, url: item.url, title: item.title, season: item.season, episode: item.episode, duration: item.duration,
-                            resumePosition: item.resumePosition, watched: item.watched, lastPlayed: item.lastPlayed)
+            let parsed = item.url.isFileURL ? MediaTitleParser.parse(url: item.url) : MediaTitleParser.parse(path: item.url.path)
+            return TitleDetailFile(id: item.id, url: item.url, title: item.title, season: item.season, episode: item.episode,
+                                   episodeTitle: parsed.episodeTitle, duration: item.duration,
+                                   resumePosition: item.resumePosition, watched: item.watched, lastPlayed: item.lastPlayed)
         }
         return TitleDetailLocal(titleKey: title.key, displayTitle: title.displayTitle, year: title.year,
-                                kind: title.kind == .series ? .series : .film, files: files, preferredFileID: title.resumeItem.id)
+                                kind: title.kind == .series ? .series : .film, files: files, preferredFileID: title.resumeItem.id,
+                                fileExists: { _ in true })
     }
 
     // MARK: Loading
@@ -168,38 +179,67 @@ final class TitleDetailModel: ObservableObject {
         if let drive { await runDrive(drive); return }
         guard fixture == nil, let home, let title = self.title else { return }
         stop()
+        runGeneration &+= 1
+        let generation = runGeneration
+        localReloadGeneration &+= 1
+        let reloadSeq = localReloadGeneration
         requestedSeasons = []
         requestedImages = []
         requestedFrames = []
         let service = home.titleDetail
         children.append(Task { [weak self] in
             for await update in home.posters.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth) {
-                if Task.isCancelled { break }
-                self?.setPoster(update.image)
+                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+                self.setPoster(update.image)
             }
         })
-        let detail = await service.localDetails(for: title)
-        guard !Task.isCancelled else { return }
-        local = detail
-        if selectedSeason.map({ id in detail.seasons.contains { $0.id == id } }) != true { selectedSeason = TitleDetailEpisodes.initialSeason(detail) }
-        children.append(Task { [weak self] in
-            let image = await service.localBackdrop(for: detail)
-            guard !Task.isCancelled else { return }
-            self?.setBackdrop(image)
-        })
-        children.append(Task { [weak self] in await self?.refreshMissing() })
-        requestSeasonForSelection()
-        for await state in service.titleDetails(for: title) {
-            if Task.isCancelled { break }
-            enrichment = state
-            if case .ready(let details, _) = state {
-                requestSeasonForSelection()
-                loadArt(details)
+        var tmdbTask: Task<Void, Never>?
+        for await detail in service.localDetailsUpdates(for: title) {
+            guard !Task.isCancelled, runGeneration == generation, detail.titleKey == title.key else { return }
+            // A row action that reloaded the list in the meantime owns the rows; the online details and the backdrop still start here.
+            if localReloadGeneration == reloadSeq { applyHomeLocal(detail) }
+            if tmdbTask == nil {
+                children.append(Task { [weak self] in
+                    let image = await service.localBackdrop(for: detail)
+                    guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
+                    self.setBackdrop(image)
+                })
+                let task = Task { [weak self] in
+                    for await state in service.titleDetails(for: title) {
+                        guard !Task.isCancelled, let self, self.runGeneration == generation, self.title?.key == title.key else { break }
+                        self.enrichment = state
+                        if case .ready(let details, _) = state {
+                            self.requestSeasonForSelection()
+                            self.loadArt(details)
+                        }
+                    }
+                }
+                tmdbTask = task
+                children.append(task)
             }
+        }
+        if let tmdbTask {
+            await tmdbTask.value
         }
     }
 
+    private func applyHomeLocal(_ detail: TitleDetailLocal) {
+        local = detail
+        if selectedSeason.map({ id in detail.seasons.contains { $0.id == id } }) != true {
+            selectedSeason = TitleDetailEpisodes.initialSeason(detail)
+        }
+        requestSeasonForSelection()
+        missingTask?.cancel()
+        missingTask = Task { [weak self] in await self?.refreshMissing() }
+    }
+
     func stop() {
+        runGeneration &+= 1
+        localReloadGeneration &+= 1
+        localReloadTask?.cancel()
+        localReloadTask = nil
+        missingTask?.cancel()
+        missingTask = nil
         stopDriveWork()
         for picture in driveRowPictures.values { picture.disappear() }
         driveRowPictures = [:]
@@ -314,10 +354,19 @@ final class TitleDetailModel: ObservableObject {
         requestSeasonForSelection()
     }
 
-    /// A numbered season (and the specials) asks for its TMDB data when it is shown; the unnumbered group never does.
+    /// A numbered season (and the specials) asks for its TMDB data when it is shown. The unnumbered group (file names without a
+    /// season, as most anime releases are named) asks, once TMDB's season list is there, for the seasons its episode numbers fall in.
     private func requestSeasonForSelection() {
-        guard fixture == nil, let home, let title = self.title, local.kind == .series, let id = selectedSeason, let number = id.seasonNumber,
-              requestedSeasons.insert(number).inserted else { return }
+        guard fixture == nil, title != nil, local.kind == .series, let id = selectedSeason else { return }
+        if let number = id.seasonNumber {
+            requestSeason(number)
+        } else if id == .unnumbered, let seasons = tmdb?.seasons, let group = local.seasons.first(where: { $0.id == .unnumbered }) {
+            for number in TitleDetailEpisodes.tmdbSeasons(forUnnumbered: group, seasons: seasons) { requestSeason(number) }
+        }
+    }
+
+    private func requestSeason(_ number: Int) {
+        guard let home, let title = self.title, requestedSeasons.insert(number).inserted else { return }
         let original = tmdb?.originalLanguage
         children.append(Task { [weak self] in
             for await state in home.titleDetail.seasonDetails(for: title, seasonNumber: number, originalLanguage: original) {
@@ -342,10 +391,107 @@ final class TitleDetailModel: ObservableObject {
         if !Task.isCancelled, gone != missing { missing = gone }
     }
 
-    // MARK: Playing
+    // MARK: Playing & row actions
 
-    /// Opens a file of the title and remembers that this page started it, so that the app returns here when the media closes.
-    func play(_ request: FlayerOpenRequest, session: FlayerSession) {
+    var historyOn: Bool {
+        if let drive { return drive.historyOn() }
+        return home?.preferences.value.persistHistory ?? false
+    }
+
+    /// Marks every copy of the row watched or unwatched in the library and reloads the page's local reading.
+    func markWatched(fileID: Int64, watched: Bool, drives: any RemoteDriveResolving = RemoteDriveRegistry.live) {
+        if let drive {
+            drive.mark(fileID: fileID, watched: watched)
+            return
+        }
+        children.append(Task { [weak self] in
+            await self?.markWatchedAndReload(fileID: fileID, watched: watched, drives: drives)
+        })
+    }
+
+    @discardableResult
+    func markWatchedAndReload(fileID: Int64, watched: Bool,
+                              drives: any RemoteDriveResolving = RemoteDriveRegistry.live) async -> DriveMarkResult {
+        guard drive == nil, let home, let file = local.files.first(where: { $0.id == fileID }) else {
+            return DriveMarkResult()
+        }
+        let sources: [MediaSource] = file.allURLs.map { url in
+            if url.isFileURL {
+                return MediaSource(url: url, kind: .file, title: url.deletingPathExtension().lastPathComponent)
+            }
+            return MediaPersistence.source(forURL: url, drives: drives)
+                ?? MediaSource(url: url, kind: .url, title: url.deletingPathExtension().lastPathComponent)
+        }
+        let result = home.library.setWatched(sources, watched: watched, persistHistory: home.preferences.value.persistHistory)
+        guard !result.historyOff else { return result }
+        home.model.refresh()
+        await reloadHomeLocal()
+        return result
+    }
+
+    /// Removes every copy of the row from the recent list and reloads the page's local reading.
+    func removeFromRecent(fileID: Int64) {
+        guard drive == nil else { return }
+        children.append(Task { [weak self] in
+            await self?.removeFromRecentAndReload(fileID: fileID)
+        })
+    }
+
+    func removeFromRecentAndReload(fileID: Int64) async {
+        guard drive == nil, let home, let title, let file = local.files.first(where: { $0.id == fileID }) else { return }
+        var ids = Set(file.allMediaIDs)
+        for url in file.allURLs {
+            if let id = home.library.item(for: url)?.id, id > 0 {
+                ids.insert(id)
+            }
+        }
+        guard !ids.isEmpty else { return }
+        let removesWholeTitle = !title.mediaIDs.isEmpty && Set(title.mediaIDs).isSubset(of: ids)
+        home.library.removeFromRecent(mediaIDs: Array(ids), titleKeys: removesWholeTitle ? title.memberKeys : [])
+        home.model.refresh()
+        await reloadHomeLocal()
+    }
+
+    private func reloadHomeLocal() async {
+        guard fixture == nil, drive == nil, let home, let title else { return }
+        let generation = runGeneration
+        localReloadGeneration &+= 1
+        let reloadSeq = localReloadGeneration
+        localReloadTask?.cancel()
+        let service = home.titleDetail
+        await withCheckedContinuation { (firstApplied: CheckedContinuation<Void, Never>) in
+            var resumed = false
+            let resumeOnce = {
+                guard !resumed else { return }
+                resumed = true
+                firstApplied.resume()
+            }
+            localReloadTask = Task { [weak self] in
+                defer { resumeOnce() }
+                for await detail in service.localDetailsUpdates(for: title) {
+                    guard !Task.isCancelled, let self,
+                          self.runGeneration == generation,
+                          self.localReloadGeneration == reloadSeq,
+                          detail.titleKey == title.key else { return }
+                    self.applyHomeLocal(detail)
+                    resumeOnce()
+                }
+            }
+        }
+    }
+
+    /// Opens an alternate copy of an episode row from the context menu using that copy's own resume position.
+    func playAlternate(url: URL, fileID: Int64, session: FlayerSession,
+                       drives: (any RemoteDriveResolving)? = nil) {
+        guard drive == nil, let file = local.files.first(where: { $0.id == fileID }),
+              let alternate = file.alternateSources.first(where: { $0.url == url }) else { return }
+        play(alternate.continueRequest, session: session, drives: drives)
+    }
+
+    /// Opens a file of the title, replacing the playlist with the title's episodes in order,
+    /// and remembers that this page started playback so the app returns here when media closes.
+    func play(_ request: FlayerOpenRequest, session: FlayerSession,
+              drives: (any RemoteDriveResolving)? = nil) {
         if let drive {
             // A drive file is opened through its provider (the browser resolves the address and builds the queue); the request only says
             // which file and whether to start over.
@@ -354,7 +500,19 @@ final class TitleDetailModel: ObservableObject {
             return
         }
         guard let title else { return }
-        session.ui.navigation.playbackStartedFromDetail(key: title.key, urls: Set(local.files.map(\.url)))
+        let resolver = drives ?? home?.drives ?? session.home.drives
+        var originURLs = TitleDetailQueueBuilder.originURLs(for: local)
+        if case .url(let targetURL) = request.source {
+            let queue = TitleDetailQueueBuilder.sources(for: local, targetURL: targetURL, missing: missing, drives: resolver)
+            if !queue.isEmpty {
+                session.controller.playlist.load(sources: queue)
+                if let current = TitleDetailQueueBuilder.currentSource(for: targetURL, in: queue) {
+                    session.controller.playlist.setCurrent(current)
+                }
+            }
+            originURLs.insert(targetURL)
+        }
+        session.ui.navigation.playbackStartedFromDetail(key: title.key, urls: originURLs)
         session.home.opener(request)
     }
 
@@ -486,6 +644,8 @@ final class TitleDetailModel: ObservableObject {
     }
 
     deinit {
+        localReloadTask?.cancel()
+        missingTask?.cancel()
         for task in children { task.cancel() }
         driveLookupTask?.cancel()
         for task in driveLookupImageTasks { task.cancel() }

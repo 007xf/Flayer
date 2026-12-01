@@ -416,6 +416,32 @@ struct MediaTitleParserTests {
         }
     }
 
+    @Test func fullyBracketedSeriesDirectlyUnderYearPrefixedFolderAndInSeasonSubfolder() {
+        let shapeA1 = "动漫/（2007）晴空物语/【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv"
+        let shapeA2 = "动漫/（2007）晴空物语/【S01】【02】【努力的结果】【HEVC 3840×2160 FLAC】.mkv"
+        let shapeB1 = "动漫/（2006）远山纪行/S01/【S01】【01】【启程之日】【HEVC 3840×2160P FLAC】.mkv"
+
+        // Path form
+        let a1Path = MediaTitleParser.parse(path: shapeA1, maxYear: 2027)
+        let a2Path = MediaTitleParser.parse(path: shapeA2, maxYear: 2027)
+        let b1Path = MediaTitleParser.parse(path: shapeB1, maxYear: 2027)
+        #expect(a1Path.title == "晴空物语" && a1Path.year == 2007 && a1Path.season == 1 && a1Path.episode == 1 && a1Path.episodeTitle == "起跑的少女" && a1Path.kind == .episode)
+        #expect(a2Path.title == "晴空物语" && a2Path.year == 2007 && a2Path.season == 1 && a2Path.episode == 2 && a2Path.episodeTitle == "努力的结果" && a2Path.kind == .episode)
+        #expect(a1Path.titleKey == "晴空物语|2007" && a2Path.titleKey == "晴空物语|2007")
+        #expect(b1Path.title == "远山纪行" && b1Path.year == 2006 && b1Path.season == 1 && b1Path.episode == 1 && b1Path.episodeTitle == "启程之日" && b1Path.kind == .episode)
+        #expect(b1Path.titleKey == "远山纪行|2006")
+
+        // File URL form
+        let a1URL = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Media/" + shapeA1), maxYear: 2027)
+        let a2URL = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Media/" + shapeA2), maxYear: 2027)
+        let b1URL = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Media/" + shapeB1), maxYear: 2027)
+        #expect(a1URL.title == "晴空物语" && a1URL.year == 2007 && a1URL.season == 1 && a1URL.episode == 1 && a1URL.episodeTitle == "起跑的少女" && a1URL.kind == .episode)
+        #expect(a2URL.title == "晴空物语" && a2URL.year == 2007 && a2URL.season == 1 && a2URL.episode == 2 && a2URL.episodeTitle == "努力的结果" && a2URL.kind == .episode)
+        #expect(a1URL.titleKey == "晴空物语|2007" && a2URL.titleKey == "晴空物语|2007")
+        #expect(b1URL.title == "远山纪行" && b1URL.year == 2006 && b1URL.season == 1 && b1URL.episode == 1 && b1URL.episodeTitle == "启程之日" && b1URL.kind == .episode)
+        #expect(b1URL.titleKey == "远山纪行|2006")
+    }
+
     @Test func numericOnlyNamesBecomeEpisodesOnlyInsideRecognisedSeriesOrSeasonFolders() {
         let maxYear = 2027
         // Specials folder inside a recognised series folder: 01..04 become episodes 1..4 of season 0.

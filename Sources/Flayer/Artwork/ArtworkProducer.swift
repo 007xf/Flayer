@@ -19,6 +19,8 @@ public struct ArtworkItem: Equatable, Sendable {
 public struct IdentifiedItem: Sendable {
     public var item: ArtworkItem
     public var parsed: ParsedMediaTitle
+    /// Pre-NFO, pre-fallback parse from the file name and folders alone (matches what Home builds keys from).
+    public var nameParsed: ParsedMediaTitle
     public var usedNFO: Bool
     /// The name (or an NFO file) gave a title. False when the title shown is only the raw file name, which says
     /// nothing about the film and is never sent to an online provider.
@@ -106,7 +108,8 @@ public enum ArtworkIdentifier {
         let limited = Array(items.prefix(maximumItems))
         let identified: [IdentifiedItem] = await Task.detached(priority: .utility) {
             limited.map { item in
-                var parsed = item.url.isFileURL ? MediaTitleParser.parse(url: item.url) : MediaTitleParser.parse(path: item.url.path)
+                let nameParsed = item.url.isFileURL ? MediaTitleParser.parse(url: item.url) : MediaTitleParser.parse(path: item.url.path)
+                var parsed = nameParsed
                 var usedNFO = false
                 var size: Int64 = 0
                 var modified: Date?
@@ -124,7 +127,7 @@ public enum ArtworkIdentifier {
                     let fallback = item.libraryTitle.isEmpty ? item.url.deletingPathExtension().lastPathComponent : item.libraryTitle
                     parsed.title = fallback
                 }
-                return IdentifiedItem(item: item, parsed: parsed, usedNFO: usedNFO, hasNameTitle: hasNameTitle, fileSize: size, fileModified: modified)
+                return IdentifiedItem(item: item, parsed: parsed, nameParsed: nameParsed, usedNFO: usedNFO, hasNameTitle: hasNameTitle, fileSize: size, fileModified: modified)
             }
         }.value
         let first = identified[0].parsed

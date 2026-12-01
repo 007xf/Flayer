@@ -63,6 +63,7 @@ final class FlayerTitleDetailService {
     }
 
     private let reader: TitleDetailLocalReader
+    private let discoverer: TitleDetailFolderDiscoverer?
     private let store: ArtworkStore?
     private let posters: FlayerPosterStore
     private let online: OnlineArtworkService?
@@ -75,10 +76,12 @@ final class FlayerTitleDetailService {
     private let seasons = Loads<TMDBSeasonDetails>()
     private let images = Loads<URL>()
 
-    init(reader: TitleDetailLocalReader, store: ArtworkStore?, posters: FlayerPosterStore, online: OnlineArtworkService?,
+    init(reader: TitleDetailLocalReader, discoverer: TitleDetailFolderDiscoverer? = nil, store: ArtworkStore?,
+         posters: FlayerPosterStore, online: OnlineArtworkService?,
          allowsMatching: @escaping @MainActor () -> Bool, recordsHistory: @escaping @MainActor () -> Bool,
          isPassive: Bool, now: @escaping @Sendable () -> Date = { Date() }) {
         self.reader = reader
+        self.discoverer = discoverer
         self.store = store
         self.posters = posters
         self.online = online
@@ -88,15 +91,103 @@ final class FlayerTitleDetailService {
         self.now = now
     }
 
+    func clearDiscoveryCache() {
+        discoverer?.clearCache()
+    }
+
     func localDetails(for title: HomeTitle) async -> TitleDetailLocal {
         let posterFile = posters.publishedFile(for: title)
-        return await Task.detached(priority: .userInitiated) { [reader, store] in
+        let reader = self.reader
+        let store = self.store
+        let work = Task.detached(priority: .userInitiated) {
             var file = posterFile
             if file == nil, let store, case .ready(_, let url) = store.lookup(key: title.key) {
                 file = url
             }
             return reader.read(title: title, posterFile: file)
-        }.value
+        }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
+    /// Returns the database result immediately, followed by the merged result once folder discovery finishes.
+    /// Discovery is skipped completely when history is off or in passive mode, and cancelled on stream termination.
+    func localDetailsUpdates(for title: HomeTitle) -> AsyncStream<TitleDetailLocal> {
+        let posterFile = posters.publishedFile(for: title)
+        let allowDiscovery = recordsHistory() && !isPassive && discoverer != nil
+        let reader = self.reader
+        let store = self.store
+        let discoverer = self.discoverer
+        let recordsHistory = self.recordsHistory
+        return AsyncStream { continuation in
+            let task = Task {
+                defer { continuation.finish() }
+                let readWork = Task.detached(priority: .userInitiated) {
+                    var file = posterFile
+                    if file == nil, let store, case .ready(_, let url) = store.lookup(key: title.key) {
+                        file = url
+                    }
+                    return reader.readWithRawFiles(title: title, posterFile: file)
+                }
+                let rawRead = await withTaskCancellationHandler { await readWork.value } onCancel: { readWork.cancel() }
+                guard !Task.isCancelled else { return }
+                let initial = rawRead.local
+                continuation.yield(initial)
+                guard allowDiscovery, let discoverer, recordsHistory(), !Task.isCancelled else { return }
+                let keys = Set(title.memberKeys + [title.key])
+                let isSeries = initial.kind == .series
+                let discoveryWork = Task.detached(priority: .userInitiated) {
+                    let discovered = await discoverer.discover(existingFiles: rawRead.rawFiles, keys: keys, isSeries: isSeries)
+                    guard !Task.isCancelled, !discovered.isEmpty else { return nil as TitleDetailLocal? }
+                    return Self.merging(initial: initial, rawFiles: rawRead.rawFiles, discovered: discovered,
+                                        preferredFileID: rawRead.preferredFileID ?? title.resumeItem.id,
+                                        fileExists: reader.fileExists)
+                }
+                let merged = await withTaskCancellationHandler { await discoveryWork.value } onCancel: { discoveryWork.cancel() }
+                guard !Task.isCancelled, recordsHistory(), let merged else { return }
+                continuation.yield(merged)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Reads the database and completes folder discovery (when allowed), returning the final `TitleDetailLocal`.
+    func localDetailsWithDiscovery(for title: HomeTitle) async -> TitleDetailLocal {
+        var latest: TitleDetailLocal?
+        for await detail in localDetailsUpdates(for: title) {
+            latest = detail
+        }
+        if let latest { return latest }
+        return await localDetails(for: title)
+    }
+
+    /// Reads the database, completes folder discovery, and builds the ordered playback queue off the main actor.
+    func localDetailsAndQueue(for title: HomeTitle, playingURL: URL,
+                              drives: any RemoteDriveResolving) async -> (detail: TitleDetailLocal, queue: [MediaSource]) {
+        let detail = await localDetailsWithDiscovery(for: title)
+        guard !Task.isCancelled else { return (detail, []) }
+        let fileExists = reader.fileExists
+        let work = Task.detached(priority: .userInitiated) {
+            TitleDetailQueueBuilder.sources(for: detail, targetURL: playingURL, fileExists: fileExists, drives: drives)
+        }
+        let queue = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        return (detail, queue)
+    }
+
+    nonisolated static func merging(initial: TitleDetailLocal, rawFiles: [TitleDetailFile]? = nil,
+                                    discovered: [TitleDetailFile], preferredFileID: Int64?,
+                                    fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> TitleDetailLocal {
+        let combined = (rawFiles ?? initial.files) + discovered
+        let preferred = preferredFileID.flatMap { id in combined.contains { $0.contains(fileID: id) } ? id : nil }
+        return TitleDetailLocal(
+            titleKey: initial.titleKey,
+            displayTitle: initial.displayTitle,
+            year: initial.year,
+            kind: initial.kind,
+            posterFile: initial.posterFile,
+            files: combined,
+            preferredFileID: preferred,
+            fileExists: fileExists
+        )
     }
 
     func localBackdrop(for detail: TitleDetailLocal, pixelWidth: Int = 780) async -> NSImage? {

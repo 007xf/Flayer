@@ -92,7 +92,7 @@ describes the bottles that are bundled.
 
 <!-- BEGIN GENERATED FORMULA TABLE (scripts/generate-sources-table.py) -->
 
-Versions of Flayer 0.5.6. Every library in this table is the Homebrew bottle for the `arm64_sequoia` tag (macOS 15 on Apple Silicon) at the version in the table, identified by the SHA-256 of the bottle file. The formula links point to the revision of `Homebrew/homebrew-core` whose formula is the one that bottle was built from (the bottle carries a copy of it in `.brew/<formula>.rb`).
+Versions of Flayer 0.6.0. Every library in this table is the Homebrew bottle for the `arm64_sequoia` tag (macOS 15 on Apple Silicon) at the version in the table, identified by the SHA-256 of the bottle file. The formula links point to the revision of `Homebrew/homebrew-core` whose formula is the one that bottle was built from (the bottle carries a copy of it in `.brew/<formula>.rb`).
 
 | Component | Version | Licence class | Homebrew formula (pinned revision) | Bottle SHA-256 (`arm64_sequoia`) | Upstream source | Patches added by the formula |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -283,12 +283,12 @@ will provide the source, or the exact upstream archive with its checksum and our
 the medium. This offer is valid for three years from the date of each release and for as long as that release is offered
 for download, and applies to anyone who received the application.
 
-For release v0.5.6 you do not need to ask for the components that the project builds itself: the exact source archives the build
-used are published on the separate release page Flayer 0.5.6 source archives (https://github.com/007xf/Flayer/releases/tag/v0.5.6-sources), not on the release that carries the disk image. They are FFmpeg 9.0.2, libmysofa
+For release v0.6.0 you do not need to ask for the components that the project builds itself: the exact source archives the build
+used are published on the separate release page Flayer 0.6.0 source archives (https://github.com/007xf/Flayer/releases/tag/v0.6.0-sources), not on the release that carries the disk image. They are FFmpeg 9.0.2, libmysofa
 1.3.5, mpv 0.41.0, whisper.cpp 1.9.5 and, for the helper applications, CPython 3.13.18 and OpenSSL 3.5.9 (compare each with the
 SHA-256 in sections 2, 3.1, 4.1 and 4.2). FFmpeg and mpv are the LGPL/GPL components among them; libmysofa (BSD-3-Clause),
 whisper.cpp (MIT), CPython (PSF-2.0) and OpenSSL (Apache-2.0) are attached for convenience. The patches that
-Flayer applies to mpv are in this repository under `scripts/mpv-patches/` at the `v0.5.6` tag. The libraries taken from Homebrew
+Flayer applies to mpv are in this repository under `scripts/mpv-patches/` at the `v0.6.0` tag. The libraries taken from Homebrew
 bottles (section 3) are not attached; their source remains available on request as described above.
 
 ## 8. System requirements and what was checked

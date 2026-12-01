@@ -3152,6 +3152,8 @@
   "无法更新观看状态": "Could Not Update Watch Status",
   "标为已看": "Mark Watched",
   "标为未看": "Mark Unwatched",
-  "未命名": "Untitled"
+  "未命名": "Untitled",
+  "另存于 %@": "also on %@",
+  "从 %@ 播放": "Play from %@"
  }
 }

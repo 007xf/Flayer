@@ -34,12 +34,15 @@ final class FlayerHomeService {
     let model: FlayerHomeModelStore
     let posters: FlayerPosterStore
     let titleDetail: FlayerTitleDetailService
+    let drives: any RemoteDriveResolving
     let resolver: ArtworkResolver?
     /// nil in an isolated run, or when the owner passed none.
     let online: OnlineArtworkService?
 
     /// Opens a request in the player (the session's `open`).
     var opener: (FlayerOpenRequest) -> Void
+    /// Widens the playlist and return origin once a tile-play's database read and folder discovery complete.
+    var queueWidener: @MainActor (_ title: HomeTitle, _ detail: TitleDetailLocal, _ playingURL: URL, _ queue: [MediaSource]) -> Void
     /// Shows files in Finder.
     var revealer: ([URL]) -> Void
     /// Clears the playlist thumbnail cache (the other cache the 清除缩略图缓存 command empties).
@@ -55,6 +58,8 @@ final class FlayerHomeService {
     private var started = false
     private var applying: Task<Void, Never>?
     private var preferenceTask: Task<Void, Never>?
+    /// Running tile-play queue widening task (kept so a new tile play cancels it and tests can await it).
+    private(set) var queueWideningTask: Task<Void, Never>?
     nonisolated(unsafe) private var configurationObserver: NSObjectProtocol?
 
     /// The online service of the application: none in an isolated run (UI test or snapshot), where nothing may be asked.
@@ -64,8 +69,11 @@ final class FlayerHomeService {
 
     /// `preferences` nil means the application's own store. `isPassive` nil means "passive in a snapshot run".
     init(library: MediaLibrary, preferences: FlayerPreferencesStore? = nil, online: OnlineArtworkService?,
-         builder: HomeModelBuilder = HomeModelBuilder(), posterByteLimit: Int? = nil, isPassive: Bool? = nil,
+         builder: HomeModelBuilder = HomeModelBuilder(), discoverer: TitleDetailFolderDiscoverer? = nil,
+         drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+         posterByteLimit: Int? = nil, isPassive: Bool? = nil,
          opener: @escaping (FlayerOpenRequest) -> Void = { _ in },
+         queueWidener: @escaping @MainActor (_ title: HomeTitle, _ detail: TitleDetailLocal, _ playingURL: URL, _ queue: [MediaSource]) -> Void = { _, _, _, _ in },
          revealer: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
          thumbnailCacheClearer: @escaping @MainActor () -> Void = {}, transcriptCache: FlayerTranscriptCache? = nil,
          translationCacheDirectory: @escaping @MainActor () -> URL? = { nil },
@@ -77,6 +85,7 @@ final class FlayerHomeService {
         let preferences = preferences ?? .shared
         let isPassive = isPassive ?? FlayerSnapshotMode.isActive
         self.preferences = preferences
+        self.drives = drives
         self.online = online
         self.resolver = library.artworkResolver
         self.model = FlayerHomeModelStore(library: library, builder: builder)
@@ -85,10 +94,19 @@ final class FlayerHomeService {
                                         byteLimit: posterByteLimit ?? FlayerPosterStore.defaultByteLimit, isPassive: isPassive)
         self.posters = posters
         let detailReader = TitleDetailLocalReader(databaseURL: library.databaseURL, fileExists: builder.fileExists, acceptsRemote: builder.acceptsRemote)
-        self.titleDetail = FlayerTitleDetailService(reader: detailReader, store: artworkStore, posters: posters, online: online,
+        let detailDiscoverer = discoverer ?? TitleDetailFolderDiscoverer(
+            drives: drives,
+            acceptsRemote: builder.acceptsRemote,
+            readWatchStates: { [weak library] paths in
+                guard let library else { return [:] }
+                return await library.watchStates(for: paths)
+            }
+        )
+        self.titleDetail = FlayerTitleDetailService(reader: detailReader, discoverer: detailDiscoverer, store: artworkStore, posters: posters, online: online,
                                                    allowsMatching: { preferences.value.onlinePosterMatching },
                                                    recordsHistory: { preferences.value.persistHistory }, isPassive: isPassive)
         self.opener = opener
+        self.queueWidener = queueWidener
         self.revealer = revealer
         self.thumbnailCacheClearer = thumbnailCacheClearer
         self.transcriptCache = transcriptCache
@@ -102,6 +120,7 @@ final class FlayerHomeService {
 
     deinit {
         preferenceTask?.cancel()
+        queueWideningTask?.cancel()
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
     }
 
@@ -192,6 +211,8 @@ final class FlayerHomeService {
     /// 清除播放历史: the history, the recent list and everything the wall derived from it (identification rows, automatic posters);
     /// the home screen is empty afterwards. Favorites and bookmarks stay.
     func clearPlayHistory() {
+        queueWideningTask?.cancel()
+        queueWideningTask = nil
         artworkPlaybackCaptureInvalidator()
         library.clearHistory(translationCacheDirectory: translationCacheDirectory())
         classicRecentURLsClearer()
@@ -199,6 +220,7 @@ final class FlayerHomeService {
         thumbnailCacheClearer()
         transcriptCache?.clear()
         remoteCacheClearer()
+        titleDetail.clearDiscoveryCache()
         posters.discardHistory()
         model.refresh()
     }
@@ -234,13 +256,43 @@ final class FlayerHomeService {
     // MARK: Per-title actions
 
     /// 播放 / 继续播放: the file the title resumes, from its saved position when it has one.
+    /// Opens at once, then puts the title's episodes around the playing item once discovery finishes.
     func play(_ title: HomeTitle) {
-        opener(FlayerOpenRequest(source: .url(title.resumeItem.url), startTime: title.resumeStartTime))
+        openFromTile(title, startTime: title.resumeStartTime)
     }
 
     /// 从头播放: the same file from the start.
     func playFromStart(_ title: HomeTitle) {
-        opener(FlayerOpenRequest(source: .url(title.resumeItem.url), startTime: 0))
+        openFromTile(title, startTime: 0)
+    }
+
+    private func openFromTile(_ title: HomeTitle, startTime: Double?) {
+        let playingURL = title.resumeItem.url
+        opener(FlayerOpenRequest(source: .url(playingURL), startTime: startTime))
+        queueWideningTask?.cancel()
+        let drives = self.drives
+        queueWideningTask = Task { [weak self] in
+            guard let self else { return }
+            let (detail, queue) = await self.titleDetail.localDetailsAndQueue(for: title, playingURL: playingURL, drives: drives)
+            guard !Task.isCancelled else { return }
+            self.queueWidener(title, detail, playingURL, queue)
+        }
+    }
+
+    /// Replaces `playlist` around `playingURL` without triggering `onRequestPlay` (playback continues uninterrupted),
+    /// provided `activeURL` still matches `playingURL`. Leftover items of any older queue are removed.
+    @discardableResult
+    static func applyWidenedQueue(_ queue: [MediaSource], playingURL: URL,
+                                  to playlist: PlaylistStore, activeURL: URL?) -> Bool {
+        guard !queue.isEmpty,
+              let activeURL,
+              TitleDetailQueueBuilder.urlsMatch(activeURL, playingURL),
+              let current = TitleDetailQueueBuilder.currentSource(for: playingURL, in: queue) else {
+            return false
+        }
+        playlist.load(sources: queue)
+        playlist.setCurrent(current)
+        return true
     }
 
     /// 从最近播放中移除: every file of the title leaves the recent list (see `MediaLibrary.removeFromRecent`); favorites and

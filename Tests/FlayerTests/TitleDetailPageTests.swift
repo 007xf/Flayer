@@ -505,6 +505,38 @@ struct TitleDetailPageModelTests {
         #expect(noSeason.allSatisfy { $0.overview == .none && $0.caption.hasSuffix(".mkv") })
     }
 
+    /// Regression: file names without a season (`[Group][Title][01]`, how most anime releases are named) formed the unnumbered group,
+    /// which never asked TMDB for a season, so those titles had no episode names, overviews or stills although TMDB has them.
+    @Test func unnumberedEpisodeNumbersMapToSeasonOneThenOnAcrossTheSeasons() throws {
+        let seasons = [TMDBSeasonSummary(seasonNumber: 0, episodeCount: 3), TMDBSeasonSummary(seasonNumber: 1, episodeCount: 12),
+                       TMDBSeasonSummary(seasonNumber: 2, episodeCount: 12)]
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 1, seasons: seasons)! == (1, 1))
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 12, seasons: seasons)! == (1, 12))
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 13, seasons: seasons)! == (2, 1), "absolute numbering goes on in season 2")
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 25, seasons: seasons) == nil, "beyond the last season")
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 0, seasons: seasons) == nil)
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 5, seasons: []) == nil, "a film has no seasons")
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 40, seasons: [TMDBSeasonSummary(seasonNumber: 1)])! == (1, 40), "no count: season 1 takes it")
+        #expect(TitleDetailEpisodes.tmdbPosition(ofUnnumbered: 3, seasons: [TMDBSeasonSummary(seasonNumber: 2, episodeCount: 4)])! == (2, 3),
+                "the first regular season, whatever its number")
+
+        let local = series([file(1, episode: 1, watched: true), file(2, episode: 2), file(3, episode: 13)])
+        let group = local.seasons.first { $0.id == .unnumbered }!
+        #expect(TitleDetailEpisodes.tmdbSeasons(forUnnumbered: group, seasons: seasons) == [1, 2])
+        let still = try #require(TMDBDetailImage(kind: .still, path: "/still1.jpg"))
+        let one = TMDBSeasonDetails(seasonNumber: 1, episodes: [TMDBEpisodeDetails(number: 1, name: "Talk", overview: "About one", airDate: "2009-10-02",
+                                                                                  runtimeMinutes: 24, still: still)])
+        let rows = TitleDetailEpisodes.rows(group: group, local: local, season: nil, tmdbReady: true, missing: [], unnumberedSeasons: [1: one],
+                                            tmdbSeasons: seasons, locale: Locale(identifier: "en_US"))
+        #expect(rows[0].title == TitleDetailText.episode(1) + " · Talk" && rows[0].overview == .text("About one") && rows[0].still == still)
+        #expect(rows[1].title == TitleDetailText.episode(2) && rows[1].overview == .placeholder, "season 1 is there but has no entry for it")
+        #expect(rows[2].title == TitleDetailText.episode(13) && rows[2].overview == .none, "season 2 has not arrived yet")
+        // Without TMDB's season list (no match, or a drive page) the group stays local as before.
+        let plain = TitleDetailEpisodes.rows(group: group, local: local, season: nil, tmdbReady: true, missing: [], unnumberedSeasons: [1: one],
+                                             locale: Locale(identifier: "en_US"))
+        #expect(plain.allSatisfy { $0.still == nil && $0.overview == .none && $0.caption.hasSuffix(".mkv") })
+    }
+
     @Test func missingFilesAreNotPlayableAndSaySo() {
         let local = series([file(1, season: 1, episode: 1)])
         let row = TitleDetailEpisodes.rows(group: local.seasons[0], local: local, season: nil, tmdbReady: false, missing: [1]).first!
@@ -526,6 +558,62 @@ struct TitleDetailPageModelTests {
         let unknown = TitleDetailFile(id: 1, url: URL(fileURLWithPath: "/a.mkv"), title: "a", technical: .init(audioTrackCount: nil, subtitleTrackCount: nil))
         #expect(TitleDetailFormat.badges(unknown) == [FL("音轨数未知"), FL("字幕数未知")])
         #expect(TitleDetailFormat.badges(file(1)).suffix(2) == [FL("\(2) 条音轨"), FL("无字幕")])
+    }
+
+    @Test func homeRowsShowDriveTitleAndNameNeverHostAndHideUnknownTrackCounts() throws {
+        struct FakeDrives: RemoteDriveResolving {
+            let ownedHost: String
+            let driveName: String
+            func owns(_ url: URL) -> Bool { url.host == ownedHost }
+            func driveID(of url: URL) -> String? { owns(url) ? "drive-1" : nil }
+            func displayName(of url: URL) -> String? { owns(url) ? driveName : nil }
+            func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+        }
+        let drives = FakeDrives(ownedHost: "127.0.0.1", driveName: "演示网盘")
+        var components = URLComponents()
+        components.scheme = "http"; components.host = "127.0.0.1"; components.port = 18686
+        components.path = "/动漫/（2007）晴空物语/【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv"
+        let epURL = try #require(components.url)
+        let webURL = try #require(URL(string: "https://media.example.org/watch/123"))
+
+        // Shared helper: drive-owned URL -> drive name; web link -> host; file URL -> nil (callers keep local folder text).
+        let localFileURL = URL(fileURLWithPath: "/tmp/Movies/a.mkv")
+        #expect(drives.sourceLabel(for: epURL) == "演示网盘")
+        #expect(drives.sourceLabel(for: webURL) == "media.example.org")
+        #expect(drives.sourceLabel(for: localFileURL) == nil)
+        #expect(TitleDetailFormat.secondaryLocation(of: localFileURL, drives: drives) == TitleDetailFormat.folder(of: localFileURL))
+
+        // defaultVolumeName: startup volume, /Volumes/X, and a path that only contains "Volumes" deeper down.
+        let startupVolume = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeNameKey]).volumeName
+        #expect(TitleDetailFormat.defaultVolumeName(of: localFileURL) == startupVolume)
+        #expect(TitleDetailFormat.defaultVolumeName(of: URL(fileURLWithPath: "/Volumes/Archive/Show/ep1.mkv")) == "Archive")
+        #expect(TitleDetailFormat.defaultVolumeName(of: URL(fileURLWithPath: "/private/fixture/Volumes/Fake/ep1.mkv")) == startupVolume)
+
+        // Home file row with title and empty title (decoded last path component), unknown tracks hidden, zero shown.
+        let titled = TitleDetailFile(id: 1, url: epURL, title: "晴空剧场版",
+                                     technical: .init(container: "mkv", audioTrackCount: nil, subtitleTrackCount: 0))
+        let untitled = TitleDetailFile(id: 2, url: epURL, title: "",
+                                       technical: .init(container: "mkv", audioTrackCount: 2, subtitleTrackCount: nil))
+        let filmLocal = TitleDetailLocal(titleKey: "film", displayTitle: "晴空剧场版", kind: .film, files: [titled, untitled])
+        let fileRows = TitleDetailFiles.rows(local: filmLocal, missing: [], drives: drives)
+        #expect(fileRows[0].name == "晴空剧场版" && !fileRows[0].name.contains("127.0.0.1"))
+        #expect(fileRows[0].folder == "演示网盘")
+        #expect(fileRows[0].badges == ["MKV", FL("无字幕")], "unknown audio count is hidden, zero subtitle count still shows")
+        #expect(fileRows[1].name == "【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv")
+        #expect(fileRows[1].folder == "演示网盘")
+        #expect(fileRows[1].badges == ["MKV", FL("\(2) 条音轨")], "unknown subtitle count is hidden, known audio count still shows")
+
+        // Home episode row: shows episodeTitle, drive name in secondary slot/caption, never host, unknown counts hidden.
+        let ep = TitleDetailFile(id: 10, url: epURL, title: "【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】",
+                                 season: 1, episode: 1, episodeTitle: "起跑的少女",
+                                 technical: .init(container: "mkv", audioTrackCount: nil, subtitleTrackCount: nil))
+        let seriesLocal = TitleDetailLocal(titleKey: "晴空物语|2007", displayTitle: "晴空物语", year: 2007, kind: .series, files: [ep])
+        let epRows = TitleDetailEpisodes.rows(group: seriesLocal.seasons[0], local: seriesLocal, season: nil, tmdbReady: false, missing: [], drives: drives)
+        #expect(epRows[0].title == TitleDetailText.episode(1) + " · 起跑的少女")
+        #expect(!epRows[0].caption.contains("127.0.0.1"))
+        #expect(epRows[0].caption.contains("演示网盘"))
+        #expect(epRows[0].folder == "演示网盘")
+        #expect(epRows[0].badges == ["MKV"], "unknown audio and subtitle counts are hidden on Home episode rows")
     }
 
     @Test func detailsRowsAreOnlyThoseTMDBGave() {
@@ -624,5 +712,87 @@ struct TitleDetailPageModelTests {
         #expect(M.entries(isMissing: false, offersFromStart: false, canReveal: false) == [.play])
         #expect(M.entries(isMissing: false, offersFromStart: true, canReveal: true) == [.play, .playFromStart, .reveal])
         #expect(M.title(of: .playFromStart) == TitleDetailText.playFromStart)
+    }
+
+    @Test func mergedEpisodeRowShowsAlsoOnTextAndAlternatePlayMenuItems() throws {
+        struct FakeDrives: RemoteDriveResolving {
+            func owns(_ url: URL) -> Bool { url.host == "127.0.0.1" }
+            func driveID(of url: URL) -> String? { owns(url) ? "d1" : nil }
+            func displayName(of url: URL) -> String? { owns(url) ? "演示云盘" : nil }
+            func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+        }
+        let drives = FakeDrives()
+        let localURL = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight S01E01.mkv")
+        let driveURL = try #require(URL(string: "http://127.0.0.1:18688/Show/Starlight%20S01E01.mkv"))
+        let localEp = TitleDetailFile(id: 1, url: localURL, title: "Starlight S01E01", season: 1, episode: 1,
+                                      technical: .init(container: "mkv", resolution: .init(width: 1920, height: 1080)))
+        let driveEp = TitleDetailFile(id: 2, url: driveURL, title: "Starlight S01E01", season: 1, episode: 1)
+
+        // Local primary -> secondary text names the drive ("also on 演示云盘").
+        let localPrimary = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                            files: [localEp, driveEp], fileExists: { $0 == localURL })
+        let rows = TitleDetailEpisodes.rows(group: localPrimary.seasons[0], local: localPrimary, season: nil,
+                                            tmdbReady: false, missing: [], drives: drives)
+        #expect(rows.count == 1)
+        #expect(rows[0].caption.contains(FL("另存于 \(verbatim: "演示云盘")")))
+        #expect(rows[0].alternates == [.init(url: driveURL, label: "演示云盘")])
+        #expect(rows[0].canRemoveFromRecent)
+
+        let menu = TitleDetailRowMenu.entries(
+            isMissing: false, offersFromStart: false, canReveal: rows[0].canReveal,
+            marking: .init(isWatched: rows[0].isWatched, includesCopyName: false),
+            alternates: rows[0].alternates, canRemoveFromRecent: rows[0].canRemoveFromRecent
+        )
+        #expect(menu == [.play, .playAlternate(url: driveURL, label: "演示云盘"), .reveal, .markWatched, .removeFromRecent])
+        #expect(TitleDetailRowMenu.title(of: .playAlternate(url: driveURL, label: "演示云盘")) == FL("从 \(verbatim: "演示云盘") 播放"))
+
+        // With TMDB metadata, secondary text still includes "also on 演示云盘".
+        let season = TMDBSeasonDetails(seasonNumber: 1, episodes: [
+            TMDBEpisodeDetails(number: 1, name: "First Light", overview: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24, still: nil)
+        ])
+        let tmdbRows = TitleDetailEpisodes.rows(group: localPrimary.seasons[0], local: localPrimary, season: season,
+                                                tmdbReady: true, missing: [], locale: Locale(identifier: "en_US"), drives: drives)
+        #expect(tmdbRows[0].caption.contains(FL("另存于 \(verbatim: "演示云盘")")))
+
+        // Drive primary (local missing) -> secondary text names the local volume ("Archive").
+        let drivePrimary = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                            files: [localEp, driveEp], fileExists: { _ in false })
+        let driveRows = TitleDetailEpisodes.rows(group: drivePrimary.seasons[0], local: drivePrimary, season: nil,
+                                                 tmdbReady: false, missing: [], drives: drives)
+        #expect(driveRows[0].caption.contains(FL("另存于 \(verbatim: "Archive")")))
+        #expect(driveRows[0].alternates == [.init(url: localURL, label: "Archive")])
+    }
+
+    @Test @MainActor func seriesSourcesDetailFixtureUsesInjectedDrivesForAllSixRows() throws {
+        let item = HomeItem(id: 502, url: URL(fileURLWithPath: "/fixture/Night Ward.S01E02.1080p.mkv"), title: "Night Ward",
+                            season: 1, episode: 2, duration: 2700, resumePosition: 1500, watched: false, lastPlayed: Date(timeIntervalSince1970: 1_799_000_502))
+        let title = HomeTitle(key: "night-ward", memberKeys: ["night-ward"], displayTitle: "Night Ward", kind: .series, guess: .series, year: 2019,
+                              items: [item], resumeItem: item, lastPlayed: item.lastPlayed, progress: 1500.0 / 2700.0,
+                              isFinished: false, isUnfinished: true, remainingSeconds: 1200, caption: .year(2019), canReveal: true)
+        let fixture = FlayerRenderDetail.fixture(.seriesSources, title: title)
+        let model = TitleDetailModel(title: title, home: nil, fixture: fixture)
+        let group = try #require(model.local.seasons.first)
+        #expect(model.local.seasons.count == 1)
+        let rows = TitleDetailEpisodes.rows(group: group, local: model.local, season: nil, tmdbReady: false, missing: [], drives: model.drives)
+        #expect(rows.count == 6)
+
+        // Row 1: watched local file, 2 audio / 3 subtitles
+        #expect(rows[0].status == .watched)
+        #expect(rows[0].badges.contains(FL("\(2) 条音轨")) && rows[0].badges.contains(FL("\(3) 条字幕")))
+        // Row 2: resumable local primary + alternate on Archive Drive
+        #expect(rows[1].isNextUp && rows[1].isResumable)
+        #expect(rows[1].caption.contains(FL("另存于 \(verbatim: "Archive Drive")")))
+        // Row 3: drive file only (Archive Drive), played, 1 audio / 0 subtitles
+        #expect(rows[2].caption == "Night Ward S01E03 · Archive Drive")
+        #expect(rows[2].badges.contains(FL("\(1) 条音轨")) && rows[2].badges.contains(FL("无字幕")))
+        // Row 4: drive file only (Archive Drive), listed never played (ephemeral id, no track counts)
+        #expect(rows[3].id < 0 && rows[3].caption == "Night Ward S01E04 · Archive Drive")
+        #expect(rows[3].badges == ["MKV"])
+        // Row 5: local file, listed never played (ephemeral id, no track counts)
+        #expect(rows[4].id < 0 && rows[4].badges == ["MKV"])
+        // Row 6: watched local primary + alternate on Cloud Box
+        #expect(rows[5].status == .watched)
+        #expect(rows[5].caption.contains(FL("另存于 \(verbatim: "Cloud Box")")))
+        #expect(rows[5].badges.contains(FL("\(1) 条音轨")) && rows[5].badges.contains(FL("无字幕")))
     }
 }

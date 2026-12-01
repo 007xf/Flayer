@@ -150,12 +150,9 @@ struct DriveTitleDetailSource {
 
     // MARK: Pieces
 
-    /// A stable 63-bit FNV-1a of the stable path (memory only: it identifies a file inside the page, never inside the library).
+    /// Stable negative FNV-1a id shared with Home folder discovery (memory only: never collides with `media.id`).
     static func fileID(for stableURL: URL) -> Int64 {
-        let path = stableURL.isFileURL ? stableURL.standardizedFileURL.path : stableURL.absoluteString
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in path.utf8 { hash ^= UInt64(byte); hash = hash &* 0x100000001b3 }
-        return Int64(bitPattern: hash & 0x7FFF_FFFF_FFFF_FFFF)
+        TitleDetailFile.ephemeralID(for: stableURL)
     }
 
     private static func container(of name: String) -> String? {

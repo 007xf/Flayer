@@ -83,20 +83,20 @@ struct TitleDetailSections: View {
     // MARK: Files
 
     @ViewBuilder private var files: some View {
-        let rows = TitleDetailFiles.rows(local: local, missing: model.missing)
+        let rows = TitleDetailFiles.rows(local: local, missing: model.missing, drives: model.drives)
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
                 FlayerSectionHeader(title: FL("文件"), count: TitleDetailFiles.countText(rows.count))
                 if model.drive != nil {
                     LazyVStack(spacing: FlayerSpace.sm) {
                         ForEach(rows) { row in
-                            TitleDetailFileRowView(row: row, drive: model.drive, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
+                            TitleDetailFileRowView(row: row, model: model, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
                         }
                     }
                 } else {
                     VStack(spacing: FlayerSpace.sm) {
                         ForEach(rows) { row in
-                            TitleDetailFileRowView(row: row, drive: nil, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
+                            TitleDetailFileRowView(row: row, model: model, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
                         }
                     }
                 }
@@ -115,13 +115,19 @@ struct TitleDetailSections: View {
             let tmdbReady = model.tmdb != nil
             let isDrive = model.drive != nil
             let episodesHeading = isDrive ? FL("剧集", context: "episodes") : FL("剧集")
+            let joinsUnnumbered = !isDrive && group.id == .unnumbered
             let rows = TitleDetailEpisodes.rows(group: group, local: local, season: season, tmdbReady: tmdbReady, missing: model.missing,
-                                                driveFacts: { model.drive?.episodeFacts(for: $0) })
+                                                unnumberedSeasons: joinsUnnumbered ? model.seasonData : [:],
+                                                tmdbSeasons: joinsUnnumbered ? (model.tmdb?.seasons ?? []) : [],
+                                                driveFacts: { model.drive?.episodeFacts(for: $0) },
+                                                drives: model.drives)
             let summary = TitleDetailEpisodes.summary(group: group, local: local, tmdbSeason: number.flatMap { model.tmdb?.seasonCount($0) },
                                                      showsSeasonName: !options.isEmpty)
             Section {
                 TitleDetailEpisodeList(rows: rows, compact: compact, model: model, session: session, groupID: group.id,
-                                       play: { play(fileID: $0, fromStart: $1) }, reveal: { reveal(fileID: $0) })
+                                       play: { play(fileID: $0, fromStart: $1) },
+                                       playAlternate: { model.playAlternate(url: $1, fileID: $0, session: session) },
+                                       reveal: { reveal(fileID: $0) })
                     .frame(maxWidth: width, alignment: .leading)
                     .padding(.top, -FlayerSpace.xl)
             } header: {
@@ -325,7 +331,7 @@ struct TitleDetailInfoPanel: View {
 
 struct TitleDetailFileRowView: View {
     let row: TitleDetailFiles.Row
-    var drive: DriveDetailBinding? = nil
+    @ObservedObject var model: TitleDetailModel
     let play: (Bool) -> Void
     let reveal: () -> Void
 
@@ -336,23 +342,27 @@ struct TitleDetailFileRowView: View {
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
     private var menu: [TitleDetailRowMenu.Entry] {
-        TitleDetailRowMenu.entries(isMissing: row.isMissing, offersFromStart: true, canReveal: row.canReveal,
-                                   marking: row.isDrive ? .init(isWatched: row.isWatched) : nil)
+        TitleDetailRowMenu.entries(
+            isMissing: row.isMissing, offersFromStart: true, canReveal: row.canReveal,
+            marking: .init(isWatched: row.isWatched, includesCopyName: row.isDrive),
+            canRemoveFromRecent: row.canRemoveFromRecent
+        )
     }
     private var markingOn: Bool {
-        guard let drive else { return false }
         _ = preferences.value.persistHistory
-        return drive.historyOn()
+        return model.historyOn
     }
 
     private func run(_ entry: TitleDetailRowMenu.Entry) {
         switch entry {
         case .play: play(false)
         case .playFromStart: play(true)
+        case .playAlternate: break
         case .reveal: reveal()
-        case .markWatched: drive?.mark(fileID: row.id, watched: true)
-        case .markUnwatched: drive?.mark(fileID: row.id, watched: false)
-        case .copyName: drive?.copyFileName(fileID: row.id)
+        case .markWatched: model.markWatched(fileID: row.id, watched: true)
+        case .markUnwatched: model.markWatched(fileID: row.id, watched: false)
+        case .removeFromRecent: model.removeFromRecent(fileID: row.id)
+        case .copyName: model.drive?.copyFileName(fileID: row.id)
         }
     }
 
@@ -416,21 +426,21 @@ struct TitleDetailFileRowView: View {
         .accessibilityAction(named: Text(FL("播放"))) { if !row.isMissing { play(false) } }
         .accessibilityAction(named: Text(TitleDetailText.playFromStart)) { if !row.isMissing { play(true) } }
         .accessibilityAction(named: Text(FL("在访达中显示"))) { if row.canReveal { reveal() } }
-        .modifier(DriveRowMarkAccessibilityAction(isDrive: row.isDrive, isWatched: row.isWatched, markingOn: markingOn) {
-            drive?.mark(fileID: row.id, watched: !row.isWatched)
+        .modifier(RowMarkAccessibilityAction(enabled: !row.isMissing && (row.isDrive || markingOn), isWatched: row.isWatched, markingOn: markingOn) {
+            model.markWatched(fileID: row.id, watched: !row.isWatched)
         })
     }
 }
 
-/// Attaches the mark-watched VoiceOver action only to drive rows so library title pages never list a dead action.
-private struct DriveRowMarkAccessibilityAction: ViewModifier {
-    let isDrive: Bool
+/// Attaches the mark-watched VoiceOver action when a row supports watch-state marking.
+private struct RowMarkAccessibilityAction: ViewModifier {
+    let enabled: Bool
     let isWatched: Bool
     let markingOn: Bool
     let action: () -> Void
 
     func body(content: Content) -> some View {
-        if isDrive {
+        if enabled {
             content.accessibilityAction(named: Text(isWatched ? FL("标记为未看") : FL("标记为已看"))) {
                 if markingOn { action() }
             }
@@ -452,6 +462,7 @@ struct TitleDetailEpisodeList: View {
     let session: FlayerSession
     let groupID: TitleDetailSeason.ID
     let play: (Int64, Bool) -> Void
+    let playAlternate: (Int64, URL) -> Void
     let reveal: (Int64) -> Void
 
     @FocusState private var focused: Int64?
@@ -470,7 +481,7 @@ struct TitleDetailEpisodeList: View {
             LazyVStack(spacing: FlayerMetrics.detailEpisodeRowGap) {
                 ForEach(rows) { row in
                     TitleDetailEpisodeRowView(row: row, compact: compact, model: model, isEntry: row.id == entry, focus: $focused, pending: pending,
-                                              play: { play(row.id, $0) }, reveal: { reveal(row.id) })
+                                              play: { play(row.id, $0) }, playAlternate: { playAlternate(row.id, $0) }, reveal: { reveal(row.id) })
                         .id(row.id)
                 }
             }
@@ -522,6 +533,7 @@ struct TitleDetailEpisodeRowView: View {
     let focus: FocusState<Int64?>.Binding
     let pending: FlayerLocal<Int64?>
     let play: (Bool) -> Void
+    let playAlternate: (URL) -> Void
     let reveal: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
@@ -537,22 +549,26 @@ struct TitleDetailEpisodeRowView: View {
     private var statusWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailEpisodeStatusWidth, scale: textScale) }
     private var playTitle: String { row.isResumable ? TitleDetailText.resume : FL("播放") }
     private var menu: [TitleDetailRowMenu.Entry] {
-        TitleDetailRowMenu.entries(isMissing: row.isMissing, offersFromStart: row.isResumable, canReveal: row.canReveal,
-                                   marking: row.isDrive ? .init(isWatched: row.isWatched) : nil)
+        TitleDetailRowMenu.entries(
+            isMissing: row.isMissing, offersFromStart: row.isResumable, canReveal: row.canReveal,
+            marking: .init(isWatched: row.isWatched, includesCopyName: row.isDrive),
+            alternates: row.alternates, canRemoveFromRecent: row.canRemoveFromRecent
+        )
     }
     private var markingOn: Bool {
-        guard let drive = model.drive else { return false }
         _ = preferences.value.persistHistory
-        return drive.historyOn()
+        return model.historyOn
     }
 
     private func run(_ entry: TitleDetailRowMenu.Entry) {
         switch entry {
         case .play: play(false)
         case .playFromStart: play(true)
+        case .playAlternate(let url, _): playAlternate(url)
         case .reveal: reveal()
-        case .markWatched: model.drive?.mark(fileID: row.id, watched: true)
-        case .markUnwatched: model.drive?.mark(fileID: row.id, watched: false)
+        case .markWatched: model.markWatched(fileID: row.id, watched: true)
+        case .markUnwatched: model.markWatched(fileID: row.id, watched: false)
+        case .removeFromRecent: model.removeFromRecent(fileID: row.id)
         case .copyName: model.drive?.copyFileName(fileID: row.id)
         }
     }
@@ -627,8 +643,8 @@ struct TitleDetailEpisodeRowView: View {
         .accessibilityAction(named: Text(FL("播放"))) { if !row.isMissing { play(false) } }
         .accessibilityAction(named: Text(TitleDetailText.playFromStart)) { if !row.isMissing && row.isResumable { play(true) } }
         .accessibilityAction(named: Text(FL("在访达中显示"))) { if row.canReveal { reveal() } }
-        .modifier(DriveRowMarkAccessibilityAction(isDrive: row.isDrive, isWatched: row.isWatched, markingOn: markingOn) {
-            model.drive?.mark(fileID: row.id, watched: !row.isWatched)
+        .modifier(RowMarkAccessibilityAction(enabled: (!row.isMissing || !row.alternates.isEmpty) && (row.isDrive || markingOn), isWatched: row.isWatched, markingOn: markingOn) {
+            model.markWatched(fileID: row.id, watched: !row.isWatched)
         })
     }
 

@@ -392,6 +392,28 @@ struct FlayerHomeServiceTests {
 
     // MARK: The match dialog
 
+    /// Regression: a match chosen from the title page left the page on "no TMDB match" until it was opened again, because the page
+    /// reloaded only on a change of title, language, matching or history. A chosen match now changes the page's load key.
+    @Test func aChosenMatchChangesTheTitlePageLoadKeyAndAFailedChoiceDoesNot() async throws {
+        let r = try rig()
+        defer { finish(r) }
+        try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
+        let title = try #require(await titles(r).first)
+        let preferences = r.service.preferences.value
+        let before = TitleDetailScreen.loadKey(for: title, posters: r.service.posters, preferences: preferences)
+
+        let found = await r.service.searchCandidates(title: "Quiet Salt", year: 2020, kind: .film)
+        let candidate = try #require(found.candidates.first { $0.providerID == "502" })
+        #expect(failure(await r.service.choose(candidate, for: title)) == nil)
+        let after = TitleDetailScreen.loadKey(for: title, posters: r.service.posters, preferences: preferences)
+        #expect(after != before && after.decision == before.decision + 1, "the open title page restarts and asks TMDB for the new match")
+
+        r.service.turnOffOnlineMatching()
+        await r.service.settled()
+        #expect(failure(await r.service.choose(candidate, for: title)) == .matchingOff)
+        #expect(r.service.posters.decisions[title.key] == after.decision, "a refused choice stores nothing and restarts nothing")
+    }
+
     @Test func theMatchDialogSearchesChoosesAndLocksAndSaysSoWhenMatchingIsOff() async throws {
         let r = try rig()
         defer { finish(r) }

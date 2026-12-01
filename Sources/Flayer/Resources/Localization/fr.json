@@ -3152,7 +3152,9 @@
   "无法更新观看状态": "Impossible de mettre à jour l’état de lecture",
   "标为已看": "Marquer vu",
   "标为未看": "Marquer non vu",
-  "未命名": "Sans titre"
+  "未命名": "Sans titre",
+  "另存于 %@": "aussi sur %@",
+  "从 %@ 播放": "Lire depuis %@"
  },
  "catalog": {
   "打开文件...": "Ouvrir des fichiers…",

@@ -109,7 +109,7 @@ import Testing
             ("transcription prompt", [FlayerRenderSurfaces.fixturePrompt]),
         ]
         // The detail page fixtures of the scenes the pictures use: the local reading (file names and paths), the TMDB details, the seasons.
-        let scenes: [FlayerRenderDetail.Scene] = [.film, .filmFewCast, .filmLongOverview, .filmOverviewExpanded, .series, .series60, .noMatch, .unavailable]
+        let scenes: [FlayerRenderDetail.Scene] = [.film, .filmFewCast, .filmLongOverview, .filmOverviewExpanded, .series, .series60, .seriesSources, .noMatch, .unavailable]
         for scene in scenes {
             guard let title = FlayerRenderDetail.pick(scene)(model) else { continue }
             let fixture = FlayerRenderDetail.fixture(scene, title: title)

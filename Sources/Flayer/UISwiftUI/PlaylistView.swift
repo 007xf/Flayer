@@ -301,7 +301,7 @@ struct PlaylistView: View {
     }
 
     private func subtitle(for item: MediaSource) -> String? {
-        guard item.isLocalFile else { return item.url.host ?? item.url.scheme }
+        guard item.isLocalFile else { return RemoteDriveRegistry.live.sourceLabel(for: item.url) ?? item.url.scheme }
         return item.url.deletingLastPathComponent().lastPathComponent
     }
 

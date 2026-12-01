@@ -54,6 +54,112 @@ struct TitleDetailLocalTests {
         #expect(try database.scalarInt("SELECT COUNT(*) FROM media_track_counts") == 0)
     }
 
+    @Test func localOpenSavesEmbeddedTrackCountsAndReplacesNullRow() throws {
+        let rig = try HomeLibraryRig(label: "local-track-counts")
+        defer { rig.finish() }
+        let library = rig.library
+        let database = try #require(library.database)
+        let defaults = FlayerFixtureDefaults()
+        let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults)
+        let configuration = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
+                                                             persistHistory: true, playbackRangeStorageURL: nil)
+        let player = PlaybackCoordinator(configuration: configuration, playlist: playlist, library: library,
+                                         commandDefaults: defaults)
+        let fileURL = rig.root.appendingPathComponent("动漫/（2007）晴空物语/【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv")
+        let source = MediaSource(url: fileURL, kind: .file)
+
+        // Seed an unprobed NULL row (as an AVFoundation probe of an MKV file leaves behind).
+        library.noteOpened(source: source)
+        let mediaID = try #require(library.item(for: fileURL)?.id)
+        try database.run("INSERT OR REPLACE INTO media_track_counts (media_id, audio_count, subtitle_count) VALUES (?, NULL, NULL)", [.integer(mediaID)])
+
+        player.model.tracks = [
+            .init(id: .init(kind: .video, raw: "1"), title: "HEVC"),
+            .init(id: .init(kind: .audio, raw: "1"), title: "FLAC"),
+            .init(id: .init(kind: .audio, raw: "2"), title: "Commentary"),
+            .init(id: .init(kind: .audio, raw: "3"), title: "External", isExternal: true),
+            .init(id: .init(kind: .subtitle, raw: "1"), title: "ASS"),
+            .init(id: .init(kind: .subtitle, raw: "2"), title: "Sidecar", isExternal: true),
+        ]
+        player.noteSuccessfulOpen(source)
+
+        let wall = HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false })
+            .build(rows: HomeLibraryReader(databaseURL: library.databaseURL).rows())
+        let title = try #require(wall.allTitles.first)
+        let detail = TitleDetailLocalReader(databaseURL: library.databaseURL, fileExists: { _ in true }).read(title: title, posterFile: nil)
+        let file = try #require(detail.playbackFile)
+        #expect(file.technical.audioTrackCount == 2)
+        #expect(file.technical.subtitleTrackCount == 1)
+        #expect(file.episodeTitle == "起跑的少女")
+    }
+
+    @Test func nilProbeNeverOverwritesRealTrackCountsAndEmptyOrImageSourcesWriteNothing() async throws {
+        let rig = try HomeLibraryRig(label: "track-counts-guards")
+        defer { rig.finish() }
+        let library = rig.library
+        let database = try #require(library.database)
+
+        let dir = rig.root.appendingPathComponent("Videos", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for name in ["Estuary (2016).mkv", "Silent (2016).mkv", "Cover.png"] {
+            try Data([0x00]).write(to: dir.appendingPathComponent(name))
+        }
+        let mkvURL = try #require(PlaylistStore.mediaFiles(in: dir).first { $0.lastPathComponent == "Estuary (2016).mkv" })
+        let emptyTracksURL = dir.appendingPathComponent("Silent (2016).mkv")
+        let imageURL = dir.appendingPathComponent("Cover.png")
+
+        // 1. Store real counts first via recordTrackCounts, then run the scanFolder probe path returning nil/nil.
+        let mkvSource = MediaSource(url: mkvURL, kind: .file)
+        library.noteOpened(source: mkvSource)
+        library.cancelPlaybackMetadataProbes()
+        let mkvID = try #require(library.item(for: mkvURL)?.id)
+        library.recordTrackCounts(for: mkvSource, tracks: [
+            .init(id: .init(kind: .audio, raw: "1"), title: "A1"),
+            .init(id: .init(kind: .audio, raw: "2"), title: "A2"),
+            .init(id: .init(kind: .subtitle, raw: "1"), title: "S1"),
+        ])
+        #expect(try database.scalarInt("SELECT audio_count FROM media_track_counts WHERE media_id = ?", [.integer(mkvID)]) == 2)
+        #expect(try database.scalarInt("SELECT subtitle_count FROM media_track_counts WHERE media_id = ?", [.integer(mkvID)]) == 1)
+
+        var probedPaths: [String] = []
+        library.metadataProbe = { source in
+            probedPaths.append(source.url.path)
+            return (MediaMetadata(title: source.displayTitle, duration: 0, container: "mkv"), nil, nil)
+        }
+        try database.run("INSERT INTO folders (id, path, recursive) VALUES (1, ?, 0)", [.text(dir.path)])
+        var folder = LibraryFolder(url: dir, recursive: false)
+        folder.id = 1
+        await library.scanFolder(folder)
+        #expect(probedPaths.contains(mkvURL.path), "scanFolder ran the nil/nil probe path on mkvURL")
+        #expect(try database.scalarInt("SELECT COUNT(*) FROM media WHERE path LIKE '%Estuary (2016).mkv'") == 1,
+                "scanFolder updated the existing media row rather than inserting a symlink duplicate")
+        #expect(try database.scalarInt("SELECT audio_count FROM media_track_counts WHERE media_id = ?", [.integer(mkvID)]) == 2,
+                "nil probe must not erase real audio track count")
+        #expect(try database.scalarInt("SELECT subtitle_count FROM media_track_counts WHERE media_id = ?", [.integer(mkvID)]) == 1,
+                "nil probe must not erase real subtitle track count")
+
+        // 2. Empty tracks writes nothing.
+        let emptySource = MediaSource(url: emptyTracksURL, kind: .file)
+        library.noteOpened(source: emptySource)
+        library.cancelPlaybackMetadataProbes()
+        let emptyID = try #require(library.item(for: emptyTracksURL)?.id)
+        try database.run("DELETE FROM media_track_counts WHERE media_id = ?", [.integer(emptyID)])
+        library.recordTrackCounts(for: emptySource, tracks: [])
+        #expect(try database.scalarInt("SELECT COUNT(*) FROM media_track_counts WHERE media_id = ?", [.integer(emptyID)]) == 0)
+
+        // 3. Image source writes nothing even when tracks are non-empty.
+        let imageSource = MediaSource(url: imageURL, kind: .file)
+        #expect(imageSource.isImage)
+        library.noteOpened(source: imageSource)
+        library.cancelPlaybackMetadataProbes()
+        let imageID = try #require(library.item(for: imageURL)?.id)
+        try database.run("DELETE FROM media_track_counts WHERE media_id = ?", [.integer(imageID)])
+        library.recordTrackCounts(for: imageSource, tracks: [
+            .init(id: .init(kind: .audio, raw: "1"), title: "A1"),
+        ])
+        #expect(try database.scalarInt("SELECT COUNT(*) FROM media_track_counts WHERE media_id = ?", [.integer(imageID)]) == 0)
+    }
+
     @Test func filmUsesLibraryTechnicalFactsAndWallPosterAndBuildsOpenRequests() throws {
         let rig = try HomeLibraryRig(label: "film-detail")
         defer { rig.finish() }
@@ -118,7 +224,7 @@ struct TitleDetailLocalTests {
             parsed.season = entry.season
             parsed.episode = entry.episode
             parsed.episodeEnd = entry.end
-            try store.saveIdentity(.init(mediaID: entry.id, parsed: parsed, identifiedAt: HomeFixtures.epoch))
+            try store.saveIdentity(.init(mediaID: entry.id, parsed: parsed, source: .nfo, identifiedAt: HomeFixtures.epoch))
         }
         let db = try #require(rig.library.database)
         try db.run("UPDATE media SET last_played = NULL, play_count = 0 WHERE id = ?", [.integer(unplayed.id)])
@@ -164,7 +270,7 @@ struct TitleDetailLocalTests {
             parsed.kind = entry.kind
             parsed.season = entry.season
             parsed.episode = entry.episode
-            try store.saveIdentity(.init(mediaID: entry.id, parsed: parsed, identifiedAt: HomeFixtures.epoch))
+            try store.saveIdentity(.init(mediaID: entry.id, parsed: parsed, source: .nfo, identifiedAt: HomeFixtures.epoch))
         }
         let db = try #require(rig.library.database)
         try db.run("UPDATE media SET last_played = NULL, play_count = 0 WHERE id IN (?, ?)", [.integer(special.id), .integer(next.id)])
@@ -301,6 +407,366 @@ struct TitleDetailLocalTests {
         #expect(detail.backdropSource == title.resumeItem.url)
         #expect(!FileManager.default.fileExists(atPath: missing.path))
         try expectRequest(detail.continueRequest, url: title.resumeItem.url, startTime: 18)
+    }
+
+    @Test func readerHealsStaleNameIdentityAndRespectsLockedAndNFOIdentities() throws {
+        let rig = try HomeLibraryRig(label: "reader-heal")
+        defer { rig.finish() }
+        let folder = rig.root.appendingPathComponent("动漫/（2007）晴空物语").path
+        let ep1 = try rig.insert("【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv", daysAgo: 2, duration: 1440, watched: true, folder: folder)
+        let ep2 = try rig.insert("【S01】【02】【努力的结果】【HEVC 3840×2160 FLAC】.mkv", daysAgo: 1, duration: 1440, position: 400, folder: folder)
+        let store = try #require(rig.library.artworkStore)
+        var stale1 = ParsedMediaTitle(); stale1.title = "起跑的少女"; stale1.kind = .movie
+        try store.saveIdentity(.init(mediaID: ep1.id, parsed: stale1, source: .name, identifiedAt: HomeFixtures.epoch))
+        var stale2 = ParsedMediaTitle(); stale2.title = "努力的结果"; stale2.kind = .movie
+        var stale2Record = MediaIdentityRecord(mediaID: ep2.id, parsed: stale2, source: .name, identifiedAt: HomeFixtures.epoch)
+        stale2Record.seriesKey = "network-\(ep2.id)"
+        try store.saveIdentity(stale2Record)
+
+        let wall = HomeFixtures.builder.build(rows: HomeLibraryReader(databaseURL: rig.library.databaseURL).rows())
+        let title = try #require(wall.allTitles.first)
+        #expect(title.key == "晴空物语|2007")
+        let detail = reader(rig).read(title: title, posterFile: nil)
+        #expect(detail.kind == .series)
+        #expect(detail.files.map(\.episode) == [1, 2])
+        #expect(detail.files.map(\.season) == [1, 1])
+
+        // Locking ep1's stale key keeps ep1 on its locked key instead of moving it.
+        try store.lockMatch(key: "起跑的少女", provider: "tmdb", providerID: "99")
+        let lockedWall = HomeFixtures.builder.build(rows: HomeLibraryReader(databaseURL: rig.library.databaseURL).rows())
+        #expect(lockedWall.allTitles.count == 2)
+        let lockedTitle = try #require(lockedWall.allTitles.first { $0.key == "起跑的少女" })
+        let lockedDetail = reader(rig).read(title: lockedTitle, posterFile: nil)
+        #expect(lockedDetail.kind == .film && lockedDetail.files.map(\.id) == [ep1.id])
+    }
+
+    @Test func episodeCopiesMergePrimarySelectionMergedStateAndNonMergeGuards() throws {
+        let t1 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t2 = t1.addingTimeInterval(3_600)
+        let t3 = t2.addingTimeInterval(3_600)
+        let localURL = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight S01E01.mkv")
+        let localOlderURL = URL(fileURLWithPath: "/Volumes/Backup/Show/Starlight S01E01.mkv")
+        let driveURL = try #require(URL(string: "http://127.0.0.1:18688/Show/Starlight%20S01E01.mkv"))
+        let rangeURL = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight S01E01-E02.mkv")
+        let unnumberedA = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight Making Of A.mkv")
+        let unnumberedB = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight Making Of B.mkv")
+
+        let localFacts = TitleDetailTechnicalFacts(container: "mkv", videoCodec: "hevc", audioCodec: "flac",
+                                                   resolution: .init(width: 3840, height: 2160), audioTrackCount: 2, subtitleTrackCount: 1)
+        let driveFacts = TitleDetailTechnicalFacts(container: "mp4", videoCodec: "h264", audioCodec: "aac",
+                                                   resolution: .init(width: 1920, height: 1080), audioTrackCount: 1, subtitleTrackCount: 0)
+
+        // 1. Local present wins over drive; merged state takes watched/resume/lastPlayed appropriately; technical facts from primary.
+        let localPresent = TitleDetailFile(id: 1, url: localURL, title: "Local Ep1", season: 1, episode: 1,
+                                           duration: 1440, resumePosition: 0, watched: false, lastPlayed: nil, technical: localFacts)
+        let driveResumed = TitleDetailFile(id: 2, url: driveURL, title: "Drive Ep1", season: 1, episode: 1,
+                                           duration: 1440, resumePosition: 600, watched: false, lastPlayed: t2, technical: driveFacts)
+        let presentDetail = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                             files: [driveResumed, localPresent], preferredFileID: 2,
+                                             fileExists: { $0 == localURL })
+        #expect(presentDetail.files.count == 1)
+        let merged = try #require(presentDetail.files.first)
+        #expect(merged.id == 1 && merged.url == localURL, "existing local file becomes primary over drive")
+        #expect(merged.alternateSources.map(\.url) == [driveURL])
+        #expect(merged.allURLs == [localURL, driveURL])
+        #expect(merged.resumePosition == 600 && merged.lastPlayed == t2, "resume and lastPlayed from most recently played copy")
+        #expect(merged.technical == localFacts, "badges use primary copy technical facts")
+        #expect(presentDetail.playbackFile?.id == 1, "preferredFileID of alternate still maps to the merged episode")
+
+        // 2. When local file is missing, drive copy becomes primary.
+        let missingDetail = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                             files: [localPresent, driveResumed],
+                                             fileExists: { _ in false })
+        #expect(missingDetail.files.count == 1)
+        #expect(missingDetail.files[0].id == 2 && missingDetail.files[0].url == driveURL)
+        #expect(missingDetail.files[0].alternateSources.map(\.url) == [localURL])
+        #expect(missingDetail.files[0].technical == driveFacts)
+
+        // 3. Within the same kind (two existing local files), most recently played wins primary.
+        let localOld = TitleDetailFile(id: 10, url: localOlderURL, title: "Old Local", season: 1, episode: 1,
+                                       duration: 1440, watched: true, lastPlayed: t1)
+        let localNew = TitleDetailFile(id: 11, url: localURL, title: "New Local", season: 1, episode: 1,
+                                       duration: 1440, watched: false, lastPlayed: t3)
+        let sameKind = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                        files: [localOld, localNew], fileExists: { _ in true })
+        #expect(sameKind.files.count == 1 && sameKind.files[0].id == 11)
+        #expect(sameKind.files[0].watched, "watched if any copy is watched and newer copy is not part-way through")
+
+        // 4. Watched overridden when a more recently played copy is part-way through.
+        let watchedOld = TitleDetailFile(id: 20, url: localURL, title: "Local Ep1", season: 1, episode: 1,
+                                         duration: 1440, resumePosition: 0, watched: true, lastPlayed: t1)
+        let partialNew = TitleDetailFile(id: 21, url: driveURL, title: "Drive Ep1", season: 1, episode: 1,
+                                         duration: 1440, resumePosition: 500, watched: false, lastPlayed: t2)
+        let overridden = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                          files: [watchedOld, partialNew], fileExists: { _ in true })
+        #expect(!overridden.files[0].watched, "more recent partial playback overrides older watched copy")
+        #expect(overridden.files[0].resumePosition == 500 && overridden.files[0].lastPlayed == t2)
+
+        // 5. Two-episode range is NOT merged with single episode; unnumbered files are NOT merged; films are NOT merged.
+        let rangeFile = TitleDetailFile(id: 30, url: rangeURL, title: "Ep1-2", season: 1, episode: 1, episodeEnd: 2)
+        let extraA = TitleDetailFile(id: 31, url: unnumberedA, title: "Extra A", season: 1, episode: nil)
+        let extraB = TitleDetailFile(id: 32, url: unnumberedB, title: "Extra B", season: 1, episode: nil)
+        let guarded = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                       files: [localPresent, driveResumed, rangeFile, extraA, extraB],
+                                       fileExists: { _ in true })
+        #expect(guarded.files.count == 4, "Ep1 merged, E01-E02 separate, two unnumbered separate")
+        #expect(guarded.files.map(\.episode) == [1, 1, nil, nil])
+        #expect(guarded.files[0].episodeEnd == nil && guarded.files[1].episodeEnd == 2)
+
+        let filmMergedCheck = TitleDetailLocal(titleKey: "film", displayTitle: "Film", kind: .film,
+                                               files: [localPresent, driveResumed], fileExists: { _ in true })
+        #expect(filmMergedCheck.files.count == 2, "films are never merged")
+    }
+
+    @Test func mergedRowMarkWatchedAndRemoveFromRecentApplyToEveryCopyInDatabase() async throws {
+        let rig = try HomeLibraryRig(label: "merged-actions")
+        defer { rig.finish() }
+        let dir = rig.root.appendingPathComponent("Show", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ep1Name = "Starlight S01E01.mkv"
+        let ep2Name = "Starlight S01E02.mkv"
+        let localEp1URL = dir.appendingPathComponent(ep1Name)
+        let localEp2URL = dir.appendingPathComponent(ep2Name)
+        try Data([0x00]).write(to: localEp1URL)
+        try Data([0x00]).write(to: localEp2URL)
+
+        let localEp1 = try rig.insert(ep1Name, daysAgo: 2, duration: 1440, position: 300, folder: dir.path)
+        _ = try rig.insert(ep2Name, daysAgo: 3, duration: 1440, watched: true, folder: dir.path)
+
+        let base = try #require(URL(string: "http://127.0.0.1:18689/"))
+        let driveEp1URL = try #require(URL(string: "http://127.0.0.1:18689/Show/Starlight%20S01E01.mkv"))
+        struct ActionFakeDrives: RemoteDriveResolving {
+            let base: URL
+            func owns(_ url: URL) -> Bool { WebDAVClient.isInside(url, base: base) }
+            func driveID(of url: URL) -> String? { owns(url) ? "action-drive" : nil }
+            func displayName(of url: URL) -> String? { owns(url) ? "测试云盘" : nil }
+            func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+        }
+        let drives = ActionFakeDrives(base: base)
+
+        let db = try #require(rig.library.database)
+        let playedAt = HomeFixtures.epoch.addingTimeInterval(-3_600).timeIntervalSince1970
+        try db.run("""
+            INSERT INTO media (path, title, kind, container, file_size, date_added, last_played, play_count, duration, resume_position, watched)
+            VALUES (?, 'Starlight S01E01', 'url', 'mkv', 1, ?, ?, 1, 1440, 600, 0)
+            """, [.text(driveEp1URL.absoluteString), .real(playedAt), .real(playedAt)])
+        let driveEp1ID = try #require(rig.library.item(for: driveEp1URL)?.id)
+
+        let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
+        let home = FlayerHomeService(
+            library: rig.library, preferences: prefs, online: nil,
+            builder: HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { drives.owns($0) }),
+            discoverer: TitleDetailFolderDiscoverer(drives: drives, acceptsRemote: { drives.owns($0) }),
+            isPassive: true
+        )
+        await home.model.refreshAndWait()
+        let title = try #require(home.model.model.allTitles.first)
+        let model = TitleDetailModel(title: title, home: home)
+        await model.run()
+        #expect(model.local.files.count == 2)
+        let mergedEp1 = try #require(model.local.files.first { $0.episode == 1 })
+        #expect(mergedEp1.id == localEp1.id)
+        #expect(mergedEp1.alternateSources.map(\.id) == [driveEp1ID])
+
+        // Mark watched reaches BOTH rows in SQLite.
+        let marked = await model.markWatchedAndReload(fileID: mergedEp1.id, watched: true, drives: drives)
+        #expect(!marked.historyOff)
+        #expect(rig.library.item(id: localEp1.id)?.watched == true)
+        #expect(rig.library.item(id: driveEp1ID)?.watched == true)
+
+        // Mark unwatched reaches BOTH rows in SQLite.
+        _ = await model.markWatchedAndReload(fileID: mergedEp1.id, watched: false, drives: drives)
+        #expect(rig.library.item(id: localEp1.id)?.watched == false)
+        #expect(rig.library.item(id: driveEp1ID)?.watched == false)
+
+        // Remove from recent clears BOTH rows in SQLite.
+        await model.removeFromRecentAndReload(fileID: mergedEp1.id)
+        #expect(rig.library.item(id: localEp1.id)?.lastPlayed == nil)
+        #expect(rig.library.item(id: localEp1.id)?.playCount == 0)
+        #expect(rig.library.item(id: driveEp1ID)?.lastPlayed == nil)
+        #expect(rig.library.item(id: driveEp1ID)?.playCount == 0)
+    }
+
+    @Test func mergedRowContinueRequestAndPlayAlternateRespectCopyResumePositions() async throws {
+        let t1 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t2 = t1.addingTimeInterval(3_600)
+        let localURL = URL(fileURLWithPath: "/Volumes/Archive/Show/Starlight S01E01.mkv")
+        let driveURL = try #require(URL(string: "http://127.0.0.1:18696/Show/Starlight%20S01E01.mkv"))
+
+        // 1. Merged row shown as watched (drive watched at t2, local has stale resume 600 at t1) sends explicit startTime == 0.
+        let staleLocal = TitleDetailFile(id: 1, url: localURL, title: "Local", season: 1, episode: 1,
+                                         duration: 1440, resumePosition: 600, watched: false, lastPlayed: t1)
+        let watchedDrive = TitleDetailFile(id: 2, url: driveURL, title: "Drive", season: 1, episode: 1,
+                                           duration: 1440, resumePosition: 0, watched: true, lastPlayed: t2)
+        let watchedMerged = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                             files: [staleLocal, watchedDrive], fileExists: { $0 == localURL })
+        try expectRequest(watchedMerged.files[0].continueRequest, url: localURL, startTime: 0)
+
+        // 2. Resumable merged row where alternate (drive) is most recent and durations match within 2s -> uses merged position (600).
+        let localSameDur = TitleDetailFile(id: 1, url: localURL, title: "Local", season: 1, episode: 1,
+                                           duration: 1441.5, resumePosition: 120, watched: false, lastPlayed: t1)
+        let driveRecent = TitleDetailFile(id: 2, url: driveURL, title: "Drive", season: 1, episode: 1,
+                                          duration: 1440, resumePosition: 600, watched: false, lastPlayed: t2)
+        let sameDurMerged = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                             files: [localSameDur, driveRecent], fileExists: { $0 == localURL })
+        try expectRequest(sameDurMerged.files[0].continueRequest, url: localURL, startTime: 600)
+
+        // 3. Resumable merged row where durations differ by > 2s -> falls back to playing copy's own resume position (120, or 0 if unplayed).
+        let localDiffDur = TitleDetailFile(id: 1, url: localURL, title: "Local", season: 1, episode: 1,
+                                           duration: 1450, resumePosition: 120, watched: false, lastPlayed: t1)
+        let diffDurMerged = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                             files: [localDiffDur, driveRecent], fileExists: { $0 == localURL })
+        try expectRequest(diffDurMerged.files[0].continueRequest, url: localURL, startTime: 120)
+
+        let localUnplayedDiffDur = TitleDetailFile(id: 1, url: localURL, title: "Local", season: 1, episode: 1,
+                                                   duration: 1450, resumePosition: 0, watched: false, lastPlayed: nil)
+        let unplayedDiffMerged = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                                  files: [localUnplayedDiffDur, driveRecent], fileExists: { $0 == localURL })
+        try expectRequest(unplayedDiffMerged.files[0].continueRequest, url: localURL, startTime: 0)
+
+        // 4. playAlternate uses the alternate copy's own resume position (never the primary copy's resume position).
+        let rig = try HomeLibraryRig(label: "play-alternate-resume")
+        defer { rig.finish() }
+        let defaults = FlayerFixtureDefaults()
+        let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults, persistHistory: false)
+        let controller = PlaybackCoordinator(
+            configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false, playbackRangeStorageURL: nil),
+            playlist: playlist, library: rig.library, commandDefaults: defaults
+        )
+        let session = FlayerSession(controller: controller)
+        var opened: [FlayerOpenRequest] = []
+        session.home.opener = { opened.append($0) }
+
+        let localRecent = TitleDetailFile(id: 1, url: localURL, title: "Local", season: 1, episode: 1,
+                                          duration: 1440, resumePosition: 900, watched: false, lastPlayed: t2)
+        let driveOwnResume = TitleDetailFile(id: 2, url: driveURL, title: "Drive", season: 1, episode: 1,
+                                             duration: 1440, resumePosition: 350, watched: false, lastPlayed: t1)
+        let mergedForAlt = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                            files: [localRecent, driveOwnResume], fileExists: { $0 == localURL })
+        let title = HomeFixtures.title("Starlight S01E01.mkv")
+        let model = TitleDetailModel(title: title, home: session.home, fixture: TitleDetailFixture(local: mergedForAlt))
+        model.playAlternate(url: driveURL, fileID: mergedForAlt.files[0].id, session: session)
+        try expectRequest(opened.last, url: driveURL, startTime: 350)
+
+        let driveWatchedAlt = TitleDetailFile(id: 2, url: driveURL, title: "Drive", season: 1, episode: 1,
+                                              duration: 1440, resumePosition: 0, watched: true, lastPlayed: t1)
+        let mergedWatchedAlt = TitleDetailLocal(titleKey: "starlight", displayTitle: "Starlight", kind: .series,
+                                                files: [localRecent, driveWatchedAlt], fileExists: { $0 == localURL })
+        let model2 = TitleDetailModel(title: title, home: session.home, fixture: TitleDetailFixture(local: mergedWatchedAlt))
+        model2.playAlternate(url: driveURL, fileID: mergedWatchedAlt.files[0].id, session: session)
+        try expectRequest(opened.last, url: driveURL, startTime: 0)
+        await controller.shutdown()
+    }
+
+    @Test func actionsOnEntryWithDiscoveredInMemoryCopyReachBothCopies() async throws {
+        let rig = try HomeLibraryRig(label: "discovered-copy-actions")
+        defer { rig.finish() }
+        let dir = rig.root.appendingPathComponent("Show", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ep1Name = "Starlight S01E01.mkv"
+        let ep2Name = "Starlight S01E02.mkv"
+        let localEp1URL = dir.appendingPathComponent(ep1Name)
+        let localEp2URL = dir.appendingPathComponent(ep2Name)
+        try Data([0x00]).write(to: localEp1URL)
+        try Data([0x00]).write(to: localEp2URL)
+
+        // Only local ep1 is in the database; ep2 on disk AND drive ep1 have NO database rows yet.
+        let localEp1 = try rig.insert(ep1Name, daysAgo: 1, duration: 1440, position: 300, folder: dir.path)
+        let base = try #require(URL(string: "http://127.0.0.1:18697/"))
+        let driveEp1URL = try #require(URL(string: "http://127.0.0.1:18697/Show/Starlight%20S01E01.mkv"))
+        let driveEp2URL = try #require(URL(string: "http://127.0.0.1:18697/Show/Starlight%20S01E02.mkv"))
+
+        final class DiscoveredActionDrive: RemoteDriveProvider, @unchecked Sendable {
+            let id = "disc-drive"
+            let displayName = "云盘"
+            let baseURL: URL
+            let entries: [NetworkShareEntry]
+            init(baseURL: URL, entries: [NetworkShareEntry]) {
+                self.baseURL = WebDAVClient.directoryURL(baseURL)
+                self.entries = entries
+            }
+            var rootFolder: RemoteDriveFolder { RemoteDriveFolder(url: baseURL) }
+            func ownership(of url: URL) -> Int? { WebDAVClient.isInside(url, base: baseURL) ? 1 : nil }
+            func list(_ folder: RemoteDriveFolder) async throws -> [NetworkShareEntry] { entries }
+            func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { entries }
+            func playbackSource(for entry: NetworkShareEntry) async throws -> MediaSource { stableSource(for: entry) }
+            func downloadSubtitle(_ entry: NetworkShareEntry) async throws -> URL { throw URLError(.resourceUnavailable) }
+        }
+        let drive = DiscoveredActionDrive(baseURL: base, entries: [
+            NetworkShareEntry(url: driveEp1URL, name: ep1Name, kind: .media, size: nil, modified: nil),
+            NetworkShareEntry(url: driveEp2URL, name: ep2Name, kind: .media, size: nil, modified: nil),
+        ])
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([drive], for: RemoteDriveGroup("disc-action-test"))
+
+        // Also seed a drive ep2 in DB? No — keep drive ep1 discovered by injecting a local+drive discoverer
+        // via a second played episode on the drive so both parent folders are discovered, while drive ep1 has NO DB row!
+        let db = try #require(rig.library.database)
+        let playedAt = HomeFixtures.epoch.addingTimeInterval(-7_200).timeIntervalSince1970
+        let driveEp3URL = try #require(URL(string: "http://127.0.0.1:18697/Show/Starlight%20S01E03.mkv"))
+        try db.run("""
+            INSERT INTO media (path, title, kind, container, file_size, date_added, last_played, play_count, duration)
+            VALUES (?, 'Starlight S01E03', 'url', 'mkv', 1, ?, ?, 1, 1440)
+            """, [.text(driveEp3URL.absoluteString), .real(playedAt), .real(playedAt)])
+
+        #expect(rig.library.item(for: driveEp1URL) == nil, "drive ep1 has no DB row before actions")
+        #expect(rig.library.item(for: localEp2URL) == nil, "local ep2 has no DB row before actions")
+
+        let discoverer = TitleDetailFolderDiscoverer(
+            drives: registry,
+            acceptsRemote: { registry.owns($0) },
+            readWatchStates: { [library = rig.library] paths in await library.watchStates(for: paths) },
+            cacheLifetime: 0
+        )
+        let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
+        let home = FlayerHomeService(
+            library: rig.library, preferences: prefs, online: nil,
+            builder: HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { registry.owns($0) }),
+            discoverer: discoverer, drives: registry, isPassive: false
+        )
+        await home.model.refreshAndWait()
+        let title = try #require(home.model.model.allTitles.first)
+        let model = TitleDetailModel(title: title, home: home)
+        await model.run()
+
+        // Ep1 merged: primary local (id > 0) + discovered drive alternate (id < 0, no DB row).
+        let ep1 = try #require(model.local.files.first { $0.episode == 1 })
+        #expect(ep1.id == localEp1.id)
+        #expect(ep1.alternateSources.count == 1 && ep1.alternateSources[0].id < 0 && ep1.alternateSources[0].url == driveEp1URL)
+
+        // Mark watched reaches BOTH local ep1 and the previously-discovered drive ep1 (inserting its DB row).
+        _ = await model.markWatchedAndReload(fileID: ep1.id, watched: true, drives: registry)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(id: localEp1.id)?.watched == true)
+        let createdDriveEp1 = try #require(rig.library.item(for: driveEp1URL))
+        #expect(createdDriveEp1.watched == true)
+
+        // Mark unwatched clears watched on BOTH rows.
+        _ = await model.markWatchedAndReload(fileID: ep1.id, watched: false, drives: registry)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(id: localEp1.id)?.watched == false)
+        #expect(rig.library.item(for: driveEp1URL)?.watched == false)
+
+        // Remove from recent clears BOTH rows (including the discovered copy whose ID was ephemeral on the row).
+        await model.removeFromRecentAndReload(fileID: ep1.id)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(id: localEp1.id)?.lastPlayed == nil && rig.library.item(id: localEp1.id)?.playCount == 0)
+        #expect(rig.library.item(for: driveEp1URL)?.lastPlayed == nil && rig.library.item(for: driveEp1URL)?.watched == false)
+
+        // Purely discovered ep2 (local id < 0 + drive alternate id < 0, neither in DB) also works end-to-end.
+        let ep2 = try #require(model.local.files.first { $0.episode == 2 })
+        #expect(ep2.id < 0 && ep2.alternateSources.first?.id ?? 0 < 0)
+        _ = await model.markWatchedAndReload(fileID: ep2.id, watched: true, drives: registry)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(for: localEp2URL)?.watched == true)
+        #expect(rig.library.item(for: driveEp2URL)?.watched == true)
+        _ = await model.markWatchedAndReload(fileID: ep2.id, watched: false, drives: registry)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(for: localEp2URL)?.watched == false)
+        #expect(rig.library.item(for: driveEp2URL)?.watched == false)
+        await model.removeFromRecentAndReload(fileID: ep2.id)
+        await model.localReloadTask?.value
+        #expect(rig.library.item(for: localEp2URL)?.watched == false && rig.library.item(for: driveEp2URL)?.watched == false)
     }
 
     private func reader(_ rig: HomeLibraryRig) -> TitleDetailLocalReader {

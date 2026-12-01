@@ -3152,7 +3152,9 @@
   "无法更新观看状态": "No se pudo actualizar el estado de reproducción",
   "标为已看": "Marcar visto",
   "标为未看": "Marcar no visto",
-  "未命名": "Sin título"
+  "未命名": "Sin título",
+  "另存于 %@": "también en %@",
+  "从 %@ 播放": "Reproducir desde %@"
  },
  "catalog": {
   "打开文件...": "Abrir archivos…",

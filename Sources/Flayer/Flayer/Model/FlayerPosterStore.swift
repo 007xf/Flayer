@@ -33,6 +33,10 @@ final class FlayerPosterStore: ObservableObject {
     var onlineActive = false
     /// Serves seeded images only (snapshots).
     var isPassive: Bool
+    /// How many times each title's poster was decided by hand (a chosen image, a chosen match, the automatic poster restored),
+    /// by title key. The title page reloads its TMDB details when the number of its title changes, so a match chosen from the
+    /// page shows its overview and cast without reopening the page.
+    @Published private(set) var decisions: [String: Int] = [:]
 
     let cache: PosterImageCache
     let maximumConcurrentPipelines: Int
@@ -196,6 +200,7 @@ final class FlayerPosterStore: ObservableObject {
 
     /// One title decided differently (an image or a match was chosen, or the automatic poster restored): its run starts again.
     func invalidate(key: String) {
+        decisions[key, default: 0] += 1
         published[key] = nil
         checked.remove(key)
         askedOnline.remove(key)

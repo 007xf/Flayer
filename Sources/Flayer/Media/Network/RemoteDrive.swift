@@ -64,6 +64,8 @@ public protocol RemoteDriveResolving: Sendable {
     func owns(_ url: URL) -> Bool
     /// The id of the provider that owns the URL (what a persisted source records as its `driveID`).
     func driveID(of url: URL) -> String?
+    /// The display name of the provider that owns `url`, or nil when no registered drive owns it.
+    func displayName(of url: URL) -> String?
     /// The installed version reported by the provider owning `url` (or matching `driveID`), if any.
     func providerVersion(for url: URL, driveID: String?) -> String?
     /// Changes when the configured providers change, invalidating transient playback addresses.
@@ -89,6 +91,9 @@ public protocol RemoteDriveResolving: Sendable {
     func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry]
     func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing
     func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL
+    /// Passive folder listing: lists `folder` only when the owning drive is already ready, never launching
+    /// a helper process or prompting. Returns nil when not owned, not ready, or on any error.
+    func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]?
 }
 
 public extension RemoteDriveResolving {
@@ -107,10 +112,19 @@ public extension RemoteDriveResolving {
     func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL {
         throw URLError(.resourceUnavailable)
     }
+    func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
 }
 
 public extension RemoteDriveResolving {
     var resolutionCacheRevision: UInt64 { 0 }
+    func displayName(of url: URL) -> String? { nil }
+    /// What to show under or beside a non-file media URL: the owning drive's display name when a drive
+    /// serves the URL, otherwise the URL's host. Returns nil for local file URLs.
+    func sourceLabel(for url: URL) -> String? {
+        guard !url.isFileURL else { return nil }
+        if let name = displayName(of: url), !name.isEmpty { return name }
+        return url.host
+    }
     func providerVersion(for url: URL, driveID: String?) -> String? { nil }
     func requiresRequestAuthorization(for url: URL) -> Bool { false }
     func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool) throws -> MediaSource {
@@ -162,6 +176,9 @@ public protocol RemoteDriveProvider: Sendable {
     /// The provider's installed helper version when known (e.g. QuarkFS `CFBundleShortVersionString`).
     var providerVersion: String? { get }
     func list(_ folder: RemoteDriveFolder) async throws -> [NetworkShareEntry]
+    /// Passive listing: lists `folder` only when already ready without launching helper processes or prompting.
+    /// Returns nil when not ready or on any error.
+    func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]?
     /// The stable, secret-free `MediaSource` that identifies `entry` in the library and caches, built
     /// synchronously without network I/O. Must produce the same identity that `playbackSource(for:)` writes
     /// into playback history.
@@ -197,6 +214,7 @@ public extension RemoteDriveProvider {
     var footnote: String? { nil }
     var preparingNote: String? { nil }
     var providerVersion: String? { nil }
+    func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
     func stableSource(for entry: NetworkShareEntry) -> MediaSource {
         var source = MediaSource(url: entry.url, kind: .url, title: entry.url.deletingPathExtension().lastPathComponent)
         source.driveID = id
@@ -305,6 +323,8 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
 
     public func driveID(of url: URL) -> String? { owner(of: url)?.id }
 
+    public func displayName(of url: URL) -> String? { owner(of: url)?.displayName }
+
     public func providerVersion(for url: URL, driveID: String?) -> String? {
         if let owner = owner(of: url) { return owner.providerVersion }
         if let driveID { return provider(id: driveID)?.providerVersion }
@@ -381,6 +401,11 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
 
     public func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL {
         try await downloadSubtitle(entry, for: source, hostScheduler: nil)
+    }
+
+    public func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
+        guard let provider = owner(of: folder.url) else { return nil }
+        return await provider.listIfReady(folder)
     }
 
     func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {

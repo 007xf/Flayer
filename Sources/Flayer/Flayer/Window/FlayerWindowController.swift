@@ -714,7 +714,7 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             let urls: Set<URL>
             if let override = self.titleFilesOverride { urls = await override(title) }
-            else { urls = Set(await self.session.home.titleDetail.localDetails(for: title).files.map(\.url)) }
+            else { urls = TitleDetailQueueBuilder.originURLs(for: await self.session.home.titleDetail.localDetailsWithDiscovery(for: title)) }
             guard !Task.isCancelled else { return }
             self.session.ui.navigation.widenOrigin(key: title.key, urls: urls)
         }

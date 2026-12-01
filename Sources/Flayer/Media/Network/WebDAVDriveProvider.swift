@@ -40,6 +40,7 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
     private let prepare: @Sendable (_ probe: @escaping @Sendable () async throws -> Void) async throws -> Void
     private let explain: @Sendable (FlayerError) -> RemoteDriveIssue?
     private let active: @Sendable () -> Bool
+    private let isReadyPassively: @Sendable () -> Bool
     private let configuration: @Sendable () -> URLSessionConfiguration
     private let downloadDirectory: @Sendable () -> URL
     private let retryPolicy: WebDAVRetryPolicy
@@ -86,8 +87,10 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
          isQuarkFS: Bool,
          quarkFSVersion: (@Sendable () -> String?)? = nil,
          firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout,
-         clock: (@Sendable () -> TimeInterval)? = nil) {
+         clock: (@Sendable () -> TimeInterval)? = nil,
+         isReadyPassively: @escaping @Sendable () -> Bool = { true }) {
         self.active = owning
+        self.isReadyPassively = isReadyPassively
         self.id = id; self.displayName = displayName; self.base = baseURL; self.credentials = credentials
         self.requestCredentials = requestCredentials
         self.state = availability; self.footnoteText = footnote; self.note = preparingNote; self.prepare = prepare; self.explain = issue
@@ -158,6 +161,19 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
             if known.count > WebDAVClient.entryLimit { known = freshVersions }
         }
         return entries
+    }
+
+    /// Passive listing: never runs `prepare` or launches any helper process, never prompts, and returns nil when
+    /// not ready or on any error. Still uses `WebDAVClient`'s credential, origin, and redirect checks.
+    public func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
+        guard !Task.isCancelled, active(), availability == .ready, isReadyPassively(), owns(folder.url) else { return nil }
+        do {
+            let entries = try await client.list(folder.url, browsing: false)
+            guard !Task.isCancelled else { return nil }
+            return entries
+        } catch {
+            return nil
+        }
     }
 
     /// The plain file URL: no header, no secret. Built without network I/O so browsing and playback share one identity.
