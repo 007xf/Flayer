@@ -24,7 +24,9 @@ extension FlayerMetrics {
     static let settingsPaneTitleBottom: CGFloat = 2
     /// The plate behind a pane's title keeps the form's own side margin (the grouped form insets its rows by 20).
     static let settingsPaneInset: CGFloat = 26
-    static let settingsKeyListHeight: CGFloat = 300
+    /// The fixed form above the command list: rows of about 37.5 pt for the key switches and their notes, the mouse and
+    /// trackpad section and the section headers (the hold-arrow switch and its note added two rows to the old 300 pt).
+    static let settingsKeyListHeight: CGFloat = 375
     /// The command list's side padding: the grouped form insets its cards by 20, the inset list draws its row stripes 10 inside
     /// its own edge (E6).
     static let settingsKeyListSideInset: CGFloat = 10
@@ -36,6 +38,8 @@ extension FlayerMetrics {
     /// The label column of the shader chain summary rows.
     static let settingsShaderLabelColumn: CGFloat = 44
     static let settingsSliderMaxWidth: CGFloat = 320
+    /// Progress bar width under the 已使用 label in Settings › 网络 › 网络视频缓存 (spec 5.1).
+    static let remoteCacheBarMaxWidth: CGFloat = 220
 
     // MARK: Subtitle style preview
 
@@ -56,8 +60,12 @@ extension FlayerMetrics {
     /// 580x560), independent of the larger default size above.
     static let utilityOnlineSubtitlesMinimum = CGSize(width: 496, height: 364)
     /// The transcription panel is 480 wide at least (it was 448): the engine pop-up stacks full width there and a pop-up title is never wrapped, so
-    /// the longest engine name of the ten languages (Japanese, 390 points) has to fit it.
-    static let utilityTranscriptionMinimum = CGSize(width: 480, height: 322)
+    /// the longest engine name of the ten languages (Japanese, 390 points) has to fit it. Its minimum height is 460 pt so the title, the scrolling form
+    /// and the pinned run bar (action row plus capped status block) always fit together without the bar covering the form.
+    static let utilityTranscriptionMinimum = CGSize(width: 480, height: 460)
+    /// Horizontal inset of the transcription panel's pinned bottom bar: matches the content edge of a grouped-form row (card inset + row inset),
+    /// so step markers align with the 文件 / 引擎 labels above and trailing buttons align with row trailing edges.
+    static let transcriptionRunBarInset: CGFloat = 30
     static let utilityDandanplayMinimum = CGSize(width: 464, height: 392)
 
     // MARK: Accounts pane, notice and sign-in window
@@ -69,7 +77,18 @@ extension FlayerMetrics {
     /// Left free of the screen's visible height (title bar, dock, a gap) when the sheet grows to its content.
     static let accountsNoticeScreenMargin: CGFloat = 60
     static let accountsPickerMaxWidth: CGFloat = 260
+    /// One minimum width for the button of every account row (登录 / 退出登录), so that both edges line up from row to row: the
+    /// wider of the two titles in the compact capsule's font at the text scale, plus the capsule's padding.
+    static func accountRowButtonMinWidth(textScale: CGFloat) -> CGFloat {
+        let font = FlayerFit.nsFont(.cardCaption, scale: textScale, emphasized: true)
+        let widest = [FL("登录"), FL("退出登录")].map { FlayerFit.textWidth($0, font: font) }.max() ?? 0
+        return widest + 2 * FlayerMetrics.chipPadding
+    }
+    /// The column of the symbols in the browser sign-in notice: wider than the widest symbol, so all five texts start at one x.
+    static func noticeGlyphWidth(textScale: CGFloat) -> CGFloat { 20 * textScale }
     static let loginStripHeight: CGFloat = 44
+    /// The load progress bar on the bottom edge of the sign-in window's address strip.
+    static let loginProgressHeight: CGFloat = 2
     static let loginPanelMaxWidth: CGFloat = 400
 
     // MARK: About

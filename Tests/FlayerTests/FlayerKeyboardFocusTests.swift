@@ -97,6 +97,33 @@ struct FlayerKeyRoutingTests {
         #expect(!FlayerKeyChord(key: "k").overlapsKeyboardNavigation)
         #expect(!FlayerKeyChord(key: "pageup").overlapsKeyboardNavigation)
     }
+
+    @Test func driveBrowserPageHostRoutesBareNavigationAndEscapeToBrowserAndLeavesClassicChordsOffScreen() throws {
+        let backspace: UInt16 = 51
+        let browser = FlayerKeyContext(driveBrowserOnScreen: true)
+        let offScreen = FlayerKeyContext(driveBrowserOnScreen: false)
+
+        for key in [left, right, down, up] {
+            #expect(try route(key, arrowFlags, browser) == .passThrough)
+            #expect(try route(key, arrowFlags.union(.shift), browser) == .passThrough)
+            #expect(try route(key, arrowFlags, offScreen) == .player)
+        }
+        for key in [ret, keypadEnter, backspace] {
+            #expect(try route(key, [], browser) == .passThrough)
+            #expect(try route(key, [], offScreen) == .player)
+        }
+        #expect(try route(esc, [], browser) == .passThrough)
+        #expect(try route(esc, [], FlayerKeyContext(controlFocused: true, driveBrowserOnScreen: true)) == .passThrough)
+        #expect(try route(esc, [], FlayerKeyContext(controlFocused: true, driveBrowserOnScreen: false)) == .resignControlFocus)
+        #expect(try route(esc, [], FlayerKeyContext(overlayActive: true, driveBrowserOnScreen: true)) == .closeOverlay)
+        // Classic chords keep working when the drive browser is not on screen, and non-browser chords stay player chords.
+        for code in [UInt16(18), 19, 15] {
+            #expect(try route(code, .command, browser) == .passThrough)
+            #expect(try route(code, .command, offScreen) == .player)
+        }
+        #expect(try route(40, .command, browser) == .player)
+        #expect(try route(space, [], browser) == .player)
+    }
 }
 
 @Suite("Flayer keyboard focus tracker")
@@ -163,7 +190,10 @@ struct FlayerKeyboardFocusTrackerTests {
         let window = try #require(controller.window)
         let ui = controller.session.ui
         ui.keyboardFocus.set(UUID(), focused: true)
-        #expect(controller.keyContext(in: window).controlFocused, "the tracker alone marks a focused control")
+        #expect(!controller.keyContext(in: window).controlFocused, "focus the mouse put on a control does not hold the keys")
+        controller.noteFocusMove(try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                              context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)))
+        #expect(controller.keyContext(in: window).controlFocused, "focus moved with Tab marks a focused control")
         let space = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                                                   context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
         #expect(FlayerKeyRouting.route(keyCode: space.keyCode, flags: space.modifierFlags, controller.keyContext(in: window)) == .passThrough)
@@ -214,6 +244,230 @@ struct FlayerKeyboardFocusTrackerTests {
         await c.shutdown(); c.library.close()
     }
 
+    private func keyEvent(_ window: NSWindow, _ code: UInt16, repeating: Bool = false, up: Bool = false, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: up ? .keyUp : .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+                                      context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: repeating, keyCode: code))
+    }
+
+    private func clickEvent(_ window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+
+    /// A control the mouse clicked (SwiftUI reports its focus to the tracker) must not take Space and the arrows from the player;
+    /// a control Tab reached keeps them; a text field keeps its typing.
+    @Test func aClickedControlLeavesSpaceAndTheArrowsToThePlayerATabbedOneKeepsThem() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        let ui = controller.session.ui
+        let space = try keyEvent(window, 49), right = try keyEvent(window, 124, flags: [.numericPad, .function])
+        let tab = try keyEvent(window, 48)
+
+        // Clicked: the tracker has the button, the keys stay the player's.
+        controller.noteFocusMove(try clickEvent(window))
+        ui.keyboardFocus.set(UUID(), focused: true)
+        #expect(ui.keyboardFocus.isActive && !ui.keyboardFocus.holdsKeys)
+        #expect(FlayerKeyRouting.route(keyCode: 49, flags: [], controller.keyContext(in: window)) == .player)
+        #expect(controller.handleMonitored(space, in: window) == nil, "Space is consumed by the player")
+        #expect(FlayerUIState.shouldAutoHide(autoHide: true, playing: true, pointerInside: false, overlay: .none, keyboardFocused: ui.keyboardFocus.holdsKeys),
+                "a clicked control does not hold the chrome up either")
+        #expect(controller.handleMonitored(right, in: window) == nil, "→ is consumed by the hold machine (the player)")
+        controller.holdSeek.cancel(.focusLost)
+
+        // Tab-focused: Space and the arrows go to the control.
+        controller.noteFocusMove(tab)
+        #expect(ui.keyboardFocus.holdsKeys)
+        #expect(FlayerKeyRouting.route(keyCode: 49, flags: [], controller.keyContext(in: window)) == .passThrough)
+        #expect(controller.handleMonitored(space, in: window) === space, "Space reaches the focused control")
+        #expect(controller.handleMonitored(right, in: window) === right, "→ reaches the focused control, the hold machine is not entered")
+        #expect(!controller.holdSeek.machine.isActive)
+
+        // A click gives the keys back although the control is still focused.
+        controller.noteFocusMove(try clickEvent(window))
+        #expect(controller.handleMonitored(space, in: window) == nil)
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func aTextFieldKeepsItsKeys() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        let space = try keyEvent(window, 49), right = try keyEvent(window, 124, flags: [.numericPad, .function])
+        #expect(controller.keyContext(in: window).textEditing)
+        #expect(controller.handleMonitored(space, in: window) === space)
+        #expect(controller.handleMonitored(right, in: window) === right)
+        #expect(!controller.holdSeek.machine.isActive)
+        await c.shutdown(); c.library.close()
+    }
+
+    /// A held Space repeats: the repeats must not toggle again.
+    @Test func aHeldSpaceTogglesOnceNotOncePerRepeat() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        c.model.media = .init(title: "Fixture", isLive: false, engine: .mpv, renderer: "Fixture")
+        c.model.phase = .playing
+        c.play()
+        #expect(c.webQuality.playsAfterSwitch)
+        #expect(controller.handleKey(try keyEvent(window, 49)))
+        #expect(!c.webQuality.playsAfterSwitch, "the press paused")
+        c.model.phase = .paused   // the engine followed; a repeat that toggled would now play again
+        #expect(controller.handleKey(try keyEvent(window, 49, repeating: true)), "the repeat is consumed")
+        #expect(controller.handleKey(try keyEvent(window, 49, repeating: true)))
+        #expect(!c.webQuality.playsAfterSwitch, "repeats do not toggle again")
+        #expect(controller.handleKey(try keyEvent(window, 49)), "the next press toggles")
+        #expect(c.webQuality.playsAfterSwitch)
+        await c.shutdown(); c.library.close()
+    }
+
+    /// When an overlay or sheet closes the keys come back to the player: the field editor of its text field no longer owns them.
+    @Test func closingAnOverlayGivesTheKeysBackToThePlayer() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let ui = controller.session.ui
+        ui.overlay = .openURL
+        controller.applyKeyOwnership()
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        #expect(controller.keyContext(in: window).textEditing)
+        ui.overlay = .none
+        controller.applyKeyOwnership()
+        #expect(window.firstResponder is FlayerChromeHostingView)
+        #expect(!controller.keyContext(in: window).textEditing)
+        #expect(FlayerKeyRouting.route(keyCode: 49, flags: [], controller.keyContext(in: window)) == .player)
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func anOverlayOpeningEndsAPressedArrow() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        #expect(controller.handleMonitored(try keyEvent(window, 124, flags: [.numericPad, .function]), in: window) == nil)
+        #expect(controller.holdSeek.machine.isPending)
+        controller.session.ui.overlay = .palette
+        controller.applyKeyOwnership()
+        #expect(!controller.holdSeek.machine.isActive)
+        controller.session.ui.overlay = .none
+        controller.applyKeyOwnership()
+        await c.shutdown(); c.library.close()
+    }
+
+    /// The classic layout (and any custom Space binding) reaches play/pause through the binding, not the built-in branch.
+    @Test func aHeldSpaceBoundToPlayPauseTogglesOnceNotOncePerRepeat() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let catalog = try #require(c.commandRuntime?.catalog)
+        let toggle = try #require(catalog.records.first { $0.action?.name == "togglePlay" })
+        controller.session.customBinding = { $0.keyCode == 49 ? FlayerCommandID(rawValue: toggle.id) : nil }
+        c.model.media = .init(title: "Fixture", isLive: false, engine: .mpv, renderer: "Fixture")
+        c.model.phase = .playing
+        c.play()
+        #expect(controller.session.isPlayPauseToggle(FlayerCommandID(rawValue: toggle.id)))
+        #expect(c.webQuality.playsAfterSwitch)
+        #expect(controller.handleKey(try keyEvent(window, 49)))
+        #expect(!c.webQuality.playsAfterSwitch, "the press paused")
+        c.model.phase = .paused   // the engine followed; a repeat that toggled would now play again
+        #expect(controller.handleKey(try keyEvent(window, 49, repeating: true)), "the repeat is consumed")
+        #expect(controller.handleKey(try keyEvent(window, 49, repeating: true)))
+        #expect(!c.webQuality.playsAfterSwitch, "repeats do not toggle again through the binding")
+        #expect(controller.handleKey(try keyEvent(window, 49)), "the next press toggles")
+        #expect(c.webQuality.playsAfterSwitch)
+        await c.shutdown(); c.library.close()
+    }
+
+    /// A hold running in the window (the coordinator may refuse it; the machine is what must end).
+    private func startHold(_ controller: FlayerWindowController, _ window: NSWindow) throws -> ManualHoldClock {
+        let clock = ManualHoldClock()
+        controller.holdSeek = FlayerHoldSeekDriver(session: controller.session, environment: clock.environment)
+        controller.session.customBinding = { _ in nil }
+        #expect(controller.handleMonitored(try keyEvent(window, 124, flags: [.numericPad, .function]), in: window) == nil)
+        clock.advance(by: FlayerHoldSeekMachine.holdDelay)
+        #expect(controller.holdSeek.machine.isHolding)
+        return clock
+    }
+
+    @Test func theWindowLosingKeyEndsARunningHold() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        _ = try startHold(controller, window)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        #expect(!controller.holdSeek.machine.isActive)
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test(arguments: ["source", "mini", "fullscreen"])
+    func aSourceMiniOrFullscreenChangeEndsARunningHold(_ change: String) async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let ui = controller.session.ui
+        controller.applyKeyOwnership()   // records the current context
+        _ = try startHold(controller, window)
+        controller.applyKeyOwnership()
+        #expect(controller.holdSeek.machine.isHolding, "nothing changed: the hold goes on")
+        switch change {
+        case "source": c.model.media = .init(title: "Other", sourceURL: URL(fileURLWithPath: "/tmp/other.mkv"), isLive: false, engine: .mpv, renderer: "Fixture")
+        case "mini": ui.isMiniMode = true
+        default: ui.isFullscreen = true
+        }
+        controller.applyKeyOwnership()
+        #expect(!controller.holdSeek.machine.isActive, "\(change) change ends the hold")
+        await c.shutdown(); c.library.close()
+    }
+
+    /// A menu or a click can take the key-up of the held arrow while the window stays key: the hold must still end.
+    @Test(arguments: ["leftClick", "rightClick", "menu"])
+    func aClickOrAMenuOpeningEndsARunningHold(_ cause: String) async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        _ = try startHold(controller, window)
+        switch cause {
+        case "leftClick": controller.handleMouseDown(try clickEvent(window))
+        case "rightClick":
+            controller.handleMouseDown(try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                                       windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        default: NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: NSMenu())
+        }
+        #expect(!controller.holdSeek.machine.isActive, "\(cause) ends the hold")
+        await c.shutdown(); c.library.close()
+    }
+
+    /// With VoiceOver on, focus follows its cursor without a Tab press: the control keeps the keys.
+    @Test func aVoiceOverFocusedControlKeepsTheKeys() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let probe = FlayerKeyboardFocus.voiceOverEnabled
+        defer { FlayerKeyboardFocus.voiceOverEnabled = probe }
+        FlayerKeyboardFocus.voiceOverEnabled = { false }
+        controller.noteFocusMove(try clickEvent(window))
+        controller.session.ui.keyboardFocus.set(UUID(), focused: true)
+        #expect(!controller.keyContext(in: window).controlFocused)
+        FlayerKeyboardFocus.voiceOverEnabled = { true }
+        #expect(controller.keyContext(in: window).controlFocused)
+        #expect(FlayerKeyRouting.route(keyCode: 49, flags: [], controller.keyContext(in: window)) == .passThrough)
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func theHideIsScheduledAgainWhenPlaybackStartsRunning() {
+        #expect(FlayerUIState.shouldRescheduleHide(wasRunning: false, isRunning: true))
+        #expect(!FlayerUIState.shouldRescheduleHide(wasRunning: true, isRunning: true))
+        #expect(!FlayerUIState.shouldRescheduleHide(wasRunning: true, isRunning: false))
+        #expect(!FlayerUIState.shouldRescheduleHide(wasRunning: false, isRunning: false))
+    }
+
     @Test func capsLockStillReachesTheBuiltInKeys() async throws {
         let (controller, c, folder) = try makeController()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -224,6 +478,9 @@ struct FlayerKeyboardFocusTrackerTests {
             try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
                                           context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
         }
+        // The inspector opens only while something is playing (it has nothing to show on the home screen).
+        controller.session.model.phase = .playing
+        controller.session.model.media = FlayerMediaInfo(title: "t", engine: .mpv, renderer: "gpu")
         let visible = ui.inspectorVisible
         #expect(controller.handleKey(try key(34, .capsLock, "I")), "I toggles the inspector with Caps Lock on")
         #expect(ui.inspectorVisible != visible)
@@ -243,6 +500,373 @@ struct FlayerKeyboardFocusTrackerTests {
         #expect(controller.keyContext(in: window).overlayActive)
         #expect(FlayerKeyRouting.route(keyCode: 53, flags: [], controller.keyContext(in: window)) == .closeOverlay)
         controller.session.ui.overlay = .none
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test(arguments: [DriveBrowserHost.page, DriveBrowserHost.overlay])
+    func driveBrowserDoubleClickInBothHostsClosesDetailAndPlays(_ host: DriveBrowserHost) async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        let fileA = folder.appendingPathComponent("Deep Sea S01E01.mp4")
+        let fileB = folder.appendingPathComponent("Deep Sea S01E02.mp4")
+        let entries = [
+            NetworkShareEntry(url: fileA, name: "Deep Sea S01E01.mp4", kind: .media, size: 100, modified: nil),
+            NetworkShareEntry(url: fileB, name: "Deep Sea S01E02.mp4", kind: .media, size: 100, modified: nil),
+        ]
+        var opened: [FlayerOpenRequest] = []
+        var now = Date(timeIntervalSince1970: 1_000)
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: c.playlist, open: { opened.append($0) }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [] })
+        let browser = NASBrowserState(environment: env, services: .fakes())
+        browser.openDetail = { [weak browser] entry in browser?.showDetail(entry) }
+        browser.doubleClickClock = { now }
+        browser.doubleClickInterval = { 0.5 }
+        browser.seedForSnapshot(selection: .volume(folder), path: [.init(title: "Vol", target: .folder(folder))], files: entries)
+        controller.session.driveBrowser = browser
+
+        if host == .page {
+            controller.session.ui.navigation.select(.drives)
+            controller.session.ui.overlay = .none
+        } else {
+            c.model.media = .init(title: "Playing", isLive: false, engine: .mpv, renderer: "Fixture")
+            c.model.phase = .playing
+            controller.session.ui.overlay = .nasBrowser
+        }
+
+        func mouse(_ count: Int, type: NSEvent.EventType = .leftMouseDown) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: count, pressure: 1))
+        }
+
+        // First real click: mouse-down passes through to the tile, which opens detail and arms double-click.
+        #expect(!controller.handleMouseDown(try mouse(1)))
+        browser.click(entries[1], command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: host == .overlay, fromMouse: true)
+        #expect(browser.detail?.entry == entries[1])
+        #expect(browser.armedDoubleClick?.entry == entries[1])
+
+        // Second real click within double-click interval: consumed by the window, closes detail, plays the entry.
+        now = now.addingTimeInterval(0.2)
+        #expect(controller.handleMouseDown(try mouse(2)))
+        #expect(browser.detail == nil && browser.armedDoubleClick == nil)
+        #expect(opened.count == 1)
+        if case .url(let url)? = opened.first?.source { #expect(url == fileB) } else { Issue.record("expected url open") }
+        #expect(!controller.handleMouseDown(try mouse(2)), "a third click is not consumed")
+        #expect(opened.count == 1)
+
+        // Second click after interval elapsed disarms and does not play.
+        browser.click(entries[0], command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: host == .overlay, fromMouse: true)
+        #expect(browser.armedDoubleClick != nil)
+        now = now.addingTimeInterval(1.0)
+        #expect(!controller.handleMouseDown(try mouse(2)))
+        #expect(browser.armedDoubleClick == nil && browser.detail?.entry == entries[0] && opened.count == 1)
+        browser.closeDetail()
+
+        // Right-click disarms.
+        browser.click(entries[0], command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: host == .overlay, fromMouse: true)
+        #expect(!controller.handleMouseDown(try mouse(1, type: .rightMouseDown)))
+        #expect(browser.armedDoubleClick == nil)
+        #expect(!controller.handleMouseDown(try mouse(2)))
+        #expect(opened.count == 1)
+        browser.closeDetail()
+
+        // Key-down disarms.
+        browser.click(entries[0], command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: host == .overlay, fromMouse: true)
+        _ = controller.handleMonitored(try keyEvent(window, 0), in: window)
+        #expect(browser.armedDoubleClick == nil)
+        #expect(!controller.handleMouseDown(try mouse(2)))
+        #expect(opened.count == 1)
+        browser.closeDetail()
+
+        // Keyboard open (fromMouse == false) never arms.
+        browser.click(entries[0], command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: host == .overlay, fromMouse: false)
+        #expect(browser.detail?.entry == entries[0] && browser.armedDoubleClick == nil)
+        #expect(!controller.handleMouseDown(try mouse(2)))
+        #expect(opened.count == 1)
+
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func driveBrowserEscapeArrowsAndBackspaceGoThroughWindowMonitorRespectingTextEditing() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        let fileA = folder.appendingPathComponent("A.mp4")
+        let entries = [NetworkShareEntry(url: fileA, name: "A.mp4", kind: .media, size: 100, modified: nil)]
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: c.playlist, open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [] })
+        let browser = NASBrowserState(environment: env, services: .fakes())
+        browser.seedForSnapshot(selection: .volume(folder),
+                                path: [.init(title: "Vol", target: .folder(folder)),
+                                       .init(title: "Sub", target: .folder(folder.appendingPathComponent("Sub")))],
+                                files: entries, filter: "a", selected: [fileA])
+        controller.session.driveBrowser = browser
+        controller.session.ui.navigation.select(.drives)
+
+        // Page host Escape order: filter -> selection -> nothing (passes through).
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.filter.isEmpty && !browser.itemSelection.isEmpty)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.itemSelection.isEmpty)
+        let esc3 = try keyEvent(window, 53)
+        #expect(controller.handleMonitored(esc3, in: window) === esc3)
+
+        // Overlay host Escape order: filter -> selection -> close overlay.
+        browser.filter = "a"
+        browser.selectAll(in: entries)
+        controller.session.ui.overlay = .nasBrowser
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.filter.isEmpty && !browser.itemSelection.isEmpty && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.itemSelection.isEmpty && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(controller.session.ui.overlay == .none)
+
+        // Page host bare arrow after a mouse click starts focus without entering holdSeek.
+        controller.handleMouseDown(try clickEvent(window))
+        let beforeFocusReq = browser.focusStartRequest
+        let down = try keyEvent(window, 125, flags: [.numericPad, .function])
+        #expect(controller.handleMonitored(down, in: window) == nil)
+        #expect(browser.focusStartRequest == beforeFocusReq + 1)
+        #expect(!controller.holdSeek.machine.isActive)
+
+        // Backspace in a text field passes through without navigating up.
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        let bs = try keyEvent(window, 51)
+        #expect(controller.handleMonitored(bs, in: window) === bs)
+        #expect(browser.path.count == 2, "text editing keeps Backspace")
+
+        // Backspace outside text editing goes up one level.
+        controller.resignControlFocus()
+        browser.hasKeyboardItemFocus = false
+        #expect(controller.handleMonitored(try keyEvent(window, 51), in: window) == nil)
+        #expect(browser.path.count == 1)
+
+        // Drive menu items require the player window to be key when another window is key.
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        #expect(!FlayerMenuBuilder.mainWindowAcceptsDriveMenu(keyWindow: other))
+        #expect(FlayerMenuBuilder.mainWindowAcceptsDriveMenu(keyWindow: window))
+        #expect(FlayerMenuBuilder.mainWindowAcceptsDriveMenu(keyWindow: nil))
+
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func drivePageEscapeLeavesFullscreenAndMiniModeOnlyWhenNothingToClear() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        var fullscreenToggleCount = 0
+        controller.fullscreenToggler = { _ in
+            fullscreenToggleCount += 1
+            controller.session.ui.isFullscreen.toggle()
+        }
+        let fileA = folder.appendingPathComponent("A.mp4")
+        let entries = [NetworkShareEntry(url: fileA, name: "A.mp4", kind: .media, size: 100, modified: nil)]
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: c.playlist, open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [] })
+        let browser = NASBrowserState(environment: env, services: .fakes())
+        browser.seedForSnapshot(selection: .volume(folder),
+                                path: [.init(title: "Vol", target: .folder(folder))],
+                                files: entries, filter: "a", selected: [fileA])
+        browser.isFilterFieldOpen = true
+        controller.session.driveBrowser = browser
+        controller.session.ui.navigation.select(.drives)
+        controller.session.ui.isFullscreen = true
+
+        // Filter clears first (and closes the compact filter field), then selection; neither leaves full screen.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.filter.isEmpty && !browser.isFilterFieldOpen && controller.session.ui.isFullscreen && fullscreenToggleCount == 0)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.itemSelection.isEmpty && controller.session.ui.isFullscreen && fullscreenToggleCount == 0)
+
+        // An open empty compact filter field also closes on Esc via the window monitor without leaving full screen.
+        browser.isFilterFieldOpen = true
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(!browser.isFilterFieldOpen && controller.session.ui.isFullscreen && fullscreenToggleCount == 0)
+
+        // With detail level open, Esc goes back one level (closes detail) and does not leave full screen.
+        browser.showDetail(entries[0])
+        #expect(browser.detail != nil)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && controller.session.ui.isFullscreen && fullscreenToggleCount == 0)
+
+        // With nothing left to clear (no filter, no selection, no detail), Esc leaves full screen.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(!controller.session.ui.isFullscreen && fullscreenToggleCount == 1)
+
+        // Same for mini mode.
+        controller.session.ui.isMiniMode = true
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(!controller.session.ui.isMiniMode)
+
+        // In the overlay host, Esc closes an open detail page before closing the overlay panel.
+        c.model.media = .init(title: "Playing", isLive: false, engine: .mpv, renderer: "Fixture")
+        c.model.phase = .playing
+        controller.session.ui.overlay = .nasBrowser
+        browser.showDetail(entries[0])
+        #expect(browser.detail != nil)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(controller.session.ui.overlay == .none)
+
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func driveEscapeClosesDetailBeforeFilterAndSelectionWhenAllThreeArePresent() async throws {
+        // review-4 note 1: with a filter, a selection, and an open detail level all present at once,
+        // Esc unwinds strictly in order: detail -> filter (and compact field) -> selection -> fullscreen/overlay.
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        var fullscreenToggleCount = 0
+        controller.fullscreenToggler = { _ in
+            fullscreenToggleCount += 1
+            controller.session.ui.isFullscreen.toggle()
+        }
+        let fileA = folder.appendingPathComponent("A.mp4")
+        let entries = [NetworkShareEntry(url: fileA, name: "A.mp4", kind: .media, size: 100, modified: nil)]
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: c.playlist, open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [] })
+        let browser = NASBrowserState(environment: env, services: .fakes())
+        controller.session.driveBrowser = browser
+        controller.session.ui.navigation.select(.drives)
+        controller.session.ui.isFullscreen = true
+
+        // Page host: seed filter + open compact field + detail + selection all simultaneously
+        // (toggle selection after showDetail, which normally clears selection, to pin Esc precedence).
+        browser.seedForSnapshot(selection: .volume(folder),
+                                path: [.init(title: "Vol", target: .folder(folder))],
+                                files: entries, filter: "a")
+        browser.isFilterFieldOpen = true
+        browser.showDetail(entries[0])
+        browser.selectAll(in: entries)
+        #expect(browser.detail != nil && browser.filter == "a" && browser.isFilterFieldOpen && browser.itemSelection.contains(fileA))
+
+        // 1. Detail closes first; filter and selection stay intact.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && browser.filter == "a" && browser.isFilterFieldOpen && browser.itemSelection.contains(fileA) && fullscreenToggleCount == 0)
+
+        // 2. Filter (and compact field) clears next; selection stays intact.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && browser.filter.isEmpty && !browser.isFilterFieldOpen && browser.itemSelection.contains(fileA) && fullscreenToggleCount == 0)
+
+        // 3. Selection clears third.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && browser.filter.isEmpty && browser.itemSelection.isEmpty && fullscreenToggleCount == 0)
+
+        // 4. With all three gone, Esc leaves full screen.
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(!controller.session.ui.isFullscreen && fullscreenToggleCount == 1)
+
+        // Overlay host: same detail -> filter -> selection -> overlay dismiss order.
+        c.model.media = .init(title: "Playing", isLive: false, engine: .mpv, renderer: "Fixture")
+        c.model.phase = .playing
+        controller.session.ui.overlay = .nasBrowser
+        browser.seedForSnapshot(selection: .volume(folder),
+                                path: [.init(title: "Vol", target: .folder(folder))],
+                                files: entries, filter: "a")
+        browser.isFilterFieldOpen = true
+        browser.showDetail(entries[0])
+        browser.selectAll(in: entries)
+
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.detail == nil && browser.filter == "a" && browser.itemSelection.contains(fileA) && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.filter.isEmpty && !browser.isFilterFieldOpen && browser.itemSelection.contains(fileA) && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(browser.itemSelection.isEmpty && controller.session.ui.overlay == .nasBrowser)
+        #expect(controller.handleMonitored(try keyEvent(window, 53), in: window) == nil)
+        #expect(controller.session.ui.overlay == .none)
+
+        await c.shutdown(); c.library.close()
+    }
+
+    @Test func driveOverlayArrowsAndBackspaceWorkAfterClickAndNeverStealFromTabFocusedControls() async throws {
+        let (controller, c, folder) = try makeController()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = try #require(controller.window)
+        controller.session.customBinding = { _ in nil }
+        let fileA = folder.appendingPathComponent("A.mp4")
+        let entries = [NetworkShareEntry(url: fileA, name: "A.mp4", kind: .media, size: 100, modified: nil)]
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: c.playlist, open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [] })
+        let browser = NASBrowserState(environment: env, services: .fakes())
+        let subPath: [NASBrowserState.Crumb] = [
+            .init(title: "Vol", target: .folder(folder)),
+            .init(title: "Sub", target: .folder(folder.appendingPathComponent("Sub"))),
+        ]
+        browser.seedForSnapshot(selection: .volume(folder), path: subPath, files: entries)
+        controller.session.driveBrowser = browser
+
+        // Overlay host after a mouse click: bare arrows start item focus, bare Backspace goes up.
+        c.model.media = .init(title: "Playing", isLive: false, engine: .mpv, renderer: "Fixture")
+        c.model.phase = .playing
+        controller.session.ui.overlay = .nasBrowser
+        controller.handleMouseDown(try clickEvent(window))
+        let beforeFocus = browser.focusStartRequest
+        let down = try keyEvent(window, 125, flags: [.numericPad, .function])
+        #expect(controller.handleMonitored(down, in: window) == nil)
+        #expect(browser.focusStartRequest == beforeFocus + 1)
+
+        // Backspace in a text field inside the overlay passes through.
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        let bsText = try keyEvent(window, 51)
+        #expect(controller.handleMonitored(bsText, in: window) === bsText)
+        #expect(browser.path.count == 2)
+
+        // Backspace in the overlay after clicking outside text editing goes up one level.
+        controller.resignControlFocus()
+        controller.handleMouseDown(try clickEvent(window))
+        browser.hasKeyboardItemFocus = false
+        #expect(controller.handleMonitored(try keyEvent(window, 51), in: window) == nil)
+        #expect(browser.path.count == 1)
+
+        // Tab-focused non-tile control (controlFocused == true) keeps both arrows and Backspace in both hosts.
+        for host: DriveBrowserHost in [.overlay, .page] {
+            browser.seedForSnapshot(selection: .volume(folder), path: subPath, files: entries)
+            browser.hasKeyboardItemFocus = false
+            if host == .overlay {
+                c.model.media = .init(title: "Playing", isLive: false, engine: .mpv, renderer: "Fixture")
+                c.model.phase = .playing
+                controller.session.ui.overlay = .nasBrowser
+            } else {
+                c.model.media = nil
+                c.model.phase = .idle
+                controller.session.ui.overlay = .none
+                controller.session.ui.navigation.select(.drives)
+            }
+            let ownerID = UUID()
+            controller.session.ui.keyboardFocus.setFocusMovedByKeyboard(true)
+            controller.session.ui.keyboardFocus.set(ownerID, focused: true)
+            #expect(controller.keyContext(in: window).controlFocused)
+            let before = browser.focusStartRequest
+            let arrowEvt = try keyEvent(window, 125, flags: [.numericPad, .function])
+            #expect(controller.handleMonitored(arrowEvt, in: window) === arrowEvt, "\(host): Tab-focused control keeps arrows")
+            #expect(browser.focusStartRequest == before)
+            let bsEvt = try keyEvent(window, 51)
+            #expect(controller.handleMonitored(bsEvt, in: window) === bsEvt, "\(host): Tab-focused control keeps Backspace")
+            #expect(browser.path.count == 2)
+            controller.session.ui.keyboardFocus.set(ownerID, focused: false)
+        }
+
         await c.shutdown(); c.library.close()
     }
 }

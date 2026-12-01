@@ -80,8 +80,14 @@ public final class PlaybackEngine: NSObject, ObservableObject {
     private var loadGeneration = 0
     private var loadOperation: Task<Void, Never>?
     private var deferredSeek: Double?
+    private var initialSeekPending = false
+    private var pendingInitialSeek: CMTime?
+    /// Test seam: replaces the AVPlayer seek used for the initial start position.
+    var initialSeekPerformer: (@MainActor (CMTime, CMTime, @escaping @Sendable (Bool) -> Void) -> Void)?
     private var didReportReady = false
     private var wantsPlayback = false
+    private var nativeReverseHold = false
+    private var openingPlaybackIntent: PlaybackOpenIntent?
 
     private var timeObserver: Any?
     private var itemEndObserver: NSObjectProtocol?
@@ -90,6 +96,9 @@ public final class PlaybackEngine: NSObject, ObservableObject {
     private var abEndObserver: Any?
     private var externalPlaybackObservation: NSKeyValueObservation?
     private var network = NetworkSettings()
+
+    var hasPendingInitialSeek: Bool { initialSeekPending }
+    var isReadyForPlayback: Bool { player.currentItem?.status == .readyToPlay && !initialSeekPending }
 
     public override init() {
         super.init()
@@ -124,7 +133,12 @@ public final class PlaybackEngine: NSObject, ObservableObject {
     }
 
     public func load(_ source: MediaSource, autoplay: Bool = true) async {
+        await load(source, autoplay: autoplay, openingPlaybackIntent: nil)
+    }
+
+    func load(_ source: MediaSource, autoplay: Bool, openingPlaybackIntent intent: PlaybackOpenIntent?) async {
         loadOperation?.cancel()
+        nativeReverseHold = false
         loadGeneration += 1
         let generation = loadGeneration
         state = .loading
@@ -132,8 +146,11 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         mediaTitle = source.displayTitle
         errorMessage = nil
         deferredSeek = nil
+        initialSeekPending = false
+        pendingInitialSeek = nil
         didReportReady = false
-        wantsPlayback = autoplay
+        openingPlaybackIntent = intent
+        wantsPlayback = intent?.wantsPlayback ?? autoplay
         player.pause()
         removeItemObservers()
         player.replaceCurrentItem(with: nil)
@@ -144,7 +161,7 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         isVideo = false
         let operation = Task { [weak self] in
             guard let self else { return }
-            await self.performLoad(source, autoplay: autoplay, generation: generation)
+            await self.performLoad(source, generation: generation)
         }
         loadOperation = operation
         await withTaskCancellationHandler(operation: { await operation.value }, onCancel: { operation.cancel() })
@@ -154,7 +171,7 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         }
     }
 
-    private func performLoad(_ source: MediaSource, autoplay: Bool, generation: Int) async {
+    private func performLoad(_ source: MediaSource, generation: Int) async {
         guard generation == loadGeneration, !Task.isCancelled else { return }
         var source = source
         if let ua = userAgentOverride, source.userAgent == nil { source.userAgent = ua }
@@ -171,9 +188,15 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         // 1. Probe first: when AVFoundation cannot demux the container we fall back
         //    to a host FFmpeg transcode (classic players use a bundled FFmpeg for the
         //    same media).
+        let opensAtPosition = !source.url.isFileURL && !source.isLiveStream
+        let remoteAsset = opensAtPosition ? MediaProbe.makeAsset(source: source, network: network) : nil
         var probed: MediaMetadata?
         do {
-            probed = try await MediaProbe.metadata(for: source, network: network)
+            if let remoteAsset {
+                probed = try await MediaProbe.metadata(for: source, asset: remoteAsset)
+            } else {
+                probed = try await MediaProbe.metadata(for: source, network: network)
+            }
         } catch {
             Log.playback.error("Media probe failed")
         }
@@ -204,11 +227,14 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         }
         guard generation == loadGeneration, !Task.isCancelled else { return }
 
-        let asset = MediaProbe.makeAsset(source: source, network: network)
+        let asset = remoteAsset ?? MediaProbe.makeAsset(source: source, network: network)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = network.bufferSeconds
         SystemSpatialAudio.configure(item, allowed: allowSystemSpatialAudio)
         player.replaceCurrentItem(with: item)
+        if opensAtPosition, let position = source.startPosition {
+            prepareInitialSeek(to: position, duration: probed?.duration)
+        }
         installItemObservers(item: item, source: source)
         onItemPrepared?(item, asset)
 
@@ -222,9 +248,44 @@ public final class PlaybackEngine: NSObject, ObservableObject {
             onMetadataLoaded?(meta)
         }
 
-        if autoplay { play() } else { pause() }
-        if let position = source.startPosition, position > 0 {
+        if openingPlaybackIntent?.wantsPlayback ?? wantsPlayback { play() } else { pause() }
+        if !opensAtPosition, let position = source.startPosition, position > 0 {
             seek(to: position)
+        }
+    }
+
+    /// Records the opening position. AVFoundation raises when a completion-handler seek is issued
+    /// on an item that is not yet `.readyToPlay`, so the seek itself runs from the readiness
+    /// observation (`performInitialSeekIfNeeded`). Playback stays held until it completes.
+    func prepareInitialSeek(to position: Double, duration: Double?) {
+        guard position.isFinite, position > 0 else { return }
+        let target = duration.map { $0 > 0 ? min($0, position) : position } ?? position
+        let time = CMTime(seconds: target, preferredTimescale: 600)
+        guard time.isNumeric else { return }
+        pendingInitialSeek = time
+        initialSeekPending = true
+    }
+
+    /// Called when the current item reports `.readyToPlay`. Issues the queued initial seek once.
+    func performInitialSeekIfNeeded(item: AVPlayerItem, generation: Int) {
+        guard let time = pendingInitialSeek else { return }
+        pendingInitialSeek = nil
+        let tolerance = CMTime(seconds: 0.02, preferredTimescale: 600)
+        let completion: @Sendable (Bool) -> Void = { [weak self] completed in
+            Task { @MainActor in
+                guard let self, generation == self.loadGeneration, self.player.currentItem === item else { return }
+                self.initialSeekPending = false
+                guard item.status != .failed else { return }
+                let actual = item.currentTime().seconds
+                if completed, actual.isFinite { self.currentTime = actual }
+                if self.openingPlaybackIntent?.wantsPlayback ?? self.wantsPlayback { self.play() }
+                self.reportItemReady(item)
+            }
+        }
+        if let initialSeekPerformer {
+            initialSeekPerformer(time, tolerance, completion)
+        } else {
+            player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance, completionHandler: completion)
         }
     }
 
@@ -232,6 +293,7 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         loadGeneration += 1
         loadOperation?.cancel()
         loadOperation = nil
+        nativeReverseHold = false
         player.pause()
         player.replaceCurrentItem(with: nil)
         removeItemObservers()
@@ -244,8 +306,11 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         errorMessage = nil
         currentSource = nil
         deferredSeek = nil
+        initialSeekPending = false
+        pendingInitialSeek = nil
         didReportReady = false
         wantsPlayback = false
+        openingPlaybackIntent = nil
         transcodeStatus = nil
         bufferedTime = 0
         videoNaturalSize = .zero
@@ -256,10 +321,10 @@ public final class PlaybackEngine: NSObject, ObservableObject {
     // MARK: Transport
 
     public func play() {
-        guard player.currentItem != nil else { return }
         wantsPlayback = true
-        player.rate = rate
-        state = player.currentItem?.status == .readyToPlay ? .playing : .loading
+        guard player.currentItem != nil else { return }
+        if !initialSeekPending { player.rate = rate }
+        state = isReadyForPlayback ? .playing : .loading
         onStateChanged?(state)
     }
 
@@ -267,6 +332,11 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         wantsPlayback = false
         player.pause()
         if state != .idle && state != .ended { state = .paused; onStateChanged?(state) }
+    }
+
+    func applyOpeningPlaybackIntent(_ intent: PlaybackOpenIntent) {
+        guard openingPlaybackIntent === intent, state != .ended else { return }
+        if intent.wantsPlayback { play() } else { pause() }
     }
 
     public func togglePlay() {
@@ -291,8 +361,14 @@ public final class PlaybackEngine: NSObject, ObservableObject {
             deferredSeek = max(0, time)
             return
         }
-        guard let item = player.currentItem,
-              let target = Self.clampedSeekTarget(time, duration: duration, isSeekable: isSeekable) else { return }
+        guard let item = player.currentItem else { return }
+        let target: Double
+        if currentSource?.isLiveStream == true, time.isFinite, let window = liveSeekableWindow {
+            target = max(window.lowerBound, min(window.upperBound, time))
+        } else {
+            guard let clamped = Self.clampedSeekTarget(time, duration: duration, isSeekable: isSeekable) else { return }
+            target = clamped
+        }
         let generation = loadGeneration
         let tolerance = CMTime(seconds: 0.02, preferredTimescale: 600)
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] completed in
@@ -333,6 +409,52 @@ public final class PlaybackEngine: NSObject, ObservableObject {
         if state.isPlaying { player.rate = rate }
     }
 
+    var liveSeekableWindow: ClosedRange<Double>? {
+        let ranges = playbackWindows(player.currentItem?.seekableTimeRanges ?? [])
+        return ranges.first { $0.contains(currentTime) } ?? ranges.last
+    }
+
+    var liveBufferedWindow: ClosedRange<Double>? {
+        playbackWindows(player.currentItem?.loadedTimeRanges ?? []).first { $0.contains(currentTime) }
+    }
+
+    private func playbackWindows(_ ranges: [NSValue]) -> [ClosedRange<Double>] {
+        ranges.compactMap { value in
+            let start = value.timeRangeValue.start.seconds, end = value.timeRangeValue.end.seconds
+            return start.isFinite && end.isFinite && end > start ? start...end : nil
+        }
+    }
+
+    func beginPlaybackHold(_ direction: FlayerHoldDirection, nativeReverse: Bool) -> Bool {
+        guard state.isPlaying, player.currentItem?.status == .readyToPlay else { return false }
+        nativeReverseHold = nativeReverse
+        if direction == .forward { player.rate = Float(FlayerScrubPlanner.rate) }
+        else if nativeReverse { player.rate = -Float(FlayerScrubPlanner.rate) }
+        else { player.pause() }
+        return true
+    }
+
+    func seekDuringPlaybackHold(to seconds: Double) async -> Bool {
+        guard let item = player.currentItem,
+              let target = Self.clampedSeekTarget(seconds, duration: duration, isSeekable: isSeekable) else { return false }
+        let generation = loadGeneration
+        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+        let completed = await withCheckedContinuation { continuation in
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance) {
+                continuation.resume(returning: $0)
+            }
+        }
+        guard completed, generation == loadGeneration, player.currentItem === item else { return false }
+        currentTime = target
+        return true
+    }
+
+    func endPlaybackHold(resume: Bool) {
+        nativeReverseHold = false
+        if resume && state.isPlaying { player.rate = rate }
+        else { player.pause() }
+    }
+
     public func toggleMute() { muted.toggle() }
 
     public func setVolumeDelta(_ delta: Float) {
@@ -370,11 +492,15 @@ public final class PlaybackEngine: NSObject, ObservableObject {
     private func installItemObservers(item: AVPlayerItem, source: MediaSource) {
         removeItemObservers()
         let generation = loadGeneration
+        let isLocal = source.url.isFileURL
         itemEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
         ) { [weak self] _ in
+            // The observer runs on the main queue. Sample this before the asynchronous forward EOF
+            // handler so release cannot turn a previously delivered reverse boundary into an EOF.
+            guard !MainActor.assumeIsolated({ self?.nativeReverseHold == true }) else { return }
             Task { @MainActor in
                 guard let self, generation == self.loadGeneration, self.player.currentItem === item else { return }
                 self.state = .ended
@@ -403,19 +529,25 @@ public final class PlaybackEngine: NSObject, ObservableObject {
                         self.deferredSeek = nil
                         self.seek(to: pending)
                     }
-                    if self.state == .loading { self.state = self.wantsPlayback ? .playing : .paused }
-                    if !self.didReportReady, let original = self.currentSource {
-                        self.didReportReady = true
-                        self.onItemReady?(original)
-                    }
+                    self.performInitialSeekIfNeeded(item: item, generation: generation)
+                    self.reportItemReady(item)
                 case .failed:
-                    let message = item.error?.localizedDescription ?? "Unknown playback error"
+                    let message = isLocal ? (item.error?.localizedDescription ?? "Unknown playback error") : FL("AVFoundation 无法打开此媒体")
                     self.state = .failed(message)
                     self.errorMessage = message
                     self.onStateChanged?(self.state)
                 default: break
                 }
             }
+        }
+    }
+
+    private func reportItemReady(_ item: AVPlayerItem) {
+        guard item.status == .readyToPlay, !initialSeekPending else { return }
+        if state == .loading { state = wantsPlayback ? .playing : .paused }
+        if !didReportReady, let original = currentSource {
+            didReportReady = true
+            onItemReady?(original)
         }
     }
 

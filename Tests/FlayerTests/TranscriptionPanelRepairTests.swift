@@ -7,30 +7,79 @@ import Testing
 @Suite("Transcription panel: remembered choices and kept-whole file names")
 struct TranscriptionPanelRepairTests {
 
-    private static func suite() throws -> (UserDefaults, String) {
-        let name = "flayer.test.transcribe." + UUID().uuidString
-        return (try #require(UserDefaults(suiteName: name)), name)
+    @MainActor @Test func changingFromWhisperAutoToAppleClearsLanguageAndExplainsWhy() {
+        let state = TranscriptionState(snapshot: FlayerTranscriptionSnapshot())
+        #expect(state.supportsAutomaticLanguage && state.language == "auto")
+        state.engine = .apple
+        #expect(!state.supportsAutomaticLanguage)
+        #expect(state.language.isEmpty)
+        #expect(state.spokenLanguageProblem == AITranscriberError.spokenLanguageRequired.localizedDescription)
+        state.language = "ja"
+        #expect(state.spokenLanguageProblem == nil)
+        state.engine = .whisper
+        #expect(state.supportsAutomaticLanguage && state.language == "auto")
+        state.engine = .apple
+        #expect(state.language == "ja")
     }
 
-    @MainActor @Test func theSwitchTheLanguageAndTheOutputAreRememberedAndTheDefaultIsOff() throws {
-        let (defaults, name) = try Self.suite()
-        defer { defaults.removePersistentDomain(forName: name) }
-        let first = TranscriptionState(defaults: defaults)
+    @MainActor
+    private final class MemoryDefaults: TranscriptionStateDefaults {
+        private var values: [String: Any] = [:]
+        func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+        func string(forKey key: String) -> String? { values[key] as? String }
+        func set(_ value: Any?, forKey key: String) { values[key] = value }
+    }
+
+    @MainActor
+    private static func state(defaults: MemoryDefaults, snapshot: FlayerTranscriptionSnapshot? = nil) -> TranscriptionState {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return TranscriptionState(snapshot: snapshot, defaults: defaults,
+                                  discovery: WhisperModelDiscovery(modelFolder: folder, roots: []))
+    }
+
+    @MainActor @Test func theSwitchTheLanguageAndTheOutputAreRememberedAndTheDefaultIsOff() {
+        let defaults = MemoryDefaults()
+        let first = Self.state(defaults: defaults)
         #expect(!first.translates, "off until the person turns it on")
         first.translates = true
         first.targetLanguage = "de"
         first.mode = .translatedOnly
-        let second = TranscriptionState(defaults: defaults)
+        let second = Self.state(defaults: defaults)
         #expect(second.translates && second.targetLanguage == "de" && second.mode == .translatedOnly)
         // A snapshot state reads and writes nothing.
-        let (other, otherName) = try Self.suite()
-        defer { other.removePersistentDomain(forName: otherName) }
-        let shown = TranscriptionState(snapshot: FlayerTranscriptionSnapshot(translates: true, targetLanguage: "fr"), defaults: other)
+        let other = MemoryDefaults()
+        let shown = Self.state(defaults: other, snapshot: FlayerTranscriptionSnapshot(translates: true, targetLanguage: "fr"))
         shown.targetLanguage = "ru"
         #expect(other.string(forKey: TranscriptionState.Remembered.target) == nil)
         // Turning it off is remembered too.
         second.translates = false
-        #expect(!TranscriptionState(defaults: defaults).translates)
+        #expect(!Self.state(defaults: defaults).translates)
+    }
+
+    @MainActor @Test func recognitionSettingsRememberExplicitLanguagePerEngineAndLimitThePrompt() {
+        let defaults = MemoryDefaults()
+        let first = Self.state(defaults: defaults)
+        #expect(first.quality == .balanced && first.initialPrompt.isEmpty)
+        #expect(first.language == "auto" && first.automaticLanguageNote != nil)
+        first.language = "ja"
+        #expect(first.automaticLanguageNote == nil)
+        first.engine = .apple
+        #expect(first.language.isEmpty && first.automaticLanguageNote == nil)
+        first.language = "en"
+        first.engine = .whisper
+        #expect(first.language == "ja")
+        first.language = "auto"
+        first.quality = .precise
+        first.initialPrompt = "Ada "
+        #expect(first.initialPrompt == "Ada ")
+        first.initialPrompt += "Lovelace\n" + String(repeating: "x", count: 200)
+        #expect(first.initialPrompt.hasPrefix("Ada Lovelace "))
+        #expect(first.initialPrompt.count == TranscriptionPrompt.maximumCharacters)
+        let reopened = Self.state(defaults: defaults)
+        #expect(reopened.language == "ja" && reopened.automaticLanguageNote == nil)
+        #expect(reopened.quality == .precise && reopened.initialPrompt == first.initialPrompt)
+        reopened.engine = .apple
+        #expect(reopened.language == "en")
     }
 
     @Test func aKeptWholeNameHasNoBreakOpportunityInsideItAndReadsBackAsTheName() {

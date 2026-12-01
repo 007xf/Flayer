@@ -38,7 +38,9 @@ import Testing
         let preserved = try Data(contentsOf: saved)
         try service.startRecording(player: player, settings: settings)
         service.cancelRecording()
-        try await Task.sleep(nanoseconds: 100_000_000)
+        // The cancel stops the writer and removes its file in a task of its own; wait for that removal itself
+        // (a fixed 100 ms pause was too short on a loaded machine).
+        try await wait { ((try? FileManager.default.contentsOfDirectory(atPath: outputs.path)) ?? []) == [saved.lastPathComponent] }
         #expect(!service.isRecording)
         #expect(try FileManager.default.contentsOfDirectory(atPath: outputs.path) == [saved.lastPathComponent])
         #expect(try Data(contentsOf: saved) == preserved)

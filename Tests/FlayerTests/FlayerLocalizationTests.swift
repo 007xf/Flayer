@@ -38,6 +38,20 @@ struct FlayerLocalizationTests {
         }
     }
 
+    /// The Keychain-denied notice names the two buttons of the OpenAI-compatible section. Each name it quotes is the label that
+    /// language gives the 保存 and the 测试连接 button, so the notice never points at a button that does not exist.
+    @Test(arguments: FlayerL10n.Language.allCases.filter { $0 != .zhHans })
+    func theKeychainDeniedNoticeNamesTheRealButtons(language: FlayerL10n.Language) {
+        FlayerL10n.$override.withValue(language) {
+            let notice = FL("钥匙串访问被拒绝，点保存或测试重试")
+            let save = FL("保存"), test = FL("测试连接")
+            #expect(notice != "钥匙串访问被拒绝，点保存或测试重试", "\(language.rawValue): the notice is translated")
+            #expect(save != "保存" || language == .ja, "\(language.rawValue): the Save button is translated")
+            #expect(notice.contains(save), "\(language.rawValue): the notice names the Save button \(save)")
+            #expect(notice.contains(test), "\(language.rawValue): the notice names the Test Connection button \(test)")
+        }
+    }
+
     @Test func keysFollowTheScannerRule() {
         let plain: FlayerText = "100% 完成"
         #expect(plain.key == "100% 完成" && plain.arguments.isEmpty)
@@ -346,9 +360,7 @@ enum SwiftLiteralScanner {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-eq-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let suite = "flayer.eq.name." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: defaults)

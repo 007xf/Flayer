@@ -566,7 +566,7 @@ struct MiniChromeView: View {
                     session.seekRelative(10)
                 }
                 if model.live == nil, let duration = model.duration, duration > 0 {
-                    ScrubberView(session: session, previewClearance: FlayerSpace.control).padding(.horizontal, FlayerSpace.gap)
+                    ScrubberView(session: session, barInset: (FlayerMetrics.miniControlRowHeight - FlayerMetrics.transportScrubberHeight) / 2).padding(.horizontal, FlayerSpace.gap)
                     Text(FlayerFormat.time(max(duration - model.position, 0)))
                         .flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
                 } else {

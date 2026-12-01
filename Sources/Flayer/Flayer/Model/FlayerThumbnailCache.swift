@@ -39,8 +39,7 @@ final class FlayerThumbnailCache {
 
     init(directory: URL? = nil, persistsThumbnails: @escaping @MainActor () -> Bool = { true },
          extractFrame: (@Sendable (URL, Double, Int) async -> Frame?)? = nil) {
-        self.directory = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/Thumbnails", isDirectory: true)
+        self.directory = directory ?? FlayerStorageLocations.caches.appendingPathComponent("Thumbnails", isDirectory: true)
         self.persistsThumbnails = persistsThumbnails
         self.extractFrame = extractFrame ?? { await Self.extract(url: $0, at: $1, width: $2) }
         memory.countLimit = 300

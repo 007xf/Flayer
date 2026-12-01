@@ -69,6 +69,19 @@ struct FlayerHomeServiceTests {
         return r.service.model.model.allTitles
     }
 
+    @Test func theDriveFrameSwitchesReachTheResolver() async throws {
+        let r = try rig()
+        defer { finish(r) }
+        r.service.applyPreferences()
+        await r.service.settled()
+        #expect(await r.resolver.readsFrames(fromDrive: "drive-a"))
+        r.preferences.value.setReadsDriveFrames(false, driveID: "drive-a")
+        r.service.applyPreferences()
+        await r.service.settled()
+        #expect(await r.resolver.readsFrames(fromDrive: "drive-a") == false)
+        #expect(await r.resolver.readsFrames(fromDrive: "drive-b"))
+    }
+
     // MARK: 记录播放历史 and the online switch
 
     @Test func withHistoryOffNothingIsIdentifiedOrFetchedAndWithItOnTheTitleIsIdentifiedAndAsked() async throws {
@@ -113,14 +126,18 @@ struct FlayerHomeServiceTests {
     }
 
     @Test func theFirstTimeNoticeIsShownUntilOneOfItsTwoActionsIsTaken() async throws {
-        #expect(FlayerPreferences().onlinePosterMatching == true && FlayerPreferences().onlinePosterNoticeDismissed == false, "on by default, notice pending")
+        #expect(FlayerPreferences().onlinePosterMatching == true && FlayerPreferences().onlinePosterNoticeDismissed == false && !FlayerPreferences().onlinePosterNoticeAcknowledged, "on by default, notice pending")
         // 知道了
         let keep = try rig()
         defer { finish(keep) }
-        #expect(keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn)
+        // Legacy v1 dismissal flag alone does not hide the v2 notice, and library matching of played videos keeps working.
+        keep.preferences.value.onlinePosterNoticeDismissed = true
+        keep.preferences.value.onlinePosterNoticeVersion = 0
+        #expect(keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn && keep.service.posters.onlineActive)
         keep.service.keepOnlineMatching()
         #expect(!keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn)
-        #expect(FlayerPreferencesStore(fileURL: keep.preferencesFile).value.onlinePosterNoticeDismissed, "the answer is stored")
+        let keptStored = FlayerPreferencesStore(fileURL: keep.preferencesFile).value
+        #expect(keptStored.onlinePosterNoticeDismissed && keptStored.onlinePosterNoticeAcknowledged, "the answer is stored")
         // 关闭联网匹配
         let off = try rig()
         defer { finish(off) }
@@ -132,7 +149,7 @@ struct FlayerHomeServiceTests {
         let offEnabled = await off.resolver.onlineEnabled
         #expect(offEnabled == false)
         let stored = FlayerPreferencesStore(fileURL: off.preferencesFile).value
-        #expect(stored.onlinePosterMatching == false && stored.onlinePosterNoticeDismissed)
+        #expect(stored.onlinePosterMatching == false && stored.onlinePosterNoticeDismissed && stored.onlinePosterNoticeAcknowledged)
         let title = off.service.model.model.allTitles[0]
         let collector = UpdateCollector(off.service.posters, title)
         try #require(await wait { collector.updates.count == 1 })
@@ -175,6 +192,37 @@ struct FlayerHomeServiceTests {
     }
 
     // MARK: 清除播放历史 and 清除缩略图缓存
+
+    @Test func playbackFrameReceiverHonorsHistoryAcrossPreferenceChangesAndClear() async throws {
+        let r = try rig(noOnline: true)
+        defer { finish(r) }
+        await r.service.settled()
+        let url = try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1).url
+        let frame = try #require(RGBFrame(width: 96, height: 54, pixels: (0..<(96 * 54)).flatMap { index -> [UInt8] in
+            index % 96 < 48 ? [45, 100, 180] : [210, 155, 55]
+        }))
+        let generation = r.artwork.currentGeneration
+        let queued = try #require(r.service.artworkPlaybackFrame(frame, for: url, generation: generation))
+
+        r.preferences.value.persistHistory = false
+        r.service.applyPreferences()
+        #expect(r.service.artworkPlaybackFrame(frame, for: url, generation: generation) == nil)
+        r.preferences.value.persistHistory = true
+        r.service.applyPreferences()
+        await queued.value
+        await r.service.settled()
+        let token = try #require(r.artwork.frameWorkToken)
+        #expect(r.artwork.playbackFrame(for: url, generation: generation, frameToken: token) == nil)
+
+        let current = try #require(r.service.artworkPlaybackFrame(frame, for: url, generation: generation))
+        await current.value
+        #expect(r.artwork.playbackFrame(for: url, generation: generation, frameToken: token) == frame)
+
+        r.service.clearPlayHistory()
+        await r.service.model.refreshAndWait()
+        #expect(r.service.artworkPlaybackFrame(frame, for: url, generation: generation) == nil)
+        #expect(r.artwork.playbackFrame(for: url, generation: r.artwork.currentGeneration, frameToken: token) == nil)
+    }
 
     @Test func clearingThePlayHistoryEmptiesTheHomeScreenAndEverythingTheWallDerivedFromIt() async throws {
         let r = try rig()

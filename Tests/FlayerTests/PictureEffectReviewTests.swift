@@ -260,7 +260,7 @@ struct PictureEffectReviewTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-review-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let defaults = try #require(UserDefaults(suiteName: "flayer.review." + UUID().uuidString))
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: defaults)

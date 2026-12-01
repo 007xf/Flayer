@@ -28,6 +28,8 @@ struct WhisperRuntimeCancellationTests {
         #expect(extracted.status == 0)
         let transcriber = WhisperCLITranscriber(modelURL: model)
         #expect(transcriber.isAvailable)
+        // Finish the optional helper capability process before watching for the inference child.
+        _ = try await transcriber.fullJSONCapability()
         let temporaryBefore = try whisperFolders()
         let operation = Task { try await transcriber.transcribe(mediaURL: longAudio, language: "en", progress: nil) }
         defer { operation.cancel(); transcriber.cancel() }

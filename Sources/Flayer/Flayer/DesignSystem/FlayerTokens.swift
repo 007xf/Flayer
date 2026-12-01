@@ -333,7 +333,11 @@ enum FlayerPalette {
     /// Live streams, recording and errors.
     static let live = Color.dynamic(light: 0xD91F43, dark: 0xFF3B5C)
     static let success = Color.dynamic(light: 0x1E8E5A, dark: 0x3DDC97)
+    /// Text-grade success colour: meets 4.5:1 on tinted badge fills (including selected rows and Increase Contrast); fills and glyphs keep `success`.
+    static let successText = Color.dynamic(light: 0x0A5332, dark: 0x5CEAA8)
     static let warning = Color.dynamic(light: 0xA85F00, dark: 0xFFC145)
+    /// Text-grade warning colour: meets 4.5:1 on quiet fills and tinted badge fills (including selected rows and Increase Contrast); glyphs may keep `warning`.
+    static let warningText = Color.dynamic(light: 0x6E3B00, dark: 0xFFD470)
     static let info = Color.dynamic(light: 0x0B6EB5, dark: 0x5AC8FA)
 
     /// Picks between two styles that may be of different types (a `Color` and an adaptive token).

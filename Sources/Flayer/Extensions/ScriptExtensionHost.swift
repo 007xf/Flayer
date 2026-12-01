@@ -54,8 +54,7 @@ public final class ScriptExtensionHost: ObservableObject {
     // MARK: Init
 
     public init() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer", isDirectory: true)
+        let base = FlayerStorageLocations.applicationSupport
         self.extensionRoot = base.appendingPathComponent("Extension", isDirectory: true)
         self.dataRoot = base.appendingPathComponent("ExtensionData", isDirectory: true)
         try? FileManager.default.createDirectory(at: extensionRoot, withIntermediateDirectories: true)

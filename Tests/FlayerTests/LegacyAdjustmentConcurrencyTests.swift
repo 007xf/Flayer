@@ -10,9 +10,7 @@ import Testing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-deinterlace-intent-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suite = "flayer.system.tests." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let ffmpeg = try #require(BackendToolLocator.executable("ffmpeg")), movie = dir.appendingPathComponent("sample.mp4")
         let generated = try await BackendProcess.run(executable: ffmpeg, arguments: ["-v","error","-f","lavfi","-i","testsrc2=s=160x120:r=10:d=4","-c:v","libx264",movie.path])
         #expect(generated.status == 0)

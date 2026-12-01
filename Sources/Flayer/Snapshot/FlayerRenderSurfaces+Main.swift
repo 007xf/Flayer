@@ -7,6 +7,30 @@ extension FlayerRenderSurfaces {
 
     static let main: [FlayerRenderSurface] = [
         .init(name: "player-error", group: "home", usesWindowSize: true) { mainStage($0, .failed) },
+        // A drive file that failed to open: with nothing playing the card is the notice at the top of the home page, as for player-error.
+        .init(name: "player-error-drive-file", group: "home", usesWindowSize: true) { env in
+            var built = mainStage(env, .failed) { session in
+                session.model.phase = .failed(FlayerRenderFixture.driveFileMissingFailure)
+                session.snapshotFailedOpenDriveName = FlayerRenderFixture.failedDriveName
+            }
+            built.notes.append("The WebDAV back end's error for HTTP 404 on a file; the detail line names the drive. The back end reports no retry count, so none is shown.")
+            return built
+        },
+        // 重试 pressed: the reopen runs, and in place of the progress card the same error card stays over the video with 正在重试….
+        .init(name: "player-error-drive-retrying", group: "player", usesWindowSize: true, overVideo: true) { env in
+            // A failed open leaves no media, so the reopen starts from an empty player: no title, position or badges.
+            var built = mainStage(env, .opening) { session in
+                session.model.media = nil; session.model.position = 0; session.model.duration = nil
+                session.model.bufferedRanges = []; session.model.seekableRange = nil
+                session.model.chapters = []; session.model.currentChapterIndex = nil; session.model.bookmarks = []
+                session.model.tracks = []; session.model.selectedTracks = [:]; session.model.stats = nil
+                session.model.capabilities = .init()
+                session.ui.retryingError = FlayerRenderFixture.driveFileMissingFailure
+                session.snapshotFailedOpenDriveName = FlayerRenderFixture.failedDriveName
+            }
+            built.notes.append("A retry of the drive file is running on an empty player (no media yet): the card stays, its retry button reads Retrying and is disabled.")
+            return built
+        },
 
         // The player
         .init(name: "player-chrome", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) },
@@ -14,6 +38,18 @@ extension FlayerRenderSurfaces {
         .init(name: "player-idle", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.chromeVisible = false } },
         .init(name: "player-narrow", group: "player", size: narrow, overVideo: true) { mainStage($0, .playing) },
         .init(name: "player-mini", group: "player", size: mini, overVideo: true) { mainStage($0, .playing) { $0.ui.isMiniMode = true } },
+        .init(name: "player-scrub-hover-picture", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 0.35, picture: true) },
+        .init(name: "player-scrub-hover-time", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 0.35, picture: false) },
+        .init(name: "player-narrow-scrub-hover-picture", group: "player", size: narrow, overVideo: true) { scrubHover($0, fraction: 0.35, picture: true) },
+        .init(name: "player-mini-scrub-hover-picture", group: "player", size: mini, overVideo: true) { scrubHover($0, fraction: 0.35, picture: true, mini: true) },
+        .init(name: "player-scrub-hover-edge-start", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 0, picture: true) },
+        .init(name: "player-scrub-hover-edge-end", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 1, picture: true) },
+        .init(name: "player-scrub-preview-network-time-only", group: "player", usesWindowSize: true, overVideo: true) {
+            networkScrubHover($0, fraction: 0.80, picture: false)
+        },
+        .init(name: "player-scrub-preview-network-cached", group: "player", usesWindowSize: true, overVideo: true) {
+            networkScrubHover($0, fraction: 0.62, picture: true)
+        },
         .init(name: "player-audio-only", group: "player", usesWindowSize: true) { mainStage($0, .audioOnly) },
         .init(name: "player-live", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .live) },
         .init(name: "player-live-reconnecting", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .liveReconnecting) },
@@ -36,7 +72,7 @@ extension FlayerRenderSurfaces {
             mainStage(env, .playing) {
                 $0.model.capabilities.rendersSubtitlesInEngine = false
                 $0.model.subtitleCue = FlayerSubtitleCue(primary: AttributedString("Wait for the light to reach the ridge."),
-                                                         secondary: AttributedString("等光线到达山脊再按快门。"))  // l10n-ignore
+                                                         secondary: AttributedString(FlayerRenderFixture.secondarySubtitleText))
             }
         },
         .init(name: "player-translation", group: "player", usesWindowSize: true, overVideo: true) { env in
@@ -51,12 +87,35 @@ extension FlayerRenderSurfaces {
             return built
         },
 
+        .init(name: "player-volume-low", group: "player", usesWindowSize: true, overVideo: true) { env in
+            var built = mainStage(env, .playing, expandedControls: true) { $0.model.volume = 0.25; $0.model.isMuted = false }
+            built.notes.append("Volume 25 %: one wave is lit, the other two are faint (the variable value of speaker.wave.3.fill).")
+            return built
+        },
+        .init(name: "player-volume-muted", group: "player", usesWindowSize: true, overVideo: true) { env in
+            var built = mainStage(env, .playing, expandedControls: true) { $0.model.isMuted = true }
+            built.notes.append("Muted: the slashed speaker, no variable value.")
+            return built
+        },
+
         // OSD and HUD toasts
         .init(name: "osd-message", group: "osd", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .playing) { $0.ui.osd = FlayerOSDItem(symbol: "goforward", text: FL("快进 10 秒")) }
         },
         .init(name: "osd-volume", group: "osd", usesWindowSize: true, overVideo: true) { env in
-            mainStage(env, .playing) { $0.ui.osd = FlayerOSDItem(symbol: "speaker.wave.2.fill", text: FlayerRenderFixture.volumeOSDText(0.8), level: 0.8) }
+            mainStage(env, .playing) { $0.ui.osd = FlayerOSDItem(symbol: FlayerVolumeGlyph.waves, text: FlayerRenderFixture.volumeOSDText(0.8), level: 0.8, symbolValue: 0.8) }
+        },
+        .init(name: "osd-volume-muted", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.isMuted = true
+                $0.ui.osd = FlayerOSDItem(symbol: FlayerVolumeGlyph.symbol(volume: 0.8, isMuted: true), text: FL("静音"), level: 0)
+            }
+        },
+        .init(name: "osd-hold-forward", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.ui.holdIndicator = FlayerHoldIndicator(direction: .forward, rate: 2) }
+        },
+        .init(name: "osd-hold-backward", group: "osd", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.ui.holdIndicator = FlayerHoldIndicator(direction: .backward, rate: 2) }
         },
         .init(name: "hud-brief-info", group: "osd", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .playing) { $0.ui.chromeVisible = false }

@@ -48,12 +48,10 @@ import Testing
     }
 
     @Test func forwardedOpensUseTheInstalledHandler() async throws {
-        let coordinator = InstanceCoordinator.shared
-        let previous = coordinator.openHandler
-        defer { coordinator.openHandler = previous }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-forward-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
+        let coordinator = InstanceCoordinator(base: folder)
         let c = folder.appendingPathComponent("c.mkv"), a = folder.appendingPathComponent("a.mkv")
         for file in [c, a] { try Data().write(to: file) }
         // What forwardToRunningInstance posts for `Flayer /sort c.mkv a.mkv` typed in `folder`.

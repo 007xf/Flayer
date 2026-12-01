@@ -56,10 +56,9 @@ public enum LinkFailure {
     public static func error(_ kind: LiveToolFailureKind?, context: LinkContext) -> NativeLiveError {
         let site = context.site ?? ""
         switch (context.subject, kind) {
-        // The Google option could not read the browser's cookies: the page is not at fault, the setting is.
+        // A resolver request could not read the selected browser's cookie store.
         case (_, .browserCookiesUnreadable?):
-            return .init(.permissionDenied, FL("Flayer 没能读取所选浏览器的 Cookie，所以这次没有使用其中的 Google 登录。可能是没有允许钥匙串访问、没有给 Safari 授予完全磁盘访问权限，或找不到浏览器的资料文件夹。请在“设置 › 账号”中检查这个选项，或关闭它后重试。"),
-                         recoveries: [.openSettings(.live), .retry])
+            return browserCookieError(.unknown)
         // A video page.
         case (.video, .loginRequired?):
             return .init(.liveLoginRequired, FL("\(site)的这个视频需要登录后才能播放。请先在“设置 › 账号”中登录\(site)，再重试。"))
@@ -124,6 +123,13 @@ public enum LinkFailure {
         case (.unknown, .drmProtected?): return .init(.drmProtected, FL("该内容受 DRM 保护，无法作为普通媒体流播放"))
         case (.unknown, nil): return .init(.liveNoPlayableStream, FL("未取得可播放的公开直播流，直播间可能离线、需要登录或平台规则已变化"))
         }
+    }
+
+    static func browserCookieError(_ failure: BrowserCookieReadFailure) -> NativeLiveError {
+        // Accounts is a settings page outside the frozen FlayerSettingsPane contract.
+        var error = NativeLiveError(.permissionDenied, failure.message, recoveries: [.retry])
+        error.browserCookieReadFailure = failure
+        return error
     }
 
     /// The message when the resolving time budget runs out before the helper could be asked (or asked again).

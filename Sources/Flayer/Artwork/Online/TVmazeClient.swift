@@ -2,7 +2,7 @@ import Foundation
 
 /// TVmaze (api.tvmaze.com; pictures from static.tvmaze.com): one show search per title (a second one with the alternate title when
 /// the first finds nothing). TVmaze has no films, so a film is never asked about. The request carries the cleaned title only.
-public struct TVmazeClient: OnlineArtworkClient {
+public struct TVmazeClient: OnlineArtworkClient, OnlineArtworkMatchGating {
     public let service = ArtworkService.tvmaze
     public let queue: ArtworkRequestQueue
     public let clock: any ArtworkClock
@@ -15,12 +15,16 @@ public struct TVmazeClient: OnlineArtworkClient {
     }
 
     public func match(for query: ArtworkQuery) async throws -> ArtworkMatch? {
+        try await match(for: query, maySend: nil)
+    }
+
+    func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
         guard query.kind != .film, !Self.cleanedTitle(query).isEmpty else { return nil }
         // The title, and once more the alternate title when the first answer holds no acceptable candidate.
         for title in query.titles {
             let text = Self.cleanedTitle(title)
             guard !text.isEmpty, let url = ArtworkURL.make(host: service.apiHost, path: "/search/shows", query: [("q", text)]) else { continue }
-            let root = try await fetchJSON(url)
+            let root = try await fetchJSON(url, maySend: maySend)
             guard let rows = root as? [Any] else { throw ArtworkOnlineError.badResponse }
             if let match = Self.choose(from: rows, for: query, service: service) { return match }
         }

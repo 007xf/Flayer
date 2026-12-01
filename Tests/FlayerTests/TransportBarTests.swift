@@ -83,3 +83,35 @@ struct TransportBarTests {
         #expect(menuMedium.isSuperset(of: menuWide.union([.seekBack, .seekForward])))
     }
 }
+
+@Suite("Seek bar geometry")
+struct ScrubberGeometryTests {
+    @Test func nothingIsPlacedWhileTheDurationIsUnknown() {
+        // A stream that is still loading reports buffered seconds before it reports a duration.
+        #expect(ScrubberGeometry.span(from: 0, to: 5, duration: nil, width: 600) == nil)
+        #expect(ScrubberGeometry.span(from: 0, to: 5, duration: 0, width: 600) == nil)
+        #expect(ScrubberGeometry.span(from: 0, to: 5, duration: .infinity, width: 600) == nil)
+        #expect(ScrubberGeometry.position(of: 3, duration: nil, width: 600) == nil)
+        #expect(ScrubberGeometry.position(of: 3, duration: 0, width: 600) == nil)
+    }
+
+    @Test func aSpanNeverLeavesTheBar() throws {
+        let inside = try #require(ScrubberGeometry.span(from: 30, to: 90, duration: 120, width: 600))
+        #expect(inside.x == 150 && inside.width == 300)
+        // A range that reaches past the end, or starts before zero, is cut at the bar's ends.
+        let past = try #require(ScrubberGeometry.span(from: 100, to: 500, duration: 120, width: 600))
+        #expect(past.x == 500 && past.x + past.width == 600)
+        let before = try #require(ScrubberGeometry.span(from: -40, to: 60, duration: 120, width: 600))
+        #expect(before.x == 0 && before.width == 300)
+        #expect(ScrubberGeometry.span(from: 200, to: 300, duration: 120, width: 600) == nil)
+        #expect(ScrubberGeometry.span(from: 60, to: 60, duration: 120, width: 600) == nil)
+        #expect(ScrubberGeometry.span(from: 10, to: .nan, duration: 120, width: 600) == nil)
+    }
+
+    @Test func aMarkerOutsideTheDurationIsNotDrawn() {
+        #expect(ScrubberGeometry.position(of: 60, duration: 120, width: 600) == 300)
+        #expect(ScrubberGeometry.position(of: 0, duration: 120, width: 600) == 0)
+        #expect(ScrubberGeometry.position(of: 121, duration: 120, width: 600) == nil)
+        #expect(ScrubberGeometry.position(of: -1, duration: 120, width: 600) == nil)
+    }
+}

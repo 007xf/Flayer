@@ -212,6 +212,7 @@ struct PlaybackCoordinatorTests {
             }
         }
         service.onError = { errors.append($0) }
+        service.confirmer = { _ in .openOnce }
         await service.open([URL(string: "flayer://open?url=https%3A%2F%2Flive.bilibili.com%2F6")!, URL(fileURLWithPath: "/tmp/example.mkv")])
         #expect(opened.map(\.absoluteString) == ["https://live.bilibili.com/6"])
         #expect(queues == [[URL(fileURLWithPath: "/tmp/example.mkv")]])
@@ -247,7 +248,7 @@ struct PlaybackCoordinatorTests {
         var order: [String] = []
         let sequential = FlayerExternalOpenService { request in
             order.append("start \(request.source)")
-            try await Task.sleep(nanoseconds: 20_000_000)
+            await Task { @MainActor in }.value
             order.append("end")
         }
         await sequential.open([URL(fileURLWithPath: "/tmp/a.mkv"), URL(string: "https://live.bilibili.com/6")!])

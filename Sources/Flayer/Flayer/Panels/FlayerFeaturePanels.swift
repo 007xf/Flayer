@@ -64,7 +64,9 @@ enum FlayerUtilityWindows {
         window.setFrame(frame, display: true, animate: false)
     }
 
-    static func present<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize? = nil, parent: NSWindow?, @ViewBuilder content: () -> Content) {
+    static func present<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize? = nil,
+                                       sizingOptions: NSHostingSizingOptions? = nil, parent: NSWindow?,
+                                       @ViewBuilder content: () -> Content) {
         if let window = windows[id] { window.makeKeyAndOrderFront(nil); return }
         let screenHeight = ((parent?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) * 0.92
         let designed = size
@@ -77,7 +79,9 @@ enum FlayerUtilityWindows {
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
         window.minSize = minSize ?? NSSize(width: designed.width * 0.8, height: designed.height * 0.7)
-        window.contentView = NSHostingView(rootView: content().tint(FlayerPalette.accent).flayerTextScaleRoot().flayerHostedRoot())
+        let hosting = NSHostingView(rootView: content().tint(FlayerPalette.accent).flayerTextScaleRoot().flayerHostedRoot())
+        if let sizingOptions { hosting.sizingOptions = sizingOptions }
+        window.contentView = hosting
         if let parent {
             let frame = parent.frame
             window.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
@@ -172,7 +176,7 @@ private final class OnlineSubtitleState: ObservableObject {
 
     func refreshKey() {
         guard !FlayerUITestEnvironment.requested else { hasKey = false; message = FL("GUI 验收使用隔离数据，尚未配置真实服务凭据"); return }
-        hasKey = ((try? store.token(for: account)) ?? nil)?.isEmpty == false
+        hasKey = store.hasToken(for: account)
     }
 
     func client() throws -> OpenSubtitlesRESTClient {
@@ -248,8 +252,10 @@ struct FlayerOnlineSubtitlePanel: View {
         isSnapshot = snapshot != nil
     }
 
+    static let windowSizingOptions: NSHostingSizingOptions? = nil
+
     static func show(session: FlayerSession) {
-        FlayerUtilityWindows.present(id: "online-subtitles", title: FL("在线字幕"), size: FlayerMetrics.utilityOnlineSubtitlesSize.nsSize, minSize: FlayerMetrics.utilityOnlineSubtitlesMinimum.nsSize, parent: session.window) {
+        FlayerUtilityWindows.present(id: "online-subtitles", title: FL("在线字幕"), size: FlayerMetrics.utilityOnlineSubtitlesSize.nsSize, minSize: FlayerMetrics.utilityOnlineSubtitlesMinimum.nsSize, sizingOptions: windowSizingOptions, parent: session.window) {
             FlayerOnlineSubtitlePanel(session: session)
         }
     }
@@ -302,8 +308,14 @@ struct FlayerOnlineSubtitlePanel: View {
 
 // MARK: - AI transcription (Whisper / Apple Speech)
 
-/// Boxes a speech engine for a `@Sendable` closure: the engine is used by one run at a time.
-private struct SpeechEngineBox: @unchecked Sendable { let engine: AITranscriber }
+@MainActor
+protocol TranscriptionStateDefaults {
+    func bool(forKey key: String) -> Bool
+    func string(forKey key: String) -> String?
+    func set(_ value: Any?, forKey key: String)
+}
+
+extension UserDefaults: TranscriptionStateDefaults {}
 
 @MainActor
 final class TranscriptionState: ObservableObject {
@@ -313,54 +325,306 @@ final class TranscriptionState: ObservableObject {
         static let translates = "flayer.transcribe.translate"
         static let target = "flayer.transcribe.target"
         static let mode = "flayer.transcribe.translateMode"
+        static let model = "flayer.transcribe.model"
+        static let quality = "flayer.transcribe.quality"
+        static let prompt = "flayer.transcribe.initialPrompt"
+        static func language(_ engine: Engine) -> String { "flayer.transcribe.language." + engine.rawValue }
     }
-    @Published var engine: Engine = .whisper
+    @Published var engine: Engine = .whisper {
+        didSet {
+            if engine != oldValue {
+                installationProblem = nil
+                language = defaultLanguage(for: engine)
+            }
+        }
+    }
     @Published var models: [URL] = []
-    @Published var model: URL?
-    @Published var language = "auto"
+    @Published private(set) var availableModels: [WhisperAvailableModel] = []
+    @Published private(set) var isRefreshingModels = false
+    @Published var model: URL? {
+        didSet {
+            guard remembers, !applyingInventory, model != oldValue else { return }
+            if let model, !availableModels.contains(where: { $0.url == model }) {
+                manuallyChosenModel = model
+                refreshModels()
+            } else {
+                rememberModel()
+            }
+        }
+    }
+    @Published var language = "auto" {
+        didSet {
+            guard !AppleSpeechTranscriber.requiresLanguage(language) else { return }
+            chosenLanguages[engine] = language
+            if remembers { defaults?.set(language, forKey: Remembered.language(engine)) }
+        }
+    }
+    @Published var quality: TranscriptionQuality = .balanced {
+        didSet { if remembers { defaults?.set(quality.rawValue, forKey: Remembered.quality) } }
+    }
+    @Published var initialPrompt = "" {
+        didSet {
+            let prompt = TranscriptionPrompt.limited(initialPrompt)
+            if initialPrompt != prompt { initialPrompt = prompt }
+            if remembers { defaults?.set(prompt, forKey: Remembered.prompt) }
+        }
+    }
     @Published var message: String? { didSet { if message != nil, oldValue == nil { needsRoom?() } } }
-    @Published var translates = false { didSet { if remembers { defaults.set(translates, forKey: Remembered.translates) } } }
-    @Published var targetLanguage = "zh-Hans" { didSet { if remembers { defaults.set(targetLanguage, forKey: Remembered.target) } } }
-    @Published var mode: FlayerTranslationMode = .bilingual { didSet { if remembers { defaults.set(mode.rawValue, forKey: Remembered.mode) } } }
+    /// Whisper installation problem (missing bundled whisper-cli or FFmpeg); blocks Whisper runs and shows a warning card.
+    @Published private(set) var installationProblem: String? { didSet { if installationProblem != nil, oldValue == nil { needsRoom?() } } }
+    @Published var translates = false { didSet { if remembers { defaults?.set(translates, forKey: Remembered.translates) } } }
+    @Published var targetLanguage = "zh-Hans" { didSet { if remembers { defaults?.set(targetLanguage, forKey: Remembered.target) } } }
+    @Published var mode: FlayerTranslationMode = .bilingual { didSet { if remembers { defaults?.set(mode.rawValue, forKey: Remembered.mode) } } }
     /// The steps of the run that is going or ended, as the pipeline reports them.
     @Published private(set) var run: TranscriptionPipelineState?
     @Published private(set) var isProvisioning = false
+    /// What the panel will recognise (read from the player when the panel opens and when the media changes).
+    @Published private(set) var source: TranscriptionSourceStatus = .none("")
+    /// The stored result of this video made with the choices on the panel; nil when there is none.
+    @Published private(set) var stored: StoredTranscriptInfo?
+    /// A cancel was asked for and the run has not stopped yet.
+    @Published private(set) var isCancelling = false
+    /// 使用已有结果 is being carried out: a second press must not attach the file a second time.
+    @Published private(set) var isAttachingStored = false
+    private var cancelRequested = false
     /// The window asks for more room when something appears in it after it opened (the step list, a status).
     var needsRoom: (() -> Void)?
+    private var job: PlaybackTranscriptionJob?
     private var pipeline: TranscriptionPipeline?
     private var provisioning: Task<Void, Never>?
-    private let defaults: UserDefaults
+    private let discovery: WhisperModelDiscovery
+    private var inventory: WhisperModelInventory?
+    private var modelRefresh: Task<Void, Never>?
+    private var manuallyChosenModel: URL?
+    private var applyingInventory = false
+    private let defaults: (any TranscriptionStateDefaults)?
     private var remembers = false
+    private var chosenLanguages: [Engine: String] = [:]
 
-    /// `defaults` holds the remembered choices (a suite in tests).
-    init(snapshot: FlayerTranscriptionSnapshot? = nil, defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+    /// `defaults` holds the remembered choices.
+    init(snapshot: FlayerTranscriptionSnapshot? = nil, defaults: (any TranscriptionStateDefaults)? = nil,
+         discovery: WhisperModelDiscovery = .shared) {
+        self.defaults = snapshot == nil ? (defaults ?? UserDefaults.standard) : nil
+        self.discovery = discovery
         guard let snapshot else {
-            translates = defaults.bool(forKey: Remembered.translates)
-            targetLanguage = defaults.string(forKey: Remembered.target) ?? defaults.string(forKey: "flayer.translate.target") ?? "zh-Hans"
-            mode = defaults.string(forKey: Remembered.mode).flatMap(FlayerTranslationMode.init(rawValue:)) ?? FlayerPreferencesStore.shared.value.translationMode
+            translates = self.defaults?.bool(forKey: Remembered.translates) ?? false
+            targetLanguage = self.defaults?.string(forKey: Remembered.target) ?? self.defaults?.string(forKey: "flayer.translate.target") ?? "zh-Hans"
+            mode = self.defaults?.string(forKey: Remembered.mode).flatMap(FlayerTranslationMode.init(rawValue:))
+                ?? (defaults == nil ? FlayerPreferencesStore.shared.value.translationMode : .bilingual)
+            quality = self.defaults?.string(forKey: Remembered.quality).flatMap(TranscriptionQuality.init(rawValue:)) ?? .balanced
+            initialPrompt = TranscriptionPrompt.limited(self.defaults?.string(forKey: Remembered.prompt) ?? "")
+            for engine in Engine.allCases {
+                if let chosen = self.defaults?.string(forKey: Remembered.language(engine)),
+                   !AppleSpeechTranscriber.requiresLanguage(chosen) { chosenLanguages[engine] = chosen }
+            }
+            language = defaultLanguage(for: engine)
             remembers = true
             return
         }
         engine = snapshot.usesAppleSpeech ? .apple : .whisper; models = snapshot.models; model = snapshot.model
-        message = snapshot.message; run = snapshot.run
+        availableModels = snapshot.available.isEmpty ? snapshot.models.map(Self.snapshotModel) : snapshot.available
+        if !snapshot.available.isEmpty { models = snapshot.available.map(\.url) }
+        isRefreshingModels = snapshot.searchingModels
+        if snapshot.usesAppleSpeech { language = snapshot.language ?? "" } else if let chosen = snapshot.language { language = chosen }
+        if !AppleSpeechTranscriber.requiresLanguage(language) { chosenLanguages[engine] = language }
+        quality = snapshot.quality; initialPrompt = snapshot.prompt
+        source = snapshot.source ?? .ready(name: "Alpine Trail 4K.mkv", kind: .localFile)
+        stored = snapshot.stored
+        snapshotCanDownload = snapshot.canDownload
+        isCancelling = snapshot.cancelling
+        if let problem = snapshot.installationProblem {
+            installationProblem = problem
+            message = snapshot.message
+        } else if snapshot.message == Self.damagedInstallationMessage {
+            installationProblem = snapshot.message
+            message = nil
+        } else {
+            message = snapshot.message
+        }
+        run = snapshot.run
         translates = snapshot.translates; targetLanguage = snapshot.targetLanguage; mode = snapshot.mode
         snapshotProgress = snapshot.progress
-        snapshotRunning = snapshot.run.map { $0.translates && $0.outcome == nil } ?? false
+        snapshotRunning = snapshot.run.map { $0.outcome == nil } ?? false
+    }
+
+    deinit { modelRefresh?.cancel() }
+
+    /// Snapshots only: a catalogue model entry stands in for a discovered one, and the download action is offered.
+    private var snapshotCanDownload = false
+    private static func snapshotModel(_ url: URL) -> WhisperAvailableModel {
+        let entry = WhisperModelCatalog.entry(forFileName: url.lastPathComponent)
+        return WhisperAvailableModel(url: url, bytes: entry?.bytes ?? 0, source: .flayer, entry: entry, vadURL: nil)
     }
 
     /// Snapshots only: a running job that has no task behind it.
     private var snapshotProgress: Double?
     private var snapshotRunning = false
 
-    var modelFolder: URL { URL(fileURLWithPath: (WhisperModelLayout.defaultModelDirectory as NSString).expandingTildeInPath, isDirectory: true) }
-
-    func refreshModels() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: modelFolder, includingPropertiesForKeys: nil)) ?? []
-        models = files.filter { WhisperModelLayout.isSpeechModelFile($0.lastPathComponent) }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        if model == nil || !(models.contains(model!) || FileManager.default.fileExists(atPath: model!.path)) { model = models.first }
+    var modelFolder: URL { discovery.modelFolder }
+    var supportsAutomaticLanguage: Bool { engine == .whisper }
+    var automaticLanguageNote: String? {
+        guard supportsAutomaticLanguage, AppleSpeechTranscriber.requiresLanguage(language) else { return nil }
+        return FL("自动检测只听前 30 秒，知道语言时请直接选择")
     }
+
+    private func defaultLanguage(for engine: Engine) -> String {
+        chosenLanguages[engine] ?? (engine == .whisper ? "auto" : "")
+    }
+    var spokenLanguageProblem: String? {
+        guard !supportsAutomaticLanguage, AppleSpeechTranscriber.requiresLanguage(language) else { return nil }
+        return AITranscriberError.spokenLanguageRequired.errorDescription
+    }
+
+    /// The languages the picker offers. Apple speech cannot detect the language: no 自动检测, and while nothing is chosen the picker
+    /// stands on an entry that says so.
+    static func languageChoices(_ all: [(String, String)], supportsAutomatic: Bool, current: String) -> [(String, String)] {
+        guard !supportsAutomatic else { return all }
+        var items = all.filter { $0.0 != "auto" }
+        if AppleSpeechTranscriber.requiresLanguage(current) { items.insert(("", FL("未选择")), at: 0) }
+        return items
+    }
+
+    /// The target language equals the language the person said the video is in (only knowable when the spoken language is explicit):
+    /// the back end's own sentence, so that the refusal is seen before the start and not after the run.
+    var targetLanguageProblem: String? {
+        guard translates, !AppleSpeechTranscriber.requiresLanguage(language) else { return nil }
+        return TranscriptionPipelineLanguage.sameLanguageFailure(source: language, target: targetLanguage)
+    }
+
+    /// The same for the retry of a translation: the language that was detected by the run counts when none was chosen.
+    var retryLanguageProblem: String? {
+        guard translates else { return nil }
+        let spoken = AppleSpeechTranscriber.requiresLanguage(language) ? run?.detectedLanguage : language
+        guard let spoken, !AppleSpeechTranscriber.requiresLanguage(spoken) else { return nil }
+        return TranscriptionPipelineLanguage.sameLanguageFailure(source: spoken, target: targetLanguage)
+    }
+
+    /// The damaged-installation wording when bundled `whisper-cli` or `ffmpeg` is missing.
+    static var damagedInstallationMessage: String { FL("Flayer 的安装已损坏：缺少 whisper-cli 或 FFmpeg。请重新安装 Flayer。") }
+
+    /// The active installation warning: only applies to the Whisper engine (Apple Speech does not need whisper-cli/FFmpeg).
+    var effectiveInstallationProblem: String? { engine == .whisper ? installationProblem : nil }
+
+    /// Why 开始 cannot be pressed for what the panel itself knows (installation, language rules); nil when nothing is in the way.
+    var startBlockReason: String? { effectiveInstallationProblem ?? spokenLanguageProblem ?? targetLanguageProblem }
+
+    /// What lets 开始 down, for the tooltip and the disabled state: the source (a live stream, an unsupported address), the language
+    /// rules, the model search. nil when nothing is in the way.
+    var startBlock: String? {
+        switch source {
+        case .refused(let reason), .failed(let reason): return reason
+        case .none(let reason): return reason.isEmpty ? nil : reason
+        // While the item is resolved there is nothing to recognise yet; once its name is known a run can start (the subtitle is
+        // loaded after the video).
+        case .loading(nil, _): return TranscriptionInputError.loading.errorDescription
+        case .ready, .loading: break
+        }
+        if let reason = startBlockReason { return reason }
+        if engine == .whisper, isRefreshingModels { return whisperModelsProblem }
+        return nil
+    }
+
+    /// 开始 is offered as the primary action only while no stored result is on the panel (then 使用已有结果 is, and 重新识别 starts a run).
+    /// While the item is still loading the stored result cannot be used, so 开始 stays.
+    var showsStartButton: Bool { stored == nil || !source.isReady }
+
+    /// Why a Whisper run cannot start yet: the folders are still being searched (hashing a large model takes a while), or no
+    /// search has produced a list.
+    var whisperModelsProblem: String? {
+        if isRefreshingModels { return FL("正在查找 Whisper 模型，请稍后再试") }
+        return inventory == nil ? FL("请先选择 Whisper 模型") : nil
+    }
+
+    @discardableResult
+    func refreshModels() -> Task<Void, Never> {
+        modelRefresh?.cancel()
+        installationProblem = nil
+        let explicit = manuallyChosenModel, discovery = self.discovery
+        isRefreshingModels = true
+        let task = Task { [weak self] in
+            let current = try? await discovery.refresh(including: explicit)
+            guard let self, !Task.isCancelled else { return }
+            self.modelRefresh = nil
+            self.isRefreshingModels = false
+            guard let current else { return }
+            self.inventory = current
+            self.availableModels = current.models
+            self.models = current.models.map(\.url)
+            if let explicit, !self.models.contains(where: { $0.standardizedFileURL == explicit.standardizedFileURL }) {
+                self.manuallyChosenModel = nil
+            }
+            let remembered = self.defaults?.string(forKey: Remembered.model).map { URL(fileURLWithPath: $0) }
+            let preferred = self.model.flatMap { candidate in
+                self.models.first { $0.standardizedFileURL == candidate.standardizedFileURL }
+            } ?? remembered
+            self.applyingInventory = true
+            self.model = current.selected(remembered: preferred)?.url
+            self.applyingInventory = false
+            self.rememberModel()
+        }
+        modelRefresh = task
+        return task
+    }
+
+    private func rememberModel() {
+        if remembers { defaults?.set(model?.path, forKey: Remembered.model) }
+    }
+
+    func requestModelDownload(window: NSWindow?) {
+        guard !isRunning, let requirement = inventory?.downloadRequirement() else { return }
+        provision(requirement, window: window, isManual: true)
+    }
+
+    var downloadableWhisperAddOns: [WhisperModelEntry] {
+        guard let inventory, !inventory.models.isEmpty else { return [] }
+        return inventory.availableAddOns
+    }
+
+    func requestAddOnDownload(_ entry: WhisperModelEntry, window: NSWindow?) {
+        guard !isRunning, let requirement = inventory?.downloadRequirement(forAddOn: entry, selected: model) else { return }
+        provision(requirement, window: window)
+    }
+
+    var canDownloadModels: Bool { !isRunning && (inventory?.downloadRequirement() != nil || snapshotCanDownload) }
+
+    /// The catalogue files the model search found on this Mac, by entry id, with their verification (the dialog lists them, not for download).
+    var catalogueFilesOnDisk: [String: WhisperAvailableModel.Verification] {
+        var files: [String: WhisperAvailableModel.Verification] = [:]
+        for model in availableModels {
+            guard let entry = model.entry ?? WhisperModelCatalog.entry(forFileName: model.url.lastPathComponent), entry.kind == .speech else { continue }
+            if files[entry.id] != .verified { files[entry.id] = model.verification }
+        }
+        return files
+    }
+
+    private func provision(_ requirement: WhisperDownloadRequirement, window: NSWindow?, isManual: Bool = false,
+                           onReady: ((URL, URL?) -> Void)? = nil) {
+        isProvisioning = true
+        message = nil
+        let onDisk = catalogueFilesOnDisk
+        provisioning = Task { @MainActor [weak self] in
+            let outcome = await WhisperModelDownloadDialog.present(requirement, window: window, onDisk: onDisk, isManual: isManual)
+            guard let self else { return }
+            switch outcome {
+            case .ready(let ready, let vad):
+                self.applyingInventory = true
+                self.model = ready
+                self.applyingInventory = false
+                await self.refreshModels().value
+                self.isProvisioning = false
+                self.provisioning = nil
+                if !Task.isCancelled { onReady?(ready, vad) }
+            case .cancelled:
+                self.isProvisioning = false
+                self.provisioning = nil
+            case .failed(let error):
+                self.isProvisioning = false
+                self.provisioning = nil
+                self.message = error.errorDescription
+            }
+        }
+    }
+
 
     var isRunning: Bool { pipeline?.isRunning == true || isProvisioning || snapshotProgress != nil || snapshotRunning }
 
@@ -372,54 +636,132 @@ final class TranscriptionState: ObservableObject {
     }
 
     static func overall(_ state: TranscriptionPipelineState) -> Double? {
-        if case .running(let value?) = state.steps[.extractAudio] ?? .waiting { return value * TranscriptionPipelineState.extractionShare }
-        if case .running(let value?) = state.steps[.transcribe] ?? .waiting {
+        // An extraction without a position yet (preparing, connecting, analysing) counts as 0, as it did before detail existed.
+        if case .running(let fraction, _) = state.steps[.extractAudio] { return (fraction ?? 0) * TranscriptionPipelineState.extractionShare }
+        if case .running(let value?, _) = state.steps[.transcribe] {
             return state.steps[.extractAudio] != nil ? TranscriptionPipelineState.extractionShare + value * (1 - TranscriptionPipelineState.extractionShare) : value
         }
         return 0
     }
 
     var canRetryTranslation: Bool { !isRunning && run?.translates == true && run?.transcriptFile != nil && run?.failedStep == .translate }
+    var whisperSummary: WhisperRunSummary? { run?.whisperSummary }
+    var audioProgressDetail: TranscriptionProgressDetail? { run?.audioProgressDetail }
+
+    // MARK: Source and stored result
+
+    func refreshSource(_ backend: any TranscriptionBackend) { source = .resolve(backend) }
+
+    /// The generation of the item the panel shows; another one clears what belonged to the previous item.
+    private var itemGeneration: UInt64?
+
+    /// The player's item changed (another generation) or moved to another stage: the source is read again. A new item clears the stored
+    /// result and the message and step list of an ended run; a run that is going stays tied to the item it started on.
+    func itemChanged(_ backend: any TranscriptionBackend, generation: UInt64) {
+        if let itemGeneration, itemGeneration != generation, !isRunning {
+            stored = nil
+            message = nil
+            run = nil
+        }
+        itemGeneration = generation
+        refreshSource(backend)
+    }
+
+    /// What a stored result of this video must have been made with: the choices on the panel, the way the job keys its result.
+    func storedVariant(translation: FlayerTranslationEngine) -> TranscriptVariant? {
+        let options = pipelineOptions(translation: translation)
+        switch engine {
+        case .apple:
+            return AppleSpeechTranscriber.requiresLanguage(language) ? nil : TranscriptVariant(engine: .apple, model: nil, options: options)
+        case .whisper:
+            return model.map {
+                TranscriptVariant(engine: .whisper, model: $0, options: options,
+                                  vadEnabled: inventory?.vadResolver.resolve(for: $0) != nil)
+            }
+        }
+    }
+
+    private func pipelineOptions(translation: FlayerTranslationEngine) -> TranscriptionPipelineOptions {
+        TranscriptionPipelineOptions(translates: translates, targetLanguage: targetLanguage, mode: mode, engine: translation,
+                                     speechEngine: engine == .apple ? .apple : .whisper, spokenLanguage: language,
+                                     quality: quality, promptDigest: TranscriptionPrompt.digest(initialPrompt))
+    }
+
+    var whisperSettingsLookupKey: [String] {
+        guard engine == .whisper else { return [] }
+        return [quality.rawValue, TranscriptionPrompt.digest(initialPrompt) ?? "",
+                String(availableModels.first { $0.url == model }?.vadURL != nil)]
+    }
+
+    /// Looks for the stored result of the playing video made with the current choices. Nothing is looked up while a run is going
+    /// (its own result is not stored yet) or when the source cannot be recognised.
+    func refreshStored(_ backend: any TranscriptionBackend, translation: FlayerTranslationEngine) async {
+        guard !isRunning else { return }
+        guard let input = try? backend.transcriptionInput(), let variant = storedVariant(translation: translation) else { stored = nil; return }
+        let entry = await backend.cachedTranscript(for: input, variant: variant)
+        guard !Task.isCancelled, storedVariant(translation: translation) == variant else { return }
+        guard let entry else { stored = nil; return }
+        let facts = backend.storedTranscriptFacts(entry)
+        stored = StoredTranscriptInfo(name: facts.name, date: entry.manifest.createdAt, lineCount: entry.manifest.lineCount,
+                                      inUse: facts.inUse, entry: entry)
+    }
+
+    /// 使用已有结果: attaches the stored result to the playing video instead of recognising again.
+    func useStored(_ backend: any TranscriptionBackend) async {
+        guard !isRunning, !isAttachingStored, source.isReady, let info = stored, let entry = info.entry,
+              let input = try? backend.transcriptionInput() else { return }
+        isAttachingStored = true
+        defer { isAttachingStored = false }
+        do {
+            let attached = try await backend.useCachedTranscript(entry, for: input)
+            stored?.inUse = attached
+            message = attached ? nil : FL("已有识别好的字幕，切换到 mpv 内核后显示。")
+        } catch is CancellationError {
+            return
+        } catch {
+            message = TranscriptionPipelineMessages.reason(error)
+        }
+    }
+
+    /// 重新识别: a new run; its result replaces the stored one (the newest result of a video is the one that is reused).
+    func redo(start: () -> Void) {
+        start()
+        if isRunning { stored = nil }
+    }
 
     // MARK: Start
 
     func start(_ session: FlayerSession, translation: FlayerTranslationEngine, window: NSWindow?) {
         guard !isRunning else { return }
-        guard let media = currentLocalMedia(session) else { message = FL("请先播放一个本地媒体文件"); return }
+        if let startBlockReason { run = nil; message = startBlockReason; return }
+        let input: TranscriptionInput
+        do { input = try session.transcriptionInput() }
+        catch { message = TranscriptionPipelineMessages.reason(error); return }
         switch engine {
         case .whisper:
-            guard let model else { message = FL("请先选择 Whisper 模型"); return }
-            // Asks before anything is downloaded; a missing model or VAD file shows the consent dialog, and the run starts after a
-            // successful download. Cancelling it leaves the panel as it was.
-            switch WhisperProvisioning.decideOnDisk(chosen: model) {
+            if let problem = whisperModelsProblem { message = problem; return }
+            guard let inventory else { return }
+            let selected = availableModels.first { $0.url == model }
+            switch inventory.provisioning(selected: selected) {
             case .ready(let ready, let vad):
-                begin(session, media: media, whisperModel: ready, vad: vad, translation: translation)
+                begin(session, input: input, whisperModel: ready, vad: vad, translation: translation)
             case .download(let requirement):
-                isProvisioning = true; message = nil
-                provisioning = Task { @MainActor [weak self] in
-                    let outcome = await WhisperModelDownloadDialog.present(requirement, window: window)
-                    guard let self else { return }
-                    self.isProvisioning = false; self.provisioning = nil
-                    // Cancelled while the dialog was up (the window closed): a download that finished anyway does not start a run.
-                    if Task.isCancelled, case .ready = outcome { self.refreshModels(); return }
-                    switch outcome {
-                    case .ready(let ready, let vad):
-                        self.refreshModels(); self.model = ready
-                        self.begin(session, media: media, whisperModel: ready, vad: vad, translation: translation)
-                    case .cancelled: break
-                    case .failed(let error): self.message = error.errorDescription
-                    }
+                provision(requirement, window: window) { [weak self] ready, vad in
+                    self?.begin(session, input: input, whisperModel: ready, vad: vad, translation: translation)
                 }
             }
         case .apple:
-            begin(session, media: media, whisperModel: nil, vad: nil, translation: translation)
+            begin(session, input: input, whisperModel: nil, vad: nil, translation: translation)
         }
     }
 
-    private func begin(_ session: FlayerSession, media: URL, whisperModel: URL?, vad: URL?, translation: FlayerTranslationEngine) {
+    private func begin(_ session: FlayerSession, input: TranscriptionInput, whisperModel: URL?, vad: URL?, translation: FlayerTranslationEngine) {
         let speech: AITranscriber
         if let whisperModel {
-            speech = WhisperCLITranscriber(modelURL: whisperModel, vad: vad.map { .file($0) } ?? .automatic)
+            let entry = availableModels.first { $0.url == whisperModel }?.entry
+            speech = WhisperCLITranscriber(modelURL: whisperModel, vad: vad == nil ? .disabled : .automatic,
+                                           quality: quality, initialPrompt: initialPrompt,
+                                           vadResolver: inventory?.vadResolver ?? .current, catalogueEntry: entry)
         } else {
             speech = AppleSpeechTranscriber()
         }
@@ -427,63 +769,63 @@ final class TranscriptionState: ObservableObject {
             if whisperModel != nil {
                 // The program ships inside the application: when it cannot be found the installation is damaged.
                 let toolsThere = BackendToolLocator.executable("whisper-cli") != nil && BackendToolLocator.executable("ffmpeg") != nil
-                message = toolsThere ? FL("请先选择 Whisper 模型") : FL("Flayer 的安装已损坏：缺少 whisper-cli 或 FFmpeg。请重新安装 Flayer。")
+                if toolsThere {
+                    message = FL("请先选择 Whisper 模型")
+                } else {
+                    installationProblem = Self.damagedInstallationMessage
+                    run = nil
+                    message = nil
+                }
             } else {
                 message = FL("语音识别不可用，请在系统设置 › 隐私与安全性中允许 Flayer 使用语音识别")
             }
             return
         }
-        let language = engine == .apple && language == "auto" ? Locale.current.identifier : language
-        let options = TranscriptionPipelineOptions(translates: translates, targetLanguage: targetLanguage, mode: mode, engine: translation,
-                                                   spokenLanguage: language, separatesAudioExtraction: whisperModel != nil)
+        let options = pipelineOptions(translation: translation)
         configureTranslation(session, engine: translation)
-        let pipeline = TranscriptionPipeline(options: options)
-        pipeline.onChange = { [weak self, weak pipeline] in
+        let job = session.makeTranscriptionJob(for: input, speech: speech, engine: whisperModel == nil ? .apple : .whisper,
+                                               model: whisperModel, options: options)
+        observe(job.pipeline, session: session)
+        self.job = job
+        message = nil; run = nil
+        job.start(options: options)
+        needsRoom?()
+    }
+
+    /// Follows a pipeline: its state and message are the panel's, and a cancel that went through returns the panel to idle.
+    private func observe(_ pipeline: TranscriptionPipeline, session: FlayerSession?) {
+        self.pipeline = pipeline
+        pipeline.onChange = { [weak self, weak pipeline, weak session] in
             guard let self, let pipeline else { return }
             let hadRun = self.run != nil
+            if pipeline.state.transcriptLoaded, self.run?.transcriptLoaded != true {
+                session?.ui.showOSD(FL("AI 字幕已生成并加载（\(pipeline.state.lineCount) 句）"), symbol: "waveform.badge.mic")
+            }
+            if self.cancelRequested, !pipeline.isRunning {
+                // The cancel went through: the panel is idle again, with no step list and nothing left from the run.
+                self.cancelRequested = false; self.isCancelling = false
+                self.run = nil; self.message = nil; self.job = nil; self.pipeline = nil
+                self.needsRoom?()
+                return
+            }
             self.run = pipeline.state; self.message = pipeline.message
             if !hadRun || pipeline.state.isFinished { self.needsRoom?() }
         }
-        self.pipeline = pipeline
+    }
+
+    /// Tests: follow a pipeline that was started without a player (its doubles stand in for the job).
+    func adopt(_ pipeline: TranscriptionPipeline) {
+        observe(pipeline, session: nil)
         message = nil; run = nil
-        pipeline.start(options: options, dependencies: dependencies(session, speech: speech, media: media, language: language))
-        needsRoom?()
     }
 
     /// 重试翻译: the translation step alone, on the transcript that was written.
     func retryTranslation(_ session: FlayerSession, translation: FlayerTranslationEngine) {
-        guard let pipeline, pipeline.canRetryTranslation else { return }
+        guard let job, job.pipeline.canRetryTranslation else { return }
         let options = TranscriptionPipelineOptions(translates: true, targetLanguage: targetLanguage, mode: mode, engine: translation,
-                                                   spokenLanguage: language == "auto" && engine == .apple ? Locale.current.identifier : language,
-                                                   separatesAudioExtraction: pipeline.state.steps[.extractAudio] != nil)
+                                                   spokenLanguage: language)
         configureTranslation(session, engine: translation)
-        pipeline.startTranslationOnly(options: options, dependencies: dependencies(session, speech: nil, media: nil, language: language))
-    }
-
-    private func dependencies(_ session: FlayerSession, speech: AITranscriber?, media: URL?, language: String) -> TranscriptionPipelineDependencies {
-        let box = speech.map(SpeechEngineBox.init)
-        let cache = FlayerTranscriptCache.shared
-        let generation = cache.generation
-        return TranscriptionPipelineDependencies(
-            transcribe: { progress in
-                guard let box, let media else { throw CancellationError() }
-                let cues = try await box.engine.transcribe(mediaURL: media, language: language, progress: progress)
-                let cli = box.engine as? WhisperCLITranscriber
-                return TranscriptionOutput(cues: cues, detectedLanguage: cli?.lastDetectedLanguage, note: cli?.lastNote)
-            },
-            cancelTranscription: { box?.engine.cancel() },
-            writeTranscript: { cues in
-                guard let media else { throw CancellationError() }
-                let name = safeFileName(media.deletingPathExtension().lastPathComponent + ".ai." + language) + ".srt"
-                return try cache.write(Self.srt(cues), name: name, generation: generation)
-            },
-            loadTranscript: { url, lines in
-                try await session.controller.addExternalTrack(url, kind: .subtitle)
-                session.ui.showOSD(FL("AI 字幕已生成并加载（\(lines) 句）"), symbol: "waveform.badge.mic")
-            },
-            translate: { request, progress in
-                try await TranscriptionPipelineTranslation.run(request, progress: progress, using: session.controller.translationService)
-            })
+        job.retryTranslation(options: options)
     }
 
     /// The same preparation the translate sheet does before it starts a job with DeepLX (the address of 设置 › 字幕翻译).
@@ -497,20 +839,11 @@ final class TranscriptionState: ObservableObject {
     }
 
     func cancel() {
-        if let pipeline, pipeline.isRunning { pipeline.cancel(); return }
+        if let pipeline, pipeline.isRunning { cancelRequested = true; isCancelling = true; pipeline.cancel(); return }
         // Before the files came (the consent dialog is open): nothing to stop here; the dialog has its own cancel.
         provisioning?.cancel()
     }
 
-    static func srt(_ cues: [SubtitleCue]) -> String {
-        func stamp(_ t: Double) -> String {
-            let ms = Int((max(t, 0) * 1000).rounded())
-            return String(format: "%02d:%02d:%02d,%03d", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
-        }
-        return cues.sorted { $0.start < $1.start }.enumerated().map { index, cue in
-            "\(index + 1)\n\(stamp(cue.start)) --> \(stamp(cue.end))\n\(cue.text.trimmingCharacters(in: .whitespacesAndNewlines))\n"
-        }.joined(separator: "\n")
-    }
 }
 
 /// What a snapshot puts into the transcription panel (model files, a running job, a message) instead of reading the disk.
@@ -527,12 +860,39 @@ struct FlayerTranscriptionSnapshot {
     var engine: FlayerTranslationEngine = .openAICompatible
     /// The step list of a run that is going or ended.
     var run: TranscriptionPipelineState?
+    /// The models the folders search found (the picker lists them with where they were found and whether they are verified); when
+    /// empty the file names in `models` stand in for them.
+    var available: [WhisperAvailableModel] = []
+    /// The folders are being searched right now.
+    var searchingModels = false
+    /// The download action is offered (true by default: once model discovery completes, the real app offers downloads whenever any catalogue model is not yet installed).
+    var canDownload = true
+    /// Whisper installation problem (missing bundled whisper-cli or FFmpeg).
+    var installationProblem: String? = nil
+    /// The spoken language; nil keeps the engine's default ("auto" for Whisper, none chosen for Apple speech).
+    var language: String?
+    /// What would be recognised and the stored result of it; nil: a local file, nothing stored.
+    var source: TranscriptionSourceStatus?
+    var stored: StoredTranscriptInfo?
+    /// A cancel was asked for and the run has not stopped yet.
+    var cancelling = false
+    /// 识别质量, the prompt of 高级 and whether 高级 is open.
+    var quality: TranscriptionQuality = .balanced
+    var prompt = ""
+    var advancedExpanded = false
+    /// Fixture flag for `panel-transcription-running-settings-expanded`: shows the disabled settings sections under 本次识别.
+    var runSettingsExpanded = false
 }
 
 struct FlayerTranscriptionPanel: View {
     let session: FlayerSession
     @ObservedObject private var state: TranscriptionState
     @AppStorage("flayer.translate.engine") private var storedEngine = "apple"
+    /// 高级 open or closed, kept per user (closed by default).
+    @AppStorage("transcription.advancedExpanded") private var storedAdvanced = false
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @StateObject private var runSettingsExpanded: FlayerLocal<Bool>
+    @FocusState private var focusedBarButton: TranscriptionRunBarButton.Kind?
     private let snapshot: FlayerTranscriptionSnapshot?
     private var isSnapshot: Bool { snapshot != nil }
     private let languages: [(String, String)] = [("auto", FL("自动检测")), ("zh", FL("中文")), ("en", FL("英语")), ("ja", FL("日语")), ("ko", FL("韩语")),
@@ -542,17 +902,32 @@ struct FlayerTranscriptionPanel: View {
         self.session = session
         self.snapshot = snapshot
         _state = ObservedObject(wrappedValue: TranscriptionState(snapshot: snapshot))
+        _runSettingsExpanded = StateObject(wrappedValue: FlayerLocal(snapshot?.runSettingsExpanded ?? false))
     }
 
     fileprivate init(session: FlayerSession, state: TranscriptionState) {
         self.session = session
         self.snapshot = nil
         _state = ObservedObject(wrappedValue: state)
+        _runSettingsExpanded = StateObject(wrappedValue: FlayerLocal(false))
     }
 
+    /// The state of the open panel window, so that opening it again refreshes it for the current item instead of a new state.
+    @MainActor private static weak var openState: TranscriptionState?
+
+    /// The transcription panel pins a capped run bar outside the scrolling form, so its window keeps `minSize` directly rather than
+    /// letting SwiftUI's intrinsic sizing override the 480 x 460 minimum.
+    static let windowSizingOptions: NSHostingSizingOptions? = []
+
     static func show(session: FlayerSession) {
+        if FlayerUtilityWindows.window(id: "transcription") != nil, let open = openState {
+            open.itemChanged(session, generation: session.controller.item.generation)
+            FlayerUtilityWindows.window(id: "transcription")?.makeKeyAndOrderFront(nil)
+            return
+        }
         let state = TranscriptionState()
-        FlayerUtilityWindows.present(id: "transcription", title: FL("AI 字幕识别"), size: FlayerMetrics.utilityTranscriptionSize.nsSize, minSize: FlayerMetrics.utilityTranscriptionMinimum.nsSize, parent: session.window) {
+        openState = state
+        FlayerUtilityWindows.present(id: "transcription", title: FL("AI 字幕识别"), size: FlayerMetrics.utilityTranscriptionSize.nsSize, minSize: FlayerMetrics.utilityTranscriptionMinimum.nsSize, sizingOptions: windowSizingOptions, parent: session.window) {
             FlayerTranscriptionPanel(session: session, state: state)
         }
         // The step list and the status appear after the window is open: the window grows to show them, never shrinks.
@@ -576,78 +951,326 @@ struct FlayerTranscriptionPanel: View {
         }
     }
 
-    /// A run with the translation switched on reports in the card of its steps; everything else in the status row under the form.
-    private var reportsInCard: Bool { state.run?.translates == true && state.message != nil }
+    /// The remote kinds list their stages (fetch the audio, recognise, translate); a run with the translation does too.
+    private var remoteSource: Bool {
+        state.source.kind.map(TranscriptionSourceStatus.isRemote) ?? false
+    }
 
-    private func modelName(_ url: URL) -> String { WhisperModelCatalog.entry(forFileName: url.lastPathComponent)?.displayName ?? url.lastPathComponent }
+    /// The summary of a finished Whisper run (spec 3.3); nil while a run goes or when there is nothing to say.
+    private var runSummary: (parts: [String], warning: Bool)? {
+        state.run?.isFinished == true ? TranscriptionPanelText.summaryParts(state.whisperSummary) : nil
+    }
 
-    private var modelItems: [(URL?, String)] {
-        var list: [(URL?, String)] = state.models.map { (URL?.some($0), modelName($0)) }
-        if let model = state.model, !state.models.contains(model) { list.append((model, modelName(model))) }
-        return list.isEmpty ? [(nil, FL("未找到模型"))] : list
+    /// The status row under the form: the message, with the run summary appended for a run that does not show its steps.
+    private var pageStatus: String? {
+        guard !reportsInCard, let message = state.message else { return nil }
+        return runSummary.map { message + "\n" + $0.parts.joined(separator: " · ") } ?? message
+    }
+
+    /// 高级 open or closed: the snapshot's fixed value, else the per-user stored one (opening and closing animate unless Reduce Motion).
+    private var advancedExpanded: Binding<Bool> {
+        if let snapshot { return .constant(snapshot.advancedExpanded) }
+        return Binding(get: { storedAdvanced }, set: { value in
+            withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { storedAdvanced = value }
+        })
+    }
+
+    /// The stage list shows for a run with the translation switched on and for any run on a remote source.
+    private var showsSteps: Bool { state.run.map { $0.translates || remoteSource } ?? false }
+
+    /// A run that shows its steps reports in the card of its steps; everything else in the status row under the form.
+    private var reportsInCard: Bool { showsSteps && state.message != nil }
+
+    private var languageItems: [(String, String)] {
+        TranscriptionState.languageChoices(languages, supportsAutomatic: state.supportsAutomaticLanguage, current: state.language)
+    }
+
+    private var lookupKey: [String] {
+        [state.engine.rawValue, state.model?.path ?? "", state.language, String(state.translates), state.targetLanguage, state.mode.rawValue,
+         translationEngine.rawValue, String(state.isRunning), String(state.run?.isFinished ?? false), String(describing: state.source),
+         session.model.tracks.filter { $0.id.kind == .subtitle }.map { "\($0.id.raw)" }.joined(separator: ","),
+         String(session.controller.item.generation), String(describing: session.controller.item.stage)] + state.whisperSettingsLookupKey
+    }
+
+    private var runBarButtons: [TranscriptionRunBarButton] {
+        let noModel = state.engine == .whisper && state.availableModels.isEmpty && !state.isRefreshingModels
+        return TranscriptionRunBarModel.buttons(
+            isRunning: state.isRunning, isCancelling: state.isCancelling, showsStartButton: state.showsStartButton,
+            canRetryTranslation: state.canRetryTranslation, run: state.run, noModel: noModel,
+            startBlock: state.startBlock, translates: state.translates, engineProblem: engineProblem,
+            retryLanguageProblem: state.retryLanguageProblem
+        )
+    }
+
+    private var runBarCaption: String? {
+        TranscriptionRunBarModel.caption(
+            isRunning: state.isRunning, startBlock: state.startBlock, translates: state.translates,
+            engineProblem: engineProblem, installationProblem: state.effectiveInstallationProblem,
+            sourceIsLoading: state.source.isLoading
+        )
+    }
+
+    private var showsRunBar: Bool {
+        TranscriptionRunBarModel.showsBar(
+            showsStartButton: state.showsStartButton, isRunning: state.isRunning, run: state.run,
+            pageStatus: pageStatus, installationProblem: state.effectiveInstallationProblem,
+            canRetryTranslation: state.canRetryTranslation
+        )
+    }
+
+    private var runSummaryRows: [TranscriptionRunSummaryRow] {
+        TranscriptionRunSettingsSummary.rows(
+            engine: state.engine, model: state.model, availableModels: state.availableModels,
+            quality: state.quality, language: state.language, languageItems: languageItems,
+            initialPrompt: state.initialPrompt, translates: state.translates, targetLanguage: state.targetLanguage,
+            mode: state.mode, translationEngine: translationEngine, openAISummary: OpenAICompatiblePreferences.summary()
+        )
     }
 
     var body: some View {
-        UtilityPanelPage(title: FL("AI 字幕识别"), status: reportsInCard ? nil : state.message) {
-            Section(FL("识别引擎")) {
-                // The pop-ups decide together whether they sit on the row or stack (D5); the long engine name is never cut.
-                FlayerArrangementGroup {
-                    SettingsPickerRow(title: FL("引擎"), selection: $state.engine,
-                                      items: [(TranscriptionState.Engine.whisper, FL("Whisper.cpp（本机，支持 Metal 加速）")),
-                                              (TranscriptionState.Engine.apple, FL("Apple 语音识别（本机）"))])
-                    if state.engine == .whisper {
-                        SettingsPickerRow(title: FL("模型"), selection: $state.model, items: modelItems)
-                        // Three capsules, each as wide as its text; a row too narrow for them wraps (G2c).
-                        FlayerFlowLayout(spacing: FlayerSpace.sm) {
-                            SettingsButton(FL("选择模型文件…")) { chooseModel() }
-                            SettingsButton(FL("打开模型文件夹")) {
-                                try? FileManager.default.createDirectory(at: state.modelFolder, withIntermediateDirectories: true)
-                                NSWorkspace.shared.open(state.modelFolder)
-                            }
-                            SettingsButton(FL("刷新")) { state.refreshModels() }
-                        }
-                        SettingsNote(text: FL("可以在设置 › 扩展 › 已下载模型中下载和管理模型，也可以把 whisper.cpp 模型文件放进模型文件夹。"))
+        UtilityPanelPage(title: FL("AI 字幕识别"), status: nil) {
+            if let info = state.stored, !state.isRunning {
+                if state.source.isReady {
+                    let storedDefault = TranscriptionRunBarModel.storedCardHasDefault(
+                        stored: info, sourceIsReady: state.source.isReady,
+                        isRunning: state.isRunning, canRetryTranslation: state.canRetryTranslation
+                    )
+                    TranscriptionStoredSection(info: info, isBusy: state.isAttachingStored,
+                                               allowsDefaultAction: storedDefault,
+                                               use: { Task { await state.useStored(session) } },
+                                               redo: { state.redo { startRun() } })
+                } else if state.source.isLoading {
+                    // The stored result can be used only once the video is loaded: one caption in place of the card.
+                    Section {
+                        Text(FL("已有识别结果：正在载入，载入后可用")).settingsCaption().fixedSize(horizontal: false, vertical: true)
                     }
-                    SettingsPickerRow(title: FL("语言"), selection: $state.language, items: languages)
                 }
             }
-            TranscriptionTranslateSection(session: session, translates: $state.translates, target: $state.targetLanguage, mode: $state.mode,
-                                          engine: translationEngine, problem: engineProblem)
-            Section(FL("当前媒体")) {
-                LabeledContent(FL("文件"), value: currentLocalMedia(session)?.lastPathComponent ?? FL("未播放本地文件"))
-                if let run = state.run, run.translates {
-                    TranscriptionStepList(state: run)
-                    if reportsInCard, let message = state.message {
-                        TranscriptionRunNotice(message: message, failed: run.failedStep != nil,
-                                               fileNames: [run.transcriptFile, run.translatedFile].compactMap { $0?.lastPathComponent })
+            if state.isRunning {
+                TranscriptionRunSettingsSummary(rows: runSummaryRows, expanded: runSettingsExpanded.value) {
+                    withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) {
+                        runSettingsExpanded.value.toggle()
                     }
-                } else if let progress = state.progress {
-                    ProgressView(value: progress) { Text(FL("正在识别… \(Int(progress * 100))%")) }
                 }
-                if state.isRunning {
-                    HStack { Spacer(); SettingsButton(FL("取消"), role: .cancel) { state.cancel() } }
-                } else {
-                    buttons
+                if runSettingsExpanded.value {
+                    engineSection
+                        .disabled(true)
+                    translateSection
+                        .disabled(true)
                 }
+            } else {
+                engineSection
+                translateSection
+            }
+            Section(FL("当前媒体")) {
+                sourceRows
+            }
+        } footer: {
+            if showsRunBar {
+                TranscriptionRunBar(
+                    run: state.run, showsSteps: showsSteps, remoteSource: remoteSource, isRunning: state.isRunning,
+                    progress: state.progress, reportsInCard: reportsInCard, message: state.message, runSummary: runSummary,
+                    pageStatus: pageStatus, installationProblem: state.effectiveInstallationProblem,
+                    caption: runBarCaption, buttons: runBarButtons, focusedButton: $focusedBarButton,
+                    onAction: handleRunBarAction
+                )
             }
         }
-        .onAppear { if !isSnapshot { state.refreshModels() } }
+        .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: state.isRunning)
+        .onAppear {
+            guard !isSnapshot else { return }
+            state.refreshModels()
+            state.itemChanged(session, generation: session.controller.item.generation)
+        }
+        // The item (its generation and its stage), not the media's address: a panel that is open while a video loads follows it.
+        .onChange(of: session.controller.item.snapshot) { _, item in
+            if !isSnapshot { state.itemChanged(session, generation: item.generation) }
+        }
+        .onChange(of: state.isRunning) { _, running in
+            if running {
+                if !isSnapshot { runSettingsExpanded.value = false }
+                if focusedBarButton == .start { focusedBarButton = .cancel }
+            } else if focusedBarButton == .cancel || focusedBarButton == .cancelling {
+                focusedBarButton = runBarButtons.first?.kind
+            }
+        }
+        .onChange(of: state.run) { oldRun, newRun in
+            guard !isSnapshot, FlayerUtilityWindows.window(id: "transcription")?.isVisible == true else { return }
+            if let text = TranscriptionAnnouncements.combinedAnnouncement(old: oldRun, new: newRun, remote: remoteSource, message: state.message) {
+                AccessibilityNotification.Announcement(text).post()
+            }
+        }
+        .onChange(of: state.isCancelling) { wasCancelling, isCancelling in
+            guard !isSnapshot, FlayerUtilityWindows.window(id: "transcription")?.isVisible == true else { return }
+            if let text = TranscriptionAnnouncements.cancellingText(wasCancelling: wasCancelling, isCancelling: isCancelling) {
+                AccessibilityNotification.Announcement(text).post()
+            }
+        }
+        .task(id: lookupKey) { if !isSnapshot { await state.refreshStored(session, translation: translationEngine) } }
     }
 
-    /// 开始识别 and, after a translation that failed, 重试翻译 beside it.
-    @ViewBuilder private var buttons: some View {
-        let blocked = state.translates && engineProblem != nil
-        let start = SettingsButton(FL("开始识别并加载字幕"), prominent: true, isDefault: true) {
-            state.start(session, translation: translationEngine, window: FlayerUtilityWindows.window(id: "transcription"))
-        }.disabled(blocked)
-        if state.canRetryTranslation {
-            FlayerAdaptivePair {
-                SettingsButton(FL("重试翻译")) { state.retryTranslation(session, translation: translationEngine) }.disabled(blocked)
-            } second: { start }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        } else {
-            HStack { Spacer(); start }
+    private var engineSection: some View {
+        Section(FL("识别引擎")) {
+            // The pop-ups decide together whether they sit on the row or stack (D5); the long engine name is never cut.
+            FlayerArrangementGroup {
+                SettingsPickerRow(title: FL("引擎"), selection: $state.engine,
+                                  items: [(TranscriptionState.Engine.whisper, FL("Whisper.cpp（本机，支持 Metal 加速）")),
+                                          (TranscriptionState.Engine.apple, FL("Apple 语音识别（本机）"))])
+            }
+            if state.engine == .whisper { modelPart } else {
+                SettingsNote(text: FL("Apple 语音识别使用系统自带的识别功能，不需要下载模型。"))
+            }
+            if state.engine == .whisper { qualityPart }
+            FlayerArrangementGroup {
+                SettingsPickerRow(title: FL("语言"), selection: $state.language, items: languageItems)
+            }
+            if let note = state.automaticLanguageNote {
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.gap) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(FlayerPalette.info).accessibilityHidden(true)
+                    Text(note).settingsCaption().fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if let problem = state.spokenLanguageProblem { TranscriptionWarningLine(text: problem) }
+            // Quality and the prompt only change what Whisper does: Apple speech has neither.
+            if state.engine == .whisper { advancedPart }
         }
+    }
+
+    private var translateSection: some View {
+        TranscriptionTranslateSection(session: session, translates: $state.translates, target: $state.targetLanguage, mode: $state.mode,
+                                      engine: translationEngine, problem: engineProblem,
+                                      languageProblem: state.targetLanguageProblem ?? (state.canRetryTranslation ? state.retryLanguageProblem : nil))
+    }
+
+    private func handleRunBarAction(_ kind: TranscriptionRunBarButton.Kind) {
+        switch kind {
+        case .start: startRun()
+        case .cancel: state.cancel()
+        case .cancelling: break
+        case .retryTranslation: state.retryTranslation(session, translation: translationEngine)
+        }
+    }
+
+    // MARK: Source
+
+    /// What will be recognised: its name and where it comes from, or why it cannot be (a live stream, an unsupported address).
+    @ViewBuilder private var sourceRows: some View {
+        switch state.source {
+        case .ready(let name, let kind):
+            LabeledContent(FL("文件")) { Text(verbatim: name).lineLimit(2).truncationMode(.middle).help(name) }
+            LabeledContent(FL("来源"), value: TranscriptionSourceStatus.kindText(kind))
+        case .none(let text):
+            Text(text.isEmpty ? FL("未播放本地文件") : text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+        case .refused(let reason), .failed(let reason):
+            FlayerFormMessage(text: reason)
+        case .loading(let name, let kind):
+            if let name {
+                LabeledContent(FL("文件")) { Text(verbatim: name).lineLimit(2).truncationMode(.middle).help(name) }
+            }
+            if let kind { LabeledContent(FL("来源"), value: TranscriptionSourceStatus.kindText(kind)) }
+            LabeledContent(FL("状态")) {
+                HStack(spacing: FlayerSpace.sm) {
+                    ProgressView().controlSize(.small)
+                    Text(FL("正在载入…")).foregroundStyle(FlayerPalette.textSecondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    // MARK: Quality and 高级 (Whisper only)
+
+    /// 识别质量: three segments and the note of the chosen level (the note changes without animation).
+    @ViewBuilder private var qualityPart: some View {
+        FlayerChoiceRow(label: TranscriptionQuality.title, selection: $state.quality,
+                        items: TranscriptionQuality.allCases.map { FlayerSegmentItem(value: $0, title: $0.label) }, control: .system) {
+            Text(TranscriptionQuality.title)
+        }
+        SettingsNote(text: TranscriptionPanelText.qualityNote(state.quality))
+            .transaction { $0.animation = nil }
+    }
+
+    /// 高级: the prompt (names, titles, terms), at most `TranscriptionPrompt.maximumCharacters` characters with a counter.
+    private var advancedPart: some View {
+        DisclosureGroup(isExpanded: advancedExpanded) {
+            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(FL("提示词"))
+                    Spacer()
+                    Text(verbatim: "\(state.initialPrompt.count) / \(TranscriptionPrompt.maximumCharacters)").settingsCaption().monospacedDigit()
+                        .accessibilityHidden(true)
+                }
+                TextField("", text: $state.initialPrompt, prompt: Text(FL("例如：人名、作品名、专有名词")), axis: .vertical)
+                    .lineLimit(2...4)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(FL("提示词"))
+                    .accessibilityValue(Text(verbatim: "\(state.initialPrompt) \(state.initialPrompt.count) / \(TranscriptionPrompt.maximumCharacters)"))
+                Text(FL("写下人名、作品名等专有名词，帮助识别。不会写进字幕。")).settingsCaption()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, FlayerSpace.xs)
+        } label: {
+            Text(FL("高级")).flayerDisabledLabel()
+        }
+    }
+
+    // MARK: Model
+
+    @ViewBuilder private var modelPart: some View {
+        if state.availableModels.isEmpty {
+            if state.isRefreshingModels {
+                searching
+            } else {
+                noModel
+            }
+        } else {
+            VStack(spacing: FlayerSpace.xxs) {
+                ForEach(state.availableModels) { model in
+                    TranscriptionModelRow(model: model, isSelected: state.model == model.url) { state.model = model.url }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(FL("模型"))
+            if state.isRefreshingModels { searching }
+            // Capsules, each as wide as its text; a row too narrow for them wraps (G2c).
+            FlayerFlowLayout(spacing: FlayerSpace.sm) {
+                SettingsButton(FL("下载模型…")) { download() }.disabled(!state.canDownloadModels)
+                SettingsButton(FL("选择文件…")) { chooseModel() }
+                SettingsButton(FL("刷新")) { state.refreshModels() }
+            }
+        }
+    }
+
+    /// The folders are being searched: a small spinner and the back end's own sentence.
+    private var searching: some View {
+        HStack(spacing: FlayerSpace.sm) {
+            ProgressView().controlSize(.small)
+            Text(FL("正在查找 Whisper 模型…")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// No model anywhere on this Mac: one line saying so, the download as the primary action, a file chosen elsewhere as the other.
+    private var noModel: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+            Label { Text(FL("没有在这台 Mac 上找到 Whisper 模型。")).fixedSize(horizontal: false, vertical: true) }
+                icon: { Image(systemName: "waveform.badge.magnifyingglass").accessibilityHidden(true) }
+                .flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+            FlayerFlowLayout(spacing: FlayerSpace.sm) {
+                SettingsButton(FL("下载模型…"), prominent: state.effectiveInstallationProblem == nil) { download() }.disabled(!state.canDownloadModels)
+                SettingsButton(FL("选择文件…")) { chooseModel() }
+            }
+        }
+    }
+
+    private func download() { state.requestModelDownload(window: FlayerUtilityWindows.window(id: "transcription")) }
+
+    // MARK: Actions
+
+    private func startRun() {
+        state.start(session, translation: translationEngine, window: FlayerUtilityWindows.window(id: "transcription"))
     }
 
     private func chooseModel() {
@@ -780,8 +1403,10 @@ struct FlayerDandanplayPanel: View {
         isSnapshot = snapshot != nil
     }
 
+    static let windowSizingOptions: NSHostingSizingOptions? = nil
+
     static func show(session: FlayerSession) {
-        FlayerUtilityWindows.present(id: "dandanplay", title: FL("弹弹play 弹幕"), size: FlayerMetrics.utilityDandanplaySize.nsSize, minSize: FlayerMetrics.utilityDandanplayMinimum.nsSize, parent: session.window) {
+        FlayerUtilityWindows.present(id: "dandanplay", title: FL("弹弹play 弹幕"), size: FlayerMetrics.utilityDandanplaySize.nsSize, minSize: FlayerMetrics.utilityDandanplayMinimum.nsSize, sizingOptions: windowSizingOptions, parent: session.window) {
             FlayerDandanplayPanel(session: session)
         }
     }

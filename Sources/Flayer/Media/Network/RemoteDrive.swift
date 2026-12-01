@@ -34,14 +34,92 @@ public enum RemoteDriveAvailability: Equatable, Sendable {
     case hidden
 }
 
+/// Metadata of the stable drive file used to invalidate cached transcripts when it changes.
+public struct RemoteDriveVersion: Equatable, Sendable {
+    public let size: Int64?
+    public let etag: String?
+    public let modified: Date?
+
+    public init(size: Int64? = nil, etag: String? = nil, modified: Date? = nil) {
+        self.size = size
+        self.etag = etag
+        self.modified = modified
+    }
+}
+
+/// Subtitles in a source's folder and companion folders alongside the video URLs of the source's folder.
+public struct RemoteDriveSidecarListing: Equatable, Sendable {
+    public let subtitles: [NetworkShareEntry]
+    public let videos: [URL]
+
+    public init(subtitles: [NetworkShareEntry] = [], videos: [URL] = []) {
+        self.subtitles = subtitles
+        self.videos = videos
+    }
+}
+
 /// What the player needs from the drives when media opens; tests replace it.
 public protocol RemoteDriveResolving: Sendable {
     /// True when a drive serves this URL (a receiver such as AirPlay could not fetch it by itself).
     func owns(_ url: URL) -> Bool
     /// The id of the provider that owns the URL (what a persisted source records as its `driveID`).
     func driveID(of url: URL) -> String?
-    /// The source the engine should open: transient, for this open only (see `RemoteDriveProvider.resolve`).
+    /// The installed version reported by the provider owning `url` (or matching `driveID`), if any.
+    func providerVersion(for url: URL, driveID: String?) -> String?
+    /// Changes when the configured providers change, invalidating transient playback addresses.
+    var resolutionCacheRevision: UInt64 { get }
+    /// True when resolutions from the provider owning `url` must not be replayed without re-running
+    /// the provider's request-time credential check.
+    func requiresRequestAuthorization(for url: URL) -> Bool
+    /// Re-verifies the destination and refreshes `Authorization` on `resolved` immediately before
+    /// connecting. When `required` is true, missing or replaced ownership fails closed.
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool) throws -> MediaSource
+    /// Re-verifies `resolved` when `hadAuthorization` records whether the initial resolution carried
+    /// credentials without placing a placeholder header onto `resolved`.
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool, hadAuthorization: Bool) throws -> MediaSource
+    /// The source the engine should open (see `RemoteDriveProvider.resolve`).
     func resolve(_ source: MediaSource) async throws -> MediaSource
+    /// Fresh resolution for playback. `knownFile` means the stable URL is in the library or history.
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool) async throws -> MediaSource
+    /// Fresh resolution for playback. `waitForBody` is false when the open is expected to play through the byte cache.
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource
+    /// Fresh in-memory file version remembered from a recent folder listing during this app run, if any.
+    func cachedVersion(of source: MediaSource) -> RemoteDriveVersion?
+    func version(of source: MediaSource) async throws -> RemoteDriveVersion?
+    func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry]
+    func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL
+}
+
+public extension RemoteDriveResolving {
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool) async throws -> MediaSource {
+        try await resolve(source)
+    }
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource {
+        try await resolveForOpen(source, knownFile: knownFile)
+    }
+    func cachedVersion(of source: MediaSource) -> RemoteDriveVersion? { nil }
+    func version(of source: MediaSource) async throws -> RemoteDriveVersion? { nil }
+    func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry] { [] }
+    func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing {
+        RemoteDriveSidecarListing(subtitles: try await siblingSubtitles(of: source))
+    }
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL {
+        throw URLError(.resourceUnavailable)
+    }
+}
+
+public extension RemoteDriveResolving {
+    var resolutionCacheRevision: UInt64 { 0 }
+    func providerVersion(for url: URL, driveID: String?) -> String? { nil }
+    func requiresRequestAuthorization(for url: URL) -> Bool { false }
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool) throws -> MediaSource {
+        if required { throw WebDAVClient.outside() }
+        return resolved
+    }
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool, hadAuthorization: Bool) throws -> MediaSource {
+        try reauthorize(resolved, for: stable, driveID: driveID, required: required)
+    }
 }
 
 /// A remote drive the NAS browser can list and play from.
@@ -53,12 +131,12 @@ public protocol RemoteDriveResolving: Sendable {
 /// - `playbackSource(for:)`, the STABLE source of a file: a plain URL that identifies it. The queue,
 ///   the playlist file, the history, the recents and `originalSource` keep it, so it holds no secret and
 ///   no signed or expiring query (the persistence layer keeps it because the registry owns it);
-/// - `ownership(of:)` and `resolve(_:)`, the open-time hook. When the player opens a source whose URL a
-///   provider owns, it calls `resolve` right before it hands the URL to the engine and plays what it
+/// - `ownership(of:)` and `resolve(_:)`, the resolution hook. When the player opens a source whose URL a
+///   provider owns, it calls `resolveForOpen` (which defaults to `resolve`) before it hands the URL to the engine and plays what it
 ///   returns: the URL to fetch (a short-lived signed download URL, say) and the headers to send (an
-///   `Authorization`). The result is transient: it is used in memory for that open only and is
-///   never stored, logged or passed to a subprocess; every reopen (retry, engine switch, next file)
-///   resolves again, so a URL that expired is replaced. `resolve` may call the network and throw;
+///   `Authorization`). The result is transient and may be reused briefly in memory. It is never
+///   persisted, logged or passed to a subprocess. A failed cached startup resolves once again.
+///   `resolve` may call the network and throw;
 /// - `downloadSubtitle(_:)`, a size-capped local copy of a subtitle entry;
 /// - optionally `availability`, `footnote`, `preparingNote` and `issue(for:)` for drive-specific states.
 ///
@@ -67,8 +145,7 @@ public protocol RemoteDriveResolving: Sendable {
 /// as a whole, so changing one module's providers never drops another's). The registry picks the
 /// most specific owner of a URL. The app registers its groups in `FlayerPreferencesStore.attach(to:)`.
 ///
-/// Limit: a resolved URL is used for the whole engine session. A provider whose URLs expire quickly
-/// (minutes) needs a re-resolve-on-failure hook that does not exist yet; any reopen resolves again.
+/// The chosen URL is used for the engine session. A reopen checks its expiry before reusing it.
 ///
 /// Secrets stay in the Keychain (or are read from their owner on demand) and never enter the stable
 /// `MediaSource`. A provider that needs an OAuth flow adds its own account type, sign-in and
@@ -82,14 +159,33 @@ public protocol RemoteDriveProvider: Sendable {
     var footnote: String? { get }
     /// Shown while a listing waits for the drive to become ready (a drive that starts its own helper).
     var preparingNote: String? { get }
+    /// The provider's installed helper version when known (e.g. QuarkFS `CFBundleShortVersionString`).
+    var providerVersion: String? { get }
     func list(_ folder: RemoteDriveFolder) async throws -> [NetworkShareEntry]
+    /// The stable, secret-free `MediaSource` that identifies `entry` in the library and caches, built
+    /// synchronously without network I/O. Must produce the same identity that `playbackSource(for:)` writes
+    /// into playback history.
+    func stableSource(for entry: NetworkShareEntry) -> MediaSource
     func playbackSource(for entry: NetworkShareEntry) async throws -> MediaSource
     func downloadSubtitle(_ entry: NetworkShareEntry) async throws -> URL
+    func cachedVersion(of source: MediaSource) -> RemoteDriveVersion?
+    func version(of source: MediaSource) async throws -> RemoteDriveVersion?
+    func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry]
+    func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing
     /// nil when the URL is not this provider's; otherwise how specific the claim is (the number of path
     /// components of its base), so that the registry picks the deepest base for nested servers.
     func ownership(of url: URL) -> Int?
+    /// True when outgoing requests to this provider's origin must pass a fresh request-time check
+    /// rather than replaying a previously obtained `Authorization` header.
+    var requiresRequestAuthorization: Bool { get }
+    /// Re-verifies the destination and refreshes `Authorization` on `resolved` immediately before
+    /// a consumer connects. Throws when the request must not be sent.
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource) throws -> MediaSource
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, hadAuthorization: Bool) throws -> MediaSource
     /// Called only for sources whose URL this provider owns. The default returns the source unchanged.
     func resolve(_ source: MediaSource) async throws -> MediaSource
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool) async throws -> MediaSource
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource
     /// A drive-specific explanation of a failed listing, if there is one.
     func issue(for error: FlayerError) -> RemoteDriveIssue?
     /// Runs the `RemoteDriveIssue.Action` with this id (a re-login, say); the browser then reloads.
@@ -100,8 +196,31 @@ public extension RemoteDriveProvider {
     var availability: RemoteDriveAvailability { .ready }
     var footnote: String? { nil }
     var preparingNote: String? { nil }
+    var providerVersion: String? { nil }
+    func stableSource(for entry: NetworkShareEntry) -> MediaSource {
+        var source = MediaSource(url: entry.url, kind: .url, title: entry.url.deletingPathExtension().lastPathComponent)
+        source.driveID = id
+        return source
+    }
     func owns(_ url: URL) -> Bool { ownership(of: url) != nil }
+    var requiresRequestAuthorization: Bool { false }
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource) throws -> MediaSource { resolved }
+    func reauthorize(_ resolved: MediaSource, for stable: MediaSource, hadAuthorization: Bool) throws -> MediaSource {
+        try reauthorize(resolved, for: stable)
+    }
     func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool) async throws -> MediaSource {
+        try await resolve(source)
+    }
+    func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource {
+        try await resolveForOpen(source, knownFile: knownFile)
+    }
+    func cachedVersion(of source: MediaSource) -> RemoteDriveVersion? { nil }
+    func version(of source: MediaSource) async throws -> RemoteDriveVersion? { nil }
+    func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry] { [] }
+    func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing {
+        RemoteDriveSidecarListing(subtitles: try await siblingSubtitles(of: source))
+    }
     func issue(for error: FlayerError) -> RemoteDriveIssue? { nil }
     func performIssueAction(_ id: String) async throws {}
 }
@@ -114,14 +233,37 @@ public struct RemoteDriveGroup: Hashable, Sendable {
     public static let webDAV = RemoteDriveGroup("webdav")
 }
 
+/// Internal scheduling hooks so post-open sidecar discovery shares the byte cache's per-origin
+/// background permit budget without altering Drive Browser listings or any other caller.
+protocol RemoteDriveSidecarScheduling: Sendable {
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL
+}
+
+protocol RemoteDriveProviderSidecarScheduling: Sendable {
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing
+    func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL
+}
+
+protocol RemoteDriveRetryPolicyProviding: Sendable {
+    func bodyCheckRetryPolicy(for url: URL) -> WebDAVRetryPolicy
+}
+
+extension RemoteDriveResolving {
+    func bodyCheckRetryPolicy(for url: URL) -> WebDAVRetryPolicy {
+        (self as? any RemoteDriveRetryPolicyProviding)?.bodyCheckRetryPolicy(for: url) ?? WebDAVRetryPolicy()
+    }
+}
+
 /// The providers that are currently registered. `live` starts empty: the app registers its groups at
 /// launch, so nothing reads drive files or settings before that (and tests never do).
-public final class RemoteDriveRegistry: RemoteDriveResolving, @unchecked Sendable {
+public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecarScheduling, RemoteDriveRetryPolicyProviding, @unchecked Sendable {
     public static let live = RemoteDriveRegistry()
 
     private let lock = NSLock()
     private var order: [RemoteDriveGroup] = []
     private var groups: [RemoteDriveGroup: [any RemoteDriveProvider]] = [:]
+    private var revision: UInt64 = 0
 
     public init() {}
 
@@ -130,12 +272,16 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, @unchecked Sendabl
         lock.lock(); defer { lock.unlock() }
         if groups[group] == nil { order.append(group) }
         groups[group] = providers
+        revision &+= 1
     }
 
     public func removeProviders(for group: RemoteDriveGroup) {
         lock.lock(); defer { lock.unlock() }
         groups[group] = nil; order.removeAll { $0 == group }
+        revision &+= 1
     }
+
+    public var resolutionCacheRevision: UInt64 { lock.withLock { revision } }
 
     public var providers: [any RemoteDriveProvider] {
         lock.lock(); defer { lock.unlock() }
@@ -159,9 +305,101 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, @unchecked Sendabl
 
     public func driveID(of url: URL) -> String? { owner(of: url)?.id }
 
+    public func providerVersion(for url: URL, driveID: String?) -> String? {
+        if let owner = owner(of: url) { return owner.providerVersion }
+        if let driveID { return provider(id: driveID)?.providerVersion }
+        return nil
+    }
+
+    public func requiresRequestAuthorization(for url: URL) -> Bool {
+        owner(of: url)?.requiresRequestAuthorization ?? false
+    }
+
+    public func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String? = nil, required: Bool = false) throws -> MediaSource {
+        try reauthorize(resolved, for: stable, driveID: driveID, required: required, hadAuthorization: false)
+    }
+
+    public func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String? = nil, required: Bool = false, hadAuthorization: Bool) throws -> MediaSource {
+        if let provider = owner(of: stable.url) {
+            if provider.requiresRequestAuthorization {
+                return try provider.reauthorize(resolved, for: stable, hadAuthorization: hadAuthorization)
+            }
+            guard !required else { throw WebDAVClient.outside() }
+            return resolved
+        }
+        if let id = driveID ?? stable.driveID ?? resolved.driveID,
+           let provider = provider(id: id),
+           provider.requiresRequestAuthorization {
+            return try provider.reauthorize(resolved, for: stable, hadAuthorization: hadAuthorization)
+        }
+        if required { throw WebDAVClient.outside() }
+        return resolved
+    }
+
     public func resolve(_ source: MediaSource) async throws -> MediaSource {
         guard let provider = owner(of: source.url) else { return source }
         return try await provider.resolve(source)
+    }
+
+    public func resolveForOpen(_ source: MediaSource, knownFile: Bool) async throws -> MediaSource {
+        try await resolveForOpen(source, knownFile: knownFile, waitForBody: true)
+    }
+
+    public func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource {
+        guard let provider = owner(of: source.url) else { return source }
+        return try await provider.resolveForOpen(source, knownFile: knownFile, waitForBody: waitForBody)
+    }
+
+    public func cachedVersion(of source: MediaSource) -> RemoteDriveVersion? {
+        owner(of: source.url)?.cachedVersion(of: source)
+    }
+
+    public func version(of source: MediaSource) async throws -> RemoteDriveVersion? {
+        try await owner(of: source.url)?.version(of: source)
+    }
+
+    public func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry] {
+        try await owner(of: source.url)?.siblingSubtitles(of: source) ?? []
+    }
+
+    public func siblingSidecars(of source: MediaSource) async throws -> RemoteDriveSidecarListing {
+        try await siblingSidecars(of: source, hostScheduler: nil)
+    }
+
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing {
+        guard let provider = owner(of: source.url) else { return RemoteDriveSidecarListing() }
+        if let scheduled = provider as? any RemoteDriveProviderSidecarScheduling {
+            return try await scheduled.siblingSidecars(of: source, hostScheduler: hostScheduler)
+        }
+        if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: source.url) {
+            let permit = try await hostScheduler.acquire(host: host, priority: .background)
+            defer { permit.release() }
+            return try await provider.siblingSidecars(of: source)
+        }
+        return try await provider.siblingSidecars(of: source)
+    }
+
+    public func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource) async throws -> URL {
+        try await downloadSubtitle(entry, for: source, hostScheduler: nil)
+    }
+
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {
+        guard entry.kind == .subtitle, let provider = owner(of: source.url), provider.owns(entry.url) else {
+            throw URLError(.resourceUnavailable)
+        }
+        if let scheduled = provider as? any RemoteDriveProviderSidecarScheduling {
+            return try await scheduled.downloadSubtitle(entry, hostScheduler: hostScheduler)
+        }
+        if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: entry.url) {
+            let permit = try await hostScheduler.acquire(host: host, priority: .background)
+            defer { permit.release() }
+            return try await provider.downloadSubtitle(entry)
+        }
+        return try await provider.downloadSubtitle(entry)
+    }
+
+    func bodyCheckRetryPolicy(for url: URL) -> WebDAVRetryPolicy {
+        (owner(of: url) as? any RemoteDriveRetryPolicyProviding)?.bodyCheckRetryPolicy(for: url) ?? WebDAVRetryPolicy()
     }
 }
 

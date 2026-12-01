@@ -51,11 +51,10 @@ public enum CLIParser {
                 continue
             }
             if token == "--" {
-                positional.append(contentsOf: arguments[index...])
                 break
             }
             if token.hasPrefix("-") && !token.hasPrefix("/") {
-                if skipAppleDebugArgument(token, arguments: arguments, index: &index) { continue }
+                if skipCocoaArgument(token, arguments: arguments, index: &index) { continue }
                 if token == "-h" || token == "--help" { continue }
                 if token.hasPrefix("--") {
                     let name = String(token.dropFirst(2))
@@ -75,13 +74,21 @@ public enum CLIParser {
         for item in positional {
             ingest(positionalArgument: item, options: &options)
         }
+        for item in arguments[index...] {
+            ingest(positionalArgument: item, options: &options, recognizeConfigSwitch: false)
+        }
         finalize(&options)
         return options
     }
 
     /// True when the arguments ask for usage/help.
     public static func requestedHelp(in arguments: [String]) -> Bool {
-        for token in arguments {
+        var index = 0
+        while index < arguments.count {
+            let token = arguments[index]
+            index += 1
+            if token == "--" { break }
+            if skipCocoaArgument(token, arguments: arguments, index: &index) { continue }
             let lower = token.lowercased()
             if lower == "/?" || lower == "/help" || lower == "/h" || lower == "--help" || lower == "-h" || lower == "help" {
                 return true
@@ -92,26 +99,22 @@ public enum CLIParser {
 
     // MARK: Switch parsing
 
-    /// Parses "/name", "/name=value", "/name:value" or config=value.
-    /// Returns nil when the token is not a recognized switch (e.g. /movies/file.mkv).
-    private static func parseSlashSwitch(_ token: String, options: inout LaunchOptions) -> Bool? {
-        let body = String(token.dropFirst())
-        guard !body.isEmpty else { return nil }
+    private static func slashSwitch(_ token: String) -> (name: String, value: String?)? {
+        guard token.hasPrefix("/") else { return nil }
+        let body = token.dropFirst()
         let nameEnd = body.firstIndex { $0 == "=" || $0 == ":" } ?? body.endIndex
         let name = body[..<nameEnd].trimmingCharacters(in: .whitespaces).lowercased()
         guard knownSwitches.contains(name) else { return nil }
-        var value: String?
-        if nameEnd < body.endIndex {
-            value = String(body[body.index(after: nameEnd)...]).trimmingCharacters(in: .whitespaces)
-            value = unquote(value ?? "")
-        }
-        // "config=" is also accepted without a slash by the real parser.
-        if name == "config", value == nil, token.lowercased().hasPrefix("config=") {
-            value = String(token.dropFirst("config=".count))
-        }
-        // Bare switches (/add, /filedlg, /dvd, /atv, ...) are valid; value switches
-        // without a value are treated as positional paths instead.
-        return applySwitch(name, value: value, options: &options)
+        guard nameEnd < body.endIndex else { return (name, nil) }
+        let value = body[body.index(after: nameEnd)...].trimmingCharacters(in: .whitespaces)
+        return (name, unquote(value))
+    }
+
+    /// Parses "/name", "/name=value", "/name:value" or config=value.
+    /// Returns nil when the token is not a recognized switch (e.g. /movies/file.mkv).
+    private static func parseSlashSwitch(_ token: String, options: inout LaunchOptions) -> Bool? {
+        guard let parsed = slashSwitch(token) else { return nil }
+        return applySwitch(parsed.name, value: parsed.value, options: &options)
     }
 
     /// Applies a switch to the options. Returns true when recognized.
@@ -163,13 +166,13 @@ public enum CLIParser {
     // MARK: Positional arguments
 
     /// Processes one positional file/folder/URL argument.
-    private static func ingest(positionalArgument item: String, options: inout LaunchOptions) {
+    private static func ingest(positionalArgument item: String, options: inout LaunchOptions, recognizeConfigSwitch: Bool = true) {
         var text = item.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
 
         // config="name" without a leading slash.
         let lower = text.lowercased()
-        if lower.hasPrefix("config=") {
+        if recognizeConfigSwitch, lower.hasPrefix("config=") {
             options.configName = unquote(String(text.dropFirst("config=".count)))
             return
         }
@@ -291,7 +294,7 @@ public enum CLIParser {
     /// streams (they join /aud= and /sub=) instead of being queued after it. Other items stay queued.
     private static func attachSameStreams(_ options: inout LaunchOptions) {
         func isAudio(_ url: URL) -> Bool { url.isFileURL && PlaylistStore.isAudioFile(url) }
-        func isSubtitle(_ url: URL) -> Bool { url.isFileURL && SubtitleLocator.supportedExtensions.contains(url.pathExtension.lowercased()) }
+        func isSubtitle(_ url: URL) -> Bool { url.isFileURL && SubtitleLocator.subtitleExtension(of: url) != nil }
         guard options.files.count > 1,
               let main = options.files.firstIndex(where: { !isAudio($0.url) && !isSubtitle($0.url) }) ?? options.files.indices.first else { return }
         var attached: Set<URL> = []
@@ -410,17 +413,18 @@ public enum CLIParser {
         return MediaSource(url: URL(fileURLWithPath: "/dev/stdin"))
     }
 
-    private static func skipAppleDebugArgument(_ token: String, arguments: [String], index: inout Int) -> Bool {
+    private static func skipCocoaArgument(_ token: String, arguments: [String], index: inout Int) -> Bool {
         let lower = token.lowercased()
-        let debugArguments = ["-nsdocumentrevisionsdebugmode", "-applepersistenceignorestate",
-                              "-appleprintparameters", "-nsspellcheckerallowlearning",
-                              "-applelanguagelocale"]
-        if debugArguments.contains(lower) {
-            if index < arguments.count, !arguments[index].hasPrefix("-") { index += 1 }
-            return true
+        if lower.hasPrefix("-psn_") { return true }
+        guard lower.hasPrefix("-apple") || lower.hasPrefix("-ns") else { return false }
+        // Apple and NS keys take the next ordinary token as their value. Leave Flayer switches to the parser.
+        if !token.contains("="), index < arguments.count {
+            let next = arguments[index]
+            if !next.hasPrefix("-"), slashSwitch(next) == nil, !next.lowercased().hasPrefix("config=") {
+                index += 1
+            }
         }
-        if lower.hasPrefix("-psn_") || lower.hasPrefix("-apple") || lower.hasPrefix("-ns") { return true }
-        return false
+        return true
     }
 
     // MARK: Wildcards

@@ -233,7 +233,7 @@ struct HomeMatchDialog: View {
                  detail: FL("海报匹配需要记录播放历史。在设置里打开后再来。"))
         case .matchingOff:
             note(symbol: "icloud.slash", title: FL("在线匹配已关闭"),
-                 detail: FL("开启后，Flayer 会把片名发给 Bangumi、TVmaze 和 TMDB 来查找海报，不发送文件路径。"),
+                 detail: FL("开启后，Flayer 会把已播放视频、在「NAS 与媒体库」中浏览的文件夹以及在其中打开详情页的视频的标题发给 Bangumi、TVmaze 和 TMDB 来查找海报和剧照，不发送文件路径。"),
                  actionTitle: FL("开启在线匹配")) { Task { await model.turnOnMatching() } }
         }
     }

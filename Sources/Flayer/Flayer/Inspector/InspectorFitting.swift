@@ -125,7 +125,20 @@ struct InspectorChip: Identifiable {
     var symbol: String?
     var style: FlayerPillButton.Style = .secondary
     var isEnabled = true
+    /// Why the chip is disabled, in the back end's words; shown as the tooltip and read as the VoiceOver hint while it is disabled.
+    var disabledReason: String? = nil
     let action: () -> Void
+}
+
+extension View {
+    /// The tooltip and the VoiceOver hint of an inspector chip: the reason when it is disabled and one is known, else its title.
+    @ViewBuilder func inspectorChipHelp(_ chip: InspectorChip) -> some View {
+        if !chip.isEnabled, let reason = chip.disabledReason {
+            help(reason).accessibilityHint(reason)
+        } else {
+            help(chip.title)
+        }
+    }
 }
 
 extension InspectorFit {
@@ -212,7 +225,7 @@ struct InspectorChipGroups: View {
 
     private func pill(_ chip: InspectorChip) -> some View {
         FlayerPillButton(title: chip.title, symbol: chip.symbol, style: chip.style, size: .compact, isEnabled: chip.isEnabled, action: chip.action)
-            .help(chip.title)
+            .inspectorChipHelp(chip)
     }
 
     private func row(_ chips: [InspectorChip]) -> some View {
@@ -254,7 +267,7 @@ struct InspectorWrappingChip: View {
         .disabled(!chip.isEnabled)
         .onHover { hovering.value = $0 }
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isHovering)
-        .help(chip.title)
+        .inspectorChipHelp(chip)
         .accessibilityLabel(chip.title)
     }
 

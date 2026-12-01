@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The two pages the sidebar switches between.
-enum HomePage: Hashable { case home, recents }
+enum HomePage: Hashable { case home, recents, drives }
 
 /// The opening actions of the home screen, in the order the sidebar lists them: the sidebar carries all four, the narrow top row
 /// carries the same four as icon buttons, and the first three are also cards (see `HomeView.card(for:)`).
@@ -44,7 +44,7 @@ enum HomeOpenAction: String, CaseIterable {
         case .open: session.presentOpenMediaPanel()
         case .url: session.presentURL()
         case .live: LiveBrowserWindowController.show(session: session)
-        case .nas: session.ui.overlay = .nasBrowser
+        case .nas: session.presentDriveBrowser()
         }
     }
 }
@@ -96,7 +96,7 @@ struct HomeSidebar: View {
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
                 ForEach(HomeOpenAction.allCases, id: \.rawValue) { action in
-                    HomeSidebarRow(symbol: action.symbol, title: action.title) { openAction(action) }
+                    HomeSidebarRow(symbol: action.symbol, title: action.title, isSelected: action == .nas && page == .drives) { openAction(action) }
                 }
             }
             Spacer(minLength: FlayerSpace.lg)
@@ -208,6 +208,24 @@ struct HomeTopRow: View {
     @Environment(\.flayerTextScale) private var textScale
     let openPalette: () -> Void
     let openAction: (HomeOpenAction) -> Void
+    /// On a title's page: the back pill, and once the card's buttons have scrolled away the title and a compact play button.
+    var detail: DetailBar?
+
+    struct DetailBar {
+        struct Play {
+            var title: String
+            var isEnabled: Bool
+            var action: () -> Void
+        }
+
+        /// The visible text of the back pill (the page the title page was opened from) and its spoken label.
+        var backTitle: String
+        var backLabel: String
+        var back: () -> Void
+        /// Set while the card's own buttons are scrolled away.
+        var stickyTitle: String?
+        var play: Play?
+    }
 
     /// How the compact row is drawn: the search field gives way first (it becomes the search icon button, which opens the same
     /// command palette), then the 首页 / 最近播放 switch becomes a pop-up menu (P3). The icon buttons always stay.
@@ -221,6 +239,8 @@ struct HomeTopRow: View {
                     compactRow(.iconAndSwitch)
                     compactRow(.iconAndMenu)
                 }
+            } else if let detail {
+                detailRow(detail)
             } else {
                 HStack(spacing: FlayerSpace.md) { search }
             }
@@ -241,13 +261,47 @@ struct HomeTopRow: View {
         }
     }
 
+    private func backPill(_ detail: DetailBar) -> some View {
+        FlayerPillButton(title: detail.backTitle, symbol: "chevron.left", style: .secondary, size: .compact, action: detail.back)
+            .accessibilityLabel(detail.backLabel)
+    }
+
+    private func playPill(_ play: DetailBar.Play) -> some View {
+        FlayerPillButton(title: play.title, symbol: "play.fill", style: .prominent, size: .compact, isEnabled: play.isEnabled, action: play.action)
+    }
+
+    /// The wide row of a title page: the back pill, the search field in the middle; scrolled, the title after the pill and the search
+    /// field's icon and the play button at the trailing end.
+    private func detailRow(_ detail: DetailBar) -> some View {
+        ZStack {
+            if detail.stickyTitle == nil { search.frame(maxWidth: .infinity, alignment: .center) }
+            HStack(spacing: FlayerSpace.md) {
+                backPill(detail)
+                if let title = detail.stickyTitle {
+                    Text(title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                }
+                Spacer(minLength: 0)
+                if let play = detail.play {
+                    searchIcon
+                    playPill(play)
+                }
+            }
+        }
+    }
+
     private func compactRow(_ form: CompactForm) -> some View {
         // The last form, with the pop-up for the pages, also takes tighter gaps: it is the one that has to fit whatever the language.
         HStack(spacing: form == .iconAndMenu ? FlayerSpace.sm : FlayerSpace.md) {
-            FlayerBrandImage(size: FlayerMetrics.homeCompactMark)
-                .accessibilityHidden(true)
-                .padding(.leading, FlayerMetrics.trafficLightClearance - FlayerSpace.md)
+            if let detail {
+                backPill(detail).padding(.leading, FlayerMetrics.trafficLightClearance - FlayerSpace.md)
+            } else {
+                FlayerBrandImage(size: FlayerMetrics.homeCompactMark)
+                    .accessibilityHidden(true)
+                    .padding(.leading, FlayerMetrics.trafficLightClearance - FlayerSpace.md)
+            }
             if form == .fieldAndSwitch { search } else { Spacer(minLength: 0); searchIcon }
+            if let play = detail?.play { playPill(play) }
             if form == .iconAndMenu { pageMenu } else { switchSlot }
             HStack(spacing: FlayerSpace.xxs) {
                 ForEach(HomeOpenAction.allCases, id: \.rawValue) { action in

@@ -2,6 +2,24 @@ import Foundation
 import Testing
 @testable import Flayer
 
+private final class PipelineCheckpoint: Sendable {
+    private let entered = AsyncStream<Void>.makeStream()
+
+    func suspendUntilCancellation() async throws {
+        entered.continuation.finish()
+        let suspended = AsyncStream<Void>.makeStream()
+        defer { suspended.continuation.finish() }
+        var iterator = suspended.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
+    }
+
+    func waitForEntry() async {
+        var iterator = entered.stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+}
+
 /// Records what the pipeline asked its doubles to do, and plays the doubles' parts. Tests run one at a time on the main actor.
 private final class Doubles: @unchecked Sendable {
     var log: [String] = []
@@ -9,13 +27,13 @@ private final class Doubles: @unchecked Sendable {
     var cues = [SubtitleCue(start: 0, end: 2, text: "Hello"), SubtitleCue(start: 2, end: 4, text: "World")]
     var detected: String? = "en"
     var transcribeError: Error?
-    var transcribeHangs = false
+    var transcribeGate: PipelineCheckpoint?
     var progressValues: [Double] = []
     var writeError: Error?
     var loadError: Error?
-    var loadHangs = false
+    var loadGate: PipelineCheckpoint?
     var translateError: Error?
-    var translateHangs = false
+    var translateGate: PipelineCheckpoint?
     var translateRequests: [TranscriptionTranslationRequest] = []
     var warnings: [String] = []
     var written: URL?
@@ -32,7 +50,7 @@ private final class Doubles: @unchecked Sendable {
             transcribe: { [self] progress in
                 log.append("transcribe")
                 for value in progressValues { progress(value) }
-                if transcribeHangs { try await Task.sleep(for: .seconds(30)) }
+                try await transcribeGate?.suspendUntilCancellation()
                 if let transcribeError { throw transcribeError }
                 return TranscriptionOutput(cues: cues, detectedLanguage: detected, note: nil)
             },
@@ -47,14 +65,14 @@ private final class Doubles: @unchecked Sendable {
             },
             loadTranscript: { [self] _, _ in
                 log.append("load")
-                if loadHangs { try await Task.sleep(for: .seconds(30)) }
+                try await loadGate?.suspendUntilCancellation()
                 if let loadError { throw loadError }
             },
             translate: { [self] request, progress in
                 log.append("translate")
                 translateRequests.append(request)
                 progress(0.5)
-                if translateHangs { try await Task.sleep(for: .seconds(30)) }
+                try await translateGate?.suspendUntilCancellation()
                 if let translateError { throw translateError }
                 return TranscriptionTranslationOutput(output: folder.appendingPathComponent("Movie.ai.auto.zh-Hans.双语.srt"), translatedLines: cues.count, warnings: warnings)  // l10n-ignore
             })
@@ -63,21 +81,58 @@ private final class Doubles: @unchecked Sendable {
 
 private struct Failure: LocalizedError { let text: String; var errorDescription: String? { text } }
 
-@MainActor
-private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
-    for _ in 0..<600 {
-        if condition() { return }
-        try await Task.sleep(for: .milliseconds(5))
-    }
-    Issue.record("The condition never came true")
-}
-
 private let offOptions = TranscriptionPipelineOptions(translates: false, spokenLanguage: "auto")
 private let onOptions = TranscriptionPipelineOptions(translates: true, targetLanguage: "zh-Hans", mode: .bilingual, engine: .openAICompatible, spokenLanguage: "auto")
 
 @Suite("AI transcription pipeline", .serialized)
 @MainActor
 struct TranscriptionPipelineTests {
+    @Test func appleAutoPreflightDoesNotExtractOrInvokeSpeech() async {
+        var options = onOptions
+        options.speechEngine = .apple
+        let doubles = Doubles()
+        let pipeline = TranscriptionPipeline(options: options)
+        await pipeline.start(options: options, dependencies: doubles.dependencies).value
+        #expect(doubles.log.isEmpty)
+        #expect(pipeline.state.steps[.extractAudio] == .waiting)
+        #expect(pipeline.state.outcome == .failed(.transcribe, reason: AITranscriberError.spokenLanguageRequired.localizedDescription))
+    }
+
+    @Test func onlyAChineseSameLanguageRefusalExplainsTheScriptRule() {
+        let note = FL("中文按简体处理；繁体文字稿无法在这里转换为简体。")
+        #expect(TranscriptionPipelineLanguage.sameLanguageFailure(source: "zh", target: "zh-Hans")?.hasSuffix(note) == true)
+        #expect(TranscriptionPipelineLanguage.sameLanguageFailure(source: "en", target: "en")?.contains(note) == false)
+        #expect(TranscriptionPipelineLanguage.sameLanguageFailure(source: "zh", target: "zh-Hant") == nil)
+    }
+
+    @Test func sameLanguageKeepsTheTranscriptAndBlocksRetryUntilTargetChanges() async throws {
+        var options = onOptions
+        options.targetLanguage = "zh-SG"
+        let doubles = Doubles()
+        doubles.detected = "zh_CN"
+        let pipeline = TranscriptionPipeline(options: options)
+        await pipeline.start(options: options, dependencies: doubles.dependencies).value
+        let file = try #require(doubles.written)
+        #expect(doubles.log == ["transcribe", "write", "load"])
+        #expect(pipeline.state.translatedFile == nil)
+        #expect(pipeline.state.transcriptFile == file)
+        let locale = Locale(identifier: FlayerL10n.current.rawValue)
+        let name = locale.localizedString(forIdentifier: "zh-Hans") ?? "zh-Hans"
+        let reason = FL("源语言（\(name)）与目标语言（\(name)）相同，请选择其他目标语言。") + " " + FL("中文按简体处理；繁体文字稿无法在这里转换为简体。")
+        #expect(pipeline.state.outcome == .failed(.translate, reason: reason))
+        let retry = try #require(pipeline.startTranslationOnly(options: options, dependencies: doubles.dependencies))
+        await retry.value
+        #expect(pipeline.state.outcome == .failed(.translate, reason: reason))
+        #expect(pipeline.state.translatedFile == nil)
+        #expect(doubles.translateRequests.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: doubles.folder.path) == [file.lastPathComponent])
+        options.targetLanguage = "zh-Hant"
+        let differentScript = try #require(pipeline.startTranslationOnly(options: options, dependencies: doubles.dependencies))
+        await differentScript.value
+        #expect(doubles.translateRequests.map(\.targetLanguage) == ["zh-Hant"])
+        #expect(pipeline.state.outcome == .finished)
+    }
+
     // MARK: Switch off: what the panel always did
 
     @Test func withTheSwitchOffTheSameCallsHappenAsBeforeAndNothingIsTranslated() async {
@@ -106,10 +161,11 @@ struct TranscriptionPipelineTests {
         #expect(pipeline.message == FL("没有识别出语音"))
         #expect(doubles.log == ["transcribe"])  // nothing is written for nothing
 
-        doubles = Doubles(); doubles.transcribeHangs = true
+        let gate = PipelineCheckpoint()
+        doubles = Doubles(); doubles.transcribeGate = gate
         pipeline = TranscriptionPipeline(options: offOptions)
         let task = pipeline.start(options: offOptions, dependencies: doubles.dependencies)
-        try await waitUntil { doubles.log.contains("transcribe") }
+        await gate.waitForEntry()
         pipeline.cancel()
         await task.value
         #expect(pipeline.message == FL("已取消"))
@@ -139,13 +195,13 @@ struct TranscriptionPipelineTests {
     @Test func theProgressOfTheSpeechEngineIsSplitIntoAudioAndTranscription() {
         var state = TranscriptionPipelineState(translates: true, separatesAudioExtraction: true)
         state.begin()
-        #expect(state.steps[.extractAudio] == .running(0))
+        #expect(state.steps[.extractAudio] == .running(nil, detail: .init(phase: .preparing)))
         state.transcriptionProgress(0.05)
-        #expect(state.steps[.extractAudio] == .running(0.5))
+        #expect(state.steps[.extractAudio] == .running(0.5, detail: .init(phase: .preparing)))
         #expect(state.steps[.transcribe] == .waiting)
         state.transcriptionProgress(0.55)
         #expect(state.steps[.extractAudio] == .done(count: nil))
-        guard case .running(let value?) = state.steps[.transcribe] else { Issue.record("not running"); return }
+        guard case .running(let value?, detail: nil) = state.steps[.transcribe] else { Issue.record("not running"); return }
         #expect(abs(value - 0.5) < 0.0001)
         // An engine that does not report its audio (Apple Speech) has no such step.
         var apple = TranscriptionPipelineState(translates: true, separatesAudioExtraction: false)
@@ -153,6 +209,37 @@ struct TranscriptionPipelineTests {
         #expect(apple.steps[.extractAudio] == nil)
         #expect(apple.steps[.transcribe] == .running(0.4))
         #expect(apple.visibleSteps == [.transcribe, .translate])
+    }
+
+    @Test func detailedAudioProgressFollowsPreparingAndDoesNotReopenACompletedStep() async {
+        let pipeline = TranscriptionPipeline(options: offOptions)
+        let connecting = TranscriptionProgressDetail(phase: .connecting)
+        let analysing = TranscriptionProgressDetail(phase: .analysing, bytesReceived: 32, totalBytes: 256)
+        let downloading = TranscriptionProgressDetail(phase: .downloading, bytesReceived: 64, totalBytes: 256,
+                                                      bytesPerSecond: 32, estimatedSecondsRemaining: 6)
+        let summary = WhisperRunSummary(vadRequested: true, vadRan: true, speechSegments: 2, coarseTimingCues: 1,
+                                        removedCues: 3, dtwRequested: false, dtwRan: false)
+        var seen: [TranscriptionStepStatus] = []
+        pipeline.onChange = {
+            if let status = pipeline.state.steps[.extractAudio], seen.last != status { seen.append(status) }
+        }
+        defer { pipeline.onChange = nil }
+        let doubles = Doubles()
+        var dependencies = doubles.dependencies
+        dependencies.transcribe = { progress in
+            progress.audio(nil, connecting)
+            progress.audio(nil, analysing)
+            progress.audio(0.25, downloading)
+            progress(0.1)
+            progress.audio(0.5, downloading)
+            return .init(cues: [.init(start: 0, end: 2, text: "Hello")],
+                         detectedLanguage: "en", note: nil, whisperSummary: summary)
+        }
+        await pipeline.start(options: offOptions, dependencies: dependencies).value
+        #expect(seen == [.running(nil, detail: .init(phase: .preparing)), .running(nil, detail: connecting),
+                         .running(nil, detail: analysing), .running(0.25, detail: downloading), .done(count: nil)])
+        #expect(pipeline.state.whisperSummary == summary)
+        #expect(pipeline.state.audioProgressDetail == nil)
     }
 
     // MARK: Failures name their step and say what was kept
@@ -244,11 +331,20 @@ struct TranscriptionPipelineTests {
     // MARK: Cancel at each step keeps what was written
 
     @Test func cancelDuringTheTranscriptionWritesNothing() async throws {
-        let doubles = Doubles(); doubles.transcribeHangs = true; doubles.progressValues = [0.5]
+        let gate = PipelineCheckpoint()
+        let doubles = Doubles(); doubles.transcribeGate = gate; doubles.progressValues = [0.5]
         let pipeline = TranscriptionPipeline(options: onOptions)
+        let progress = AsyncStream<Void>.makeStream()
+        pipeline.onChange = { [weak pipeline] in
+            if pipeline?.state.runningStep == .transcribe {
+                progress.continuation.finish()
+            }
+        }
         let task = pipeline.start(options: onOptions, dependencies: doubles.dependencies)
-        try await waitUntil { doubles.log.contains("transcribe") }
-        try await waitUntil { pipeline.state.steps[.transcribe] != .waiting }
+        await gate.waitForEntry()
+        var reports = progress.stream.makeAsyncIterator()
+        _ = await reports.next()
+        #expect(pipeline.state.steps[.transcribe] != .waiting)
         pipeline.cancel()
         await task.value
         #expect(pipeline.state.outcome == .cancelled(.transcribe))
@@ -259,20 +355,22 @@ struct TranscriptionPipelineTests {
     }
 
     @Test func cancelDuringTheAudioExtractionIsCancelOfThatStep() async throws {
-        let doubles = Doubles(); doubles.transcribeHangs = true
+        let gate = PipelineCheckpoint()
+        let doubles = Doubles(); doubles.transcribeGate = gate
         let pipeline = TranscriptionPipeline(options: onOptions)
         let task = pipeline.start(options: onOptions, dependencies: doubles.dependencies)
-        try await waitUntil { doubles.log.contains("transcribe") }
+        await gate.waitForEntry()
         pipeline.cancel()
         await task.value
         #expect(pipeline.state.outcome == .cancelled(.extractAudio))
     }
 
     @Test func cancelWhileTheTranscriptIsBeingLoadedKeepsTheFile() async throws {
-        let doubles = Doubles(); doubles.loadHangs = true
+        let gate = PipelineCheckpoint()
+        let doubles = Doubles(); doubles.loadGate = gate
         let pipeline = TranscriptionPipeline(options: onOptions)
         let task = pipeline.start(options: onOptions, dependencies: doubles.dependencies)
-        try await waitUntil { doubles.log.contains("load") }
+        await gate.waitForEntry()
         pipeline.cancel()
         await task.value
         #expect(pipeline.state.outcome == .cancelled(.transcribe))
@@ -282,10 +380,11 @@ struct TranscriptionPipelineTests {
     }
 
     @Test func cancelDuringTheTranslationKeepsTheLoadedTranscript() async throws {
-        let doubles = Doubles(); doubles.translateHangs = true
+        let gate = PipelineCheckpoint()
+        let doubles = Doubles(); doubles.translateGate = gate
         let pipeline = TranscriptionPipeline(options: onOptions)
         let task = pipeline.start(options: onOptions, dependencies: doubles.dependencies)
-        try await waitUntil { doubles.log.contains("translate") }
+        await gate.waitForEntry()
         pipeline.cancel()
         await task.value
         #expect(pipeline.state.outcome == .cancelled(.translate))
@@ -361,11 +460,11 @@ struct TranscriptionPipelineTests {
 // MARK: - The translation step on the real controller
 
 private actor StubTranslator: SubtitleTextTranslating {
-    let delay: UInt64
+    let gate: PipelineCheckpoint?
     let fail: Bool
-    init(delay: UInt64 = 0, fail: Bool = false) { self.delay = delay; self.fail = fail }
+    init(gate: PipelineCheckpoint? = nil, fail: Bool = false) { self.gate = gate; self.fail = fail }
     func translate(_ text: String, sourceLanguage: String, targetLanguage: String) async throws -> String {
-        if delay > 0 { try await Task.sleep(nanoseconds: delay) }
+        try await gate?.suspendUntilCancellation()
         if fail { throw SubtitleTranslationError.http(401) }
         return "译：" + text  // l10n-ignore
     }
@@ -393,6 +492,27 @@ struct TranscriptionPipelineTranslationTests {
                                                      credentials: MemoryCredentials(), loadOutput: { loaded($0) }, mediaIdentity: { "m" })
         controller.translatorFactory = { _, _, _ in translator }
         return controller
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func stagedPersistentTranslationCacheRequiresHistoryAtStartAndNow(historyAtStart: Bool, historyNow: Bool) async throws {
+        let (folder, file) = try transcript()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for preference in [false, true] {
+            let cache = folder.appendingPathComponent(preference ? "enabled" : "disabled", isDirectory: true)
+            let service = FlayerTranslationController(model: FlayerPlayerModel(),
+                configuration: .init(persistentCacheEnabled: preference, cacheDirectory: cache), credentials: MemoryCredentials())
+            service.translatorFactory = { _, _, _ in StubTranslator() }
+            let request = TranscriptionTranslationRequest(source: file, sourceLanguage: "en", targetLanguage: "fr",
+                                                          engine: .deepLX, mode: .bilingual)
+            let persist = PlaybackTranscriptionJob.permitsPersistentTranslationCache(historyAtStart: historyAtStart, historyNow: historyNow)
+            let id = try service.startTranscriptionTranslation(request, persistHistory: persist, loadOutput: { _ in })
+            await service.waitForTranslation(id)
+            let job = try #require(service.model.translationJobs.first { $0.id == id })
+            guard case .finished = job.state else { Issue.record("The staged job must finish"); return }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: cache.path)) ?? []
+            #expect(files.filter { $0.hasSuffix(".cache") }.count == (preference && historyAtStart && historyNow ? 2 : 0))
+        }
     }
 
     @Test func theRealControllerTranslatesTheKeptFileAndLoadsItsOutputByItsOwnPath() async throws {
@@ -429,17 +549,19 @@ struct TranscriptionPipelineTranslationTests {
     @Test func cancellingTheStepCancelsTheControllersJob() async throws {
         let (folder, file) = try transcript()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let service = controller(StubTranslator(delay: 30_000_000_000))
+        let gate = PipelineCheckpoint()
+        let service = controller(StubTranslator(gate: gate))
         let task = Task { @MainActor in
             try await TranscriptionPipelineTranslation.run(
                 .init(source: file, sourceLanguage: "en", targetLanguage: "zh-Hans", engine: .deepLX, mode: .bilingual),
                 progress: { _ in }, using: service)
         }
-        try await waitUntil { service.model.translationJobs.contains { $0.state == .running } }
+        await gate.waitForEntry()
+        #expect(service.model.translationJobs.contains { $0.state == .running })
         task.cancel()
         let outcome = await task.result
         if case .success = outcome { Issue.record("A cancelled step must not succeed") }
-        try await waitUntil { service.model.translationJobs.first?.state == .cancelled }
+        #expect(service.model.translationJobs.first?.state == .cancelled)
         #expect(FileManager.default.fileExists(atPath: file.path))
     }
 

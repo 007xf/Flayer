@@ -295,6 +295,16 @@ private struct PlaylistThumbnailRow: View {
 // MARK: - Chapters & bookmarks
 
 struct ChaptersTab: View {
+    @MainActor
+    static func seekChapter(_ chapter: FlayerChapter, on session: FlayerSession) {
+        session.controller.seek(.chapter(chapter.id))
+    }
+
+    @MainActor
+    static func seekBookmark(_ mark: FlayerBookmark, on session: FlayerSession) {
+        session.controller.seek(.absolute(mark.time))
+    }
+
     let session: FlayerSession
 
     var body: some View {
@@ -307,7 +317,7 @@ struct ChaptersTab: View {
             FlayerRow(title: chapter.title.isEmpty ? FL("章节 \(chapter.id + 1)") : chapter.title,
                       subtitle: FlayerFormat.time(chapter.start),
                       isSelected: model.currentChapterIndex == chapter.id, showsCheckmark: true) {
-                session.controller.seek(.chapter(chapter.id))
+                Self.seekChapter(chapter, on: session)
             }
         }
 
@@ -318,7 +328,7 @@ struct ChaptersTab: View {
         }
         ForEach(model.bookmarks) { mark in
             FlayerRow(title: mark.title, subtitle: FlayerFormat.time(mark.time), symbol: "bookmark.fill") {
-                session.controller.seek(.absolute(mark.time))
+                Self.seekBookmark(mark, on: session)
             } accessory: {
                 Button { session.controller.removeBookmark(mark.id) } label: {
                     Image(systemName: "minus.circle").foregroundStyle(FlayerPalette.textTertiary)
@@ -352,29 +362,107 @@ struct ChaptersTab: View {
 
 struct SubtitleTab: View {
     let session: FlayerSession
+    /// What a failed delete says, in a notice at the top of the list until it is dismissed.
+    @StateObject private var notice: FlayerLocal<String?>
+    /// A delete is asked about or going on: every remove button waits, so that two dialogs never stand for two rows.
+    @StateObject private var deleting = FlayerLocal(false)
+
+    init(session: FlayerSession) {
+        self.session = session
+        _notice = StateObject(wrappedValue: FlayerLocal(session.ui.snapshotSubtitleNotice))
+    }
+
+    /// The AI result behind an external track (nil for every other subtitle); a snapshot supplies its own.
+    private func aiResult(_ track: FlayerTrack) -> AISubtitleTrackResult? {
+        guard track.isExternal else { return nil }
+        if let injected = session.ui.snapshotAIResults { return injected[track.id] }
+        return session.controller.aiSubtitleResult(for: track.id)
+    }
+
+    /// One track of a list: an AI result by its readable name with the remove button, anything else as it was.
+    @ViewBuilder private func trackRow(_ track: FlayerTrack, isSelected: Bool, select: @escaping () -> Void) -> some View {
+        let result = aiResult(track)
+        let row = SubtitleRowPresentation(track: track, result: result)
+        if let result, row.isRemovable || row.isFromCache {
+            FlayerRow(title: row.title, subtitle: row.subtitle, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select) {
+                HStack(spacing: FlayerSpace.xs) {
+                    if row.isFromCache { FlayerBadge(text: FL("来自缓存")) }
+                    if row.isRemovable {
+                        Button { requestDelete(track, result) } label: {
+                            Image(systemName: "xmark.circle").foregroundStyle(FlayerPalette.textTertiary)
+                        }
+                        .buttonStyle(FlayerPlainButtonStyle(focusShape: .circle)).focusEffectDisabled()
+                        .disabled(deleting.value)
+                        .help(FL("删除这条字幕")).accessibilityLabel(FL("删除这条字幕")).accessibilityHint(row.title)
+                    }
+                }
+            }
+            .help(row.help ?? "")
+            // The delete is also an action of the row, so that VoiceOver reaches it even when the button inside the row is merged into it.
+            .accessibilityAction(named: FL("删除这条字幕")) { if row.isRemovable, !deleting.value { requestDelete(track, result) } }
+        } else {
+            FlayerRow(title: row.title, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select)
+                .help(row.help ?? "")
+        }
+    }
+
+    /// Deleting removes a file for good: ask first (the coordinator restores the previous primary subtitle by itself).
+    private func requestDelete(_ track: FlayerTrack, _ result: AISubtitleTrackResult) {
+        guard !deleting.value else { return }
+        let session = session, name = result.displayName
+        // What was clicked, as it is now: the same track must still be this file and this record after the person has answered.
+        let file = session.controller.aiSubtitleFile(for: track.id), recordID = result.record.id
+        let flow = AISubtitleDeletionFlow(
+            offersTranslations: { await session.controller.translationsExist(forAIResult: track.id) },
+            confirm: { offers in
+                await FlayerDialog.run(window: session.window) { finish in
+                    FlayerDeleteAISubtitleDialog(name: name, offersTranslations: offers, finish: finish)
+                }
+            },
+            delete: { withTranslations in
+                try await session.controller.deleteAISubtitleResult(track.id, includingTranslations: withTranslations)
+            },
+            stillCurrent: {
+                session.model.tracks.contains { $0.id == track.id }
+                    && session.controller.aiSubtitleFile(for: track.id) == file
+                    && session.controller.aiSubtitleResult(for: track.id)?.record.id == recordID
+            })
+        deleting.value = true
+        Task { @MainActor in
+            defer { deleting.value = false }
+            if case .failed(let reason) = await flow.run() { notice.value = reason }
+        }
+    }
 
     var body: some View {
         let model = session.model
         let tracks = model.tracks.filter { $0.id.kind == .subtitle }
         FlayerSectionHeader(title: FL("主字幕"))
+        if let text = notice.value {
+            FlayerInlineNotice(text: text, actions: [FlayerNoticeAction(title: FL("好")) { notice.value = nil }])
+        }
         FlayerRow(title: FL("关闭"), symbol: "nosign", isSelected: model.selectedTracks[.subtitle] == nil, showsCheckmark: true) {
             session.controller.select(track: nil, kind: .subtitle)
         }
         ForEach(tracks) { track in
-            FlayerRow(title: trackTitle(track), symbol: track.isExternal ? "doc.text" : "captions.bubble",
-                      isSelected: model.selectedTracks[.subtitle] == track.id, showsCheckmark: true) {
+            trackRow(track, isSelected: model.selectedTracks[.subtitle] == track.id) {
                 session.controller.select(track: track.id, kind: .subtitle)
             }
         }
         // Two groups of chips on two rows (the Simplified Chinese layout); when a language needs more than that, all five chips flow
         // together while that pairs them up (P5, D12), else they are equal-width chips whose titles may take two lines (F3).
+        // 翻译字幕, AI 识别 and 浏览 follow the back end's availability of the current item; a disabled chip says why (tooltip, hint).
+        let availability = session.controller.subtitleActionAvailability
         InspectorChipGroups(first: [
             InspectorChip(title: FL("加载字幕"), symbol: "plus") { session.loadExternal(kind: .subtitle) },
-            InspectorChip(title: FL("翻译字幕"), symbol: "character.bubble", style: .prominent, isEnabled: !tracks.isEmpty) { session.ui.overlay = .translate },
+            InspectorChip(title: FL("翻译字幕"), symbol: "character.bubble", style: .prominent, isEnabled: availability.translate.isEnabled,
+                          disabledReason: availability.translate.reason) { session.ui.overlay = .translate },
         ], second: [
             InspectorChip(title: FL("在线字幕"), symbol: "magnifyingglass") { FlayerOnlineSubtitlePanel.show(session: session) },
-            InspectorChip(title: FL("AI 识别"), symbol: "waveform.badge.mic") { FlayerTranscriptionPanel.show(session: session) },
-            InspectorChip(title: FL("浏览"), symbol: "text.quote", isEnabled: model.selectedTracks[.subtitle] != nil) { session.ui.overlay = .subtitleBrowser },
+            InspectorChip(title: FL("AI 识别"), symbol: "waveform.badge.mic", isEnabled: availability.recognize.isEnabled,
+                          disabledReason: availability.recognize.reason) { FlayerTranscriptionPanel.show(session: session) },
+            InspectorChip(title: FL("浏览"), symbol: "text.quote", isEnabled: availability.browse.isEnabled,
+                          disabledReason: availability.browse.reason) { session.ui.overlay = .subtitleBrowser },
         ])
 
         if model.capabilities.supportsSecondarySubtitle {
@@ -383,7 +471,7 @@ struct SubtitleTab: View {
                 session.controller.selectSecondarySubtitle(nil)
             }
             ForEach(tracks.filter { $0.id != model.selectedTracks[.subtitle] }) { track in
-                FlayerRow(title: trackTitle(track), symbol: track.isExternal ? "doc.text" : "captions.bubble", isSelected: model.secondarySubtitle == track.id, showsCheckmark: true) {
+                trackRow(track, isSelected: model.secondarySubtitle == track.id) {
                     session.controller.selectSecondarySubtitle(track.id)
                 }
             }
@@ -787,18 +875,15 @@ struct InfoTab: View {
             info(FL("来源"), media.sourceURL.map { $0.isFileURL ? $0.path : ($0.host ?? FL("网络")) })
             info(FL("容器"), media.container)
             info(FL("时长"), model.duration.map(FlayerFormat.time))
-            FlayerSectionHeader(title: FL("视频"))
-            info(FL("编码"), [media.videoCodec, media.videoProfile].compactMap { $0 }.joined(separator: " "))
-            info(FL("分辨率"), media.width.flatMap { w in media.height.map { "\(w) × \($0)" } })
-            info(FL("帧率"), media.framesPerSecond.map { FlayerL10n.decimal("%.3f fps", $0) })
-            info(FL("位深"), media.bitDepth.map { "\($0) bit" })
-            info("HDR", media.hdr == .sdr ? "SDR" : media.hdr.rawValue.uppercased())
-            info(FL("硬件解码"), media.hardwareDecoding ? FL("已启用") : FL("未启用"))
-            info(FL("渲染"), media.renderer)
-            FlayerSectionHeader(title: FL("音频"))
-            info(FL("编码"), media.audioCodec)
-            info(FL("声道"), media.audioChannels.map { "\($0)" })
-            info(FL("采样率"), media.audioSampleRate.map { "\($0) Hz" })
+            let video = Self.videoRows(media), audio = Self.audioRows(media)
+            if !video.isEmpty {
+                FlayerSectionHeader(title: FL("视频"))
+                ForEach(video, id: \.label) { info($0.label, $0.value) }
+            }
+            if !audio.isEmpty {
+                FlayerSectionHeader(title: FL("音频"))
+                ForEach(audio, id: \.label) { info($0.label, $0.value) }
+            }
             if let stats = model.stats {
                 FlayerSectionHeader(title: FL("实时统计"))
                 info(FL("掉帧"), FL("\(stats.droppedFrames)（解码 \(stats.decoderDroppedFrames)）"))
@@ -816,6 +901,32 @@ struct InfoTab: View {
         } else {
             FlayerEmptyState(symbol: "info.circle", title: FL("没有正在播放的媒体"))
         }
+    }
+
+    /// The rows of the 视频 section that have a value; empty (so no heading) for an audio-only file.
+    static func videoRows(_ media: FlayerMediaInfo) -> [(label: String, value: String)] {
+        let rows: [(String, String?)] = [
+            (FL("编码"), [media.videoCodec, media.videoProfile].compactMap { $0 }.joined(separator: " ")),
+            (FL("分辨率"), media.width.flatMap { w in media.height.map { "\(w) × \($0)" } }),
+            (FL("帧率"), media.framesPerSecond.map { FlayerL10n.decimal("%.3f fps", $0) }),
+            (FL("位深"), media.bitDepth.map { "\($0) bit" }),
+            ("HDR", media.hdr == .sdr ? "SDR" : media.hdr.rawValue.uppercased()),
+            (FL("硬件解码"), media.hardwareDecoding ? FL("已启用") : FL("未启用")),
+            (FL("渲染"), media.renderer),
+        ]
+        // Without a video track only the always-present flags (HDR, hardware decoding, renderer) remain: they say nothing.
+        let hasVideo = !media.isAudioOnly && (media.videoCodec?.isEmpty == false || media.width != nil || media.height != nil || media.framesPerSecond != nil)
+        return hasVideo ? present(rows) : []
+    }
+
+    /// The rows of the 音频 section that have a value; empty (so no heading) for a file without an audio track.
+    static func audioRows(_ media: FlayerMediaInfo) -> [(label: String, value: String)] {
+        present([(FL("编码"), media.audioCodec), (FL("声道"), media.audioChannels.map { "\($0)" }),
+                 (FL("采样率"), media.audioSampleRate.map { "\($0) Hz" })])
+    }
+
+    private static func present(_ rows: [(String, String?)]) -> [(label: String, value: String)] {
+        rows.compactMap { row in row.1.flatMap { $0.isEmpty ? nil : (label: row.0, value: $0) } }
     }
 
     @ViewBuilder
@@ -836,10 +947,10 @@ struct InfoTab: View {
     private func copyReport(_ media: FlayerMediaInfo, _ model: FlayerPlayerModel) {
         let lines = [
             FL("标题: \(media.title)"), FL("容器: \(media.container ?? "-")"),
-            FL("视频: \(media.videoCodec ?? "-") \(media.width ?? 0)x\(media.height ?? 0) \(media.framesPerSecond ?? 0)fps \(media.bitDepth ?? 8)bit \(media.hdr.rawValue)"),
-            FL("音频: \(media.audioCodec ?? "-") \(media.audioChannels ?? 0)ch \(media.audioSampleRate ?? 0)Hz"),
+            Self.videoRows(media).isEmpty ? nil : FL("视频: \(media.videoCodec ?? "-") \(media.width ?? 0)x\(media.height ?? 0) \(media.framesPerSecond ?? 0)fps \(media.bitDepth ?? 8)bit \(media.hdr.rawValue)"),
+            Self.audioRows(media).isEmpty ? nil : FL("音频: \(media.audioCodec ?? "-") \(media.audioChannels ?? 0)ch \(media.audioSampleRate ?? 0)Hz"),
             FL("内核: \(media.engine.rawValue)  渲染: \(media.renderer)  硬解: \(media.hardwareDecoding)"),
-        ]
+        ].compactMap { $0 }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         session.ui.showOSD(FL("媒体信息已复制"), symbol: "doc.on.doc")

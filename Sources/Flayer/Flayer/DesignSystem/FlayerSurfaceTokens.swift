@@ -114,6 +114,9 @@ extension FlayerMetrics {
     static let posterBadgeInset: CGFloat = 7
     static let posterBadgeGlyph: CGFloat = 10
     static let posterPlaceholderGlyph: CGFloat = 26
+    /// The outline of a selected tile's picture (drive browser) and the white ring of the "never watched" dot.
+    static let selectionOutlineWidth: CGFloat = 2
+    static let unwatchedDotRing: CGFloat = 1.5
     /// Hover lifts a tile by 3 %.
     static let posterLiftScale: CGFloat = 1.03
     /// Between the poster and its title, and between the title and the caption.

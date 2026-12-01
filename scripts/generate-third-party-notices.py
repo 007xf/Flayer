@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Keeps the generated regions of THIRD_PARTY_NOTICES.md in step with their sources.
 
-Three regions are generated: the shader tables (from the two shader catalogs), the four libmysofa licence notices (verbatim, from the
-pinned files in third_party/licenses, so that the document cannot drift from the texts the packager checks) and the surround data
-attribution (from third_party/audio-data/index.json).
+Four regions are generated: the shader tables (from the two shader catalogs), the four libmysofa licence notices (verbatim, from the
+pinned files in third_party/licenses, so that the document cannot drift from the texts the packager checks), the surround data
+attribution (from third_party/audio-data/index.json) and the model data attribution with its MIT text (from third_party/model-data/).
 
 The catalogs under Sources/Flayer/Resources/MPVShaders are the single source for which shaders ship, where they come
 from, their authors and licences, and whether Flayer changed them. This script renders two tables from them into the
@@ -31,6 +31,8 @@ MYSOFA_BEGIN = "<!-- BEGIN GENERATED LIBMYSOFA NOTICES (scripts/generate-third-p
 MYSOFA_END = "<!-- END GENERATED LIBMYSOFA NOTICES -->"
 DATA_BEGIN = "<!-- BEGIN GENERATED SURROUND DATA NOTICE (scripts/generate-third-party-notices.py) -->"
 DATA_END = "<!-- END GENERATED SURROUND DATA NOTICE -->"
+MODEL_BEGIN = "<!-- BEGIN GENERATED MODEL DATA NOTICE (scripts/generate-third-party-notices.py) -->"
+MODEL_END = "<!-- END GENERATED MODEL DATA NOTICE -->"
 LICENCES = ROOT / "third_party/licenses"
 MYSOFA_NOTICES = [
     ("libmysofa-1.3.5-LICENSE.txt", "libmysofa itself: `LICENSE` (Symonics GmbH, Christian Hoene)"),
@@ -123,6 +125,20 @@ def render_surround_data():
     return "\n>\n".join(["> " + line for line in index["attribution"]]).join([DATA_BEGIN + "\n\n", "\n\n" + DATA_END])
 
 
+def render_model_data():
+    """The attribution lines of third_party/model-data/index.json, then each licence text verbatim in a fenced block."""
+    folder = ROOT / "third_party/model-data"
+    index = json.loads((folder / "index.json").read_text(encoding="utf-8"))
+    lines = [MODEL_BEGIN, "", "\n>\n".join("> " + line for line in index["attribution"]), ""]
+    for entry in index["files"]:
+        text = (folder / entry["licenceFile"]).read_text(encoding="utf-8")
+        if "```" in text:
+            sys.exit(f"{entry['licenceFile']} cannot be reproduced in a fenced block")
+        lines += [f"**{entry['licenceFile']}**", "", "```text", text.rstrip("\n"), "```", ""]
+    lines.append(MODEL_END)
+    return "\n".join(lines)
+
+
 def current_document():
     return DOCUMENT.read_text(encoding="utf-8")
 
@@ -139,9 +155,10 @@ def main():
     updated = replace_region(current_document(), render())
     updated = replace_region(updated, render_mysofa(), MYSOFA_BEGIN, MYSOFA_END)
     updated = replace_region(updated, render_surround_data(), DATA_BEGIN, DATA_END)
+    updated = replace_region(updated, render_model_data(), MODEL_BEGIN, MODEL_END)
     problems = []
     if updated != current_document():
-        problems.append(f"{DOCUMENT.name}: a generated region (shader tables, libmysofa notices, surround data notice) is out of date")
+        problems.append(f"{DOCUMENT.name}: a generated region (shader tables, libmysofa notices, surround data notice, model data notice) is out of date")
         if not check:
             DOCUMENT.write_text(updated, encoding="utf-8")
     for name in PUBLISHED:

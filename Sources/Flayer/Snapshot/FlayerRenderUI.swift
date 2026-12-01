@@ -13,6 +13,11 @@ enum FlayerRenderUI {
 
     /// Returns the process exit status: 0 on success, 64 for bad arguments, 1 when a picture could not be made.
     static func run(arguments: [String], processWide: Bool = false) -> Int32 {
+        // The sample-text mode is set before anything is built (the surface list reads some texts when it is made) and put back afterwards.
+        FlayerRenderSampleText.scoped(FlayerRenderOptions.sampleTextArgument(in: arguments)) { runInScope(arguments: arguments, processWide: processWide) }
+    }
+
+    private static func runInScope(arguments: [String], processWide: Bool) -> Int32 {
         // The command-line process also makes the language its launch language (process-wide, so work on any thread agrees). That has to
         // happen before anything asks for a text: building the surface list already does. The test runner must not: it takes the
         // task-local override below only.
@@ -32,28 +37,60 @@ enum FlayerRenderUI {
             return 0
         }
         guard let out = options.out else { return 64 }
-        guard let language = options.language else { return renderAll(options: options, names: names, out: out) }
+        guard let language = options.language else { return renderAll(options: options, names: names, out: out, processWide: processWide) }
         // The whole run is in that language, formatting locale included.
-        return FlayerL10n.$override.withValue(language) { renderAll(options: options, names: names, out: out) }
+        return FlayerL10n.$override.withValue(language) { renderAll(options: options, names: names, out: out, processWide: processWide) }
     }
 
-    private static func renderAll(options: FlayerRenderOptions, names: [String], out: URL) -> Int32 {
+    private static func renderAll(options: FlayerRenderOptions, names: [String], out: URL, processWide: Bool) -> Int32 {
         let work = out.appendingPathComponent(".render-work", isDirectory: true)
-        // The isolated data root must exist before any store reads it: the environment is read once.
-        try? FileManager.default.removeItem(at: work)
-        do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true) }
+        let root: URL
+        do {
+            _ = try FlayerUITestEnvironment.validatedRoot(in: work)
+            try? FileManager.default.removeItem(at: work)
+            root = try FlayerUITestEnvironment.prepareRoot(in: work)
+        }
         catch { FileHandle.standardError.write(Data("Cannot create \(work.path): \(error.localizedDescription)\n".utf8)); return 1 }
-        setenv("FLAYER_UI_TEST_ROOT", work.path, 1)
+        defer { try? FileManager.default.removeItem(at: work) }
+        // The task-local scope covers the in-process test runner. The command-line process also makes the root and the
+        // preferences store process-wide, so work outside the task (SwiftUI tasks, main-queue callbacks) cannot reach
+        // the real Application Support or Caches.
+        return FlayerUITestEnvironment.$renderRoot.withValue(root) {
+            let defaults = FlayerInMemoryDefaults()
+            return FlayerUITestEnvironment.$renderDefaults.withValue(defaults) {
+                let preferences = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL)
+                return FlayerPreferencesStore.$scopedStore.withValue(preferences) {
+                    guard processWide else { return renderAll(options: options, names: names, out: out, work: work) }
+                    return FlayerUITestEnvironment.withProcessWideRoot(root) {
+                        FlayerUITestEnvironment.withProcessWideDefaults(defaults) {
+                            FlayerPreferencesStore.withProcessWideStore(preferences) {
+                                renderAll(options: options, names: names, out: out, work: work)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func renderAll(options: FlayerRenderOptions, names: [String], out: URL, work: URL) -> Int32 {
         FlayerSnapshotMode.isActive = true
-        // Saving interface options (a surface may switch one on) writes the isolated preferences domain, which lives outside
-        // the work folder. Drop it with the folder, on every way out of this function.
-        defer { FlayerSnapshotMode.isActive = false; FlayerAccessibility.overrides = .none; FlayerUITestEnvironment.removeOwnDefaultsDomain() }
+        // Interface options and command defaults stay in the injected `FlayerInMemoryDefaults` for this run,
+        // so no persistent `UserDefaults` domain or plist file is created.
+        defer { FlayerSnapshotMode.isActive = false; FlayerAccessibility.overrides = .none }
         FlayerAccessibility.overrides = options.accessibilityOverride
         // No Dock icon, no menu bar, no focus: the process never becomes a visible application.
         let application = NSApplication.shared
         application.setActivationPolicy(.prohibited)
         // Values that views read from the real preferences domain come from an isolated argument domain instead.
-        UserDefaults.standard.setVolatileDomain(["flayer.palette.recent": "", "flayer.translate.engine": "apple", "flayer.translate.target": "zh-Hans",
+        let defaults = UserDefaults.standard
+        let originalArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer {
+            defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            defaults.setVolatileDomain(originalArguments, forName: UserDefaults.argumentDomain)
+        }
+        defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(["flayer.palette.recent": "", "flayer.translate.engine": "apple", "flayer.translate.target": "zh-Hans",
                                                  "flayer.translate.deeplxEndpoint": ""], forName: UserDefaults.argumentDomain)
 
         let fixture: FlayerRenderFixture
@@ -69,7 +106,10 @@ enum FlayerRenderUI {
             let frames: [FlayerRenderImages.Frame?] = surface.overVideo ? FlayerRenderImages.Frame.allCases.filter { $0 != .white }.map { Optional($0) } : [surface.fixedFrame]
             for frame in frames {
                 for appearance in options.appearances {
-                    let env = FlayerRenderEnv(fixture: fixture, options: options, appearance: appearance, frame: frame,
+                    var surfaceOptions = options
+                    if surface.forcesIncreaseContrast { surfaceOptions.increaseContrast = true }
+                    FlayerAccessibility.overrides = surfaceOptions.accessibilityOverride
+                    let env = FlayerRenderEnv(fixture: fixture, options: surfaceOptions, appearance: appearance, frame: frame,
                                               size: options.size.flatMap { surface.usesWindowSize ? $0 : nil } ?? surface.size)
                     do {
                         let entry = try render(surface, env: env, out: out)
@@ -87,7 +127,6 @@ enum FlayerRenderUI {
         // The fixture data root is scratch: nothing in it is worth keeping.
         _ = fixture
         fixture.library.close()
-        try? FileManager.default.removeItem(at: work)
         print("Rendered \(index.count) pictures to \(out.path)" + (failures > 0 ? " (\(failures) failed)" : ""))
         return failures > 0 ? 1 : 0
     }
@@ -137,6 +176,10 @@ enum FlayerRenderUI {
         // Key without being shown, so that controls draw as they do in the front window.
         if built.titled { window.makeKey() }
         settle(window)
+        if let prepare = built.prepareCapture {
+            prepare(window)
+            settle(window)
+        }
         let target: NSView = built.titled ? (window.contentView?.superview ?? built.view) : built.view
         guard let rep = stableCapture(window, target) else { throw RenderError(description: "bitmap capture failed") }
         guard let png = rep.representation(using: .png, properties: [:]) else { throw RenderError(description: "PNG encoding failed") }
@@ -144,15 +187,20 @@ enum FlayerRenderUI {
         try png.write(to: out.appendingPathComponent(base + ".png"))
         var flags = env.options.accessibilityFlags
         if env.options.legacyMaterials { flags.append("legacy-materials") }
-        let sidecar: [String: Any] = [
+        var notes = built.notes
+        if let collect = built.collectNotes { notes.append(contentsOf: collect(window)) }
+        var sidecar: [String: Any] = [
             "surface": surface.name, "group": surface.group, "appearance": env.appearance.rawValue,
             "windowAppearance": (window.appearance?.name.rawValue ?? "system"), "appearanceLockedByTheWindow": locked,
-            "frame": env.frame?.rawValue ?? NSNull(), "flags": flags, "language": env.options.language?.rawValue ?? NSNull(), "textSize": env.options.textSize?.rawValue ?? FlayerTextSize.standard.rawValue,
+            "frame": env.frame?.rawValue ?? NSNull(), "flags": flags, "language": env.options.language?.rawValue ?? NSNull(),
+            "textSize": env.options.textSize?.rawValue ?? FlayerPreferencesStore.shared.value.interfaceTextSize.rawValue,
             "size": ["width": Int(target.bounds.width), "height": Int(target.bounds.height), "scale": Int(backingScale),
                      "pixelsWide": rep.pixelsWide, "pixelsHigh": rep.pixelsHigh],
             "standIns": FlayerSnapshotRecorder.used() + built.standIns,
-            "notes": built.notes, "file": base + ".png",
+            "notes": notes, "file": base + ".png",
         ]
+        // Only the latin mode adds its key, so that a run in the default mode writes the same JSON as before the option existed.
+        if env.options.sampleText == .latin { sidecar["sampleText"] = env.options.sampleText.rawValue }
         try JSONSerialization.data(withJSONObject: sidecar, options: [.prettyPrinted, .sortedKeys]).write(to: out.appendingPathComponent(base + ".json"))
         window.contentView = nil
         window.close()
@@ -240,6 +288,10 @@ struct FlayerRenderBuilt {
     var configureWindow: ((NSWindow) -> Void)?
     var standIns: [String] = []
     var notes: [String] = []
+    /// Optional hook run after the first settle pass and before capture (e.g., scrolling a grouped form to a target offset).
+    var prepareCapture: ((NSWindow) -> Void)?
+    /// Optional hook run after capture to record measured layout facts (such as pinned button frames) into the JSON sidecar notes.
+    var collectNotes: ((NSWindow) -> [String])?
 }
 
 /// One photographable surface.
@@ -253,5 +305,7 @@ struct FlayerRenderSurface {
     var overVideo = false
     /// One fixed picture behind the surface (the white frame of the reading-panel surfaces); it does not add to the file name.
     var fixedFrame: FlayerRenderImages.Frame?
+    /// The surface is photographed with Increase Contrast whatever the run asks for (its picture name says so, as `--increase-contrast` does).
+    var forcesIncreaseContrast = false
     let build: @MainActor (FlayerRenderEnv) throws -> FlayerRenderBuilt
 }

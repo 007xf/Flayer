@@ -467,9 +467,7 @@ public final class ThemeManager: ObservableObject {
     }
 
     private static func makeSupportDirectory() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer", isDirectory: true)
-            .appendingPathComponent("Themes", isDirectory: true)
+        let base = FlayerStorageLocations.applicationSupport.appendingPathComponent("Themes", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
     }

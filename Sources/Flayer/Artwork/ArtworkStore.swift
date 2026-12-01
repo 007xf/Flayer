@@ -6,6 +6,12 @@ import CryptoKit
 public struct ArtworkDirectories: Equatable, Sendable {
     public var cache: URL
     public var userImages: URL
+    var titleDetails: URL {
+        cache.deletingLastPathComponent().appendingPathComponent(cache.lastPathComponent + "-TitleDetails", isDirectory: true)
+    }
+    var driveFrames: URL {
+        cache.appendingPathComponent(DriveFrameCache.folderName, isDirectory: true)
+    }
 
     public init(cache: URL, userImages: URL) {
         self.cache = cache
@@ -15,10 +21,10 @@ public struct ArtworkDirectories: Equatable, Sendable {
     /// `~/Library/Caches/Flayer/Artwork` and `~/Library/Application Support/Flayer/Artwork`, resolved the same
     /// way the library resolves its own folder (so a scratch home keeps test runs inside the scratch home).
     public static func standard(fileManager: FileManager = .default) -> ArtworkDirectories {
-        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return ArtworkDirectories(cache: caches.appendingPathComponent("Flayer/Artwork", isDirectory: true),
-                                  userImages: support.appendingPathComponent("Flayer/Artwork", isDirectory: true))
+        let caches = FlayerStorageLocations.caches(using: fileManager)
+        let support = FlayerStorageLocations.applicationSupport(using: fileManager)
+        return ArtworkDirectories(cache: caches.appendingPathComponent("Artwork", isDirectory: true),
+                                  userImages: support.appendingPathComponent("Artwork", isDirectory: true))
     }
 
     /// For a library database that is not in the standard place: folders next to it.
@@ -154,13 +160,28 @@ public final class ArtworkStore: @unchecked Sendable {
     private let lock = NSLock()
     private let clock: @Sendable () -> Date
     private let fileManager = FileManager.default
+    private let detailPolicy: TitleDetailCachePolicy
+    private let detailFiles: TitleDetailCacheFiles
     /// Counts clears of automatic data (clear history, clear cache). Work that began before a clear must not write after it.
     /// Shared by every store object on the same database file, because the library and the resolver each own one.
     private let clears: ClearCounter
+    private var frameWorkEpoch = 0
+    private var frameWorkEnabled = true
+    private var playingSource: URL?
+    private var remoteSamples: [URL: (UUID, Task<PosterFrameOutcome, Never>)] = [:]
     private var hasContentColumns = false
 
-    public init(databaseURL: URL, directories: ArtworkDirectories, cacheLimit: Int = ArtworkStore.defaultCacheLimit,
+    public convenience init(databaseURL: URL, directories: ArtworkDirectories, cacheLimit: Int = ArtworkStore.defaultCacheLimit,
                 clock: @escaping @Sendable () -> Date = { Date() }) throws {
+        try self.init(databaseURL: databaseURL, directories: directories, cacheLimit: cacheLimit, clock: clock,
+                      detailPolicy: .standard, detailFiles: .live)
+    }
+
+    init(databaseURL: URL, directories: ArtworkDirectories, cacheLimit: Int = ArtworkStore.defaultCacheLimit,
+         clock: @escaping @Sendable () -> Date = { Date() }, detailPolicy: TitleDetailCachePolicy,
+         detailFiles: TitleDetailCacheFiles) throws {
+        self.detailPolicy = detailPolicy
+        self.detailFiles = detailFiles
         self.directories = directories
         self.cacheLimit = max(1, cacheLimit)
         self.clock = clock
@@ -168,7 +189,9 @@ public final class ArtworkStore: @unchecked Sendable {
         self.clears = ClearCounter.shared(forPath: databaseURL.standardizedFileURL.path)
         guard database.tableExists("media_identity"), database.tableExists("artwork") else { throw ArtworkStoreError.notMigrated }
         ensureContentColumns()
-        removeRetiredFolders()
+        removeRetiredFolders(for: directories.cache)
+        removeRetiredFolders(for: directories.titleDetails)
+        detailCache.prune(generation: clears.value)
     }
 
     public func close() { database.close() }
@@ -188,6 +211,109 @@ public final class ArtworkStore: @unchecked Sendable {
     /// Changes whenever automatic data is cleared. A caller reads it before it starts working and hands it back
     /// to `store` / `saveIdentity`, which refuse to write when a clear happened in between.
     public var currentGeneration: Int { clears.value }
+
+    var frameWorkToken: Int? {
+        lock.withLock { frameWorkEnabled ? frameWorkEpoch : nil }
+    }
+
+    func setFrameWorkEnabled(_ enabled: Bool) {
+        lock.withLock {
+            guard frameWorkEnabled != enabled else { return }
+            frameWorkEnabled = enabled
+            frameWorkEpoch &+= 1
+            if !enabled { cancelRemoteSamplesLocked() }
+        }
+    }
+
+    func setArtworkPlaybackSource(_ url: URL?) {
+        lock.withLock {
+            playingSource = url
+            if let url { remoteSamples[url]?.1.cancel() }
+        }
+    }
+
+    func sampleRemote(_ url: URL, generation: Int, frameToken: Int,
+                      operation: @escaping @Sendable () async -> PosterFrameOutcome) async -> PosterFrameOutcome {
+        let sample: (UUID, Task<PosterFrameOutcome, Never>)? = lock.withLock {
+            guard frameWorkEnabled, frameWorkEpoch == frameToken, generation == clears.value,
+                  playingSource != url else { return nil }
+            if let running = remoteSamples[url] { return running }
+            let task = Task { await operation() }
+            let entry = (UUID(), task)
+            remoteSamples[url] = entry
+            return entry
+        }
+        guard let (id, task) = sample else {
+            return .none(reason: "remote sampling deferred during playback", candidates: [])
+        }
+        let outcome = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        return lock.withLock {
+            if remoteSamples[url]?.0 == id { remoteSamples[url] = nil }
+            if task.isCancelled {
+                return .none(reason: "remote sampling deferred during playback", candidates: [])
+            }
+            return outcome
+        }
+    }
+
+    private func cancelRemoteSamplesLocked() {
+        for (_, task) in remoteSamples.values { task.cancel() }
+        remoteSamples.removeAll()
+    }
+
+    // MARK: Playback frames
+
+    static let playbackFrameLimit = 24
+    private static let playbackFrameEdge = 480
+    private var playbackFramesDirectory: URL {
+        directories.cache.appendingPathComponent("PlaybackFrames", isDirectory: true)
+    }
+
+    private func playbackFrameURL(for url: URL) -> URL {
+        let version = url.isFileURL ? PosterFrameSampler.fileStamp(of: url) : ""
+        let identity = url.isFileURL ? url.standardizedFileURL.absoluteString : url.absoluteString
+        let digest = SHA256.hash(data: Data((identity + "\u{1}" + version).utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined() + ".ppm"
+        return playbackFramesDirectory.appendingPathComponent(name)
+    }
+
+    func savePlaybackFrame(_ frame: RGBFrame, for url: URL, generation: Int, frameToken: Int) -> Bool {
+        guard max(frame.width, frame.height) <= Self.playbackFrameEdge else { return false }
+        let target = playbackFrameURL(for: url)
+        var data = Data("P6\n\(frame.width) \(frame.height)\n255\n".utf8)
+        data.append(contentsOf: frame.pixels)
+        return lock.withLock {
+            guard frameWorkEnabled, frameWorkEpoch == frameToken, generation == clears.value else { return false }
+            do {
+                try fileManager.createDirectory(at: playbackFramesDirectory, withIntermediateDirectories: true)
+                try data.write(to: target, options: .atomic)
+                let others = try fileManager.contentsOfDirectory(at: playbackFramesDirectory, includingPropertiesForKeys: [.contentModificationDateKey])
+                    .filter { $0 != target }
+                    .map { ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+                    .sorted { $0.1 > $1.1 }
+                for (old, _) in others.dropFirst(Self.playbackFrameLimit - 1) { try? fileManager.removeItem(at: old) }
+                return true
+            } catch { return false }
+        }
+    }
+
+    func playbackFrame(for url: URL, generation: Int, frameToken: Int) -> RGBFrame? {
+        let target = playbackFrameURL(for: url)
+        return lock.withLock {
+            guard frameWorkEnabled, frameWorkEpoch == frameToken, generation == clears.value,
+                  let data = try? Data(contentsOf: target) else { return nil }
+            return RGBFrame.parsePPM(data, maximumPixels: Self.playbackFrameEdge * Self.playbackFrameEdge)?.frame
+        }
+    }
+
+    func hasPlaybackFrame(for url: URL) -> Bool {
+        let target = playbackFrameURL(for: url)
+        return lock.withLock { frameWorkEnabled && fileManager.fileExists(atPath: target.path) }
+    }
+
+    var detailCache: TitleDetailCache {
+        TitleDetailCache(directory: directories.titleDetails, clears: clears, policy: detailPolicy, files: detailFiles, clock: clock)
+    }
 
     // MARK: Identity rows
 
@@ -300,14 +426,32 @@ public final class ArtworkStore: @unchecked Sendable {
 
     // MARK: Writing artwork
 
+    func refreshGeneratedStamp(_ existing: ArtworkRecord, stamp: String, renewedOnlineAttempt: Bool,
+                               generation: Int, frameToken: Int) -> ArtworkRecord? {
+        lock.withLock {
+            guard frameWorkEnabled, frameWorkEpoch == frameToken, generation == clears.value,
+                  var current = recordsLocked([existing.titleKey])[existing.titleKey],
+                  current.source == .generated, current.fileName == existing.fileName,
+                  current.sourceStamp == existing.sourceStamp, !current.userLocked else { return nil }
+            current.sourceStamp = stamp
+            if renewedOnlineAttempt { current.fetchedAt = clock() }
+            do {
+                try database.run("UPDATE artwork SET source_stamp = ?, fetched_at = ? WHERE title_key = ?",
+                                 [.text(stamp), .real(current.fetchedAt.timeIntervalSince1970), .text(current.titleKey)])
+                return current
+            } catch { return nil }
+        }
+    }
+
     /// Stores a fetched, extracted or generated picture for a key (not for user images or misses).
     @discardableResult
     public func store(_ image: NormalizedArtwork, key: String, source: ArtworkSource, provider: String = "", providerID: String = "",
                       expiresAt: Date? = nil, sourceStamp: String = "", contentFacts: PosterContentFacts? = nil,
-                      ifGeneration expected: Int? = nil) throws -> ArtworkRecord {
+                      ifGeneration expected: Int? = nil, ifFrameToken frameToken: Int? = nil) throws -> ArtworkRecord {
         guard source != .user, source != .miss, !key.isEmpty else { throw ArtworkStoreError.unsupported }
         lock.lock(); defer { lock.unlock() }
         if let expected, expected != clears.value { throw ArtworkStoreError.cleared }
+        if let frameToken, !frameWorkEnabled || frameToken != frameWorkEpoch { throw ArtworkStoreError.cleared }
         let existing = recordsLocked([key])[key]
         if let existing, existing.userLocked {
             if existing.source == .user { throw ArtworkStoreError.locked }
@@ -449,8 +593,11 @@ public final class ArtworkStore: @unchecked Sendable {
     /// a match the user chose keeps its provider id (and is fetched again).
     public func clearCache() {
         lock.lock(); defer { lock.unlock() }
-        clears.increment()
-        retireCacheFolder()
+        clearDetailCache()
+        DriveFrameCache.clear(in: directories)
+        cancelRemoteSamplesLocked()
+        try? fileManager.removeItem(at: playbackFramesDirectory)
+        retireCacheFolder(directories.cache)
         _ = try? database.run("DELETE FROM artwork WHERE source != 'user' AND user_locked = 0")
         _ = try? database.run("UPDATE artwork SET file = '', file_size = 0, width = 0, height = 0, expires_at = ? WHERE source != 'user' AND user_locked = 1",
                               [.real(clock().timeIntervalSince1970)])
@@ -462,7 +609,9 @@ public final class ArtworkStore: @unchecked Sendable {
     @discardableResult
     public func clearOnlineArtwork() -> Int {
         lock.lock(); defer { lock.unlock() }
-        clears.increment()
+        clearDetailCache()
+        DriveFrameCache.clear(in: directories)
+        cancelRemoteSamplesLocked()
         guard let rows = try? database.query("SELECT * FROM artwork WHERE source = 'online'") else { return 0 }
         for row in rows {
             guard let record = Self.record(from: row) else { continue }
@@ -498,12 +647,20 @@ public final class ArtworkStore: @unchecked Sendable {
     /// 清除播放历史: all identification rows, and every artwork record and file that is not a user's own image.
     public func clearAutomatic() throws {
         lock.lock(); defer { lock.unlock() }
-        clears.increment()
+        clearDetailCache()
+        DriveFrameCache.clear(in: directories)
+        cancelRemoteSamplesLocked()
+        // Playback frames are small and bounded. Delete them before returning, including when SQL fails.
+        try? fileManager.removeItem(at: playbackFramesDirectory)
         try database.transaction {
             try database.run("DELETE FROM media_identity")
             try database.run("DELETE FROM artwork WHERE source != 'user'")
         }
-        retireCacheFolder()
+        retireCacheFolder(directories.cache)
+    }
+
+    private func clearDetailCache() {
+        clears.increment { retireCacheFolder(directories.titleDetails, removeNowOnFailure: true) }
     }
 
     // MARK: Files
@@ -529,13 +686,16 @@ public final class ArtworkStore: @unchecked Sendable {
     /// Takes the cache folder out of use with one rename and deletes it on a background queue, so clearing never
     /// waits for thousands of file deletions (the caller may be the main actor). The folder is made again by the
     /// next write. A folder left behind by a quit in the middle is removed at the next start.
-    private func retireCacheFolder() {
-        let folder = directories.cache
+    private func retireCacheFolder(_ folder: URL, removeNowOnFailure: Bool = false) {
         guard fileManager.fileExists(atPath: folder.path) else { return }
         let retired = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + Self.retiredMarker + UUID().uuidString, isDirectory: true)
         do {
             try fileManager.moveItem(at: folder, to: retired)
         } catch {
+            if removeNowOnFailure {
+                try? fileManager.removeItem(at: folder)
+                return
+            }
             // Could not rename: fall back to deleting the files one by one, still off this thread.
             let urls = (try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
             DispatchQueue.global(qos: .utility).async { for url in urls { try? FileManager.default.removeItem(at: url) } }
@@ -546,9 +706,9 @@ public final class ArtworkStore: @unchecked Sendable {
 
     private static let retiredMarker = ".retired-"
 
-    private func removeRetiredFolders() {
-        let parent = directories.cache.deletingLastPathComponent()
-        let prefix = directories.cache.lastPathComponent + Self.retiredMarker
+    private func removeRetiredFolders(for folder: URL) {
+        let parent = folder.deletingLastPathComponent()
+        let prefix = folder.lastPathComponent + Self.retiredMarker
         guard let urls = try? fileManager.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
         let stale = urls.filter { $0.lastPathComponent.hasPrefix(prefix) }
         guard !stale.isEmpty else { return }
@@ -558,7 +718,11 @@ public final class ArtworkStore: @unchecked Sendable {
     private func sweepOrphans() {
         guard let urls = try? fileManager.contentsOfDirectory(at: directories.cache, includingPropertiesForKeys: nil), !urls.isEmpty else { return }
         let known = Set(((try? database.query("SELECT file FROM artwork WHERE file != ''")) ?? []).compactMap { $0["file"]?.stringValue })
-        for url in urls where !known.contains(url.lastPathComponent) { try? fileManager.removeItem(at: url) }
+        for url in urls where url.lastPathComponent != playbackFramesDirectory.lastPathComponent
+            && url.lastPathComponent != DriveFrameCache.folderName
+            && !known.contains(url.lastPathComponent) {
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     // MARK: Rows
@@ -644,7 +808,7 @@ public final class ArtworkStore: @unchecked Sendable {
 }
 
 /// A counter per database file, shared by all `ArtworkStore` objects that open it.
-private final class ClearCounter: @unchecked Sendable {
+final class ClearCounter: @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var counters: [String: ClearCounter] = [:]
 
@@ -659,5 +823,15 @@ private final class ClearCounter: @unchecked Sendable {
     private let guardLock = NSLock()
     private var count = 0
     var value: Int { guardLock.lock(); defer { guardLock.unlock() }; return count }
-    func increment() { guardLock.lock(); count += 1; guardLock.unlock() }
+    func increment(clearing: () -> Void) {
+        guardLock.lock(); defer { guardLock.unlock() }
+        count += 1
+        clearing()
+    }
+
+    func withGeneration<Value>(_ expected: Int, _ work: () -> Value?) -> Value? {
+        guardLock.lock(); defer { guardLock.unlock() }
+        guard expected == count else { return nil }
+        return work()
+    }
 }

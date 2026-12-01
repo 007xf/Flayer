@@ -216,6 +216,98 @@ class AudioDataFiles(unittest.TestCase):
             self.assertEqual(len(records.audio_data_bundle_problems(index, scratch)), 1)  # the notice is missing; no file is demanded of an empty record
 
 
+class ModelDataFiles(unittest.TestCase):
+    """third_party/model-data: the bundled VAD model, its MIT text and its record."""
+
+    def setUp(self):
+        self.folder = REPO / "third_party/model-data"
+        self.index = json.loads((self.folder / "index.json").read_text(encoding="utf-8"))
+        self.entry = self.index["files"][0]
+
+    def test_the_committed_model_matches_its_record(self):
+        self.assertEqual(records.model_data_problems(self.index, self.folder), [])
+
+    def test_the_record_pins_the_catalogue_file_and_the_upstream_licence(self):
+        entry = self.entry
+        self.assertEqual((entry["file"], entry["dest"]), ("ggml-silero-v5.1.2.bin", "ModelData/ggml-silero-v5.1.2.bin"))
+        self.assertEqual((entry["bytes"], entry["sha256"]), (885098, "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"))
+        self.assertEqual(entry["source"]["downloadURL"], "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin")
+        self.assertEqual(entry["source"]["licenceURL"], "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/LICENSE")
+        self.assertEqual((entry["licence"], entry["licenceFileBytes"]), ("MIT", 1075))
+        self.assertEqual(entry["licenceFileSHA256"], "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b")
+        self.assertFalse(entry["modified"])
+        licence = (self.folder / entry["licenceFile"]).read_text(encoding="utf-8")
+        self.assertTrue(licence.startswith("MIT License\n\nCopyright (c) 2020-present Silero Team\n"))
+        self.assertIn(entry["copyright"], "\n".join(self.index["attribution"]))
+
+    def test_the_file_is_a_ggml_file(self):
+        self.assertEqual((self.folder / self.entry["file"]).read_bytes()[:4], b"lmgg")
+
+    def test_a_missing_or_changed_file_is_reported(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = pathlib.Path(scratch)
+            self.assertEqual(len(records.model_data_problems(self.index, folder)), 2)  # model and licence missing
+            (folder / self.entry["file"]).write_bytes(b"x" * self.entry["bytes"])
+            (folder / self.entry["licenceFile"]).write_bytes((self.folder / self.entry["licenceFile"]).read_bytes())
+            self.assertEqual(records.model_data_problems(self.index, folder),
+                             ["third_party/model-data/%s differs from its recorded size and SHA-256" % self.entry["file"]])
+
+    def test_an_empty_record_is_refused(self):
+        self.assertEqual(records.model_data_problems({}, REPO), ["third_party/model-data/index.json lists no model file"])
+
+    def test_a_record_without_licence_attribution_or_folder_is_refused(self):
+        index = copy.deepcopy(self.index)
+        index["files"][0]["licence"] = "unknown"
+        index["files"][0]["dest"] = "Other/ggml-silero-v5.1.2.bin"
+        problems = records.model_data_problems(index, self.folder)
+        self.assertTrue(any("statement of change" in x for x in problems) and any("must be copied to ModelData/" in x for x in problems), problems)
+        index = copy.deepcopy(self.index)
+        index["attribution"] = [line.replace(self.entry["copyright"], "") for line in index["attribution"]]
+        self.assertTrue(any("lacks the copyright line" in x for x in records.model_data_problems(index, self.folder)))
+        index["attribution"] = []
+        self.assertIn("third_party/model-data/index.json has no attribution lines", records.model_data_problems(index, self.folder))
+
+    def assemble(self, resources: pathlib.Path):
+        data = resources / records.MODEL_DATA_FOLDER
+        licences = resources / "Licenses" / records.MODEL_LICENCE_FOLDER
+        data.mkdir(parents=True)
+        licences.mkdir(parents=True)
+        (data / self.entry["file"]).write_bytes((self.folder / self.entry["file"]).read_bytes())
+        (licences / self.entry["licenceFile"]).write_bytes((self.folder / self.entry["licenceFile"]).read_bytes())
+        (licences / records.MODEL_NOTICE_FILE).write_text(records.notice_text(self.index), encoding="utf-8")
+
+    def test_a_complete_bundle_passes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assemble(pathlib.Path(scratch))
+            self.assertEqual(records.model_data_bundle_problems(self.index, scratch), [])
+
+    def test_a_bundle_without_the_model_fails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            resources = pathlib.Path(scratch)
+            self.assemble(resources)
+            (resources / records.MODEL_DATA_FOLDER / self.entry["file"]).unlink()
+            self.assertEqual(records.model_data_bundle_problems(self.index, resources), ["the bundle has no ModelData/" + self.entry["file"]])
+
+    def test_a_changed_model_or_a_missing_licence_or_notice_fails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            resources = pathlib.Path(scratch)
+            self.assemble(resources)
+            data = resources / records.MODEL_DATA_FOLDER / self.entry["file"]
+            content = data.read_bytes()
+            data.write_bytes(content[:-1] + bytes([content[-1] ^ 0xFF]))  # the model's last byte is already 0, so flip it
+            licences = resources / "Licenses" / records.MODEL_LICENCE_FOLDER
+            (licences / self.entry["licenceFile"]).unlink()
+            (licences / records.MODEL_NOTICE_FILE).write_text("short", encoding="utf-8")
+            self.assertEqual(len(records.model_data_bundle_problems(self.index, resources)), 3)
+
+    def test_an_empty_record_makes_every_bundle_fail_the_notice_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assertEqual(len(records.model_data_bundle_problems({}, scratch)), 1)
+
+    def test_the_record_holds_no_machine_path(self):
+        self.assertNotIn(HOME_PREFIX, (self.folder / "index.json").read_text(encoding="utf-8"))
+
+
 class FilterListing(unittest.TestCase):
     LISTING = """Filters:
   T.. = Timeline support
@@ -402,6 +494,52 @@ class FailClosedGates(unittest.TestCase):
         self.assertTrue(records.bundle_ffmpeg_problems({**good, "version": "9.0.1"}, SOURCE_BUILT))
 
 
+class RuntimePrefixPath(unittest.TestCase):
+    def prefix_at(self, folder, recorded):
+        import json
+        folder.mkdir(parents=True)
+        (folder / "runtime-manifest.json").write_text(json.dumps({"prefix": str(recorded)}), encoding="utf-8")
+        return folder
+
+    def test_a_prefix_used_where_it_was_created_is_its_resolved_folder(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            prefix = self.prefix_at(base / "r3" / "prefix", base / "r3" / "prefix")
+            self.assertEqual(records.runtime_prefix_path(prefix), prefix)
+
+    def test_a_link_left_at_the_old_place_keeps_the_recorded_path(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            old_place = base / "old" / "tree"
+            prefix = self.prefix_at(base / "new" / "tree" / "r3" / "prefix", old_place / "r3" / "prefix")
+            old_place.parent.mkdir()
+            old_place.symlink_to(base / "new" / "tree")
+            found = records.runtime_prefix_path(prefix)
+            self.assertEqual(found, old_place / "r3" / "prefix", "the recorded path, not the resolved one")
+            self.assertEqual(records.runtime_prefix_path(old_place / "r3" / "prefix"), old_place / "r3" / "prefix", "also when the old path is given")
+            self.assertFalse(records.foreign_dependency(old_place / "r3" / "prefix" / "lib" / "libx.dylib", found), "files reached through the link are inside")
+
+    def test_a_moved_prefix_without_a_link_is_not_excused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            prefix = self.prefix_at(base / "new" / "prefix", base / "gone" / "prefix")
+            self.assertEqual(records.runtime_prefix_path(prefix), prefix, "the recorded place does not exist: the verification must refuse it")
+            (base / "gone" / "prefix").mkdir(parents=True)
+            self.assertEqual(records.runtime_prefix_path(prefix), prefix, "the recorded place is another folder")
+
+    def test_a_missing_or_broken_manifest_gives_the_resolved_folder(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            (base / "empty").mkdir()
+            self.assertEqual(records.runtime_prefix_path(base / "empty"), base / "empty")
+            (base / "empty" / "runtime-manifest.json").write_text("not json", encoding="utf-8")
+            self.assertEqual(records.runtime_prefix_path(base / "empty"), base / "empty")
+
+    def test_the_packager_takes_its_prefix_path_from_this_rule(self):
+        text = (SCRIPTS / "package-flayer.py").read_text(encoding="utf-8")
+        self.assertIn("RUNTIME_PREFIX = release_records.runtime_prefix_path(a.runtime_prefix)", text)
+
+
 class DependenciesOutsideThePrefix(unittest.TestCase):
     def test_only_files_below_the_prefix_are_accepted(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -517,6 +655,27 @@ class Wiring(unittest.TestCase):
     def test_the_headline_of_the_packager_names_the_source_built_ffmpeg(self):
         self.assertIn("source-built component of the runtime prefix", self.packager)
         self.assertRegex(self.packager, re.compile(r"surround data file"))
+
+
+class ModelDataPackagerWiringTextLevel(unittest.TestCase):
+    """Text-level wiring checks only (checklist T4): package-flayer.py is a script that cannot run here, so these read its source. They do not
+    prove that a bundle was packaged; the copy step has not run on a real package."""
+
+    packager = (SCRIPTS / "package-flayer.py").read_text(encoding="utf-8")
+
+    def test_text_level_the_record_is_checked_before_copying_and_the_bundle_before_and_after_signing(self):
+        self.assertIn("release_records.model_data_problems(model_data_index, root / 'third_party/model-data')", self.packager)
+        self.assertEqual(self.packager.count("model_data_bundle_problems("), 2)
+        self.assertIn("refuse_bundle('the finished bundle has no valid model data", self.packager)
+        self.assertLess(self.packager.index("release_records.model_data_problems("), self.packager.index("model_licence_dir = "))
+
+    def test_text_level_the_model_goes_to_the_folder_the_application_reads(self):
+        self.assertIn("resources / release_records.MODEL_DATA_FOLDER / pathlib.Path(entry['dest']).name", self.packager)
+        self.assertIn("shutil.copy2(root / 'third_party/model-data' / entry['licenceFile'], model_licence_dir / entry['licenceFile'])", self.packager)
+        self.assertIn("release_records.MODEL_NOTICE_FILE).write_text(release_records.notice_text(model_data_index)", self.packager)
+        self.assertIn("'modelData': [", self.packager)
+        locator = (REPO / "Sources/Flayer/Subtitles/ModelDataLocator.swift").read_text(encoding="utf-8")
+        self.assertIn('bundleFolderName = "%s"' % records.MODEL_DATA_FOLDER, locator)
 
 
 if __name__ == "__main__":

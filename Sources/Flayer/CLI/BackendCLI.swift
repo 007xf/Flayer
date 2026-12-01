@@ -395,7 +395,7 @@ extension BackendCLI {
         defer { try? FileManager.default.removeItem(at:directory) }
         let suite = "flayer.memory.acceptance."+UUID().uuidString
         guard let defaults = UserDefaults(suiteName:suite) else { throw CLIError.message("Could not create isolated acceptance defaults.") }
-        defer { defaults.removePersistentDomain(forName:suite) }
+        defer { FlayerIsolatedDefaults.removeDomain(suite, defaults: defaults) }
         var prefs = FlayerSystemCommandService.Preferences();prefs.preventScreensaver = false;prefs.similarFiles = .selected
         defaults.set(try JSONEncoder().encode(prefs),forKey:FlayerSystemCommandService.defaultsKey)
         let library = MediaLibrary(databaseURL:directory.appendingPathComponent("01 library.sqlite"))

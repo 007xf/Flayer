@@ -88,12 +88,36 @@ struct PackagingTests {
     }
 
     @Test func theReleaseClaimsMacOS15OnAppleSiliconAndSaysWhatWasTested() throws {
-        for readme in ["README.md"] {
+        let stubs = Self.root.appendingPathComponent("scripts/public-export-stubs").path
+        let inFullTree = FileManager.default.fileExists(atPath: stubs)  // an export has the public documents at its root instead
+        if inFullTree {
+            // The full tree's own README.md is one document in both languages. An export replaces it with the English public
+            // README, which carries no Chinese sentence and is checked below.
+            let readme = "README.md"
             let text = try String(contentsOf: Self.root.appendingPathComponent(readme), encoding: .utf8)
             #expect(text.contains("macOS 15.0 or later"), "\(readme)")
             #expect(text.contains("macOS 15.0 及以上"), "\(readme)")
             #expect(text.contains("macOS 27.2"), "\(readme) must say where the application was run")
             #expect(!text.contains("needs macOS 27.2 or later"), "\(readme)")
+        }
+        // The public edition's README.md and README.zh-CN.md (the export puts them at its root; package-flayer.py looks for the English
+        // phrase in README.md and the Chinese phrase in README.zh-CN.md, each document in its own language).
+        let english = try String(contentsOf: Self.root.appendingPathComponent(inFullTree ? "scripts/public-export-stubs/README.md" : "README.md"), encoding: .utf8)
+        let chinese = try String(contentsOf: Self.root.appendingPathComponent(inFullTree ? "scripts/public-export-stubs/README.zh-CN.md" : "README.zh-CN.md"), encoding: .utf8)
+        #expect(english.contains("macOS 15.0 or later") && english.contains("macOS 27.2"))
+        #expect(!english.contains("及以上"), "the English document carries no Chinese sentence")
+        #expect(!english.contains("needs macOS 27.2 or later"))
+        #expect(chinese.contains("macOS 15.0 及以上") && chinese.contains("macOS 27.2") && !chinese.contains("需要 macOS 27.2"))
+        // Every picture the two documents name exists; the English one names only docs/images/en, the Chinese one only docs/images/zh-Hans.
+        let pattern = try NSRegularExpression(pattern: "docs/images/[A-Za-z0-9_./-]+")
+        for (name, text, language, other) in [("README.md", english, "en", "zh-Hans"), ("README.zh-CN.md", chinese, "zh-Hans", "en")] {
+            let paths = pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+            #expect(!paths.isEmpty, "\(name)")
+            for path in paths {
+                #expect(FileManager.default.fileExists(atPath: Self.root.appendingPathComponent(path).path), "\(name) names a missing picture: \(path)")
+                #expect(path.hasPrefix("docs/images/\(language)/"), "\(name) names a picture of another language: \(path)")
+            }
+            #expect(!text.contains("docs/images/\(other)/"), "\(name)")
         }
         let record = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: Self.root.appendingPathComponent("third_party/homebrew-formulae.json"))) as? [String: Any])
         let formulae = try #require(record["formulae"] as? [String: [String: Any]])
@@ -170,7 +194,16 @@ struct PackagingTests {
         let folder = Self.root.appendingPathComponent("third_party/licenses")
         let index = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("index.json"))) as? [String: Any])
         let entries = (index["texts"] as? [[String: Any]] ?? []) + (index["helperTexts"] as? [[String: Any]] ?? []) + (index["fontTexts"] as? [[String: Any]] ?? [])
-        #expect(entries.count >= 15, "the nine earlier texts and the four libmysofa notices")
+        // The exact list: a text that disappears or appears without this line changing is a failure. ncurses left it with
+        // the helpers that are frozen on the project's own CPython (the system library is used; nothing of ncurses is bundled).
+        #expect(Set(entries.compactMap { $0["file"] as? String }) == [
+            "gettext-1.0-libintl-LGPL-2.1.txt", "svt-av1-4.3.0-PATENTS.md", "libvpx-1.17.0-PATENTS.txt", "dav1d-1.5.4-PATENTS.txt",
+            "shaderc-2026.4-glslang-LICENSE.txt", "shaderc-2026.4-SPIRV-Tools-LICENSE.txt",
+            "libmysofa-1.3.5-LICENSE.txt", "libmysofa-1.3.5-speex-resampler.txt", "libmysofa-1.3.5-speex-xiph.txt", "libmysofa-1.3.5-kdtree.txt",
+            "helper-openssl-3.5.9-LICENSE.txt", "helper-meriyah-6.1.4-LICENSE.md", "helper-astring-1.9.0-LICENSE.txt",
+            "fraunces-OFL-1.1.txt",
+        ])
+        #expect(entries.count == 14, "no file is listed twice")
         #expect((index["fontTexts"] as? [[String: Any]])?.first?["component"] as? String == "Fraunces", "the wordmark's font licence is recorded")
         for entry in entries {
             let file = try #require(entry["file"] as? String), expected = try #require(entry["sha256"] as? String)

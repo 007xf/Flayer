@@ -54,6 +54,8 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
     private let maximumBytes: Int
     private let redirects: RedirectPolicy
     private let destination: URL?
+    private let preserveURLErrorCode: Bool
+    private let prepareRedirect: (@Sendable (URLRequest) throws -> URLRequest)?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Response, Error>?
     private var session: URLSession?
@@ -68,11 +70,17 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
 
     /// `destination` must not exist yet; it is created 0600 and removed again
     /// when the transfer fails.
-    public init(configuration: URLSessionConfiguration, maximumBytes: Int, redirects: RedirectPolicy = .refuse, destination: URL? = nil) {
+    /// With `preserveURLErrorCode`, callers can classify transport failures by code without exposing the original URL error.
+    /// `prepareRedirect` can reauthorize an allowed redirect before any follow-up request is sent.
+    public init(configuration: URLSessionConfiguration, maximumBytes: Int, redirects: RedirectPolicy = .refuse,
+                destination: URL? = nil, preserveURLErrorCode: Bool = false,
+                prepareRedirect: (@Sendable (URLRequest) throws -> URLRequest)? = nil) {
         self.configuration = configuration
         self.maximumBytes = max(1, maximumBytes)
         self.redirects = redirects
         self.destination = destination
+        self.preserveURLErrorCode = preserveURLErrorCode
+        self.prepareRedirect = prepareRedirect
     }
 
     public func run(_ request: URLRequest) async throws -> Response {
@@ -131,7 +139,9 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
         let allowed = Self.allows(redirects, from: original, to: request.url, count: redirectCount)
         if allowed { redirectCount += 1 }
         lock.unlock()
-        if allowed { completionHandler(request) } else { completionHandler(nil); finish(.failure(TransferError.redirectRefused)) }
+        guard allowed else { completionHandler(nil); finish(.failure(TransferError.redirectRefused)); return }
+        do { completionHandler(try prepareRedirect?(request) ?? request) }
+        catch { completionHandler(nil); finish(.failure(error)) }
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -170,6 +180,7 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
         if let error {
             let code = (error as? URLError)?.code
             if code == .cancelled { finish(.failure(CancellationError())) }
+            else if preserveURLErrorCode, let code { finish(.failure(URLError(code))) }
             else { finish(.failure(code == .timedOut ? TransferError.timeout : TransferError.network)) }
             return
         }

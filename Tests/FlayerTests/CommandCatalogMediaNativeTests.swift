@@ -65,8 +65,8 @@ import Testing
             let translated = f.folder.appendingPathComponent("generated translation.srt")
             let translatedBytes = Data("1\n00:00:01,000 --> 00:00:03,000\nSynthetic translated cue\n".utf8)
             try translatedBytes.write(to: translated)
-            f.c.model.translationJobs = [.init(sourceName: "synthetic", engine: .apple, targetLanguage: "ja", mode: .translatedOnly,
-                                               state: .finished(outputURL: translated))]
+            f.c.translationService.registerJob(.init(sourceName: "synthetic", engine: .apple, targetLanguage: "ja", mode: .translatedOnly,
+                                                     state: .finished(outputURL: translated)))
             let saveTranslation = "101_0_10_11_4"
             #expect(f.checked(saveTranslation))
             try f.run(saveTranslation)
@@ -398,22 +398,21 @@ import Testing
     }
 
     @MainActor private final class Fixture {
-        let folder: URL, movie: URL, suite: String, defaults: UserDefaults
+        let folder: URL, movie: URL, defaults: UserDefaults
         let c: PlaybackCoordinator, runtime: CommandCatalogRuntime, core: MPVBackend
         let media: FlayerMediaCommandService, window: NSWindow
         var errors: [String] = []
         var lastCommand = "none"
         var listener: Task<Void, Never>?
-        init(folder: URL, movie: URL, suite: String, defaults: UserDefaults, c: PlaybackCoordinator,
+        init(folder: URL, movie: URL, defaults: UserDefaults, c: PlaybackCoordinator,
              runtime: CommandCatalogRuntime, core: MPVBackend, media: FlayerMediaCommandService, window: NSWindow) {
-            self.folder = folder; self.movie = movie; self.suite = suite; self.defaults = defaults
+            self.folder = folder; self.movie = movie; self.defaults = defaults
             self.c = c; self.runtime = runtime; self.core = core; self.media = media; self.window = window
         }
         static func make(softwareRendering: Bool = false, visible: Bool = true) async throws -> Fixture {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-media-acceptance-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            let suite = "flayer.area.acceptance.media." + UUID().uuidString
-            let defaults = try #require(UserDefaults(suiteName: suite))
+            let defaults = TemporaryDefaults.make()
             let movie = folder.appendingPathComponent("01 Media catalog.mkv"), subtitle = folder.appendingPathComponent("02 Source.srt")
             try "1\n00:00:01,000 --> 00:00:03,000\nSynthetic catalog cue\n\n2\n00:00:06,000 --> 00:00:08,000\nSynthetic second cue\n".write(to: subtitle, atomically: true, encoding: .utf8)
             let ffmpeg = try #require(BackendToolLocator.executable("ffmpeg"))
@@ -434,13 +433,13 @@ import Testing
             do {
                 try await c.open(.init(source: .url(movie), autoplay: false, enginePreference: .mpv))
                 let core = try #require(c.mpv)
-                let f = Fixture(folder: folder, movie: movie, suite: suite, defaults: defaults, c: c, runtime: runtime, core: core, media: media, window: window)
+                let f = Fixture(folder: folder, movie: movie, defaults: defaults, c: c, runtime: runtime, core: core, media: media, window: window)
                 runtime.errorHandler = { [weak f] in f?.errors.append($0.message) }
                 f.listener = Task { [weak f] in for await event in c.events { if case .error(let error) = event { f?.errors.append(error.message) } } }
                 try await f.wait { c.model.selectedTracks[.subtitle] != nil }
                 return f
             } catch {
-                await c.shutdown(); c.library.close(); window.close(); defaults.removePersistentDomain(forName: suite)
+                await c.shutdown(); c.library.close(); window.close()
                 try? FileManager.default.removeItem(at: folder); throw error
             }
         }
@@ -474,7 +473,7 @@ import Testing
         }
         func close() async {
             runtime.shutdown(); await c.shutdown(); c.library.close(); listener?.cancel(); window.close()
-            defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.removeItem(at: folder)
         }
     }
 }

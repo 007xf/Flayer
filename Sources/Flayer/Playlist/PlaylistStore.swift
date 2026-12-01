@@ -55,7 +55,7 @@ public final class PlaylistStore: ObservableObject {
     // MARK: Private state
 
     private let fileURL: URL
-    private let preferences: UserDefaults
+    private let preferences: UserDefaults?
 
     /// Location of the persisted playlist JSON (File > Open Playlist Storage Folder).
     public var storageURL: URL { fileURL }
@@ -98,16 +98,19 @@ public final class PlaylistStore: ObservableObject {
     /// Default persistence location:
     /// ~/Library/Application Support/Flayer/playlist.json
     public static var defaultFileURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer", isDirectory: true)
+        let base = FlayerStorageLocations.applicationSupport
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base.appendingPathComponent("playlist.json")
     }
 
-    public init(fileURL: URL? = nil, defaults: UserDefaults = .standard, persistHistory: Bool = true) {
+    public convenience init(fileURL: URL? = nil, defaults: UserDefaults = .standard, persistHistory: Bool = true) {
+        self.init(fileURL: fileURL, preferences: defaults, persistHistory: persistHistory)
+    }
+
+    init(fileURL: URL?, preferences: UserDefaults?, persistHistory: Bool) {
         self.fileURL = fileURL ?? PlaylistStore.defaultFileURL
-        self.preferences = defaults
-        self.autosaveEnabled = defaults.object(forKey: "flayer.playlist.autosave") as? Bool ?? true
+        self.preferences = preferences
+        self.autosaveEnabled = preferences?.object(forKey: "flayer.playlist.autosave") as? Bool ?? true
         self.persistHistory = persistHistory
         if persistHistory { restoreFromDisk() }
         else { clearAutosave() }
@@ -142,7 +145,7 @@ public final class PlaylistStore: ObservableObject {
     /// 自动保存列表: when off the list lives only for this session.
     public var autosaveEnabled: Bool {
         didSet {
-            preferences.set(autosaveEnabled, forKey: "flayer.playlist.autosave")
+            preferences?.set(autosaveEnabled, forKey: "flayer.playlist.autosave")
             if !autosaveEnabled {
                 saveTask?.cancel(); saveTask = nil
             } else if !oldValue {

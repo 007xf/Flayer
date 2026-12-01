@@ -130,7 +130,11 @@ struct LegalNoticesTests {
         #expect(license.contains("GNU GENERAL PUBLIC LICENSE") && license.contains("Version 3, 29 June 2007"))
         #expect(license.contains("Copyright (C) 2026 Flayer contributors") && license.contains("SPDX-License-Identifier: GPL-3.0-or-later"))
         #expect(!license.contains("MIT License"))
-        for name in ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "ACKNOWLEDGEMENTS.md", "docs/SOURCES.md"] {
+        // The public READMEs are stubs in the full tree and the root files of an export (the folder is not exported).
+        let stubs = Self.root.appendingPathComponent("scripts/public-export-stubs").path
+        let publicEnglishName = FileManager.default.fileExists(atPath: stubs) ? "scripts/public-export-stubs/README.md" : "README.md"
+        let publicChineseName = FileManager.default.fileExists(atPath: stubs) ? "scripts/public-export-stubs/README.zh-CN.md" : "README.zh-CN.md"
+        for name in ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "ACKNOWLEDGEMENTS.md", "docs/SOURCES.md", publicEnglishName, publicChineseName] {
             let published = try text(name)
             #expect(!published.contains("derived from the source code of any other media player"), "\(name)")
             #expect(!published.contains("source code is under the [MIT"), "\(name)")
@@ -144,6 +148,10 @@ struct LegalNoticesTests {
         }
         let readme = try text("README.md")
         #expect(readme.contains("GNU General Public License, version 3 or (at your option) any later") && readme.contains("THIRD_PARTY_NOTICES.md"))
+        let publicEnglish = try text(publicEnglishName)
+        #expect(publicEnglish.contains("GNU General Public License, version 3 or (at your option) any later") && publicEnglish.contains("THIRD_PARTY_NOTICES.md"))
+        let publicChinese = try text(publicChineseName)
+        #expect(publicChinese.contains("GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本") && publicChinese.contains("THIRD_PARTY_NOTICES.md"))
         let stub = Self.root.appendingPathComponent("scripts/public-export-stubs/LICENSE")
         if FileManager.default.fileExists(atPath: stub.path) {
             #expect(try String(contentsOf: stub, encoding: .utf8) == license, "the export's LICENSE must equal the tree's")

@@ -28,6 +28,18 @@ public actor NativeLiveResolver {
         do { return try await shortLinks.resolve(url) }
         catch let error as LiveResolverError where error == .cancelled { throw CancellationError() }
     }
+
+    /// An anonymous cache hit must not hide the renditions a newly signed-in account can use.
+    /// Consult Flayer's own store only, and do not start any helper or a website visit for a hit.
+    func mayReuseWebResolution(for url: URL, options: LiveRankingOptions) async -> Bool {
+        if options.googleCookieBrowser != nil, GoogleBrowserLogin.appliesTo(url) { return false }
+        guard let platform = LoginPlatforms.platform(forPage: url) else { return true }
+        var cookies = await session.store.cookiesForPlatform(platform.id)
+        if cookies.isEmpty, let browser = cookieProvider as? LiveBrowserSessionStore, await browser.hasStore(for: platform.id) {
+            cookies = await browser.storedCookies(platformID: platform.id)
+        }
+        return LoginState.evaluate(cookies, platform: platform) == .signedOut
+    }
     /// `nonLivePolicy` ranks a page that turns out not to be a live room (a web video); nil
     /// applies `policy` to it too. The coordinator passes `.best` so a web video lists every
     /// rendition for its quality menu, and a live quality cap applies to live rooms only.
@@ -48,10 +60,22 @@ public actor NativeLiveResolver {
             ?? HelperLiveAdapter(platform: .init(id: "generic", displayName: validated.host ?? FL("网页媒体"), brandColorHex: 0x687078))
         let match = adapter.match(validated) ?? .init(platform: adapter.platform, roomID: nil, normalizedURL: validated)
         try Task.checkCancellation()
+        // Native adapters can read the in-memory session directly on their first request after launch.
+        if !(adapter is HelperLiveAdapter), let cookieProvider, await session.store.cookiesForPlatform(match.platform.id).isEmpty {
+            let persisted = await cookieProvider.storedCookies(platformID: match.platform.id)
+            try Task.checkCancellation()
+            // The WebKit provider already synchronized its own session. Replaying that snapshot could undo a sign-out.
+            let synchronizedStore = (cookieProvider as? LiveBrowserSessionStore)?.httpSession.store
+            if synchronizedStore !== session.store {
+                await session.store.restoreCookiesIfEmpty(persisted, platformID: match.platform.id)
+            }
+        }
         var room: LiveRoomInfo
         var candidates: [LiveStreamCandidate]
         var warnings: [String] = []
         var anonymousPlatform: String?
+        var browserCookieReadFailure: BrowserCookieReadFailure?
+        var webCacheScope: LiveRoomResolution.WebCacheScope = .memoryOnly
         let started = ProcessInfo.processInfo.systemUptime
         var roomFinished = started
         var streamsFinished = started
@@ -61,6 +85,8 @@ public actor NativeLiveResolver {
             if adapter is HelperLiveAdapter {
                 let result = try await Self.helperResolution(room: room, session: session, capabilities: capabilities ?? .discover(), runner: runner ?? LiveProcessRunner(), options: options, cookieProvider: cookieProvider)
                 candidates = result.candidates; anonymousPlatform = result.anonymousPlatformID
+                browserCookieReadFailure = result.browserCookieReadFailure
+                webCacheScope = result.webCacheScope
                 if !result.title.isEmpty { room.title = result.title }
                 room.status = result.isLive.map { $0 ? .live : .replay } ?? .unknown
             } else { candidates = try await adapter.fetchStreams(room, session: session) }
@@ -72,6 +98,8 @@ public actor NativeLiveResolver {
             room = .init(platform: adapter.platform, roomID: match.roomID ?? "", pageURL: validated, title: adapter.platform.displayName)
             let result = try await Self.helperResolution(room: room, session: session, capabilities: capabilities ?? .discover(), runner: runner ?? LiveProcessRunner(), options: options, cookieProvider: cookieProvider)
             candidates = result.candidates; anonymousPlatform = result.anonymousPlatformID
+            browserCookieReadFailure = result.browserCookieReadFailure
+            webCacheScope = result.webCacheScope
             if !result.title.isEmpty { room.title = result.title }
             room.status = result.isLive.map { $0 ? .live : .replay } ?? .unknown
             roomFinished = started; streamsFinished = ProcessInfo.processInfo.systemUptime
@@ -83,9 +111,18 @@ public actor NativeLiveResolver {
         do {
             ranked = try LiveStreamSelector.rank(candidates, policy: rankingPolicy, preferredVariantID: preferredVariantID,
                                                  preferredLineID: preferredLineID, options: options)
-        } catch let error as NativeLiveError where room.isLive != true && [.liveNoPlayableStream, .drmProtected].contains(error.category) {
-            // The page is not a live room: the message is about the video, not about live streams.
-            throw LinkFailure.error(error.category == .drmProtected ? .drmProtected : nil, context: LinkContext(url: validated))
+        } catch {
+            // A ranking failure keeps its own meaning; the cookie problem rides along for the coordinator.
+            guard let failure = error as? NativeLiveError else { throw error }
+            if room.isLive != true, [.liveNoPlayableStream, .drmProtected].contains(failure.category) {
+                // The page is not a live room: the message is about the video, not about live streams.
+                var replaced = LinkFailure.error(failure.category == .drmProtected ? .drmProtected : nil, context: LinkContext(url: validated))
+                replaced.browserCookieReadFailure = browserCookieReadFailure
+                throw replaced
+            }
+            var carried = failure
+            carried.browserCookieReadFailure = carried.browserCookieReadFailure ?? browserCookieReadFailure
+            throw carried
         }
         let selected: LiveStreamCandidate
         if probe { selected = try await selector.select(ranked, session: session, platformID: room.platform.id) }
@@ -101,9 +138,11 @@ public actor NativeLiveResolver {
         if let platform = anonymousPlatform, room.isLive != true, let best = ranked.compactMap(\.height).max() {
             warnings.append(FL("未登录：\(LinkPlatforms.displayName(forID: platform))目前提供的最高画质是 \(best)p。在“设置 › 账号”中登录后可能有更高画质。"))
         }
+        if let browserCookieReadFailure { warnings.append(browserCookieReadFailure.message) }
         return .init(room: room, candidates: ranked, selected: selected, warnings: warnings, resolvedAt: Date(),
             timing: .init(roomSeconds: roomFinished - started, streamSeconds: streamsFinished - roomFinished,
-                          probeSeconds: ProcessInfo.processInfo.systemUptime - streamsFinished))
+                          probeSeconds: ProcessInfo.processInfo.systemUptime - streamsFinished),
+            browserCookieReadFailure: browserCookieReadFailure, webCacheScope: webCacheScope)
     }
 
     public static func helperCandidates(room: LiveRoomInfo, session: LiveHTTPSession? = nil, capabilities: LiveToolCapabilities = .discover(),
@@ -118,6 +157,8 @@ public actor NativeLiveResolver {
         /// The platform whose pages need a login for full quality, when this answer came without one
         /// (no login cookie in Flayer's own store); nil otherwise.
         public var anonymousPlatformID: String?
+        var browserCookieReadFailure: BrowserCookieReadFailure?
+        let webCacheScope: LiveRoomResolution.WebCacheScope
     }
 
     /// Cookie names that show a platform's login in Flayer's own store. Only platforms whose quality depends on it.
@@ -132,7 +173,7 @@ public actor NativeLiveResolver {
     /// Known live rooms ask streamlink first; VOD and other pages ask yt-dlp first,
     /// because streamlink lists only a VOD page's progressive formats.
     /// `cookieProvider` (Flayer's own browser stores) supplies the stored login, and visitor cookies when a site
-    /// refuses an anonymous request (HTTP 412, "fresh cookies are needed"); nothing outside Flayer is read.
+    /// refuses an anonymous request (HTTP 412, "fresh cookies are needed"). The optional YouTube browser route is separate.
     public static func helperResolution(room: LiveRoomInfo, session: LiveHTTPSession? = nil, capabilities: LiveToolCapabilities = .discover(),
                                          runner: any LiveToolRunning = LiveProcessRunner(),
                                          options: LiveRankingOptions = .init(),
@@ -142,9 +183,14 @@ public actor NativeLiveResolver {
         guard capabilities.canResolveWebpages else { throw NativeLiveError(.liveDependencyMissing, FL("后备解析器尚未安装，请配置 Streamlink 或 yt-dlp")) }
         let deadline = Date().addingTimeInterval(timeBudget)
         var failureKind: LiveToolFailureKind?
+        var browserCookieReadFailure: BrowserCookieReadFailure?
+        func carrying(_ error: NativeLiveError) -> NativeLiveError {
+            var error = error
+            error.browserCookieReadFailure = error.browserCookieReadFailure ?? browserCookieReadFailure
+            return error
+        }
         let liveOnly = LivePlatformMatcher.isLiveOnlyPage(room.pageURL, platformID: room.platform.id)
-        // A generic page on a known site (a bilibili.com video, say) uses the login made
-        // in Flayer's own browser for that site; nothing else supplies cookies.
+        // A generic page on a known site (a bilibili.com video, say) uses that site's own Flayer store.
         let cookiePlatform = room.platform.id == "generic"
             ? LivePlatformMatcher.cookiePlatformID(for: room.pageURL) ?? room.platform.id : room.platform.id
         // The bundled helper takes one form of a video address (a desktop page); a mobile or share form of the
@@ -152,7 +198,7 @@ public actor NativeLiveResolver {
         let helperURL = LinkClassifier.helperAddress(for: room.pageURL, kind: LinkClassifier.classify(room.pageURL)) ?? room.pageURL
         // Only Twitch pages carry the flag, so an older streamlink without it still serves other sites.
         let twitchCodecs = room.platform.id == "twitch" ? options.decoders.twitchSupportedCodecs : nil
-        // The Google option applies to YouTube addresses only, and only to the helper that can read a browser's cookies.
+        // Playback reads from the selected browser only on the opted-in YouTube route.
         let browserCookies = options.googleCookieBrowser.flatMap { GoogleBrowserLogin.appliesTo(helperURL) ? $0 : nil }
         var cookies: [HTTPCookie] = []
         if let session { cookies = await session.store.cookiesForPlatform(cookiePlatform) }
@@ -160,19 +206,38 @@ public actor NativeLiveResolver {
             cookies = await cookieProvider.storedCookies(platformID: cookiePlatform)
         }
         var triedVisitorCookies = false, visitorCookiesObtained = false, retriedAfterVisit = false
-        for (provider, executable) in LiveResolver.providerOrder(capabilities, liveOnlyPage: liveOnly) {
+        // Only yt-dlp can use the opted-in browser route, even for a known YouTube live page.
+        for (provider, executable) in LiveResolver.providerOrder(capabilities, liveOnlyPage: liveOnly && browserCookies == nil) {
             guard let executable else { continue }
             do {
                 try Task.checkCancellation()
                 var output: LiveToolOutput
+                var decodedWithCookieWarning: LiveJSONDecoder.Result?
                 var usedCookies = cookies
+                var browser = provider == .ytDLP ? browserCookies : nil
                 repeat {
                     let remaining = deadline.timeIntervalSinceNow
                     guard remaining > 0 else { throw LinkFailure.timeout(context: context) }
                     let input = try LivePrivateToolInput(provider: provider, url: helperURL, cookies: usedCookies, twitchCodecs: twitchCodecs,
-                                                         jsRuntime: capabilities.ytDLPJSRuntime, browserCookies: browserCookies)
+                                                         jsRuntime: capabilities.ytDLPJSRuntime, browserCookies: browser)
                     defer { input.cleanup() }
                     output = try await runner.run(executable: executable, arguments: input.arguments, timeout: remaining)
+                    try Task.checkCancellation()
+                    if let activeBrowser = browser,
+                       let failure = BrowserCookieReadFailure.classify(browser: activeBrowser, stdout: Data(), stderr: output.stderr)
+                           ?? (output.failureKind == .browserCookiesUnreadable ? .unknown : nil) {
+                        browserCookieReadFailure = failure
+                        // Keep usable streams that arrived with a warning. Otherwise ask the same
+                        // extractor anonymously within the original time budget.
+                        if output.exitCode == 0,
+                           let decoded = try? LiveJSONDecoder.decode(output.stdout, provider: provider, allowSeparatedAudio: true,
+                                                                     audioLanguages: options.preferredAudioLanguages) {
+                            decodedWithCookieWarning = decoded
+                            break
+                        }
+                        browser = nil
+                        continue
+                    }
                     // The site wants cookies from a visit, not necessarily a login: get visitor cookies from the
                     // platform's front page in Flayer's own store, and ask once more.
                     guard output.exitCode != 0, output.failureKind == .needsSiteCookies,
@@ -194,12 +259,11 @@ public actor NativeLiveResolver {
                     cookies = fresh; usedCookies = fresh
                 } while true
                 guard output.exitCode == 0 else {
-                    // The cookie-reading failure counts only while the Google option was in use, and is not overwritten by a later helper's answer.
-                    if let kind = output.failureKind, kind != .browserCookiesUnreadable || browserCookies != nil, failureKind != .browserCookiesUnreadable { failureKind = kind }
+                    if let kind = output.failureKind, kind != .browserCookiesUnreadable { failureKind = kind }
                     continue
                 }
-                let data = try LiveJSONDecoder.decode(output.stdout, provider: provider, allowSeparatedAudio: true,
-                                                      audioLanguages: options.preferredAudioLanguages)
+                let data = try decodedWithCookieWarning ?? LiveJSONDecoder.decode(output.stdout, provider: provider, allowSeparatedAudio: true,
+                                                                                  audioLanguages: options.preferredAudioLanguages)
                 let playableVariants = data.variants.contains(where: { !$0.audioOnly }) ? data.variants.filter { !$0.audioOnly } : data.variants
                 let candidates = playableVariants.map { item in
                     let line = item.url.host ?? provider.rawValue
@@ -217,16 +281,26 @@ public actor NativeLiveResolver {
                 guard !candidates.isEmpty else { continue }
                 let live = data.isLive ?? (provider == .streamlink && liveOnly ? true : nil)
                 let anonymous = loginCookieNames[cookiePlatform] != nil && !hasLogin(cookies, platformID: cookiePlatform) ? cookiePlatform : nil
-                return .init(title: data.title, isLive: live, candidates: candidates, provider: provider, anonymousPlatformID: anonymous)
+                let signedIn = LoginPlatforms.platform(cookiePlatform).map { LoginState.evaluate(usedCookies, platform: $0) != .signedOut } ?? false
+                let cacheScope: LiveRoomResolution.WebCacheScope
+                if (browserCookies != nil && provider == .ytDLP) || signedIn { cacheScope = .resolveAgain }
+                else { cacheScope = usedCookies.isEmpty ? .publicPlayback : .memoryOnly }
+                return .init(title: data.title, isLive: live, candidates: candidates, provider: provider,
+                             anonymousPlatformID: anonymous, browserCookieReadFailure: browserCookieReadFailure,
+                             webCacheScope: cacheScope)
             } catch is CancellationError { throw CancellationError() }
             catch LiveResolverError.cancelled { throw CancellationError() }
-            catch LiveResolverError.drmProtected { throw LinkFailure.error(.drmProtected, context: context) }
-            catch LiveResolverError.timedOut { throw NativeLiveError(.timeout, FL("网页解析器响应超时，请稍后重试")) }
-            catch LiveResolverError.outputTooLarge { throw NativeLiveError(.livePlatformChanged, FL("网页解析结果超过大小限制，请更新解析器或换用媒体直链")) }
-            catch let error as NativeLiveError { throw error }
+            catch LiveResolverError.drmProtected { throw carrying(LinkFailure.error(.drmProtected, context: context)) }
+            catch LiveResolverError.timedOut { throw carrying(NativeLiveError(.timeout, FL("网页解析器响应超时，请稍后重试"))) }
+            catch LiveResolverError.outputTooLarge { throw carrying(NativeLiveError(.livePlatformChanged, FL("网页解析结果超过大小限制，请更新解析器或换用媒体直链"))) }
+            catch let error as NativeLiveError { throw carrying(error) }
             catch { continue }
         }
-        throw LinkFailure.error(failureKind, context: context)
+        // Only a missing sign-in can plausibly come from the unreadable cookie store; any other failure keeps its own message.
+        if let failure = browserCookieReadFailure, [nil, .loginRequired, .membershipRequired, .needsSiteCookies].contains(failureKind) {
+            throw LinkFailure.browserCookieError(failure)
+        }
+        throw carrying(LinkFailure.error(failureKind, context: context))
     }
 }
 

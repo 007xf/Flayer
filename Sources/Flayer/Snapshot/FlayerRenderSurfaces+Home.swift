@@ -6,13 +6,26 @@ extension FlayerRenderSurfaces {
     private static let narrow520 = CGSize(width: 520, height: 720)
 
     /// The home screen in the main window: the real chrome view over the video stand-in, on the home fixture's library.
+    /// A title page to photograph: which title of the library opens, and the synthetic reading its page is drawn from.
+    struct DetailRequest {
+        var pick: (HomeModel) -> HomeTitle?
+        var make: (HomeTitle) -> TitleDetailFixture
+    }
+
     static func homeStage(_ env: FlayerRenderEnv, _ scene: FlayerRenderHomeFixture.Scene, whiteHero: Bool = false, dropTargeted: Bool = false,
-                          scrolled: Bool = false, recentsPage: Bool = false, launchProgress: Double? = nil, configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
+                          scrolled: Bool = false, recentsPage: Bool = false, launchProgress: Double? = nil, detail: DetailRequest? = nil,
+                          configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
         guard let fixture = try? env.fixture.homeFixture() else { return FlayerRenderBuilt(view: NSView()) }
         fixture.reset()
         fixture.install(scene)
+        fixture.session.ui.navigation.select(.home)   // the session is shared by every surface: start from the home page
         configure(fixture.session)
-        FlayerRenderHome.prepare(fixture.session, whiteHero: whiteHero, keyArt: scene == .many)
+        FlayerRenderHome.prepare(fixture.session, whiteHero: whiteHero, keyArt: scene == .many, mixedRecents: scene == .mixedRecents)
+        var detailFixture: TitleDetailFixture?
+        if let detail, let title = detail.pick(fixture.session.home.model.model) {
+            detailFixture = detail.make(title)
+            fixture.session.ui.navigation.openTitle(key: title.key)
+        }
         let root = FlayerCanvasView(frame: NSRect(origin: .zero, size: env.size))
         root.showsMedia = false
         pin(videoLayer(env), in: root)
@@ -24,6 +37,7 @@ extension FlayerRenderSurfaces {
             .flayerTextScaleRoot()
             .flayerHostedRoot()
             .environment(\.flayerSnapshot, context)
+            .environment(\.titleDetailFixture, detailFixture)
             .environment(\.flayerAccessibility, env.options.accessibilityOverride)))
         chrome.sizingOptions = []
         pin(chrome, in: root)
@@ -41,6 +55,14 @@ extension FlayerRenderSurfaces {
             return built
         },
         .init(name: "home-first-launch", group: "home", usesWindowSize: true) { homeStage($0, .first) },
+        .init(name: "home-first-launch-online-notice", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .first) { _ in
+                FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = false
+                FlayerPreferencesStore.shared.value.onlinePosterNoticeVersion = 0
+            }
+            built.notes.append("Empty library on first launch with the v2 online poster matching notice shown above the opening actions.")
+            return built
+        },
         .init(name: "home-first-launch-wrap", group: "home", size: CGSize(width: 968, height: 720)) { env in
             var built = homeStage(env, .first)
             built.notes.append("A 968 pt window, the narrowest one with the sidebar: the caption of one action card wraps to two lines; the three cards keep one height.")
@@ -110,6 +132,11 @@ extension FlayerRenderSurfaces {
             built.notes.append("The Recently Played page of the sidebar: the wall alone, with its section header.")
             return built
         },
+        .init(name: "home-recents-mixed", group: "home", usesWindowSize: true) { env in
+            var built = homeStage(env, .mixedRecents, recentsPage: true)
+            built.notes.append("The Recently Played grid with a mixed row: poster plus episode line, landscape frame picture plus one title line, and placeholder plus one title line; every picture and title aligns at the top.")
+            return built
+        },
         .init(name: "home-hero-contrast", group: "home", usesWindowSize: true) { env in
             var built = homeStage(env, .many, whiteHero: true)
             built.notes.append("The hero's poster is plain white: the worst case for the white text on the banner.")
@@ -155,11 +182,14 @@ extension FlayerRenderSurfaces {
 /// Candidates for the match dialog's pictures: invented titles with posters drawn in code and addresses that are never requested.
 @MainActor
 enum HomeMatchFixture {
+    /// The candidates of the match dialog (title, year, service, kind). The third is the Chinese-titled one (`--sample-text latin` names it in English).
+    static var candidateRows: [(String, Int, ArtworkService, MediaKindGuess)] { [
+        ("Night Shift", 2021, .tmdb, .series), ("Night Shift: Origins", 2023, .tmdb, .series), (FlayerRenderSampleText.pick("夜班医生", latin: "Night Ward"), 2021, .bangumi, .series),  // l10n-ignore
+        ("Night Shift (Special)", 2019, .tvmaze, .series), ("The Night Shift Files", 2016, .tvmaze, .series),
+    ] }
+
     static func model(_ phase: HomeMatchModel.Phase) -> HomeMatchModel {
-        let rows: [(String, Int, ArtworkService, MediaKindGuess)] = [
-            ("Night Shift", 2021, .tmdb, .series), ("Night Shift: Origins", 2023, .tmdb, .series), ("夜班医生", 2021, .bangumi, .series),  // l10n-ignore
-            ("Night Shift (Special)", 2019, .tvmaze, .series), ("The Night Shift Files", 2016, .tvmaze, .series),
-        ]
+        let rows = candidateRows
         let candidates = rows.enumerated().compactMap { index, row -> ArtworkSearchCandidate? in
             URL(string: "https://example.invalid/poster/\(index)").map { ArtworkSearchCandidate(service: row.2, providerID: "fixture-\(index)", title: row.0, year: row.1, kind: row.3, posterURL: $0) }
         }
@@ -276,7 +306,7 @@ private struct HomeGeneratedPosterWall: View {
 
     var body: some View {
         let width: CGFloat = 159
-        LazyVGrid(columns: Array(repeating: GridItem(.fixed(width), spacing: FlayerMetrics.homeTileGap), count: 6), alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(width), spacing: FlayerMetrics.homeTileGap, alignment: .top), count: 6), alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
             ForEach(Self.tiles()) { tile in
                 FlayerPosterTile(title: tile.title, caption: tile.caption.isEmpty ? nil : tile.caption, image: tile.image, progress: nil, isFinished: false, help: tile.title) {}
             }

@@ -88,6 +88,53 @@ struct FlayerContrastTests {
         }
     }
 
+    @Test func warningTextMeetsFourPointFiveOnQuietFillsInBothAppearances() {
+        let P = FlayerPalette.Surface.self
+        for (label, name) in Self.appearances {
+            let increased = label.hasSuffix("contrast")
+            let fg = Self.resolve(FlayerPalette.warningText, name)
+            for (surfaceName, surface) in [("background", P.nsBackground), ("panel", P.nsPanel)] {
+                let base = Self.resolve(surface, name)
+                let quiet = Self.resolve(FlayerPalette.color(.quietFill, family: .surface, increasedContrast: increased), name).over(base)
+                let rBase = Self.ratio(fg, base)
+                let rQuiet = Self.ratio(fg, quiet)
+                print("\(label) warningText on \(surfaceName): \(String(format: "%.2f", rBase)), on quietFill: \(String(format: "%.2f", rQuiet))")
+                #expect(rBase >= 4.5, "\(label): warningText on \(surfaceName) is \(rBase), needs 4.5")
+                #expect(rQuiet >= 4.5, "\(label): warningText on \(surfaceName) quietFill is \(rQuiet), needs 4.5")
+            }
+        }
+    }
+
+    @Test func badgeTextMeetsFourPointFiveOnTintedBadgeFillsInBothAppearances() {
+        let P = FlayerPalette.Surface.self
+        let opacity = FlayerBadge.tintFillOpacity
+        let pairs: [(String, Color, Color)] = [
+            ("warningText", FlayerPalette.warningText, FlayerPalette.warning),
+            ("successText", FlayerPalette.successText, FlayerPalette.success),
+        ]
+        for (label, name) in Self.appearances {
+            let increased = label.hasSuffix("contrast")
+            let selected = Self.resolve(FlayerPalette.color(.selectedFill, family: .surface, increasedContrast: increased), name)
+            for (surfaceName, surface) in [("background", P.nsBackground), ("panel", P.nsPanel)] {
+                let base = Self.resolve(surface, name)
+                let grounds: [(String, RGB)] = [
+                    (surfaceName, base),
+                    ("\(surfaceName)+selectedFill", selected.over(base)),
+                ]
+                for (groundName, ground) in grounds {
+                    for (tokenName, fgColor, tintColor) in pairs {
+                        let tint = Self.resolve(tintColor, name)
+                        let badgeBg = RGB(r: tint.r, g: tint.g, b: tint.b, a: opacity).over(ground)
+                        let fg = Self.resolve(fgColor, name).over(badgeBg)
+                        let r = Self.ratio(fg, badgeBg)
+                        print("\(label) \(tokenName) on \(groundName) badge fill: \(String(format: "%.2f", r))")
+                        #expect(r >= 4.5, "\(label): \(tokenName) on \(groundName) badge fill is \(r), needs 4.5")
+                    }
+                }
+            }
+        }
+    }
+
     @Test func accentIconsMeetThreeToOneOnSurfaces() {
         for (label, name) in Self.appearances where label == "light" || label == "dark" {
             for surface in [FlayerPalette.Surface.nsBackground, FlayerPalette.Surface.nsPanel] {

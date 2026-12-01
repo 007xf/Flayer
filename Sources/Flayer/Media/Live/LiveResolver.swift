@@ -72,14 +72,16 @@ public struct LiveResolver: Sendable {
     /// Explicit request-file arguments; secret URLs never enter the process argv.
     /// `twitchCodecs` (not secret) lets Twitch offer HEVC/AV1 renditions this Mac decodes in hardware;
     /// `jsRuntime` is a local deno path for yt-dlp, not a secret.
-    public static func arguments(for provider: LiveProvider, requestFile: URL, twitchCodecs: String? = nil, jsRuntime: URL? = nil) -> [String] {
+    public static func arguments(for provider: LiveProvider, requestFile: URL, twitchCodecs: String? = nil, jsRuntime: URL? = nil,
+                                 includeWarnings: Bool = false) -> [String] {
         switch provider {
         case .streamlink:
             let codecs = twitchCodecs.map { ["--twitch-supported-codecs", $0] } ?? []
             return ["--no-config", "--no-plugin-sideloading", "--no-plugin-cache", "--json", "--http-timeout", "12"] + codecs + ["@" + requestFile.path]
         case .ytDLP:
-            return ["--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-playlist", "--skip-download", "--no-warnings",
-                    "--socket-timeout", "12", "--retries", "0", "--extractor-retries", "0", "-J", "--batch-file", requestFile.path]
+            return ["--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-playlist", "--skip-download"]
+                + (includeWarnings ? [] : ["--no-warnings"])
+                + ["--socket-timeout", "12", "--retries", "0", "--extractor-retries", "0", "-J", "--batch-file", requestFile.path]
                 + (jsRuntime.map { ["--js-runtimes", "deno:" + $0.path] } ?? [])
         case .direct: return []
         }

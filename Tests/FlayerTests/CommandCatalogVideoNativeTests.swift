@@ -255,8 +255,7 @@ import Testing
         let folder=FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-video-catalog-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         defer { try? FileManager.default.removeItem(at:folder) }
-        let suite="flayer.area.acceptance.video."+UUID().uuidString, defaults=try #require(UserDefaults(suiteName:suite))
-        defer { defaults.removePersistentDomain(forName:suite) }
+        let defaults=TemporaryDefaults.make()
         let subtitle=folder.appendingPathComponent("01 Cue.srt"),movie=folder.appendingPathComponent("01 Video.mkv")
         try "1\n00:00:00,000 --> 00:00:08,000\nGenerated QA subtitle\n".write(to:subtitle,atomically:true,encoding:.utf8)
         let ffmpeg=try #require(BackendToolLocator.executable("ffmpeg"))

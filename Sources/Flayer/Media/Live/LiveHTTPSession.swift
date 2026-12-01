@@ -1,13 +1,16 @@
 import Foundation
 
-/// The only login state accepted by native adapters. Callers may import cookies
-/// from Flayer's own WKWebsiteDataStore; no system-browser storage is inspected.
+/// The native adapters use the cookies synchronized from each platform's Flayer WebKit store.
 public actor LiveSessionStore {
     public static let shared = LiveSessionStore()
     private var cookies: [String: [HTTPCookie]] = [:]
     private var anonymousDeviceIDs: [String: String] = [:]
     public init() {}
     public func importCookies(_ values: [HTTPCookie], platformID: String) { cookies[platformID] = values }
+    func restoreCookiesIfEmpty(_ values: [HTTPCookie], platformID: String) {
+        guard !values.isEmpty, cookies[platformID, default: []].isEmpty else { return }
+        cookies[platformID] = values
+    }
     public func clear(platformID: String) { cookies.removeValue(forKey: platformID); anonymousDeviceIDs.removeValue(forKey: platformID) }
     public func clearAll() { cookies.removeAll(); anonymousDeviceIDs.removeAll() }
     /// Process/session-only anonymous identifier, never a shared hard-coded device.

@@ -8,9 +8,22 @@ enum TranscriptionPipelineTranslation {
 
     @MainActor
     static func run(_ request: TranscriptionTranslationRequest, progress: @escaping @MainActor (Double) -> Void,
-                    using controller: FlayerTranslationController) async throws -> TranscriptionTranslationOutput {
-        let id = try controller.startTranslation(source: request.source, sourceLanguage: request.sourceLanguage,
+                    using controller: FlayerTranslationController, persistHistory: Bool = true,
+                    recordStagedOutput: (@MainActor (URL) throws -> Void)? = nil,
+                    stagedOutputLoader: FlayerTranslationController.OutputLoader? = nil) async throws -> TranscriptionTranslationOutput {
+        try Task.checkCancellation()
+        if let reason = TranscriptionPipelineLanguage.sameLanguageFailure(source: request.sourceLanguage, target: request.targetLanguage) {
+            throw FlayerError(category: .unsupportedFormat, message: reason)
+        }
+        let id: UUID
+        if let stagedOutputLoader {
+            id = try controller.startTranscriptionTranslation(request, persistHistory: persistHistory, recordOutput: recordStagedOutput,
+                                                              loadOutput: stagedOutputLoader)
+        }
+        else {
+            id = try controller.startTranslation(source: request.source, sourceLanguage: request.sourceLanguage,
                                                  targetLanguage: request.targetLanguage, engine: request.engine, mode: request.mode)
+        }
         func job() -> FlayerTranslationJob? { controller.model.translationJobs.first { $0.id == id } }
         return try await withTaskCancellationHandler {
             let poll = Task { @MainActor in

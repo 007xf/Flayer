@@ -6,7 +6,7 @@ import Testing
 
 @MainActor
 @Suite struct PlayHistoryPrivacyTests {
-    @Test func clearingHistoryHidesPlayedOnlyPathsAndRemovesTheCachesAndClassicRecents() throws {
+    @Test func clearingHistoryDeletesPlayedOnlyPathsAndRemovesTheCachesAndClassicRecents() throws {
         let rig = try HomeLibraryRig(label: "play-history-privacy")
         defer { rig.finish() }
         let library = rig.library
@@ -39,7 +39,7 @@ import Testing
 
         #expect(Set(library.searchResults("play-history ").map(\.id)) == [favorite.id, catalogued.id])
         #expect(library.searchResults("50%_\\").map(\.id) == [favorite.id])
-        #expect(library.item(id: played.id) != nil)
+        #expect(library.item(id: played.id) == nil)
         #expect(library.recentItems.isEmpty && library.history.isEmpty && classicRecents.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: thumbnails.path))
         #expect(!FileManager.default.fileExists(atPath: transcripts.path))
@@ -49,12 +49,123 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: transcripts.path))
     }
 
+    @Test func clearingHistoryKeepsMediaWithIndependentLibraryRecords() throws {
+        let rig = try HomeLibraryRig(label: "library-history-retention")
+        defer { rig.finish() }
+        let library = rig.library
+        let hidden = try rig.insert("hidden.mkv", daysAgo: 1)
+        library.removeFromRecent(mediaIDs: [hidden.id])
+        try #require(library.item(id: hidden.id) != nil)
+
+        let automatic = try rig.insert("automatic.mkv", daysAgo: 2)
+        let autoSubtitle = rig.root.appendingPathComponent("automatic.srt")
+        try Data("automatic".utf8).write(to: autoSubtitle)
+        library.recordSubtitle(url: autoSubtitle, for: automatic.url, language: "en", format: "srt", autoLoaded: true)
+        try #require(library.subtitles(for: automatic.url).count == 1)
+        let manual = try rig.insert("manual.mkv", daysAgo: 3)
+        let manualSubtitle = rig.root.appendingPathComponent("manual.srt")
+        library.recordSubtitle(url: manualSubtitle, for: manual.url, language: "en", format: "srt", autoLoaded: false)
+        let bookmarked = try rig.insert("bookmarked.mkv", daysAgo: 4, position: 42, watched: true)
+        let bookmark = try #require(library.addBookmark(url: bookmarked.url, time: 9))
+        let rated = try rig.insert("rated.mkv", daysAgo: 5)
+        library.setRating(4, for: rated.url)
+        let queued = try rig.insert("queued.mkv", daysAgo: 6)
+        let playlist = try library.savePlaylist(name: "Saved", sources: [MediaSource(url: queued.url)])
+
+        library.clearHistory()
+        library.clearHistory()
+
+        #expect(Set(library.allItems().map(\.id)) == [manual.id, bookmarked.id, rated.id, queued.id])
+        #expect(library.statistics.itemCount == 4)
+        #expect(library.bookmarks(for: bookmarked.url).map(\.id) == [bookmark.id])
+        #expect(library.resumePosition(for: bookmarked.url) == nil)
+        #expect(library.item(id: bookmarked.id)?.watched == false)
+        #expect(library.item(id: rated.id)?.rating == 4)
+        #expect(library.subtitles(for: manual.url).map(\.url) == [manualSubtitle])
+        #expect(library.loadPlaylistItems(id: playlist.id).map(\.url) == [queued.url])
+        let database = try #require(library.database)
+        #expect(try database.scalarInt("SELECT COUNT(*) FROM subtitles WHERE media_id = ?", [.integer(automatic.id)]) == 0)
+        #expect(FileManager.default.fileExists(atPath: autoSubtitle.path))
+    }
+
+    @Test func clearingHistoryDropsRecordsOfDownloadedSubtitlesInTheClearedFolders() throws {
+        let rig = try HomeLibraryRig(label: "downloaded-subtitle-records")
+        defer { rig.finish() }
+        let library = rig.library
+        let caches = library.subtitleCaches
+        let downloaded = try rig.insert("downloaded.mkv", daysAgo: 1)
+        library.recordSubtitle(url: caches.online.appendingPathComponent("a_b%.srt"), for: downloaded.url, language: "en", format: "srt", autoLoaded: false)
+        let classic = try rig.insert("classic.mkv", daysAgo: 2)
+        library.recordSubtitle(url: caches.classicOnline.appendingPathComponent("c.srt"), for: classic.url, language: "en", format: "srt", autoLoaded: false)
+        let own = try rig.insert("own.mkv", daysAgo: 3)
+        let ownFile = rig.root.appendingPathComponent("own.srt")
+        library.recordSubtitle(url: ownFile, for: own.url, language: "en", format: "srt", autoLoaded: false)
+        // A sibling folder whose name merely starts with the cleared one keeps its record.
+        let sibling = try rig.insert("sibling.mkv", daysAgo: 4)
+        let siblingFile = caches.online.deletingLastPathComponent().appendingPathComponent(caches.online.lastPathComponent + "Extra/s.srt")
+        library.recordSubtitle(url: siblingFile, for: sibling.url, language: "en", format: "srt", autoLoaded: false)
+
+        library.clearHistory()
+
+        #expect(library.subtitles(for: downloaded.url).isEmpty)
+        #expect(library.subtitles(for: classic.url).isEmpty)
+        #expect(library.item(id: downloaded.id) == nil && library.item(id: classic.id) == nil)
+        #expect(library.subtitles(for: own.url).map(\.url) == [ownFile])
+        #expect(library.subtitles(for: sibling.url).map(\.url) == [siblingFile])
+        #expect(Set(library.allItems().map(\.id)) == [own.id, sibling.id])
+    }
+
+    @Test func clearingHistoryRemovesSubtitleCachesAndFencesOldTranslationWrites() async throws {
+        let rig = try HomeLibraryRig(label: "subtitle-cache-clear")
+        defer { rig.finish() }
+        let caches = rig.library.subtitleCaches
+        let custom = rig.root.appendingPathComponent("Custom Cache", isDirectory: true)
+        let fakeKey = Data(repeating: 7, count: 32)
+        let digest = TranslationCacheStore.digest(engine: "fixture", sourceLanguage: "en", targetLanguage: "de",
+                                                  text: "sample", glossary: [])
+        let generation = TranslationCacheStore.generation(directory: custom)
+        let translation = try TranslationCacheStore(directory: caches.translations, encryptionKey: fakeKey)
+        let customTranslation = try TranslationCacheStore(directory: custom, encryptionKey: fakeKey, jobGeneration: generation)
+        try await translation.put("sample translation", for: digest)
+        try await customTranslation.put("sample translation", for: digest)
+        let retained = custom.appendingPathComponent("unrelated.cache")
+        try Data("unrelated".utf8).write(to: retained)
+        let exported = rig.root.appendingPathComponent("exported.srt")
+        try Data("user output".utf8).write(to: exported)
+        let onlineGeneration = caches.downloadGeneration
+        for directory in [caches.online, caches.classicOnline] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("download".utf8).write(to: directory.appendingPathComponent("download.srt"))
+        }
+        let preferences = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("preferences.json"),
+                                                  mediaServerTokens: MemoryMediaServerTokenStore())
+        let home = FlayerHomeService(library: rig.library, preferences: preferences, online: nil,
+                                     translationCacheDirectory: { custom })
+        defer { home.model.reader.close() }
+
+        home.clearPlayHistory()
+
+        for directory in [caches.translations, custom] {
+            #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(digest + ".cache").path))
+        }
+        for directory in [caches.online, caches.classicOnline] {
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
+        }
+        #expect(caches.downloadGeneration != onlineGeneration)
+        #expect(FileManager.default.fileExists(atPath: retained.path))
+        #expect(FileManager.default.fileExists(atPath: exported.path))
+        await #expect(throws: CancellationError.self) { try await customTranslation.put("stale", for: digest) }
+        #expect(!FileManager.default.fileExists(atPath: custom.appendingPathComponent(digest + ".cache").path))
+        let fresh = try TranslationCacheStore(directory: custom, encryptionKey: fakeKey,
+                                              jobGeneration: TranslationCacheStore.generation(directory: custom))
+        try await fresh.put("fresh", for: digest)
+        #expect(await fresh.value(for: digest) == "fresh")
+    }
+
     @Test func playlistAutosaveTracksHistoryAtStartupAndWhenItChanges() throws {
         let rig = try HomeLibraryRig(label: "playlist-history-privacy")
         defer { rig.finish() }
-        let name = "flayer.tests.history." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = TemporaryDefaults.make()
         let file = rig.root.appendingPathComponent("playlist.json")
         let playlist = PlaylistStore(fileURL: file, defaults: defaults)
         let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: false),
@@ -82,9 +193,7 @@ import Testing
     @Test func historyOffAtStartupDeletesTheExistingAutosaveWithoutRestoringIt() throws {
         let root = try ArtworkTestSupport.scratchFolder("playlist-history-startup")
         defer { try? FileManager.default.removeItem(at: root) }
-        let name = "flayer.tests.history." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = TemporaryDefaults.make()
         let file = root.appendingPathComponent("playlist.json")
         let media = MediaSource(url: root.appendingPathComponent("previous.mkv"))
         let previous = PlaylistStore(fileURL: file, defaults: defaults)
@@ -105,9 +214,7 @@ import Testing
     @Test func reEnablingHistorySavesTheCurrentQueueOnFlush() throws {
         let root = try ArtworkTestSupport.scratchFolder("playlist-history-reenabled")
         defer { try? FileManager.default.removeItem(at: root) }
-        let name = "flayer.tests.history." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = TemporaryDefaults.make()
         let file = root.appendingPathComponent("playlist.json")
         let playlist = PlaylistStore(fileURL: file, defaults: defaults)
         let media = MediaSource(url: root.appendingPathComponent("queued.mkv"))
@@ -126,9 +233,7 @@ import Testing
     @Test func clearingHistoryRemovesPlaylistAutosaveUntilTheQueueChangesAndKeepsNamedPlaylists() throws {
         let rig = try HomeLibraryRig(label: "clear-playlist-autosave")
         defer { rig.finish() }
-        let name = "flayer.tests.history." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = TemporaryDefaults.make()
         let file = rig.root.appendingPathComponent("playlist.json")
         let playlist = PlaylistStore(fileURL: file, defaults: defaults)
         let namedMedia = MediaSource(url: rig.root.appendingPathComponent("named.mkv"))

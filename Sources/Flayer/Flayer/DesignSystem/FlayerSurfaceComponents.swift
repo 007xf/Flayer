@@ -178,6 +178,13 @@ struct FlayerEqualHeightRow: Layout {
 
 // MARK: - Poster tile
 
+/// An extra VoiceOver action of a poster tile.
+struct FlayerTileAction: Identifiable {
+    let title: String
+    let run: () -> Void
+    var id: String { title }
+}
+
 /// A 2:3 poster with its title and caption below. The picture is already decoded (this view never loads one) and is cropped
 /// to 2:3 whatever its own shape; without one a quiet placeholder is drawn. A progress bar sits on the bottom edge and a
 /// finished mark in the top-right corner. Hover lifts the poster by 3 % over a deeper shadow and a poster that arrives
@@ -195,12 +202,38 @@ struct FlayerPosterTile: View {
     var help: String? = nil
     /// Width over height of the picture; the design language's posters are 2:3.
     var aspect: CGFloat = FlayerMetrics.posterAspect
+    /// A play button shows on the poster while the pointer is over the tile or the tile has keyboard focus. The tile's own action is
+    /// then something else (open the page); VoiceOver gets 播放 as an action of the tile, not as a separate element.
+    var playOnHover: (() -> Void)? = nil
+    /// Where title and caption sit under the picture; the wall centres them, the drive browser's grid leads.
+    var textAlignment: HorizontalAlignment = .center
+    /// Lines the title may take (the wall's one line; the drive browser's grid two).
+    var titleLineLimit = 1
+    /// When true and `titleLineLimit > 1`, reserves vertical space for `titleLineLimit` lines so captions in a grid row share a baseline.
+    var reserveTitleLines = false
+    /// An accent dot in the top-right corner where the finished mark would be: a video that was never watched (drive browser).
+    var showsUnwatchedDot = false
+    /// A 2 pt selection outline around the picture (drive browser).
+    var isSelected = false
+    /// What is drawn in place of the placeholder and the image (the drive browser's loading, generated and no-data pictures).
+    var pictureContent: AnyView? = nil
+    /// A chip over the picture's bottom-leading corner; it gets whether the pointer is over the tile (the hover play button takes the corner).
+    var pictureChip: ((Bool) -> AnyView)? = nil
+    /// The caption in the warning colour (the drive sent no data).
+    var captionIsWarning = false
+    /// What a screen reader says instead of the title / the spoken value (a folder tile; the unwatched state).
+    var spokenTitle: String? = nil
+    var spokenValueOverride: String? = nil
+    /// More VoiceOver actions of the tile, after 播放.
+    var extraActions: [FlayerTileAction] = []
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
     @Environment(\.flayerHoverOverride) private var hoverOverride
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerReportPosterFrames) private var reportPosterFrames
 
+    private var captionStyle: AnyShapeStyle { captionIsWarning ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(FlayerPalette.textSecondary) }
     private var isLifted: Bool { (hoverOverride ?? hovering.value) && !reduceMotion }
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous) }
 
@@ -217,25 +250,51 @@ struct FlayerPosterTile: View {
         return parts.joined(separator: ", ")
     }
 
+    private var displayTitle: String { FlayerDisplayText.sanitized(title) }
+    private var displayCaption: String? { caption.map(FlayerDisplayText.sanitized) }
+    private var displayHelp: String { FlayerDisplayText.sanitized(help ?? title) }
+    private var displaySpokenTitle: String { FlayerDisplayText.sanitized(spokenTitle ?? title) }
+
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: FlayerMetrics.posterTextGap) {
+            VStack(alignment: textAlignment, spacing: FlayerMetrics.posterTextGap) {
                 poster
-                VStack(alignment: .leading, spacing: FlayerMetrics.posterCaptionGap) {
-                    Text(title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
-                    if let caption, !caption.isEmpty {
-                        Text(caption).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
+                    .background {
+                        if reportPosterFrames {
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: FlayerPosterPictureFrameKey.self, value: [title: proxy.frame(in: .global)])
+                            }
+                        }
+                    }
+                // Title and caption are centred under the poster unless the user of the tile says otherwise (the drive browser leads).
+                VStack(alignment: textAlignment, spacing: FlayerMetrics.posterCaptionGap) {
+                    titleBlock
+                    if let displayCaption, !displayCaption.isEmpty {
+                        Text(displayCaption).flayerFont(.cardCaption).foregroundStyle(captionStyle)
+                            .lineLimit(1).truncationMode(.tail)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(textAlignment == .leading ? .leading : .center)
+                .frame(maxWidth: .infinity, alignment: textAlignment == .leading ? .leading : .center)
+            }
+            .background {
+                if reportPosterFrames {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: FlayerPosterCellFrameKey.self, value: [title: proxy.frame(in: .global)])
+                    }
+                }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
         .onHover { hovering.value = $0 }
-        .help(help ?? title)
-        .accessibilityLabel(title)
-        .accessibilityValue(Self.spokenValue(caption: spokenCaption ?? caption, progress: progress, isFinished: isFinished))
+        .help(displayHelp)
+        .accessibilityLabel(displaySpokenTitle)
+        .accessibilityValue(FlayerDisplayText.sanitized(spokenValueOverride ?? Self.spokenValue(caption: spokenCaption ?? displayCaption, progress: progress, isFinished: isFinished)))
+        .accessibilityActions {
+            if let playOnHover { Button(FL("播放"), action: playOnHover) }
+            ForEach(extraActions) { extra in Button(extra.title, action: extra.run) }
+        }
     }
 
     private var poster: some View {
@@ -243,16 +302,31 @@ struct FlayerPosterTile: View {
             .aspectRatio(aspect, contentMode: .fit)
             .overlay { picture }
             .overlay(alignment: .bottom) { progressBar }
-            .overlay(alignment: .topTrailing) { finishedMark }
+            .overlay(alignment: .topTrailing) { finishedMark; unwatchedDot }
+            .overlay(alignment: .bottomLeading) {
+                if let pictureChip { pictureChip(hoverOverride ?? hovering.value) }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let playOnHover { PosterHoverPlay(isHovering: hoverOverride ?? hovering.value, action: playOnHover) }
+            }
             .clipShape(shape)
             .overlay(shape.strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+            .overlay { if isSelected { shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth) } }
             .flayerShadow(isLifted ? .posterLifted : .poster)
             .scaleEffect(isLifted ? FlayerMetrics.posterLiftScale : 1)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: isLifted)
     }
 
     /// The picture, cropped to the poster's shape from its centre; the placeholder underneath it until it arrives.
-    private var picture: some View {
+    @ViewBuilder private var picture: some View {
+        if let pictureContent {
+            pictureContent.clipped()
+        } else {
+            posterPicture
+        }
+    }
+
+    private var posterPicture: some View {
         ZStack {
             Rectangle().fill(FlayerPalette.fillHover)
                 .overlay(Image(systemName: placeholderSymbol).font(.flayerGlyph(FlayerMetrics.posterPlaceholderGlyph)).foregroundStyle(FlayerPalette.textTertiary))
@@ -277,6 +351,17 @@ struct FlayerPosterTile: View {
         }
     }
 
+    /// An accent dot with a white ring: "never watched".
+    @ViewBuilder private var unwatchedDot: some View {
+        if showsUnwatchedDot, !isFinished {
+            Circle().fill(FlayerPalette.accent)
+                .frame(width: FlayerMetrics.chipDot, height: FlayerMetrics.chipDot)
+                .overlay(Circle().strokeBorder(FlayerPalette.OnImage.badgeGlyph, lineWidth: FlayerMetrics.unwatchedDotRing))
+                .padding(FlayerMetrics.posterBadgeInset + (FlayerMetrics.posterBadge - FlayerMetrics.chipDot) / 2)
+                .accessibilityHidden(true)
+        }
+    }
+
     @ViewBuilder private var finishedMark: some View {
         if isFinished {
             Image(systemName: "checkmark")
@@ -287,6 +372,56 @@ struct FlayerPosterTile: View {
                 .padding(FlayerMetrics.posterBadgeInset)
                 .accessibilityHidden(true)
         }
+    }
+
+    @ViewBuilder private var titleBlock: some View {
+        let titleText = Text(displayTitle).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(titleLineLimit).truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: titleLineLimit > 1)
+            .background {
+                if reportPosterFrames {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: FlayerPosterTitleFrameKey.self, value: [title: proxy.frame(in: .global)])
+                    }
+                }
+            }
+        if reserveTitleLines && titleLineLimit > 1 {
+            ZStack(alignment: textAlignment == .leading ? .topLeading : .top) {
+                Text(verbatim: Array(repeating: "Ag\u{4E2D}", count: titleLineLimit).joined(separator: "\n")) // l10n-ignore: hidden height placeholder for consistent row baselines
+                    .flayerFont(.cardTitle)
+                    .lineLimit(titleLineLimit)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .hidden()
+                    .accessibilityHidden(true)
+                titleText
+            }
+        } else {
+            titleText
+        }
+    }
+}
+
+/// The play button on a wall poster: a 32 pt white circle with a dark play glyph, 7 pt in from the poster's bottom-leading corner, above
+/// the progress bar. Visible while the pointer is over the tile or the tile has keyboard focus.
+private struct PosterHoverPlay: View {
+    let isHovering: Bool
+    let action: () -> Void
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let visible = isHovering || isFocused
+        Image(systemName: "play.fill").font(.flayerGlyph(FlayerMetrics.detailHoverPlayGlyph, weight: .semibold))
+            .foregroundStyle(FlayerPalette.OnImage.primaryText)
+            .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
+            .background(Circle().fill(FlayerPalette.OnImage.primaryFill))
+            .contentShape(Circle())
+            // Above the tile's own button: a click on the circle plays and does not also run the tile's action (open the page).
+            .highPriorityGesture(TapGesture().onEnded { action() })
+            .padding(FlayerMetrics.posterBadgeInset)
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: visible)
+            .accessibilityHidden(true)
     }
 }
 
@@ -379,19 +514,31 @@ struct FlayerNoticeAction: Identifiable {
 }
 
 /// A quiet message on a surface: text in the secondary colour and up to two chip buttons, on the primary label colour at 5 %.
+/// Places buttons beside the text when there is comfortable room and wraps them underneath on narrow widths.
 struct FlayerInlineNotice: View {
     let text: String
     var actions: [FlayerNoticeAction] = []
 
+    /// Minimum width reserved for the message column before chip buttons wrap under the text.
+    private static let inlineTextMinWidth: CGFloat = 400
+
     var body: some View {
-        HStack(spacing: FlayerMetrics.noticeGap) {
-            FlayerShortText(text: text, style: .surfaceBody)
-                .foregroundStyle(FlayerPalette.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityHidden(true)
-            ForEach(Array(actions.prefix(2))) { item in
-                FlayerCapsuleButton(title: item.title, style: .surfaceSecondary, size: .chip, action: item.action)
+        let buttons = Array(actions.prefix(2))
+        Group {
+            if buttons.isEmpty {
+                noticeText
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: FlayerMetrics.noticeGap) {
+                        noticeText
+                            .frame(minWidth: Self.inlineTextMinWidth, idealWidth: Self.inlineTextMinWidth, maxWidth: .infinity, alignment: .leading)
+                        actionRow(buttons)
+                    }
+                    VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                        noticeText
+                        actionRow(buttons)
+                    }
+                }
             }
         }
         .padding(.vertical, FlayerMetrics.noticePaddingVertical)
@@ -399,5 +546,60 @@ struct FlayerInlineNotice: View {
         .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(text)
+    }
+
+    private var noticeText: some View {
+        FlayerShortText(text: text, style: .surfaceBody)
+            .foregroundStyle(FlayerPalette.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityHidden(true)
+    }
+
+    private func actionRow(_ buttons: [FlayerNoticeAction]) -> some View {
+        HStack(spacing: FlayerMetrics.noticeGap) {
+            ForEach(buttons) { item in
+                FlayerCapsuleButton(title: item.title, style: .surfaceSecondary, size: .chip, action: item.action)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+// MARK: - Poster tile layout measurement (tests only)
+
+private struct FlayerReportPosterFramesKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Opt-in measurement hook for layout tests; false at runtime so poster grids carry no GeometryReader overhead.
+    var flayerReportPosterFrames: Bool {
+        get { self[FlayerReportPosterFramesKey.self] }
+        set { self[FlayerReportPosterFramesKey.self] = newValue }
+    }
+}
+
+/// The poster picture frame of each `FlayerPosterTile` in global window coordinates, keyed by `title` (read by layout tests).
+struct FlayerPosterPictureFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// The title text frame of each `FlayerPosterTile` in global window coordinates, keyed by `title` (read by layout tests).
+struct FlayerPosterTitleFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// The full cell frame of each `FlayerPosterTile` in global window coordinates, keyed by `title` (read by layout tests).
+struct FlayerPosterCellFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }

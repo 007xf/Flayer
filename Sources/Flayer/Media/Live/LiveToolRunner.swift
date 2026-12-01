@@ -34,8 +34,8 @@ public enum LiveToolFailureKind: String, Sendable {
     case membershipRequired
     /// Removed, private or otherwise gone.
     case videoUnavailable
-    /// The helper could not read the browser's cookies that the Google option asked for (Keychain prompt declined, Full Disk
-    /// Access missing for Safari, browser profile not found). Only meaningful when that option was in use.
+    /// The helper could not read the chosen browser's cookies (Keychain prompt declined, Full Disk
+    /// Access missing for Safari, browser profile not found). Used for YouTube and explicit account imports.
     case browserCookiesUnreadable
     /// Bounded stderr is classified in memory and discarded. It never becomes an
     /// error description, log line, persisted diagnostic or public payload.
@@ -69,8 +69,16 @@ public struct LiveToolOutput: Sendable {
     public let stdout: Data
     public let exitCode: Int32
     public let failureKind: LiveToolFailureKind?
+    /// Bounded, transient diagnostics when reading browser cookies. Never publish these as an error or log.
+    let stderr: Data
     public init(stdout: Data, exitCode: Int32, failureKind: LiveToolFailureKind? = nil) {
-        self.stdout = stdout; self.exitCode = exitCode; self.failureKind = failureKind
+        self.init(stdout: stdout, exitCode: exitCode, failureKind: failureKind, stderr: Data())
+    }
+    init(stdout: Data, exitCode: Int32, failureKind: LiveToolFailureKind? = nil, stderr: Data) {
+        self.stdout = stdout
+        self.exitCode = exitCode
+        self.failureKind = failureKind
+        self.stderr = stderr
     }
 }
 
@@ -91,13 +99,19 @@ public struct LiveProcessRunner: LiveToolRunning {
     var afterChildExit: (@Sendable (LiveProcessJob) -> Void)?
     public init(maximumOutputBytes: Int = 8 * 1024 * 1024) { self.maximumOutputBytes = maximumOutputBytes }
     public func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        try await run(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: nil)
+    }
+
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         let job = LiveProcessJob(limit: maximumOutputBytes, usesTimer: usesTimeoutTimer,
                                  afterChildStart: afterChildStart, afterChildExit: afterChildExit)
         return try await withTaskCancellationHandler(operation: {
             if Task.isCancelled { throw LiveResolverError.cancelled }
             return try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try job.execute(executable: executable, arguments: arguments, timeout: timeout) })
+                    continuation.resume(with: Result {
+                        try job.execute(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: privateDirectory)
+                    })
                 }
             }
         }, onCancel: { job.stop(.cancelled) })
@@ -154,12 +168,18 @@ final class LiveProcessJob: @unchecked Sendable {
         // No SIGKILL fallback is queued here: execute() loops from launch until the child has exited and sends it itself.
     }
 
-    func execute(executable: URL, arguments: [String], timeout: TimeInterval) throws -> LiveToolOutput {
+    func execute(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL? = nil) throws -> LiveToolOutput {
         let child = Process(), stdout = Pipe(), stderr = Pipe()
         child.executableURL = executable; child.arguments = arguments
         child.standardOutput = stdout; child.standardError = stderr; child.standardInput = FileHandle.nullDevice
         // CLI configs/plugins are explicitly disabled by the adapter arguments.
-        child.currentDirectoryURL = FileManager.default.temporaryDirectory
+        child.currentDirectoryURL = privateDirectory ?? FileManager.default.temporaryDirectory
+        if let privateDirectory {
+            // yt-dlp may copy a browser database before reading it. Keep its scratch files with the private dump.
+            var environment = ProcessInfo.processInfo.environment
+            environment["TMPDIR"] = privateDirectory.path
+            child.environment = environment
+        }
         // Monotonic deadline, taken before the child starts so launch time counts against the timeout.
         let deadline = DispatchTime.now() + max(0.05, min(timeout, 300))
         lock.lock()
@@ -228,7 +248,8 @@ final class LiveProcessJob: @unchecked Sendable {
         lock.unlock()
         if let failure { throw failure }
         return LiveToolOutput(stdout: output, exitCode: child.terminationStatus,
-                              failureKind: child.terminationStatus == 0 ? nil : LiveToolFailureKind.classify(diagnostic))
+                              failureKind: child.terminationStatus == 0 ? nil : LiveToolFailureKind.classify(diagnostic),
+                              stderr: arguments.contains("--cookies-from-browser") ? diagnostic : Data())
     }
 }
 

@@ -432,9 +432,7 @@ struct OpenAICompatibleTranslatorTests {
             }
         }
         // The preferences written by the settings model hold the address, the model and the preset, never the key.
-        let suite = "flayer.test.openai." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let model = OpenAICompatibleSettingsModel(defaults: defaults)
         model.choosePreset("deepseek"); model.setModel("deepseek-chat"); model.keyText = canary
         let stored = defaults.dictionaryRepresentation().filter { $0.key.hasPrefix("flayer.translate.openai") }
@@ -491,6 +489,284 @@ struct OpenAICompatibleTranslatorTests {
         catch let error as FlayerError { #expect(error.message == OpenAICompatibleFailure.unreachable.humanMessage) }
     }
 
+    // Model discovery and connection diagnostics
+
+    @Test @MainActor func modelListingUsesAnOriginBoundGetWithoutACookieOrBody() async throws {
+        let base = "https://ai.test/provider/v1/"
+        let ownAccount = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: base))
+        let store = AIKeyStore([ownAccount: canary])
+        let controller = discoveryController(store)
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        AIStubProtocol.reset { _, _ in AIReply(body: Data(#"{"data":[{"id":"model-a"}]}"#.utf8)) }
+
+        let own = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+        #expect(own == .available(["model-a"]))
+        let request = try #require(AIStubProtocol.requests.first)
+        #expect(request.url?.absoluteString == "https://ai.test/provider/v1/models")
+        #expect(request.httpMethod == "GET")
+        #expect(request.value(forHTTPHeaderField: "Accept") == "application/json")
+        let hasExpectedCredential = request.value(forHTTPHeaderField: "Authorization") == "Bearer " + canary
+        #expect(hasExpectedCredential)
+        #expect(!request.httpShouldHandleCookies)
+        let sentCookie = request.value(forHTTPHeaderField: "Cookie") != nil
+        #expect(!sentCookie)
+        #expect(AIStubProtocol.bodies.first?.isEmpty == true)
+
+        _ = try await controller.listOpenAICompatibleModels(baseURL: "https://other.test/v1", session: session)
+        #expect(AIStubProtocol.count == 2)
+        let foreignRequest = try #require(AIStubProtocol.requests.last)
+        #expect(foreignRequest.url?.host == "other.test")
+        let sentForeignCredential = foreignRequest.value(forHTTPHeaderField: "Authorization") != nil
+        #expect(!sentForeignCredential)
+    }
+
+    @Test @MainActor func modelListingAcceptsThreeShapesAndKeepsDeliberateProviderOrder() async throws {
+        let controller = discoveryController(AIKeyStore())
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let cases: [(body: String, expected: [String])] = [
+            (#"{"data":[{"id":"z-model"},{"id":42},null,{"id":""},{"id":"a2"},{"id":"a2"},{"id":"A10"},{"name":"ignored"}]}"#,
+             ["a2", "A10", "z-model"]),
+            (#"[{"id":"z-local"},"a-local",false,{"name":"a-local"},{"name":null}]"#, ["a-local", "z-local"]),
+            (#"{"models":[{"name":"z-local"},{"id":"a-local"},{"name":"discard","id":"a-local"}]}"#, ["a-local", "z-local"]),
+            (#"{"data":[{"id":"z-new","created":30},{"id":"a-recent","created":20},{"id":"m-old","created":10}]}"#,
+             ["z-new", "a-recent", "m-old"]),
+            (#"{"data":[]}"#, []),
+        ]
+        for fixture in cases {
+            AIStubProtocol.reset { _, _ in AIReply(body: Data(fixture.body.utf8)) }
+            let result = try await controller.listOpenAICompatibleModels(baseURL: "https://ai.test/v1", session: session)
+            #expect(result == .available(fixture.expected))
+            #expect(AIStubProtocol.count == 1)
+        }
+    }
+
+    @Test @MainActor func modelListingDropsAnIdentifierThatEchoesTheCredential() async throws {
+        let base = "https://ai.test/v1"
+        let account = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: base))
+        let controller = discoveryController(AIKeyStore([account: canary]))
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let rows = [["id": canary], ["id": "echo-" + String(canary.suffix(canary.count / 2))], ["id": "lumen-model"]]
+        let body = try JSONSerialization.data(withJSONObject: ["data": rows])
+        AIStubProtocol.reset { _, _ in AIReply(body: body) }
+        let result = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+        let containsOnlyModel = result == .available(["lumen-model"])
+        #expect(containsOnlyModel)
+    }
+
+    @Test @MainActor func modelListingKeepsOrdinaryIdentifiersThatShareShortRunsWithTheKey() async throws {
+        let base = "https://ai.test/v1"
+        let account = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: base))
+        let fakeKey = "sk-proj-" + "Q2024-fake-0528-abcd1106-stand-in"
+        let controller = discoveryController(AIKeyStore([account: fakeKey]))
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let ids = ["o3-pro", "gpt-5-pro", "o1-pro", "model-2024-05-28", "snapshot-0528", "tuned-1106"]
+        let rows = ids.map { ["id": $0] } + [["id": fakeKey], ["id": "echo-" + String(fakeKey.suffix(fakeKey.count / 2))]]
+        let body = try JSONSerialization.data(withJSONObject: ["data": rows])
+        AIStubProtocol.reset { _, _ in AIReply(body: body) }
+        let result = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+        #expect(result == .available(ids.sorted { $0.compare($1, options: [.caseInsensitive, .numeric]) == .orderedAscending }))
+    }
+
+    @Test @MainActor func modelListingDistinguishesUnsupportedEndpointsFromSharedFailures() async throws {
+        let controller = discoveryController(AIKeyStore())
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let base = "https://ai.test/v1"
+        for status in [404, 405] {
+            AIStubProtocol.reset { _, _ in .error(status) }
+            let result = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+            #expect(result == .unsupported)
+            #expect(AIStubProtocol.count == 1)
+        }
+        let cases: [(reply: AIReply, category: FlayerError.Category, detail: String?)] = [
+            (.error(401), .translationAuth, nil),
+            (.error(429), .translationRateLimited, nil),
+            (AIReply(body: Data(#"{"model":"unrecognized envelope"}"#.utf8)), .translationInvalidResponse, "HTTP 200"),
+        ]
+        for fixture in cases {
+            AIStubProtocol.reset { _, _ in fixture.reply }
+            do {
+                _ = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+                Issue.record("expected the model request to fail")
+            } catch let error as FlayerError {
+                #expect(error.category == fixture.category)
+                #expect(error.detail == fixture.detail)
+            }
+            #expect(AIStubProtocol.count == 1)
+        }
+        AIStubProtocol.reset { _, _ in throw URLError(.timedOut) }
+        do {
+            _ = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+            Issue.record("expected the model request to fail")
+        } catch let error as FlayerError {
+            #expect(error.category == .network)
+            #expect(error.message == OpenAICompatibleFailure.unreachable.humanMessage)
+        }
+        #expect(AIStubProtocol.count == 1)
+    }
+
+    @Test @MainActor func modelListingUsesTheSharedSuccessBodyLimit() async throws {
+        let controller = discoveryController(AIKeyStore())
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let size = OpenAICompatibleSubtitleTranslator.maximumResponseBytes + 1
+        let validJSON = Data(#"{"data":[{"id":"alpha"}]}"#.utf8)
+        var padded = validJSON
+        padded.append(Data(repeating: 0x20, count: size - validJSON.count))
+        let replies = [
+            AIReply(headers: ["Content-Length": String(size)], body: validJSON),
+            AIReply(body: padded),
+        ]
+        for reply in replies {
+            AIStubProtocol.reset { _, _ in reply }
+            do {
+                _ = try await controller.listOpenAICompatibleModels(baseURL: "https://ai.test", session: session)
+                Issue.record("expected oversized model list to fail")
+            } catch let error as FlayerError {
+                #expect(error.category == .translationInvalidResponse)
+                #expect(error.detail == "HTTP 200")
+            }
+            #expect(AIStubProtocol.count == 1)
+        }
+    }
+
+    @Test func presetExamplesRemainPlaceholders() {
+        for preset in OpenAICompatiblePresets.all {
+            #expect(!preset.exampleModel.isEmpty)
+            #expect(preset.defaultModelID == nil)
+        }
+    }
+
+    @Test func compatibleUnknownModelWordingsMapToTheModelFailure() {
+        let messages = ["Model Not Exist", "Invalid model", "Unknown model", "No such model",
+                        "The model selected-model is not available for this project", "模型不存在",
+                        "Model not found", "This model does not exist"]
+        for status in [400, 404, 422] {
+            let response = HTTPURLResponse(url: URL(string: "https://ai.test")!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            for message in messages {
+                let reply = AIReply.error(status, message: message)
+                let failure = OpenAICompatibleSubtitleTranslator.failure(status: status, headers: response, body: reply.body)
+                #expect(failure == .modelNotFound, "HTTP \(status), wording \(message)")
+            }
+            let marker = AIReply.error(status, code: "model_not_exist")
+            #expect(OpenAICompatibleSubtitleTranslator.failure(status: status, headers: response, body: marker.body) == .modelNotFound)
+        }
+    }
+
+    @Test @MainActor func connectionCheckListsModelsOnlyAfterAChatModelFailure() async throws {
+        let controller = discoveryController(AIKeyStore())
+        let configuration = try OpenAICompatibleConfiguration(baseURL: "https://ai.test/v1", model: "selected-model")
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+
+        AIStubProtocol.reset(echoHandler)
+        let success = await controller.checkOpenAICompatibleConnection(configuration, session: session)
+        guard case .succeeded = success else { Issue.record("expected chat to succeed"); return }
+        #expect(AIStubProtocol.requests.map(\.httpMethod) == ["POST"])
+        #expect(AIStubProtocol.numberedLines(in: AIStubProtocol.userMessage(0)).map(\.1) == [OpenAICompatibleSubtitleTranslator.testSentence])
+
+        AIStubProtocol.reset { _, index in
+            index == 0 ? .error(400, message: "Model Not Exist")
+                : AIReply(body: Data(#"{"data":[{"id":"z-model"},{"id":"a-model"}]}"#.utf8))
+        }
+        let result = await FlayerL10n.$override.withValue(.zhHans) {
+            await controller.checkOpenAICompatibleConnection(configuration, session: session)
+        }
+        guard case let .failed(error, availableModelIDs) = result else { Issue.record("expected chat to fail"); return }
+        #expect(error.category == .translationModelMissing)
+        #expect(error.message == "找不到这个模型，请从可用模型列表中选择。")
+        #expect(availableModelIDs == ["a-model", "z-model"])
+        #expect(AIStubProtocol.requests.map(\.httpMethod) == ["POST", "GET"])
+        #expect(AIStubProtocol.requests.compactMap { $0.url?.path } == ["/v1/chat/completions", "/v1/models"])
+
+        AIStubProtocol.reset { _, _ in .error(401) }
+        let auth = await controller.checkOpenAICompatibleConnection(configuration, session: session)
+        guard case let .failed(authError, authIDs) = auth else { Issue.record("expected chat authentication to fail"); return }
+        #expect(authError.category == .translationAuth)
+        #expect(authIDs.isEmpty)
+        #expect(AIStubProtocol.requests.map(\.httpMethod) == ["POST"])
+    }
+
+    @Test @MainActor func aFailedOrEmptyModelProbePreservesTheOriginalConnectionFailure() async throws {
+        let controller = discoveryController(AIKeyStore())
+        let configuration = try OpenAICompatibleConfiguration(baseURL: "https://ai.test/v1", model: "selected-model")
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let replies = [AIReply.error(405), .error(401), AIReply(body: Data(#"{"data":[]}"#.utf8))]
+        for reply in replies {
+            AIStubProtocol.reset { _, index in index == 0 ? .error(422, message: "Unknown model") : reply }
+            let result = await controller.checkOpenAICompatibleConnection(configuration, session: session)
+            guard case let .failed(error, availableModelIDs) = result else { Issue.record("expected chat to fail"); return }
+            #expect(error.category == .translationModelMissing)
+            #expect(error.message == OpenAICompatibleFailure.modelNotFound.humanMessage)
+            #expect(availableModelIDs.isEmpty)
+            #expect(AIStubProtocol.requests.map(\.httpMethod) == ["POST", "GET"])
+        }
+    }
+
+    @Test @MainActor func connectionCheckShowsSafeReasonsAndDropsHostileKeyEchoes() async throws {
+        let base = "https://ai.test/v1"
+        let account = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: base))
+        let key = String(repeating: "z7", count: 12)
+        let controller = discoveryController(AIKeyStore([account: key]))
+        let configuration = try OpenAICompatibleConfiguration(baseURL: base, model: "selected-model")
+        let session = OpenAICompatibleSubtitleTranslator.makeSession(timeout: 5, protocolClasses: [AIStubProtocol.self])
+        defer { session.finishTasksAndInvalidate() }
+        let cases: [(body: AIReply, expected: String)] = [
+            (.error(400, message: "Parameter temperature is required."),
+             "接口返回了无法识别的内容。 接口原因：Parameter temperature is required."),
+            (.error(400, message: "Echoed value " + key), "接口返回了无法识别的内容。"),
+            (.error(400, message: "Echoed fragment " + String(key.suffix(6))), "接口返回了无法识别的内容。"),
+        ]
+        for fixture in cases {
+            AIStubProtocol.reset { _, _ in fixture.body }
+            let result = await FlayerL10n.$override.withValue(.zhHans) {
+                await controller.checkOpenAICompatibleConnection(configuration, session: session)
+            }
+            guard case let .failed(error, availableModelIDs) = result else { Issue.record("expected chat to fail"); return }
+            #expect(error.category == .translationInvalidResponse)
+            let messageIsSafeAndExpected = error.message == fixture.expected
+            #expect(messageIsSafeAndExpected)
+            #expect(error.detail == "HTTP 400")
+            #expect(availableModelIDs.isEmpty)
+            #expect(AIStubProtocol.requests.map(\.httpMethod) == ["POST"])
+        }
+    }
+
+    @Test @MainActor func modelListingRefusesACrossOriginRedirectBeforeItCanSendTheCredential() async throws {
+        let destination = try LoopbackHTTPServer { _ in .json(["data": [["id": "foreign-model"]]]) }
+        defer { destination.stop() }
+        let target = try await destination.start().appendingPathComponent("models")
+        let origin = try LoopbackHTTPServer { _ in .redirect(target.absoluteString, status: 307) }
+        defer { origin.stop() }
+        let base = try await origin.start().absoluteString
+        let account = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: base))
+        let controller = discoveryController(AIKeyStore([account: canary]))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            _ = try await controller.listOpenAICompatibleModels(baseURL: base, session: session)
+            Issue.record("expected the model listing redirect to be refused")
+        } catch let error as FlayerError {
+            #expect(error.category == .translationInvalidResponse)
+            #expect(error.detail == "HTTP 307")
+        }
+        let calls = origin.requests
+        #expect(calls.map(\.path) == ["/models"])
+        let sentOriginCredential = calls.first?.header("Authorization") == "Bearer " + canary
+        #expect(sentOriginCredential)
+        let destinationUntouched = destination.requests.isEmpty
+        #expect(destinationUntouched)
+    }
+
+    @MainActor private func discoveryController(_ store: AIKeyStore) -> FlayerTranslationController {
+        FlayerTranslationController(model: FlayerPlayerModel(), configuration: .init(persistentCacheEnabled: false), credentials: store)
+    }
+
     // The job
 
     @Test @MainActor func aJobWithTheNewEngineKeepsFailedCuesAndReportsThem() async throws {
@@ -529,10 +805,8 @@ struct OpenAICompatibleTranslatorTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let source = folder.appendingPathComponent("a.srt")
         try Data(srt(cues: 1).utf8).write(to: source)
-        // The preferences are a suite of this test: the real ones are neither read nor written.
-        let suite = "flayer.test.openai.start." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        // The preferences are an in-memory store of this test: the real ones are neither read nor written.
+        let defaults = TemporaryDefaults.make()
         controller.preferences = defaults
         do {
             _ = try controller.startTranslation(source: source, sourceLanguage: "en", targetLanguage: "de", engine: .openAICompatible, mode: .bilingual)
@@ -627,9 +901,7 @@ struct OpenAICompatibleTranslatorTests {
         let deepSeek = try #require(OpenAICompatiblePreferences.keyAccount(forBaseURL: "https://api.deepseek.com"))
         let store = AIKeyStore([deepSeek: canary])
         let controller = FlayerTranslationController(model: FlayerPlayerModel(), configuration: .init(persistentCacheEnabled: false), credentials: store)
-        let suite = "flayer.test.openai.keys." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let model = OpenAICompatibleSettingsModel(defaults: defaults, keys: controller)
         model.choosePreset("deepseek")
         #expect(model.keyStored && model.keyText == OpenAICompatibleSettingsModel.storedMask)
@@ -658,9 +930,7 @@ struct OpenAICompatibleTranslatorTests {
     @Test @MainActor func typingIntoTheDotsReplacesThemAndNeverSavesTheDots() throws {
         let store = AIKeyStore()
         let controller = FlayerTranslationController(model: FlayerPlayerModel(), configuration: .init(persistentCacheEnabled: false), credentials: store)
-        let suite = "flayer.test.openai.mask." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let model = OpenAICompatibleSettingsModel(defaults: defaults, keys: controller)
         model.choosePreset("openai")
         let account = try #require(model.keyAccount)
@@ -689,15 +959,15 @@ struct OpenAICompatibleTranslatorTests {
         }
         let (translator, _) = try makeTranslator(retries: 0)
         let declared = try await translator.translateBatch(["Hello"], before: [], after: [], sourceLanguage: "en", targetLanguage: "de")
-        guard case .openAI(.unrecognized(status: 200))? = declared.failure as? SubtitleTranslationError else { Issue.record("wrong failure \(String(describing: declared.failure))"); return }
+        guard case .openAI(.unrecognized(status: 200, reason: nil))? = declared.failure as? SubtitleTranslationError else { Issue.record("wrong failure \(String(describing: declared.failure))"); return }
         // A body that grows past the limit without declaring it is cut off at the limit and is not an answer.
         AIStubProtocol.reset { _, _ in AIReply(body: Data(repeating: 0x20, count: OpenAICompatibleSubtitleTranslator.maximumResponseBytes + 4096)) }
         let big = try await translator.translateBatch(["Hello"], before: [], after: [], sourceLanguage: "en", targetLanguage: "de")
-        guard case .openAI(.unrecognized(status: 200))? = big.failure as? SubtitleTranslationError else { Issue.record("wrong failure"); return }
+        guard case .openAI(.unrecognized(status: 200, reason: nil))? = big.failure as? SubtitleTranslationError else { Issue.record("wrong failure"); return }
         // An error body far larger than its limit still ends as the failure of its status.
         AIStubProtocol.reset { _, _ in AIReply(status: 500, body: Data(repeating: 0x41, count: OpenAICompatibleSubtitleTranslator.maximumErrorBytes * 4)) }
         let error = try await translator.translateBatch(["Hello"], before: [], after: [], sourceLanguage: "en", targetLanguage: "de")
-        guard case .openAI(.unrecognized(status: 500))? = error.failure as? SubtitleTranslationError else { Issue.record("wrong failure"); return }
+        guard case .openAI(.unrecognized(status: 500, reason: nil))? = error.failure as? SubtitleTranslationError else { Issue.record("wrong failure"); return }
         // A normal answer just under the limit is read whole.
         AIStubProtocol.reset { _, _ in .chat("[1] " + String(repeating: "x", count: 900_000)) }
         let large = try await translator.translateBatch(["Hello"], before: [], after: [], sourceLanguage: "en", targetLanguage: "de")

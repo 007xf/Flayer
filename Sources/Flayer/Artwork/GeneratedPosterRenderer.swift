@@ -48,6 +48,14 @@ public enum GeneratedPosterRenderer {
         return (Int((hash >> 20) % UInt64(compositionCount)), Int((hash >> 41) % UInt64(paletteCount)))
     }
 
+    /// The two colours of the ground a seed gets (the top and the bottom of the poster's gradient): the drive browser's generated 16:9 tile uses
+    /// the same palette, so a series keeps one look from its poster to its episodes.
+    static func groundColors(forSeed seed: String) -> (top: NSColor, bottom: NSColor) {
+        let hash = mixedHash(seed)
+        let palette = Palette(index: style(forSeed: seed).palette, variant: hash)
+        return (palette.top, palette.bottom)
+    }
+
     /// Everything that makes two posters of the same composition differ: the composition, the palette, whether the motif is mirrored and
     /// which side the glyph sits on (nil when the composition draws no glyph). Used by the tests to see how often neighbours look alike.
     static func variant(forSeed seed: String) -> (composition: Int, palette: Int, mirrored: Bool, glyphOnRight: Bool?) {

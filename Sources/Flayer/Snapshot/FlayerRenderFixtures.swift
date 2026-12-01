@@ -1,5 +1,7 @@
 import AppKit
 
+private typealias SampleText = FlayerRenderSampleText
+
 /// The state the snapshot command photographs: a session on an isolated library, with a model that is filled in
 /// by hand instead of by a player. Nothing here touches the network, the user's library or real preferences.
 @MainActor
@@ -23,14 +25,21 @@ final class FlayerRenderFixture {
     ]
 
     /// Titles that exist as empty files so that the library, the thumbnail cache and the playlist treat them as local media.
-    private static let recentTitles: [(file: String, duration: Double, resume: Double)] = [
+    /// (`--sample-text latin` gives the two Chinese file names English ones.)
+    static var recentTitles: [(file: String, duration: Double, resume: Double)] { [
         ("Alpine Trail 4K.mkv", 2650, 1122),
-        ("山间徒步 航拍记录.mp4", 1820, 640),  // l10n-ignore
+        (SampleText.pick("山间徒步 航拍记录.mp4", latin: "Mountain Hike Aerial Footage.mp4"), 1820, 640),  // l10n-ignore
         ("Deep Sea S01E03.mp4", 2710, 2200),
         ("Lecture 12 - Thermodynamics.mp4", 4980, 300),
-        ("深夜食堂 第三集.mkv", 1560, 0),  // l10n-ignore
+        (SampleText.pick("深夜食堂 第三集.mkv", latin: "Corner Kitchen Episode 3.mkv"), 1560, 0),  // l10n-ignore
         ("Concert 2024-06-08.mkv", 6420, 5100),
-    ]
+    ] }
+
+    /// The titles of the three live rooms in the library (the first is also the room of the live surfaces).
+    static var liveRoomTitles: [String] { [
+        "Fixture room · speedrun night", "Fixture room · coding stream",
+        SampleText.pick("Fixture room · 深夜电台", latin: "Fixture room · night radio"),  // l10n-ignore
+    ] }
 
     init(work: URL) throws {
         self.work = work
@@ -67,7 +76,7 @@ final class FlayerRenderFixture {
             let at: Double? = entry.resume > 0 ? max(entry.resume - 2, 0) : (entry.duration > 0 ? min(entry.duration * 0.1, 60) : nil)
             FlayerThumbnailCache.shared.seed(FlayerRenderImages.poster(seed: index + 1), for: url, at: at, width: 324)
         }
-        let titles = ["Fixture room · speedrun night", "Fixture room · coding stream", "Fixture room · 深夜电台"]  // l10n-ignore
+        let titles = Self.liveRoomTitles
         for (index, url) in liveRoomURLs.enumerated() {
             library.noteOpened(source: MediaSource(url: url, kind: .url, title: titles[index]))
             if let id = library.item(for: url)?.id {
@@ -115,26 +124,57 @@ final class FlayerRenderFixture {
         playlist.load(sources: [MediaSource(url: playingFile, kind: .file)])
     }
 
-    /// Back to a clean session before each picture: no media, default interface state and options, default preferences.
-    func reset() {
-        if singleItemPlaylist { singleItemPlaylist = false; playlist.load(sources: recentFiles.map { MediaSource(url: $0, kind: .file) }) }
+    /// Resets every mutable field of a snapshot session's model and UI state to its clean default.
+    static func resetSession(_ session: FlayerSession) {
         session.controller.autoAdvance.cancel()
+        session.controller.remoteCacheStatus.reset()
+        session.controller.item.clear(generation: 0)
         let model = session.model
         model.phase = .idle
+        model.engine = .mpv
         model.media = nil; model.position = 0; model.duration = nil; model.bufferedRanges = []; model.seekableRange = nil
         model.rate = 1; model.volume = 0.8; model.isMuted = false; model.tracks = []; model.selectedTracks = [:]
-        model.secondarySubtitle = nil; model.subtitleDelay = 0; model.audioDelay = 0; model.subtitleCue = nil
+        model.secondarySubtitle = nil; model.subtitleDelay = 0; model.audioDelay = 0; model.subtitleStyle = FlayerSubtitleStyle(); model.subtitleCue = nil
         model.chapters = []; model.currentChapterIndex = nil; model.abLoop = .init(); model.bookmarks = []
         model.live = nil; model.stats = nil; model.capabilities = .init(); model.translationJobs = []
         let ui = session.ui
-        ui.chromeVisible = true; ui.inspectorVisible = false; ui.inspectorTab = .playlist; ui.overlay = .none; ui.osd = nil
-        ui.isFullscreen = false; ui.pointerInsideChrome = false; ui.showRemainingTime = false; ui.lastError = nil
-        ui.pendingURLText = ""; ui.manualSubtitle = nil; ui.vodDanmaku = nil; ui.isMiniMode = false; ui.isDesktopMode = false
+        ui.chromeVisible = true; ui.inspectorVisible = false; ui.inspectorTab = .playlist; ui.overlay = .none
+        ui.appleTranslation = nil; ui.appleTranslationMessage = nil
+        ui.osd = nil; ui.holdIndicator = nil; ui.updateNotice = nil
+        ui.isFullscreen = false; ui.pointerInsideChrome = false; ui.showRemainingTime = false
+        ui.danmakuEnabled = false; ui.danmakuOpacity = 0.85; ui.danmakuSpeed = 1; ui.danmakuArea = 0.5
+        ui.danmakuFontScale = 1; ui.danmakuDensity = 1; ui.danmakuFilter = FlayerDanmakuFilter(""); ui.danmakuEpoch = 0
+        ui.lastError = nil; ui.retryingError = nil
+        session.snapshotFailedOpenDriveName = nil
+        ui.navigation = HomeNavigation()
+        ui.homeScrollOffsets = [:]
+        ui.pendingURLText = ""
         ui.options = FlayerUIOptions(); ui.playlistSelection = []
-        ui.danmakuEnabled = false; ui.video = FlayerVideoAdjustments(); ui.audio = FlayerAudioSettings()
+        ui.manualSubtitle = nil; ui.vodDanmaku = nil
+        ui.snapshotAIResults = nil; ui.snapshotSubtitleNotice = nil
+        ui.isMiniMode = false; ui.isDesktopMode = false
+        ui.routePickerOpen = false; ui.routePickerRevealed = false
+        ui.video = FlayerVideoAdjustments(); ui.audio = FlayerAudioSettings()
+        ui.keyboardFocus.resetForSnapshot()
+        session.home.posters.clearSeeded()
+    }
+
+    /// Resets every process-wide snapshot hook, in-memory defaults store, and shared preference back to its clean default.
+    static func resetSharedSnapshotState() {
         AudioEffectInspectorSources.stand = nil
+        OpenAICompatiblePreferences.snapshotSummary = nil
+        TranslateSheet.snapshotEngine.set(nil)
         FlayerPreferencesStore.shared.value = FlayerPreferences()
         FlayerPreferencesStore.shared.value.interfaceTextSize = .standard
+        FlayerUITestEnvironment.activeInMemoryDefaults?.reset()
+    }
+
+    /// Back to a clean session before each picture: no media, default interface state and options, default preferences.
+    func reset() {
+        if singleItemPlaylist { singleItemPlaylist = false; playlist.load(sources: recentFiles.map { MediaSource(url: $0, kind: .file) }) }
+        Self.resetSession(session)
+        homeFixtureStorage?.reset()
+        Self.resetSharedSnapshotState()
     }
 
     func apply(_ state: State) {
@@ -173,22 +213,11 @@ final class FlayerRenderFixture {
         model.bufferedRanges = [0...(18 * 60 + 42 + 330)]
         model.seekableRange = 0...(44 * 60 + 10)
         model.rate = 1; model.volume = 0.8
-        let audio = [
-            FlayerTrack(id: .init(kind: .audio, raw: "1"), title: "国语 5.1", language: "zh", codec: "eac3", isDefault: true, channels: 6),  // l10n-ignore
-            FlayerTrack(id: .init(kind: .audio, raw: "2"), title: "English 2.0", language: "en", codec: "aac", channels: 2),
-            FlayerTrack(id: .init(kind: .audio, raw: "3"), title: "Commentary", language: "en", codec: "aac", channels: 2),
-        ]
-        let subtitles = [
-            FlayerTrack(id: .init(kind: .subtitle, raw: "1"), title: "简体中文", language: "zh", codec: "ass", isDefault: true),  // l10n-ignore
-            FlayerTrack(id: .init(kind: .subtitle, raw: "2"), title: "English", language: "en", codec: "subrip"),
-            FlayerTrack(id: .init(kind: .subtitle, raw: "3"), title: "日本語", language: "ja", codec: "subrip", isExternal: true),  // l10n-ignore
-        ]
+        let audio = Self.sampleAudioTracks
+        let subtitles = Self.sampleSubtitleTracks
         model.tracks = audio + subtitles
         model.selectedTracks = [.audio: audio[0].id, .subtitle: subtitles[0].id]
-        model.chapters = [
-            FlayerChapter(id: 0, title: "开场", start: 0), FlayerChapter(id: 1, title: "山脊", start: 410), FlayerChapter(id: 2, title: "雪线", start: 1080),  // l10n-ignore
-            FlayerChapter(id: 3, title: "冰湖", start: 1730), FlayerChapter(id: 4, title: "日落", start: 2300),  // l10n-ignore
-        ]
+        model.chapters = Self.sampleChapters
         model.currentChapterIndex = 2
         model.bookmarks = [FlayerBookmark(title: "Best view", time: 933), FlayerBookmark(title: "Come back here", time: 2010)]
         model.stats = FlayerPlaybackStats(droppedFrames: 2, decoderDroppedFrames: 0, displayFPS: 60, avSyncSeconds: 0.002,
@@ -200,6 +229,40 @@ final class FlayerRenderFixture {
         capabilities.supportsThumbnails = true; capabilities.rendersSubtitlesInEngine = true; capabilities.canPictureInPicture = true
         model.capabilities = capabilities
     }
+
+    /// The audio tracks of the playing video. The latin mode gives the first (Mandarin 5.1) an English name and the language code en.
+    static var sampleAudioTracks: [FlayerTrack] { [
+        FlayerTrack(id: .init(kind: .audio, raw: "1"), title: SampleText.pick("国语 5.1", latin: "Original 5.1"), language: SampleText.pick("zh", latin: "en"), codec: "eac3", isDefault: true, channels: 6),  // l10n-ignore
+        FlayerTrack(id: .init(kind: .audio, raw: "2"), title: "English 2.0", language: "en", codec: "aac", channels: 2),
+        FlayerTrack(id: .init(kind: .audio, raw: "3"), title: "Commentary", language: "en", codec: "aac", channels: 2),
+    ] }
+
+    /// The subtitle tracks of the playing video: a Chinese one (the default), English, and an external Japanese one.
+    static var sampleSubtitleTracks: [FlayerTrack] { [
+        FlayerTrack(id: .init(kind: .subtitle, raw: "1"), title: SampleText.pick("简体中文", latin: "Full Dialogue"), language: SampleText.pick("zh", latin: "en"), codec: "ass", isDefault: true),  // l10n-ignore
+        FlayerTrack(id: .init(kind: .subtitle, raw: "2"), title: "English", language: "en", codec: "subrip"),
+        FlayerTrack(id: .init(kind: .subtitle, raw: "3"), title: SampleText.pick("日本語", latin: "Japanese"), language: "ja", codec: "subrip", isExternal: true),  // l10n-ignore
+    ] }
+
+    /// The chapters of the playing video.
+    static var sampleChapters: [FlayerChapter] { [
+        FlayerChapter(id: 0, title: SampleText.pick("开场", latin: "Opening"), start: 0), FlayerChapter(id: 1, title: SampleText.pick("山脊", latin: "Ridge"), start: 410),  // l10n-ignore
+        FlayerChapter(id: 2, title: SampleText.pick("雪线", latin: "Snow Line"), start: 1080), FlayerChapter(id: 3, title: SampleText.pick("冰湖", latin: "Ice Lake"), start: 1730),  // l10n-ignore
+        FlayerChapter(id: 4, title: SampleText.pick("日落", latin: "Sunset"), start: 2300),  // l10n-ignore
+    ] }
+
+    /// The quality variants and lines of the live room.
+    static var sampleLiveVariants: [FlayerLiveVariant] { [
+        FlayerLiveVariant(id: "origin", label: SampleText.pick("原画", latin: "Original"), height: 1080, framesPerSecond: 60, bitrate: 6_000_000, codec: "hevc"),  // l10n-ignore
+        FlayerLiveVariant(id: "bluray", label: SampleText.pick("蓝光 1080p", latin: "Blu-ray 1080p"), height: 1080, framesPerSecond: 30, bitrate: 4_000_000, codec: "h264"),  // l10n-ignore
+        FlayerLiveVariant(id: "hd", label: SampleText.pick("超清 720p", latin: "Ultra HD 720p"), height: 720, framesPerSecond: 30, bitrate: 2_500_000, codec: "h264"),  // l10n-ignore
+        FlayerLiveVariant(id: "login", label: "4K", height: 2160, requiresLogin: true),
+    ] }
+
+    static var sampleLiveLines: [FlayerLiveLine] { [
+        FlayerLiveLine(id: "1", label: SampleText.pick("线路 1 · 主站", latin: "Line 1 · Main site")),  // l10n-ignore
+        FlayerLiveLine(id: "2", label: SampleText.pick("线路 2 · 腾讯云", latin: "Line 2 · Cloud B")),  // l10n-ignore
+    ] }
 
     private func installLive(_ model: FlayerPlayerModel, reconnecting: Bool) {
         let match = session.liveDetector.detect(liveRoomURLs[0])
@@ -213,12 +276,9 @@ final class FlayerRenderFixture {
         model.position = 0; model.duration = nil
         model.live = FlayerLiveState(platform: platform, roomID: "21452505", roomTitle: "Fixture room · speedrun night", streamer: "Fixture Streamer",
                                      viewerCount: 18_400, startedAt: Date().addingTimeInterval(-3 * 3600 - 420),
-                                     variants: [FlayerLiveVariant(id: "origin", label: "原画", height: 1080, framesPerSecond: 60, bitrate: 6_000_000, codec: "hevc"),  // l10n-ignore
-                                                FlayerLiveVariant(id: "bluray", label: "蓝光 1080p", height: 1080, framesPerSecond: 30, bitrate: 4_000_000, codec: "h264"),  // l10n-ignore
-                                                FlayerLiveVariant(id: "hd", label: "超清 720p", height: 720, framesPerSecond: 30, bitrate: 2_500_000, codec: "h264"),  // l10n-ignore
-                                                FlayerLiveVariant(id: "login", label: "4K", height: 2160, requiresLogin: true)],
+                                     variants: Self.sampleLiveVariants,
                                      selectedVariantID: "origin",
-                                     lines: [FlayerLiveLine(id: "1", label: "线路 1 · 主站"), FlayerLiveLine(id: "2", label: "线路 2 · 腾讯云")],  // l10n-ignore
+                                     lines: Self.sampleLiveLines,
                                      selectedLineID: "1", latencySeconds: 2.4, reconnectAttempt: reconnecting ? 2 : 0, isReconnecting: reconnecting,
                                      danmakuAvailable: true)
         model.stats = FlayerPlaybackStats(droppedFrames: 0, decoderDroppedFrames: 0, displayFPS: 60, avSyncSeconds: 0.001, videoBitrate: 5_900_000,
@@ -248,6 +308,12 @@ extension FlayerRenderFixture {
     }
 
     /// The error card of a media server that cannot be reached: the message the WebDAV client maps a transport failure to.
+    /// A drive file the server did not find for a moment: the WebDAV back end's own error for HTTP 404 on a file (with 重试).
+    nonisolated static var driveFileMissingFailure: FlayerError { WebDAVClient.error(forStatus: 404, context: .file) }
+
+    /// The drive the failed request belonged to, as the drive list names it (invented server, preset-style name).
+    static let failedDriveName = "PikPak WebDAV"
+
     nonisolated static var serverUnreachableFailure: FlayerError {
         let mapped = WebDAVClient.map(BoundedHTTPTransfer.TransferError.network) as? FlayerError
         return FlayerError(category: .network, message: mapped?.message ?? "", detail: "NSURLErrorDomain -1004 · host unreachable (fixture)",
@@ -265,5 +331,8 @@ extension FlayerRenderFixture {
     }
 
     /// The count of the drive browser's footer, with the table's existing count string.
+    /// The second line of the subtitle surface's two-line cue (the first is English; the second is Chinese in the default mode).
+    nonisolated static var secondarySubtitleText: String { FlayerRenderSampleText.pick("等光线到达山脊再按快门。", latin: "Espera a que la luz llegue a la cresta.") }  // l10n-ignore
+
     nonisolated static func itemCountFootnote(_ count: Int) -> String { FL("\(count) 项") }
 }

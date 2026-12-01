@@ -132,8 +132,8 @@ extension FlayerMetrics {
     static let scrubPreviewWidth: CGFloat = 180
     static let scrubPreviewImageWidth: CGFloat = 172
     static let scrubPreviewImageHeight: CGFloat = 97
-    static let scrubPreviewTallHeight: CGFloat = 128
     static let scrubPreviewShortHeight: CGFloat = 30
+    static let scrubPreviewTallHeight: CGFloat = 128
     static let scrubThumbDiameter: CGFloat = 14
     static let scrubMarkerWidth: CGFloat = 2
     static let scrubBookmarkDiameter: CGFloat = 5
@@ -166,6 +166,73 @@ extension FlayerMetrics {
     static let audioArtworkMax: CGFloat = 240
     static let audioPlaceholder: CGFloat = 180
     static let airPlayBackdropGutter: CGFloat = 40
+}
+
+// MARK: - Title detail page
+
+extension FlayerMetrics {
+    static let detailCardMinHeight: CGFloat = 340
+    static let detailCardGap: CGFloat = 28
+    static let detailPoster: CGFloat = 180
+    static let detailPosterCompact: CGFloat = 112
+    static let detailCardPaddingCompact: CGFloat = 20
+    /// The card switches to its compact form under this inner width.
+    static let detailCompactBreakpoint: CGFloat = 700
+    static let detailTextMaxWidth: CGFloat = 640
+    static let detailOverviewMaxWidth: CGFloat = 620
+    static let detailOverviewLines = 3
+    static let detailOverviewLineSpacing: CGFloat = 7
+    static let detailSectionGap: CGFloat = 28
+    static let detailContentMaxWidth: CGFloat = 1100
+    static let detailCastItemWidth: CGFloat = 88
+    static let detailCastAvatar: CGFloat = 72
+    static let detailCastGap: CGFloat = 16
+    static let detailCastFade: CGFloat = 60
+    static let detailStill = CGSize(width: 160, height: 90)
+    static let detailStillCompact = CGSize(width: 112, height: 63)
+    static let detailEpisodeRowPadding: CGFloat = 12
+    static let detailEpisodeRowGap: CGFloat = 2
+    static let detailEpisodeStatusWidth: CGFloat = 132
+    static let detailEpisodeRowMinHeight: CGFloat = 114
+    /// The detail scrim over the card: black at `detailScrimEdgeOpacity` at the left edge, `detailScrimTextOpacity` up to the end of the
+    /// text column, 30 % `detailArtFadeLength` further right, 45 % at the right edge.
+    static let detailScrimTextOpacity: Double = 0.66
+    static let detailScrimEdgeOpacity: Double = 0.78
+    static let detailScrimFarOpacity: Double = 0.30
+    static let detailScrimTrailingOpacity: Double = 0.45
+    static let detailArtFadeLength: CGFloat = 120
+    /// The sharp backdrop is clear up to this share of the card's width, then fades in over `detailArtFadeLength` (the approved sketch
+    /// shows the picture across the right 45 % of the card, partly under the text, where the scrim carries the contrast).
+    static let detailArtClearFraction: Double = 0.55
+    /// The play button that shows on a wall poster under the pointer.
+    static let detailHoverPlayGlyph: CGFloat = 12
+    /// The freshness chip under the overview.
+    static let detailChipHeight: CGFloat = 22
+    static let detailChipFill: Double = 0.35
+    /// The placeholder cast avatar's initial.
+    static let detailCastInitial: CGFloat = 24
+    /// A skeleton bar (the overview while TMDB data loads): height, radius, and the share of the width of each of the three.
+    static let detailSkeletonBar: CGFloat = 12
+    static let detailSkeletonRadius: CGFloat = 4
+    static let detailSkeletonShares: [CGFloat] = [0.92, 0.88, 0.60]
+    /// The three overview skeleton bars together (three lines of the overview's text).
+    static let detailSkeletonBlockHeight: CGFloat = 63
+    /// The two name bars under a skeleton cast avatar.
+    static let detailCastSkeletonWide: CGFloat = 56
+    static let detailCastSkeletonNarrow: CGFloat = 40
+    /// The season picker's widest form.
+    static let detailSeasonPickerMaxWidth: CGFloat = 460
+    /// The progress bar under the overview in the compact card.
+    static let detailCompactBarWidth: CGFloat = 160
+    /// Between the lines of an episode row's text, and between the rows of the details panel.
+    static let detailEpisodeTextGap: CGFloat = 3
+    static let detailInfoRowGap: CGFloat = 14
+    /// The decoded width, in pixels, of the page's images: the backdrop, a cast portrait, an episode still or frame.
+    static let detailBackdropPixelWidth = 780
+    static let detailProfilePixelWidth = 144
+    static let detailStillPixelWidth = 320
+    /// The marker beside the 接着看 eyebrow.
+    static let detailNextUpMarker: CGFloat = 6
 }
 
 /// Symbol sizes (points at the standard text size) used by the chrome files.

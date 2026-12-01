@@ -11,16 +11,13 @@ import Testing
 struct LinkNetworkTests {
     private static let enabled = ProcessInfo.processInfo.environment["FLAYER_LINK_NETWORK_TEST"] == "1"
 
-    private func resolver() -> NativeLiveResolver {
-        let session = LiveHTTPSession(store: LiveSessionStore())
-        let defaults = UserDefaults(suiteName: "flayer.link-network-test." + UUID().uuidString)!
-        let browser = LiveBrowserSessionStore(httpSession: session, persistent: false, preferences: defaults)
-        return NativeLiveResolver(session: session, cookieProvider: browser)
-    }
-
     private func resolve(_ text: String) async throws -> LiveRoomResolution {
         let address = try #require(LinkExtractor.extract(from: text).url)
-        return try await resolver().resolve(url: address, probe: false, nonLivePolicy: .best)
+        let session = LiveHTTPSession(store: LiveSessionStore())
+        let defaults = TemporaryDefaults.make()
+        let browser = LiveBrowserSessionStore(httpSession: session, persistent: false, preferences: defaults)
+        let resolver = NativeLiveResolver(session: session, cookieProvider: browser)
+        return try await resolver.resolve(url: address, probe: false, nonLivePolicy: .best)
     }
 
     @Test(.enabled(if: enabled), .timeLimit(.minutes(3)))

@@ -7,7 +7,7 @@ import Testing
 @MainActor
 struct PictureEffectIntegrationTests {
     private func makeService(folder: URL) throws -> (FlayerVideoCommandService, PlaybackCoordinator) {
-        let defaults = try #require(UserDefaults(suiteName: "flayer.effects." + UUID().uuidString))
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: defaults)

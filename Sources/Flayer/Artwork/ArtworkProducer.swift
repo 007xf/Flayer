@@ -172,6 +172,8 @@ public struct PosterProducerResult: Sendable {
     public var kept: ArtworkRecord?
     public var production: PosterProduction?
     public var report: PosterProductionReport
+    var retainedStamp: String? = nil
+    var renewedOnlineAttempt = false
 }
 
 /// Runs the source order of brief section 3 for one title and returns a picture, or says that the existing
@@ -186,6 +188,12 @@ public struct ArtworkProducer: Sendable {
     public var providers: [String: any ArtworkProvider]
     public var onlineEnabled: Bool
     public var sampleFrames: Bool
+    var localFrameSampler: @Sendable (URL, EmbeddedCoverTools) async -> PosterFrameOutcome = {
+        await PosterFrameSampler.choose(from: $0, tools: $1)
+    }
+    var embeddedCover: @Sendable (URL, EmbeddedCoverTools) async -> NormalizedArtwork? = {
+        await EmbeddedCoverExtractor.normalizedCover(from: $0, tools: $1)
+    }
 
     public init(probe: LocalArtworkProbe = LocalArtworkProbe(), tools: EmbeddedCoverTools = .locate(),
                 providers: [any ArtworkProvider] = [], onlineEnabled: Bool = false, sampleFrames: Bool = true) {
@@ -202,6 +210,14 @@ public struct ArtworkProducer: Sendable {
     /// remembered miss says the title was asked about recently.
     public func produce(_ title: PreparedTitle, existing: ArtworkRecord?, force: Bool = false, skipOnline: Bool = false,
                         now: Date = Date()) async -> PosterProducerResult {
+        await produce(title, existing: existing, force: force, skipOnline: skipOnline, now: now, allowFrameSampling: true,
+                      retryFrames: false, remoteFrame: { _ in nil }, playbackFrame: { nil })
+    }
+
+    func produce(_ title: PreparedTitle, existing: ArtworkRecord?, force: Bool, skipOnline: Bool, now: Date,
+                 allowFrameSampling: Bool, retryFrames: Bool,
+                 remoteFrame: @Sendable (URL) async -> PosterFrameOutcome?,
+                 playbackFrame: @Sendable () -> RGBFrame?) async -> PosterProducerResult {
         var report = PosterProductionReport()
         let started = DispatchTime.now().uptimeNanoseconds
         func lap(_ label: String, since: UInt64) { report.timingsMilliseconds[label] = Double(DispatchTime.now().uptimeNanoseconds - since) / 1_000_000 }
@@ -227,6 +243,16 @@ public struct ArtworkProducer: Sendable {
         // Keep what is there when it is still the right answer.
         let versionPart = title.isSeries ? "s" : (locals.first.map { PosterFrameSampler.fileStamp(of: $0.item.url) } ?? "-")
         let generatedPrefix = "g\(GeneratedPosterRenderer.version)|\(versionPart)|\(Self.hash(title.displayTitle + "\u{1}" + (title.displayDetail ?? "")))"
+        let currentGenerated = existing.flatMap { record in
+            record.source == .generated && record.sourceStamp.hasPrefix(generatedPrefix + "|") ? record : nil
+        }
+        let abstract = currentGenerated.map(ArtworkFrameAttempt.isTitleOnly) ?? false
+        let frameDue = abstract && (retryFrames || currentGenerated.map { ArtworkFrameAttempt.isDue($0, at: now) } == true)
+        let sampling = allowFrameSampling && sampleFrames && (force || currentGenerated == nil || frameDue)
+        let mayUsePlaybackFrame = allowFrameSampling && (abstract || currentGenerated == nil)
+        let captured = mayUsePlaybackFrame ? playbackFrame() : nil
+        let askOnline = canAskOnline && !skipOnline && title.isOnlineEligible
+            && (force || currentGenerated.map { onlineRetryDue($0, now: now, skip: false) } != false)
         if !force, let existing {
             switch existing.source {
             case .online, .user:
@@ -234,7 +260,7 @@ public struct ArtworkProducer: Sendable {
             case .embedded:
                 if existing.sourceStamp == "em|" + versionPart { return PosterProducerResult(kept: existing, production: nil, report: report) }
             case .generated:
-                if existing.sourceStamp.hasPrefix(generatedPrefix), !onlineRetryDue(existing, now: now, skip: skipOnline || !title.isOnlineEligible) {
+                if currentGenerated != nil, !askOnline, !sampling, captured == nil {
                     return PosterProducerResult(kept: existing, production: nil, report: report)
                 }
             case .sidecar, .miss:
@@ -245,7 +271,7 @@ public struct ArtworkProducer: Sendable {
         // 3. Embedded cover.
         t = DispatchTime.now().uptimeNanoseconds
         for identified in locals.prefix(3) {
-            if let artwork = await EmbeddedCoverExtractor.normalizedCover(from: identified.item.url, tools: tools) {
+            if let artwork = await embeddedCover(identified.item.url, tools) {
                 lap("embedded", since: t)
                 return PosterProducerResult(kept: nil, production: PosterProduction(artwork: artwork, source: .embedded, provider: "", providerID: "", stamp: "em|" + versionPart, expiresAt: nil), report: report)
             }
@@ -254,7 +280,7 @@ public struct ArtworkProducer: Sendable {
 
         // 4. Online match: nothing here unless it is switched on and a provider exists.
         t = DispatchTime.now().uptimeNanoseconds
-        if canAskOnline, !skipOnline, title.isOnlineEligible {
+        if askOnline {
             let representative = title.representative.parsed
             // The other half of a dual-title name goes through the same check as the title.
             let alternate = title.representative.alternateTitleForOnline
@@ -299,25 +325,57 @@ public struct ArtworkProducer: Sendable {
         // 5. Generated poster.
         t = DispatchTime.now().uptimeNanoseconds
         var frame: RGBFrame?
-        if sampleFrames {
-            var lastNote = "no local file"
+        var attempt = currentGenerated.flatMap { ArtworkFrameAttempt(stamp: $0.sourceStamp) }
+        func accept(_ outcome: PosterFrameOutcome) {
+            switch outcome {
+            case .chosen(let choice):
+                frame = choice.frame
+                report.framePosition = choice.position
+                report.frameHandling = choice.handling
+                report.frameNote = "frame at \(String(format: "%.1f", choice.position)) s"
+            case .none(let reason, _):
+                report.frameNote = reason
+                attempt = ArtworkFrameAttempt(reason: ArtworkFrameAttempt.reason(for: reason), at: now)
+            }
+        }
+        if sampling {
+            attempt = ArtworkFrameAttempt(reason: .unsupported, at: now)
+            report.frameNote = "no local file"
             for identified in locals.prefix(2) {
-                switch await PosterFrameSampler.choose(from: identified.item.url, tools: tools) {
-                case .chosen(let choice):
-                    frame = choice.frame
-                    report.framePosition = choice.position
-                    report.frameHandling = choice.handling
-                    report.frameNote = "frame at \(String(format: "%.1f", choice.position)) s"
-                case .none(let reason, _):
-                    lastNote = reason
-                }
+                guard !Task.isCancelled else { break }
+                accept(await localFrameSampler(identified.item.url, tools))
                 if frame != nil { break }
             }
-            if frame == nil { report.frameNote = lastNote }
-        } else {
+            if frame == nil, !Task.isCancelled {
+                for identified in title.items where !identified.item.url.isFileURL {
+                    guard let result = await remoteFrame(identified.item.url) else { continue }
+                    accept(result)
+                    break
+                }
+            }
+        } else if !sampleFrames {
             report.frameNote = "frame sampling off"
+            attempt = ArtworkFrameAttempt(reason: .disabled, at: now)
+        }
+        if frame == nil, mayUsePlaybackFrame, let captured = captured ?? playbackFrame() {
+            frame = captured
+            report.frameNote = "playback frame"
         }
         lap("frames", since: t)
+        let stateCode: Character
+        if askOnline {
+            switch report.onlineState { case "miss": stateCode = "m"; case "error": stateCode = "e"; case "partial": stateCode = "p"; default: stateCode = "n" }
+        } else {
+            stateCode = currentGenerated?.sourceStamp.split(separator: "|").last?.first ?? "n"
+        }
+        let failure = attempt ?? ArtworkFrameAttempt(reason: .deferred, at: now)
+        if let currentGenerated, frame == nil, !force || !abstract {
+            let suffix = abstract ? "|\(failure.stamp)|\(stateCode)t" : "|\(stateCode)f"
+            let stamp = generatedPrefix + suffix
+            return PosterProducerResult(kept: currentGenerated, production: nil, report: report,
+                                        retainedStamp: stamp == currentGenerated.sourceStamp && !askOnline ? nil : stamp,
+                                        renewedOnlineAttempt: askOnline)
+        }
         t = DispatchTime.now().uptimeNanoseconds
         let content = GeneratedPosterContent(title: title.displayTitle, frame: frame, seed: title.key)
         let artwork: NormalizedArtwork? = await Task.detached(priority: .utility) {
@@ -326,10 +384,9 @@ public struct ArtworkProducer: Sendable {
         }.value
         lap("render", since: t)
         guard let artwork else { return PosterProducerResult(kept: nil, production: nil, report: report) }
-        let stateCode: String
-        switch report.onlineState { case "miss": stateCode = "m"; case "error": stateCode = "e"; case "partial": stateCode = "p"; default: stateCode = "n" }
+        let suffix = frame == nil ? "|\(failure.stamp)|\(stateCode)t" : "|\(stateCode)f"
         return PosterProducerResult(kept: nil, production: PosterProduction(artwork: artwork, source: .generated, provider: "", providerID: "",
-                                                                            stamp: generatedPrefix + "|" + stateCode + (frame == nil ? "t" : "f"), expiresAt: nil), report: report)
+                                                                            stamp: generatedPrefix + suffix, expiresAt: nil), report: report)
     }
 
     /// A generated poster made while online matching could not run (or found nothing long ago) is looked at again.

@@ -17,7 +17,7 @@ signs ad hoc, and rewrites the manifest. A prefix that is still waiting for a st
 everything else.
 
 The libraries Flayer bundles are Homebrew bottles at the versions and checksums recorded in
-third_party/homebrew-formulae.json (one bottle tag, arm64_sequoia for the 0.3.0 release). This script
+third_party/homebrew-formulae.json (one bottle tag, arm64_sequoia for the 0.3.x and 0.5.x releases). This script
 
   1. finds every bottle in the given cache folders (a file whose SHA-256 matches the record) or downloads it from
      Homebrew's bottle storage (ghcr.io, anonymous read access) into --download-dir, and refuses any file whose SHA-256

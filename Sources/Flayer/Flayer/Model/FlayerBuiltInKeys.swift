@@ -1,5 +1,21 @@
 import Foundation
 
+/// The hold variants of ← and →: past a short delay they play at 2× (→) or rewind (←) while the key is down, and the
+/// document lists them next to the taps. They share the arrows' key codes with `FlayerBuiltInKey.seekBack/.seekForward`
+/// (the tap), so they are a separate table and never answer to a key on their own.
+enum FlayerBuiltInHoldKey: CaseIterable {
+    case forward, backward
+
+    var chordKey: String { self == .forward ? "right" : "left" }
+
+    /// The shortcut as the document and the settings pane name it, in the current interface language.
+    var shortcutLabel: String { self == .forward ? FL("长按 →") : FL("长按 ←") }
+
+    var title: String {
+        self == .forward ? FL("长按快进（2×，松开恢复）") : FL("长按倒放（约 2×，松开恢复）")
+    }
+}
+
 /// The player's built-in keys: bare keys (and Shift for the long seek step) that act while no overlay, text field
 /// or focused control has the keyboard. The window's key handler and the shortcut document both read this one
 /// table, so what the document lists is what the player answers to.

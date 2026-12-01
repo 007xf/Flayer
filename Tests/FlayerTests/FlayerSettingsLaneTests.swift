@@ -21,7 +21,7 @@ struct FlayerSettingsLaneTests {
     @Test func eachAccountStateOffersExactlyTheStatedActions() {
         #expect(AccountRowAction.actions(for: .signedOut) == [.signIn])
         #expect(AccountRowAction.actions(for: .signedIn) == [.signOut])
-        #expect(AccountRowAction.actions(for: .hasLoginInfo) == [.signIn, .signOut])
+        #expect(AccountRowAction.actions(for: .hasLoginInfo) == [.signOut])
     }
 
     @Test func theAccountRowDrawsNoDisabledCapsule() throws {

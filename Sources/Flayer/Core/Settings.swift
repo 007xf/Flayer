@@ -294,10 +294,8 @@ public final class SettingsStore: ObservableObject {
     private let queue = DispatchQueue(label: "app.flayer.settings")
 
     public init(fileURL: URL? = nil) {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        self.fileURL = fileURL ?? base.appendingPathComponent("settings.json")
+        self.fileURL = fileURL ?? FlayerStorageLocations.applicationSupport.appendingPathComponent("settings.json")
+        try? FileManager.default.createDirectory(at: self.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: self.fileURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
             self.settings = decoded

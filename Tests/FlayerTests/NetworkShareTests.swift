@@ -71,6 +71,76 @@ struct NetworkShareTests {
         #expect(NetworkShareBrowser.mountedNetworkVolumes().allSatisfy { $0.isFileURL })
     }
 
+    @Test func volumeFilterTableIncludesNetworkAndUserFuseAndExcludesLocalSystemAndDiskImages() {
+        typealias Info = NetworkShareBrowser.MountedVolumeInfo
+        let cases: [(String, Info, Bool)] = [
+            // Included: classic network filesystems
+            ("smbfs", Info(mountPoint: URL(fileURLWithPath: "/Volumes/Media"), fileSystemType: "smbfs", mountSource: "//alice@nas.local/Media", flags: 0), true),
+            ("afpfs", Info(mountPoint: URL(fileURLWithPath: "/Volumes/Archive"), fileSystemType: "afpfs", mountSource: "afp://nas.local/Archive", flags: 0), true),
+            ("nfs remote", Info(mountPoint: URL(fileURLWithPath: "/Volumes/Movies"), fileSystemType: "nfs", mountSource: "nas.local:/export/movies", flags: 0), true),
+            ("nfs loopback", Info(mountPoint: URL(fileURLWithPath: "/Users/example/Quark"), fileSystemType: "nfs", mountSource: "127.0.0.1:/", flags: UInt32(MNT_NODEV | MNT_NOSUID)), true),
+            ("webdav", Info(mountPoint: URL(fileURLWithPath: "/Volumes/CloudDAV"), fileSystemType: "webdav", mountSource: "https://dav.example.com/files", flags: 0), true),
+            // Included: user-mounted FUSE styles (including with MNT_LOCAL set, and regardless of volume name)
+            ("macfuse Quark", Info(mountPoint: URL(fileURLWithPath: "/Users/example/Quark"), fileSystemType: "macfuse", mountSource: "quark:", flags: UInt32(MNT_NODEV | MNT_NOSUID)), true),
+            ("macfuse with MNT_LOCAL", Info(mountPoint: URL(fileURLWithPath: "/Users/example/CloudMedia"), fileSystemType: "macfuse", mountSource: "remote:", flags: UInt32(MNT_LOCAL | MNT_NODEV | MNT_NOSUID)), true),
+            ("osxfuse", Info(mountPoint: URL(fileURLWithPath: "/Volumes/LegacyFuse"), fileSystemType: "osxfuse", mountSource: "rclone:", flags: UInt32(MNT_LOCAL)), true),
+            ("osxfusefs", Info(mountPoint: URL(fileURLWithPath: "/Volumes/OldFuse"), fileSystemType: "osxfusefs", mountSource: "rclone:", flags: 0), true),
+            ("fuse-t", Info(mountPoint: URL(fileURLWithPath: "/Volumes/FuseTDrive"), fileSystemType: "fuse-t", mountSource: "fuse-t:drive", flags: 0), true),
+            ("fusefs", Info(mountPoint: URL(fileURLWithPath: "/Users/example/MountedDrive"), fileSystemType: "fusefs", mountSource: "drive:", flags: 0), true),
+            // Excluded: boot volume, local disks, disk images, system mounts, and name-only traps
+            ("boot apfs", Info(mountPoint: URL(fileURLWithPath: "/"), fileSystemType: "apfs", mountSource: "/dev/disk3s1s1", flags: UInt32(MNT_ROOTFS | MNT_LOCAL)), false),
+            ("boot nfs root flag", Info(mountPoint: URL(fileURLWithPath: "/"), fileSystemType: "nfs", mountSource: "127.0.0.1:/", flags: UInt32(MNT_ROOTFS)), false),
+            ("system data volume", Info(mountPoint: URL(fileURLWithPath: "/System/Volumes/Data"), fileSystemType: "apfs", mountSource: "/dev/disk3s5", flags: UInt32(MNT_LOCAL | MNT_DONTBROWSE), extendedFlags: UInt32(MNT_EXT_ROOT_DATA_VOL)), false),
+            ("local apfs", Info(mountPoint: URL(fileURLWithPath: "/Volumes/ExternalSSD"), fileSystemType: "apfs", mountSource: "/dev/disk4s1", flags: UInt32(MNT_LOCAL)), false),
+            ("local apfs named Quark", Info(mountPoint: URL(fileURLWithPath: "/Volumes/Quark"), fileSystemType: "apfs", mountSource: "/dev/disk5s1", flags: UInt32(MNT_LOCAL)), false),
+            ("local hfs", Info(mountPoint: URL(fileURLWithPath: "/Volumes/BackupHFS"), fileSystemType: "hfs", mountSource: "/dev/disk6s2", flags: UInt32(MNT_LOCAL)), false),
+            ("apfs disk image", Info(mountPoint: URL(fileURLWithPath: "/Volumes/Installer"), fileSystemType: "apfs", mountSource: "/dev/disk7s1", flags: UInt32(MNT_LOCAL | MNT_RDONLY | MNT_QUARANTINE)), false),
+            ("hfs disk image", Info(mountPoint: URL(fileURLWithPath: "/Volumes/AppDMG"), fileSystemType: "hfs", mountSource: "/dev/disk8s1", flags: UInt32(MNT_LOCAL | MNT_RDONLY)), false),
+            ("udf iso disk image", Info(mountPoint: URL(fileURLWithPath: "/Volumes/DiscISO"), fileSystemType: "udf", mountSource: "/dev/disk9", flags: UInt32(MNT_LOCAL | MNT_RDONLY)), false),
+            ("dev disk source even if fuse", Info(mountPoint: URL(fileURLWithPath: "/Volumes/FakeFuseDMG"), fileSystemType: "macfuse", mountSource: "/dev/disk10s1", flags: UInt32(MNT_RDONLY)), false),
+            ("hidden macfuse dontbrowse", Info(mountPoint: URL(fileURLWithPath: "/Users/example/Hidden"), fileSystemType: "macfuse", mountSource: "internal:", flags: UInt32(MNT_DONTBROWSE)), false),
+            ("automounted nfs", Info(mountPoint: URL(fileURLWithPath: "/net/host/share"), fileSystemType: "nfs", mountSource: "host:/share", flags: UInt32(MNT_AUTOMOUNTED)), false),
+            ("system path macfuse", Info(mountPoint: URL(fileURLWithPath: "/System/Volumes/FuseInternal"), fileSystemType: "macfuse", mountSource: "sys:", flags: 0), false),
+            ("devfs", Info(mountPoint: URL(fileURLWithPath: "/dev"), fileSystemType: "devfs", mountSource: "devfs", flags: UInt32(MNT_DONTBROWSE)), false),
+            ("autofs", Info(mountPoint: URL(fileURLWithPath: "/System/Volumes/Data/home"), fileSystemType: "autofs", mountSource: "map auto_home", flags: UInt32(MNT_DONTBROWSE | MNT_AUTOMOUNTED)), false),
+        ]
+        for (label, info, expected) in cases {
+            #expect(NetworkShareBrowser.shouldListAsNetworkVolume(info) == expected, "\(label)")
+        }
+
+        // Deduplication and Finder-order sorting through mountedNetworkVolumes(mounts:).
+        let duplicate = Info(mountPoint: URL(fileURLWithPath: "/Users/example/Quark"), fileSystemType: "macfuse", mountSource: "quark:")
+        let listed = NetworkShareBrowser.mountedNetworkVolumes(mounts: { cases.map(\.1) + [duplicate] })
+        #expect(listed.map(\.lastPathComponent) == ["Archive", "CloudDAV", "CloudMedia", "FuseTDrive", "LegacyFuse", "Media", "MountedDrive", "Movies", "OldFuse", "Quark"])
+    }
+
+    @MainActor @Test func aListedFuseVolumeOpensAndPlaysLikeAnyMountedVolume() async throws {
+        let root = try Self.makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let playlist = PlaylistStore(fileURL: root.appendingPathComponent("queue.json"))
+        var opened: [FlayerOpenRequest] = [], dismissed = 0
+        let env = NASBrowserEnvironment(
+            mounter: FakeShareMounter(mountPoint: root), playlist: playlist,
+            open: { opened.append($0) }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: MockMediaServer.deviceID) },
+            probe: { _ in throw CancellationError() }, dismiss: { dismissed += 1 },
+            mountedVolumes: {
+                NetworkShareBrowser.mountedNetworkVolumes(mounts: {
+                    [.init(mountPoint: root, fileSystemType: "macfuse", mountSource: "quark:", flags: UInt32(MNT_NODEV | MNT_NOSUID))]
+                })
+            })
+        let state = NASBrowserState(environment: env)
+        state.refreshVolumes()
+        #expect(state.volumes == [root.standardizedFileURL])
+        state.selectVolume(try #require(state.volumes.first))
+        try await Self.wait { !state.loading && state.files.count == 4 }
+        let episode = try #require(state.files.first { $0.name == "Ep 2.mkv" })
+        state.activate(episode)
+        #expect(dismissed == 1 && opened.count == 1)
+        guard case .url(let url)? = opened.first?.source else { Issue.record("expected .url"); return }
+        #expect(url == episode.url)
+    }
+
     @MainActor @Test func mountListAndPlayQueuesTheListedSiblingsAndOpensTheFileItself() async throws {
         let root = try Self.makeFolder()
         defer { try? FileManager.default.removeItem(at: root) }

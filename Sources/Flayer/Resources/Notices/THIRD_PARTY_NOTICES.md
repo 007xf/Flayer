@@ -602,7 +602,8 @@ that its PyInstaller executables contain GPL-licensed code and that the combined
 | meriyah | ISC | <https://github.com/meriyah/meriyah> |
 | astring | MIT | <https://github.com/davidbonnet/astring> |
 | PyInstaller | GPL-2.0-or-later with the bootloader exception | <https://github.com/pyinstaller/pyinstaller> |
-| Python (CPython) | PSF-2.0 | <https://www.python.org> |
+| Python (CPython) 3.13.18, built by the project | PSF-2.0. Statically linked into its library: expat (MIT), libmpdec (BSD-2-Clause), mimalloc (MIT) and HACL* (MIT); their notices are in `Python-bundled-components-NOTICES.txt` in `Contents/Resources/Licenses/LiveHelpers/` | <https://www.python.org> |
+| OpenSSL 3.5.9, built by the project | Apache-2.0; `libssl` and `libcrypto` are inside each helper | <https://openssl-library.org> |
 | certifi | MPL-2.0 | <https://pypi.org/project/certifi/> |
 | requests | Apache-2.0 | <https://pypi.org/project/requests/> |
 | urllib3 | MIT | <https://pypi.org/project/urllib3/> |
@@ -657,7 +658,8 @@ the helper with `scripts/build-live-helpers.py` from the pinned `scripts/live-he
 - A newer yt-dlp or the Deno JavaScript runtime can be downloaded by your copy of Flayer from the projects' GitHub
   releases when you ask for it in Settings (the optional update check is off by default and only notifies). Flayer does
   not redistribute them.
-- Speech models for whisper.cpp (they are downloaded or chosen by the user and are not redistributed by Flayer), translation services and
+- Speech models for whisper.cpp (they are downloaded or chosen by the user and are not redistributed by Flayer; the one model that is
+  included is the speech-detection model of section 4.6), translation services and
   StreamGet (an optional, experimental resolver for four platforms) are not included in the application.
 
 ### 4.6 Data files
@@ -691,6 +693,56 @@ by the University of York:
 
 Origin and the way the file was made are in [docs/SOURCES.md](docs/SOURCES.md), section 11.
 
+`Contents/Resources/ModelData/ggml-silero-v5.1.2.bin` is the speech-detection (voice activity detection, VAD) model that `whisper-cli` uses
+to skip the parts of a recording without speech: the Silero VAD v5.1.2 weights of the Silero Team, in the ggml conversion published by the
+whisper.cpp project (<https://huggingface.co/ggml-org/whisper-vad>), unchanged. It is loaded at run time as a separate file; it is not part of any
+program and the GNU General Public License of the program does not apply to it. Its licence is the MIT License; the text, taken from the
+upstream repository at tag v5.1.2, is in `third_party/model-data/LICENSE-Silero-VAD.txt` and in
+`Contents/Resources/Licenses/ModelData-Silero-VAD/`, which also holds the attribution below (`NOTICE-Silero-VAD.txt`) and the record of the file
+(`00 Record.json`). Origin: [docs/SOURCES.md](docs/SOURCES.md), section 12.
+
+<!-- BEGIN GENERATED MODEL DATA NOTICE (scripts/generate-third-party-notices.py) -->
+
+> Silero VAD v5.1.2 (voice activity detector), in the ggml conversion published by the whisper.cpp project. Data file: ggml-silero-v5.1.2.bin.
+>
+> Copyright (c) 2020-present Silero Team.
+>
+> Licensed under the MIT License (the text is in LICENSE-Silero-VAD.txt). The model is not covered by the GNU General Public License of the program.
+>
+> Source: https://github.com/snakers4/silero-vad (tag v5.1.2) and https://huggingface.co/ggml-org/whisper-vad (the ggml file, licence field mit).
+>
+> Unchanged: the file is the published ggml conversion, byte for byte.
+>
+> Provided "AS IS", without warranty of any kind.
+
+**LICENSE-Silero-VAD.txt**
+
+```text
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+<!-- END GENERATED MODEL DATA NOTICE -->
+
 ## 5. Trademarks
 
 All product, service and company names mentioned in Flayer, in its documentation and in this file, including names of
@@ -711,6 +763,7 @@ Flayer 是自由软件：您可以依据自由软件基金会发布的 GNU 通�
 GNU 通用公共许可证授权，因此应用整体依据 GNU 通用公共许可证第 3 版或更高版本发布；每个组件保留各自的许可证与版权声明（第 4 节）。
 其中 FFmpeg 由本项目自行编译（启用 libmysofa，以静态方式并入 libavfilter，用于耳机环绕声的 sofalizer 滤镜；其四份 BSD 许可声明见第 4.1 节）；
 耳机环绕声所用的 HRTF 数据文件是 SADIE II 数据库（约克大学，Apache-2.0）的修改子集，是独立的数据文件，不受 GPL 约束（第 4.6 节）。
+AI 字幕转写所用的语音检测模型 Silero VAD v5.1.2（Silero Team，MIT，whisper.cpp 项目发布的 ggml 转换版，未改动）同样是独立的数据文件，不受 GPL 约束（第 4.6 节）。
 
 源代码：本版本的源代码是仓库中对应发布标签的内容；应用内各库与程序的对应源代码、补丁与构建脚本见
 [docs/SOURCES.md](docs/SOURCES.md)。如无法获取，可在 <https://github.com/007xf/Flayer/issues> 提交标题为 "Source request <version>" 的 Issue。

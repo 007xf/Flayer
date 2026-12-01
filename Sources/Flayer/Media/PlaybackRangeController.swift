@@ -38,8 +38,7 @@ public enum PlaybackRangeStatus: Equatable, Sendable {
 /// No source URL, request header or derived stream URL is written to this store.
 @MainActor public final class PlaybackRangeController: ObservableObject {
     public nonisolated static var defaultStorageURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/PlaybackRanges/01 播放区间.json")  // l10n-ignore
+        FlayerStorageLocations.applicationSupport.appendingPathComponent("PlaybackRanges/01 播放区间.json")  // l10n-ignore
     }
     @Published public private(set) var status: PlaybackRangeStatus = .disabled
     @Published public private(set) var revision: UInt64 = 0

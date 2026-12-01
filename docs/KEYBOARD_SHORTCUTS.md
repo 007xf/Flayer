@@ -8,10 +8,12 @@ Commands are named in English with the Chinese title alongside. Only commands th
 ## Changing the bindings
 
 Open Settings (⌘,) and choose **Keyboard & Mouse** (键盘与鼠标). Click a command's shortcut field and press the new key;
-a key that is already in use is taken from the other command. The same pane has two switches: the classic layout
-(section 3 below), which is off by default, and "Disable Flayer's built-in single-key shortcuts" (section 2).
+a key that is already in use is taken from the other command. The same pane has three switches: the classic layout
+(section 3 below), which is off by default; "Disable Flayer's built-in single-key shortcuts" (section 2); and "Hold → / ← to change speed"
+(on by default), which turns the two hold rows of section 2 off so that the arrows only seek.
 
 Priority: menu bar shortcuts › custom shortcuts › classic bindings › Flayer built-in bindings.
+⌘1, ⌘2 and ⌘R belong to the drive browser while it is on screen; with the classic layout on, these menu items take precedence over the classic ascending, descending and sharpen bindings.
 
 ## 1. Menu bar
 
@@ -36,6 +38,7 @@ These key equivalents always work (the system gives them priority) and cannot be
 | ⌘L | Open Live Page… | 打开直播网页… |
 | ⇧⌘L | Live Browser… | 直播浏览器… |
 | ⌘F | Quick Search… | 简索… |
+| ⇧⌘N | NAS & Media Library… | NAS 与媒体库… |
 | ⌥⌘S | Screenshot | 截图 |
 | ⌘W | Close | 关闭 |
 
@@ -72,6 +75,10 @@ These key equivalents always work (the system gives them priority) and cannot be
 | ⌘I | Media Info | 媒体信息 |
 | ⌥⌘D | Subtitle Browser | 字幕浏览器 |
 | ⌥⌘M | Mini Player | 迷你模式 |
+| ⌘1 | Show as Grid | 以网格显示 |
+| ⌘2 | Show as List | 以列表显示 |
+| ⇧⌘U | Mark as Watched | 标记为已看 |
+| ⌘R | Refresh | 刷新 |
 | ⌘= | Larger Interface Text | 放大界面文字 |
 | ⌘- | Smaller Interface Text | 缩小界面文字 |
 | ⌃⌘F | Full Screen | 全屏 |
@@ -113,6 +120,8 @@ Built-in keys that work in the player window while no dialog, text field or focu
 | P | Playlist | 播放列表 |
 | S | Screenshot | 截图 |
 | D | Subtitle Browser | 字幕浏览器 |
+| Hold → | Hold to fast-forward (2×, ends on release) | 长按快进（2×，松开恢复） |
+| Hold ← | Hold to rewind (about 2×, ends on release) | 长按倒放（约 2×，松开恢复） |
 
 ### Mouse and trackpad
 

@@ -1,7 +1,16 @@
 import SwiftUI
 
-/// One poster of the wall: the tile of the design language with the title's poster, caption and progress; a click resumes the
-/// title, Return does the same from the keyboard, the context menu (and the menu key) lists the title's actions.
+/// The closures a poster's clicks run, updated on every body pass, behind one `HomePosterClickResolver` that lives as long as the view.
+@MainActor
+final class HomePosterClicks: ObservableObject {
+    var openDetail: (Bool) -> Void = { _ in }
+    var play: () -> Void = {}
+    private(set) lazy var resolver = HomePosterClickResolver(openDetail: { [unowned self] in self.openDetail($0) }, play: { [unowned self] in self.play() })
+}
+
+/// One poster of the wall: the tile of the design language with the title's poster, caption and progress. A click opens the title's
+/// page (see `HomePosterRule`); a double-click, the play button that shows on the poster under the pointer and ⌘Return play; Return
+/// opens the page; the context menu (and the menu key) lists the title's actions.
 struct HomeTile: View {
     let title: HomeTitle
     /// The grid shows the short caption form (E1): decided once for the whole grid, so that tiles never mix "Temporada 1 ·
@@ -9,23 +18,35 @@ struct HomeTile: View {
     var compactCaption = false
     let home: FlayerHomeService
     let perform: (HomeTitleAction, HomeTitle) -> Void
+    var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
 
     @StateObject private var anchor = HomeMenuAnchor()
+    @StateObject private var clicks = HomePosterClicks()
 
     /// The poster caption for this tile (E1): the long form, or the compact form when the grid is too narrow for the long ones, so
     /// that the episode number is never cut. Simplified Chinese always shows the long form.
     private var caption: String { compactCaption ? title.compactCaptionText : title.captionText }
 
     var body: some View {
-        HomeArtLoader(title: title, home: home) { art in
+        clicks.openDetail = { openDetail(title, $0) }
+        clicks.play = { perform(.play, title) }
+        return HomeArtLoader(title: title, home: home) { art in
             FlayerPosterTile(title: title.displayTitle, caption: caption.isEmpty ? nil : caption,
                              spokenCaption: caption.isEmpty ? nil : title.captionText, image: art.image,
-                             progress: title.isFinished ? nil : title.progress, isFinished: title.isFinished, help: title.displayTitle) {
-                perform(.play, title)
+                             progress: title.isFinished ? nil : title.progress, isFinished: title.isFinished, help: title.displayTitle,
+                             playOnHover: { if HomePosterClickResolver.playsFromHoverButton(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent)) { clicks.resolver.playNow() } }) {
+                clicks.resolver.press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent))
             }
             .background(HomeMenuAnchorView(anchor: anchor))
             .contextMenu { HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster) { perform($0, title) } }
-            .onKeyPress(.return) { perform(.play, title); return .handled }
+            .onKeyPress(keys: [.return], phases: .down) { press in
+                if HomePosterRule.outcome(on: .wallTile, press.modifiers.contains(.command) ? .commandReturn : .returnKey) == .play {
+                    clicks.resolver.playNow()
+                } else {
+                    clicks.resolver.openNow()
+                }
+                return .handled
+            }
             .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
                 anchor.popUp(title, hasUserPoster: art.hasUserPoster) { perform($0, title) }
                 return .handled
@@ -42,6 +63,9 @@ struct HomeWallGrid: View {
     let tileWidth: CGFloat
     let home: FlayerHomeService
     let perform: (HomeTitleAction, HomeTitle) -> Void
+    var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
+    /// The tile of the title page that was just left: it takes keyboard focus once.
+    var restoreFocusKey: String?
 
     @FocusState private var focused: String?
     /// The tile a key press asked for: focus is given again when the tile has been built, because a lazy grid has no view to take
@@ -60,16 +84,19 @@ struct HomeWallGrid: View {
 
     var body: some View {
         let compact = compactCaptions
-        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileWidth), spacing: FlayerMetrics.homeTileGap), count: max(columns, 1)),
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileWidth), spacing: FlayerMetrics.homeTileGap, alignment: .top), count: max(columns, 1)),
                   alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
             ForEach(titles) { title in
-                HomeTile(title: title, compactCaption: compact, home: home, perform: perform)
+                HomeTile(title: title, compactCaption: compact, home: home, perform: perform, openDetail: openDetail)
                     .id(title.key)
                     .focused($focused, equals: title.key)
                     .onAppear { if pending.value == title.key { focused = title.key; pending.value = nil } }
             }
         }
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(HomeWallGeometry.space)) }, action: { geometry.frame = $0 })
+        .task {
+            if let key = restoreFocusKey, titles.contains(where: { $0.key == key }) { pending.value = key; focused = key }
+        }
         .focusSection()
         .onChange(of: focused) { _, key in
             // Tab (or a click) moved focus: bring the tile in, as an arrow key does.
@@ -115,6 +142,8 @@ struct HomeWallSection: View {
     let home: FlayerHomeService
     let perform: (HomeTitleAction, HomeTitle) -> Void
     let openAction: (HomeOpenAction) -> Void
+    var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
+    var restoreFocusKey: String?
 
     /// The number beside 最近播放 is the number of tiles under the header: on the home page the hero's title is not counted (it is
     /// above, in the banner); on the 最近播放 page every title is a tile.
@@ -128,7 +157,7 @@ struct HomeWallSection: View {
             if HomeLayout.isFewTitles(wallCount: titles.count, frame: layout) {
                 few
             } else {
-                HomeWallGrid(titles: titles, columns: layout.columns, tileWidth: layout.tileWidth, home: home, perform: perform)
+                HomeWallGrid(titles: titles, columns: layout.columns, tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
             }
         }
     }
@@ -138,13 +167,13 @@ struct HomeWallSection: View {
             HomeActionCards(openAction: openAction, axis: layout.innerWidth >= FlayerMetrics.homeFewCardsMin * 2 ? .horizontal : .vertical)
         } else if HomeLayout.cardsBesideWall(innerWidth: layout.innerWidth, wallCount: titles.count, tileWidth: layout.tileWidth) {
             HStack(alignment: .top, spacing: FlayerMetrics.homeFewGap) {
-                HomeWallGrid(titles: titles, columns: titles.count, tileWidth: layout.tileWidth, home: home, perform: perform)
+                HomeWallGrid(titles: titles, columns: titles.count, tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
                     .fixedSize()
                 HomeActionCards(openAction: openAction, axis: .vertical)
             }
         } else {
             VStack(alignment: .leading, spacing: FlayerMetrics.homeBlockGap) {
-                HomeWallGrid(titles: titles, columns: min(titles.count, layout.columns), tileWidth: layout.tileWidth, home: home, perform: perform)
+                HomeWallGrid(titles: titles, columns: min(titles.count, layout.columns), tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
                 HomeActionCards(openAction: openAction, axis: HomeLayout.cardsRowBelowWall(innerWidth: layout.innerWidth) ? .horizontal : .vertical)
             }
         }

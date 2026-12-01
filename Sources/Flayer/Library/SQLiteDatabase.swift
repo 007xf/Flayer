@@ -181,10 +181,11 @@ public final class SQLiteDatabase {
     private var handle: OpaquePointer?
     private let queue = DispatchQueue(label: "app.flayer.library.sqlite")
 
-    public init(path: String) throws {
+    public init(path: String, readOnly: Bool = false) throws {
         self.path = path
         var connection: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let flags = access | SQLITE_OPEN_FULLMUTEX
         let result = sqlite3_open_v2(path, &connection, flags, nil)
         guard result == SQLITE_OK, let connection else {
             let message = connection.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
@@ -193,7 +194,7 @@ public final class SQLiteDatabase {
         }
         self.handle = connection
         sqlite3_busy_timeout(connection, 2000)
-        try execute("PRAGMA journal_mode=WAL;")
+        if !readOnly { try execute("PRAGMA journal_mode=WAL;") }
         try execute("PRAGMA foreign_keys=ON;")
     }
 

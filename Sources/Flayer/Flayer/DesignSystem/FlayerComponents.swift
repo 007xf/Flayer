@@ -11,15 +11,18 @@ struct FlayerIconButton: View {
     var isOn: Bool = false
     var isEnabled: Bool = true
     var tint: Color? = nil
+    /// 0...1 for a variable-value symbol (the volume speaker): the layers that are "on" are drawn at the full foreground and the
+    /// others faint. Such a symbol is drawn monochrome, because the hierarchical mode would dim the lit layers too. nil: an
+    /// ordinary hierarchical symbol, as every other button.
+    var variableValue: Double? = nil
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
+            glyph
                 .font(.flayerGlyph(symbolSize ?? size * 0.46, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(foreground)
                 .frame(width: size, height: size)
                 .background(Circle().fill(background))
@@ -34,6 +37,14 @@ struct FlayerIconButton: View {
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
+    @ViewBuilder private var glyph: some View {
+        if let variableValue {
+            Image(systemName: symbol, variableValue: min(max(variableValue, 0), 1)).symbolRenderingMode(.monochrome)
+        } else {
+            Image(systemName: symbol).symbolRenderingMode(.hierarchical)
+        }
+    }
+
     private var foreground: AnyShapeStyle {
         if !isEnabled { return AnyShapeStyle(FlayerPalette.textDisabled) }
         if let tint { return AnyShapeStyle(tint) }
@@ -43,6 +54,21 @@ struct FlayerIconButton: View {
     private var background: AnyShapeStyle {
         if isOn || (hovering.value && isEnabled) { return AnyShapeStyle(FlayerPalette.fillHover) }
         return AnyShapeStyle(Color.clear)
+    }
+}
+
+/// The speaker glyph for a volume: one symbol with three waves whose lit count follows the volume, and the slashed speaker when
+/// muted or silent. Shared by the transport bar and the volume OSD so that both draw the same picture.
+enum FlayerVolumeGlyph {
+    static let waves = "speaker.wave.3.fill"
+    static let muted = "speaker.slash.fill"
+
+    /// The symbol name: the slashed speaker when muted or at zero, otherwise the three-wave speaker.
+    static func symbol(volume: Double, isMuted: Bool) -> String { isMuted || volume <= 0 ? muted : waves }
+
+    /// The variable value of the symbol (0...1; volumes above 1 count as 1); nil for the slashed speaker, which has no waves.
+    static func variableValue(volume: Double, isMuted: Bool) -> Double? {
+        isMuted || volume <= 0 ? nil : min(max(volume, 0), 1)
     }
 }
 
@@ -165,6 +191,9 @@ extension View {
     func flayerFocusRingInside() -> some View { environment(\.flayerFocusRingInside, true) }
 }
 
+/// The proxy a `ScrollViewReader` around a `FlayerScrollView` hands out (a name, so that no file but this one spells the plain scroll view).
+typealias FlayerScrollProxy = ScrollViewProxy
+
 /// `ScrollView` whose content keeps its focus rings inside the control bounds, where the scroll view's edge would clip them.
 struct FlayerScrollView<Content: View>: View {
     var axes: Axis.Set = .vertical
@@ -243,6 +272,14 @@ struct FlayerPillButton: View {
     /// The pill sits on a glass capsule of its own (over video): its secondary fill is then left out at rest, so the
     /// resting backing is the glass alone, as for a title capsule next to it; the hover fill stays.
     var onGlass = false
+    /// The colour of the label while the button is disabled. A label that carries status (a retry that is running) names a
+    /// stronger role than the dead-control default.
+    var disabledTextRole: FlayerToken.Role = .textTertiary
+    /// Other titles this button takes over time: the button is as wide as the widest of them, so its row does not reflow
+    /// when the title changes.
+    var reservedTitles: [String] = []
+    /// The capsule is at least this wide (its title centred): buttons of a column that must line up on both edges.
+    var minWidth: CGFloat? = nil
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
@@ -253,21 +290,30 @@ struct FlayerPillButton: View {
     private var isHovering: Bool { (hoverOverride ?? hovering.value) && isEnabled }
     private var isCompact: Bool { size == .compact }
 
+    @ViewBuilder private func label(_ text: String) -> some View {
+        if isCompact {
+            Text(text).flayerFont(.cardCaption, emphasized: true).lineLimit(1)
+        } else {
+            Text(text).flayerFont(.cardTitle).lineLimit(1)
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: FlayerMetrics.capsuleGap) {
                 if let symbol {
                     Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.capsuleGlyph, weight: .semibold)).accessibilityHidden(true)
                 }
-                if isCompact {
-                    Text(title).flayerFont(.cardCaption, emphasized: true).lineLimit(1)
-                } else {
-                    Text(title).flayerFont(.cardTitle).lineLimit(1)
+                ZStack {
+                    ForEach(Array(reservedTitles.enumerated()), id: \.offset) { _, reserved in
+                        label(reserved).hidden().accessibilityHidden(true)
+                    }
+                    label(title)
                 }
             }
             .padding(.horizontal, isCompact ? FlayerMetrics.chipPadding : FlayerMetrics.capsulePadding)
             .padding(.vertical, isCompact ? FlayerMetrics.chipVerticalPadding : FlayerMetrics.capsuleVerticalPadding)
-            .frame(minHeight: isCompact ? FlayerMetrics.chipHeight : FlayerMetrics.capsuleHeight)
+            .frame(minWidth: minWidth, minHeight: isCompact ? FlayerMetrics.chipHeight : FlayerMetrics.capsuleHeight)
             .foregroundStyle(foreground)
             .background(Capsule().fill(fill))
             .contentShape(Capsule())
@@ -297,8 +343,8 @@ struct FlayerPillButton: View {
     }
 
     /// The text of a button; a disabled button of any style has tertiary text.
-    static func textPaint(style: Style, isEnabled: Bool) -> Paint {
-        guard isEnabled else { return .token(.textTertiary) }
+    static func textPaint(style: Style, isEnabled: Bool, disabledRole: FlayerToken.Role = .textTertiary) -> Paint {
+        guard isEnabled else { return .token(disabledRole) }
         switch style {
         case .prominent: return .token(.onProminent)
         case .destructiveConfirm: return .white
@@ -316,7 +362,7 @@ struct FlayerPillButton: View {
         }
     }
 
-    private var foreground: AnyShapeStyle { shapeStyle(Self.textPaint(style: style, isEnabled: isEnabled)) }
+    private var foreground: AnyShapeStyle { shapeStyle(Self.textPaint(style: style, isEnabled: isEnabled, disabledRole: disabledTextRole)) }
 
     private var fill: AnyShapeStyle {
         var paint = Self.fillPaint(style: style, isEnabled: isEnabled, isHovering: isHovering)
@@ -352,7 +398,7 @@ struct FlayerBadge: View {
         .frame(minHeight: FlayerMetrics.badgeHeight)
         .foregroundStyle(foreground)
         .background(Capsule().fill(fill))
-        .overlay(Capsule().strokeBorder(stroke, lineWidth: FlayerMetrics.hairlineWidth))
+        .overlay(Capsule().strokeBorder(stroke, lineWidth: FlayerMetrics.hairlineWidth).clipShape(Capsule()))
         .fixedSize()
     }
 
@@ -361,8 +407,8 @@ struct FlayerBadge: View {
         case .neutral: return AnyShapeStyle(FlayerPalette.textSecondary)
         case .accent: return AnyShapeStyle(FlayerPalette.accent)
         case .live: return AnyShapeStyle(Color.white)
-        case .success: return AnyShapeStyle(FlayerPalette.success)
-        case .warning: return AnyShapeStyle(FlayerPalette.warning)
+        case .success: return AnyShapeStyle(FlayerPalette.successText)
+        case .warning: return AnyShapeStyle(FlayerPalette.warningText)
         case .info: return AnyShapeStyle(FlayerPalette.info)
         }
     }
@@ -378,7 +424,7 @@ struct FlayerBadge: View {
         }
     }
 
-    private static let tintFillOpacity = 0.14
+    static let tintFillOpacity = 0.14
 
     private var stroke: AnyShapeStyle { tone == .live ? AnyShapeStyle(Color.clear) : AnyShapeStyle(FlayerPalette.hairline) }
 }
@@ -876,6 +922,8 @@ struct FlayerField: View {
     /// Draws the ring in the warning colour (a value that does not parse).
     var isInvalid = false
     var onSubmit: (() -> Void)? = nil
+    /// Focuses the field again each time the value changes (a shortcut that jumps to it); 0, the default, never does.
+    var focusRequest = 0
 
     @FocusState private var focused: Bool
     @Environment(\.flayerFocusOverride) private var focusOverride
@@ -908,6 +956,7 @@ struct FlayerField: View {
             guard autofocus, !isSecure else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { focused = true }
         }
+        .onChange(of: focusRequest) { _, new in if new != 0 { focused = true } }
     }
 
     private func leading(_ name: String) -> some View {

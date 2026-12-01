@@ -3,7 +3,7 @@ import Foundation
 /// Bangumi (api.bgm.tv; pictures from lain.bgm.tv): one POST subject search per title, the Chinese name preferred, anime
 /// first. The request carries the cleaned title and the subject types that fit the kind; the year is used on this side
 /// only. Entries Bangumi marks `nsfw` are never used.
-public struct BangumiClient: OnlineArtworkClient {
+public struct BangumiClient: OnlineArtworkClient, OnlineArtworkMatchGating {
     public let service = ArtworkService.bangumi
     public let queue: ArtworkRequestQueue
     public let clock: any ArtworkClock
@@ -49,11 +49,15 @@ public struct BangumiClient: OnlineArtworkClient {
     }
 
     public func match(for query: ArtworkQuery) async throws -> ArtworkMatch? {
+        try await match(for: query, maySend: nil)
+    }
+
+    func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
         guard !Self.cleanedTitle(query).isEmpty, let url = ArtworkURL.make(host: service.apiHost, path: "/v0/search/subjects", query: [("limit", "10")]) else { return nil }
         // The title, and once more the alternate title when the first answer holds no acceptable candidate.
         for title in query.titles {
             guard let body = Self.requestBody(for: query, title: title) else { continue }
-            let root = try await fetchJSON(url, method: "POST", body: body)
+            let root = try await fetchJSON(url, method: "POST", body: body, maySend: maySend)
             guard let object = root as? [String: Any], let rows = object["data"] as? [Any] else { throw ArtworkOnlineError.badResponse }
             if let match = Self.choose(from: rows, for: query, service: service) { return match }
         }

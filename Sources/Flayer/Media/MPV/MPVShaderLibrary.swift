@@ -166,8 +166,7 @@ public enum MPVShaderLibrary {
 
     /// `~/Library/Application Support/Flayer/Shaders`: `.glsl` files here are selectable by file name.
     public static var userRoot: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/Shaders", isDirectory: true)
+        FlayerStorageLocations.applicationSupport.appendingPathComponent("Shaders", isDirectory: true)
     }
 
     static func isValidIdentifier(_ identifier: String) -> Bool {
@@ -231,8 +230,7 @@ public enum MPVShaderLibrary {
 
     /// `~/Library/Caches/Flayer/Shaders`: tunable copies of bundled shaders.
     public static var cacheRoot: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/Shaders", isDirectory: true)
+        FlayerStorageLocations.caches.appendingPathComponent("Shaders", isDirectory: true)
     }
 
     /// Resolves a shader to a file mpv can load. For a bundled shader the file's SHA-256 is verified first;

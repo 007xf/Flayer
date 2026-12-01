@@ -27,6 +27,13 @@ extension FlayerRenderSurfaces {
         }
     }
 
+    private static func aiName(_ kind: AIResultRecord.Kind) -> String {
+        let when = Date(timeIntervalSinceReferenceDate: 784_000_000)
+        let spoken = AIResultRecord.transcript(language: "ja", engine: .whisper, modelName: "small-q5_1", identity: nil, now: when)
+        let record = kind == .transcript ? spoken : AIResultRecord.translation(language: "zh-Hans", engine: .openAICompatible, transcript: spoken, now: when)
+        return AISubtitleTrackResult(record: record, fileName: "ai.srt", fromCache: false, canDelete: true).displayName
+    }
+
     static let dialogs: [FlayerRenderSurface] = [
         .init(name: "dialog-text", group: "dialog") { env in
             dialog(env) {
@@ -42,6 +49,16 @@ extension FlayerRenderSurfaces {
             dialog(env) {
                 FlayerChoiceDialog(title: FL("应用 A-B 区间"), message: nil, symbol: "repeat",
                                    options: ["Intro  0:00:12–0:01:05", "Chorus  0:10:30–0:11:10", "Outro  0:41:00–0:43:55"], finish: { _ in })
+            }
+        },
+        .init(name: "dialog-delete-ai-subtitle-translations", group: "dialog") { env in
+            dialog(env) {
+                FlayerDeleteAISubtitleDialog(name: aiName(.transcript), offersTranslations: true, finish: { _ in })
+            }
+        },
+        .init(name: "dialog-delete-ai-subtitle", group: "dialog") { env in
+            dialog(env) {
+                FlayerDeleteAISubtitleDialog(name: aiName(.translation), offersTranslations: false, finish: { _ in })
             }
         },
         .init(name: "dialog-recording-video", group: "dialog") { env in

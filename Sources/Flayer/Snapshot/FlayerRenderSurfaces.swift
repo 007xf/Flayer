@@ -5,10 +5,10 @@ import SwiftUI
 /// extensions (`FlayerRenderSurfaces+Main`, `+Inspector`, `+Dialogs`, `+Windows`).
 @MainActor
 enum FlayerRenderSurfaces {
-    static let all: [FlayerRenderSurface] = main + home + inspector + dialogs + windows + online + design + overWhite + aiModels + aiTranslator + transcription + audioEffects
+    static let all: [FlayerRenderSurface] = main + home + detail + inspector + dialogs + windows + online + design + overWhite + aiModels + aiTranslator + transcription + audioEffects + linkUpdate + drives + menuBar
 
     /// The main window: the video (or the fixture frame) at the bottom, the real chrome view on top.
-    static func mainStage(_ env: FlayerRenderEnv, _ state: FlayerRenderFixture.State, recents: Bool = false, expandedControls: Bool = false, launchProgress: Double? = nil, countdownNow: Date? = nil,
+    static func mainStage(_ env: FlayerRenderEnv, _ state: FlayerRenderFixture.State, recents: Bool = false, expandedControls: Bool = false, launchProgress: Double? = nil, countdownNow: Date? = nil, scrubPreview: FlayerScrubberPreviewOverride? = nil,
                           configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
         env.fixture.apply(state)
         env.fixture.showRecents(recents)
@@ -16,6 +16,7 @@ enum FlayerRenderSurfaces {
         if !env.session.hasMedia {
             // The home screen is photographed with its titles, their posters and the notice settled: the model is built and every poster seeded first.
             FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = true
+            FlayerPreferencesStore.shared.value.onlinePosterNoticeVersion = FlayerPreferences.currentOnlinePosterNoticeVersion
             FlayerRenderHome.prepare(env.session)
         }
         let root = FlayerCanvasView(frame: NSRect(origin: .zero, size: env.size))
@@ -25,12 +26,60 @@ enum FlayerRenderSurfaces {
         let chrome = env.host(PlayerChromeView(session: session)
             .environment(\.flayerKeyboardFocus, session.ui.keyboardFocus)
             .environment(\.flayerCountdownNow, countdownNow)
+            .environment(\.flayerScrubberPreview, scrubPreview)
             .flayerTextScaleRoot(), expandedControls: expandedControls, launchProgress: launchProgress)
         pin(chrome, in: root)
         var built = FlayerRenderBuilt(view: root)
         let showsMedia = env.session.hasMedia
         built.configureWindow = { FlayerWindowController.configureWindow($0, showsMedia: showsMedia) }
         built.notes.append(env.frame != nil ? "A generated frame stands in for the video." : "An opaque black view stands in for the video view, as in the real window.")
+        return built
+    }
+
+    /// A generated 16:9 gradient picture for the seek-bar preview card (no play mark, so it reads as a video frame).
+    static func scrubPreviewImage() -> CGImage? {
+        let image = FlayerRenderImages.poster(seed: 3, size: NSSize(width: 344, height: 194), playMark: false)
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    /// A player surface with the pointer parked on the seek bar at `fraction`; the picture is generated, no thumbnail is requested.
+    static func scrubHover(_ env: FlayerRenderEnv, fraction: Double, picture: Bool, mini: Bool = false) -> FlayerRenderBuilt {
+        var built = mainStage(env, .playing, scrubPreview: FlayerScrubberPreviewOverride(fraction: fraction, image: picture ? scrubPreviewImage() : nil)) {
+            if mini { $0.ui.isMiniMode = true }
+        }
+        built.notes.append("The pointer is parked on the seek bar at \(Int(fraction * 100)) %; the picture is a generated gradient and no thumbnail is requested.")
+        return built
+    }
+
+    /// Network video with on-disk cached ranges merged onto the timeline (spec 5.3 & 7) and a seeded hover state.
+    static func networkScrubHover(_ env: FlayerRenderEnv, fraction: Double, picture: Bool) -> FlayerRenderBuilt {
+        let generation: UInt64 = 42
+        let totalBytes: Int64 = 1_000_000_000
+        let cachedRanges: [Range<Int64>] = [0..<320_000_000, 520_000_000..<720_000_000]
+        var built = mainStage(env, .playing, scrubPreview: FlayerScrubberPreviewOverride(fraction: fraction, image: picture ? scrubPreviewImage() : nil)) { session in
+            if let existing = session.model.media {
+                session.model.media = FlayerMediaInfo(
+                    title: existing.title, subtitle: existing.subtitle,
+                    sourceURL: URL(string: "https://media.example.invalid/videos/alpine-trail.mp4"),
+                    isLive: false, isAudioOnly: false, container: existing.container,
+                    videoCodec: existing.videoCodec, videoProfile: existing.videoProfile, bitDepth: existing.bitDepth,
+                    width: existing.width, height: existing.height, framesPerSecond: existing.framesPerSecond,
+                    audioCodec: existing.audioCodec, audioChannels: existing.audioChannels, audioSampleRate: existing.audioSampleRate,
+                    bitrate: existing.bitrate, hardwareDecoding: existing.hardwareDecoding, engine: existing.engine, renderer: existing.renderer
+                )
+            }
+            session.model.bufferedRanges = [0...(18 * 60 + 42 + 120)]
+            session.controller.item.begin(generation: generation)
+            session.controller.item.known(title: "Alpine Trail 4K", kind: .driveFile)
+            session.controller.item.setStage(.ready)
+            session.controller.remoteCacheStatus.begin(generation: generation, totalLength: totalBytes, persistent: true)
+            session.controller.remoteCacheStatus.update(
+                generation: generation,
+                coveredRanges: cachedRanges,
+                progress: RemoteCacheProgress(bytesPresent: 520_000_000, totalLength: totalBytes, bytesPerSecond: 0)
+            )
+        }
+        built.notes.append("Network video fixture with two cached byte ranges merged into the timeline buffered tint; hover seeded at \(Int(fraction * 100)) % (\(picture ? "cached position with picture" : "uncached position, time only")).")
         return built
     }
 

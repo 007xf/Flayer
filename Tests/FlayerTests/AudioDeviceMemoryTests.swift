@@ -247,9 +247,7 @@ struct AudioDeviceMemoryTests {
     }
 
     @MainActor @Test func theDefaultsStoreRoundTripsInAScratchSuite() throws {
-        let suite = "flayer.audio.devices.tests." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let first = AudioDeviceMemoryStore(defaults: defaults)
         first.setSurroundOverride(true, uid: "u", name: "Phones")
         let second = AudioDeviceMemoryStore(defaults: defaults)

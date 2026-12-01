@@ -13,7 +13,11 @@ public final class PlaybackNowPlayingController {
     private var registrations: [(MPRemoteCommand, Any)] = []
     private var active = true
     /// Control Center artwork: one poster frame per media, fetched once off the main path.
-    private var artworkSource: URL?
+    private struct ArtworkItem: Equatable {
+        let source: URL
+        let generation: UInt64?
+    }
+    private var artworkItem: ArtworkItem?
     private var artwork: MPMediaItemArtwork?
     private var artworkTask: Task<Void, Never>?
     nonisolated static let remoteRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
@@ -55,7 +59,13 @@ public final class PlaybackNowPlayingController {
         guard active, let controller else { return }
         withObservationTracking {
             let model = controller.model
-            guard let media = model.media else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
+            let item = (controller as? PlaybackCoordinator)?.item
+            let stage = item?.stage
+            guard let media = model.media else {
+                clearArtwork()
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                return
+            }
             var info: [String: Any] = [MPMediaItemPropertyTitle: media.title,
                 MPNowPlayingInfoPropertyElapsedPlaybackTime: model.position,
                 MPNowPlayingInfoPropertyPlaybackRate: model.phase == .playing ? model.rate : 0,
@@ -63,30 +73,48 @@ public final class PlaybackNowPlayingController {
             if let duration = model.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
             if let subtitle = media.subtitle { info[MPMediaItemPropertyArtist] = subtitle }
             info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
-            requestArtwork(for: media, duration: model.duration)
-            if let artwork, artworkSource == media.sourceURL { info[MPMediaItemPropertyArtwork] = artwork }
+            if (stage == nil || stage == .loading || stage == .ready), !media.isLive, let source = media.sourceURL {
+                requestArtwork(for: ArtworkItem(source: source, generation: item?.generation), duration: model.duration)
+                if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
+            } else {
+                clearArtwork()
+            }
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            MPNowPlayingInfoCenter.default().playbackState = model.phase == .playing ? .playing : .paused
+            let playing = (controller as? PlaybackCoordinator)?.wantsPauseControl
+                ?? model.phase.wantsPauseControl(userWantsPlayback: false)
+            MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
         } onChange: { [weak self] in Task { @MainActor in self?.observe() } }
     }
     /// A poster frame (or an audio file's cover, which FFmpeg decodes as its picture) for
     /// Control Center. Live streams have no stable frame and keep the app icon.
-    private func requestArtwork(for media: FlayerMediaInfo, duration: Double?) {
-        guard !media.isLive, let source = media.sourceURL, source != artworkSource else { return }
-        artworkSource = source; artwork = nil
-        artworkTask?.cancel()
+    private func requestArtwork(for item: ArtworkItem, duration: Double?) {
+        guard item != artworkItem else { return }
+        clearArtwork()
+        artworkItem = item
         let seconds = duration.map { min(max($0 * 0.1, 0), 30) } ?? 0
         artworkTask = Task { @MainActor [weak self] in
-            guard let image = await self?.controller?.thumbnail(at: seconds, maxPixelWidth: 512),
-                  let self, !Task.isCancelled, self.artworkSource == source else { return }
+            guard !Task.isCancelled, self?.isCurrentArtwork(item) == true,
+                  let image = await self?.controller?.thumbnail(at: seconds, maxPixelWidth: 512),
+                  let self, !Task.isCancelled, self.isCurrentArtwork(item) else { return }
             let picture = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
             self.artwork = MPMediaItemArtwork(boundsSize: picture.size) { _ in picture }
             if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo { info[MPMediaItemPropertyArtwork] = self.artwork; MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
         }
     }
 
-    public func stop() {
+    private func isCurrentArtwork(_ item: ArtworkItem) -> Bool {
+        guard artworkItem == item else { return false }
+        guard let playbackItem = (controller as? PlaybackCoordinator)?.item else { return controller != nil }
+        return item.generation == playbackItem.generation && (playbackItem.stage == .loading || playbackItem.stage == .ready)
+    }
+
+    private func clearArtwork() {
         artworkTask?.cancel(); artworkTask = nil
+        artworkItem = nil; artwork = nil
+    }
+
+    public func stop() {
+        clearArtwork()
         active = false
         for (command, token) in registrations { command.removeTarget(token) }
         registrations.removeAll(); MPNowPlayingInfoCenter.default().nowPlayingInfo = nil

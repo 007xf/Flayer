@@ -23,6 +23,40 @@ private struct SlowSubtitleTranslator: SubtitleTextTranslating {
 
 @Suite("Style-preserving subtitle translation")
 struct SubtitleTranslationTests {
+    @Test func equalSRTCuesAreWrittenOnceAndCountedWhileCaseDifferencesRemainBilingual() async throws {
+        let prefix = "1\n00:00:01,000 --> 00:00:02,000\nSame\n\n2\n00:00:03,000 --> 00:00:04,000\nSame\n\n"
+        let lastCue = "3\n00:00:05,000 --> 00:00:06,000\nsame"
+        let result = try await SubtitleTranslationService.translate(text: prefix + lastCue + "\n", format: .srt,
+            sourceLanguage: "en", targetLanguage: "fr", using: RecordingSubtitleTranslator(replacement: "  Same  "))
+        #expect(result.text == prefix + lastCue + "\nSame\n")
+        #expect(result.warnings == [FL("有 \(2) 句的译文与原文相同，未重复写出。")])
+        #expect(result.translatedSegmentCount == 3)
+    }
+
+    @Test(arguments: [SubtitleFormat.ass, .ssa])
+    func equalASSFamilyCuesRetainOriginalLayoutAndTranslatedOnlyStillUsesRequestedStyle(format: SubtitleFormat) async throws {
+        let source = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,{\\b1}Same{\\b0}\n"
+        let translator = RecordingSubtitleTranslator(replacement: " Same ")
+        let bilingual = try await SubtitleTranslationService.translate(text: source, format: format, targetLanguage: "fr", using: translator)
+        #expect(bilingual.text == source)
+        #expect(bilingual.warnings == [FL("有 \(1) 句的译文与原文相同，未重复写出。")])
+        let translatedOnly = try await SubtitleTranslationService.translate(text: source, format: format, targetLanguage: "fr",
+            mode: .translatedOnly, options: .init(translatedScale: 0.8), using: translator)
+        #expect(translatedOnly.text.contains("{\\fscx80.000"))
+        #expect(translatedOnly.text.hasSuffix("{\\b1}Same{\\b0}\n"))
+        #expect(translatedOnly.warnings.isEmpty)
+    }
+
+    @Test func equalWholeCueWebVTTKeepsItsOriginalMarkupAndCountsOnce() async throws {
+        let source = "WEBVTT\n\nid\n00:01.000 --> 00:02.000 align:start\n<b>Hello</b> <i>world</i>\n"
+        let translator = RecordingSubtitleTranslator(replacement: "Hello world")
+        let result = try await SubtitleTranslationService.translate(text: source, format: .webVTT, targetLanguage: "fr",
+            options: .init(translateWholeCue: true), using: translator)
+        #expect(result.text == source)
+        #expect(result.warnings == [FL("有 \(1) 句的译文与原文相同，未重复写出。")])
+        #expect(result.translatedSegmentCount == 2)
+    }
+
     @Test func assOnlyChangesTextAndPreservesCommaAndCRLF() async throws {
         let header = "[Script Info]\r\nTitle: Author title\r\n[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize\r\nStyle: Main,Arial,24\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nComment: 0,0:00:00.00,0:00:01.00,Main,,0,0,0,,Do not translate this\r\n"
         let prefix = "Dialogue: 3,0:01:02.30,0:01:05.40,Main,Alice,0012,0034,0056,,"

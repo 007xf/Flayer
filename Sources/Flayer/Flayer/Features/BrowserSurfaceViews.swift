@@ -5,6 +5,7 @@ import SwiftUI
 struct FlayerCenteredColumn<Content: View>: View {
     var maxWidth: CGFloat
     var padding: CGFloat = FlayerSpace.xl
+    var alignment: Alignment = .center
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -13,7 +14,7 @@ struct FlayerCenteredColumn<Content: View>: View {
                 content
                     .frame(maxWidth: maxWidth)
                     .padding(padding)
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: alignment)
             }
         }
     }

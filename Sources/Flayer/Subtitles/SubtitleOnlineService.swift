@@ -111,7 +111,7 @@ public enum SubtitleOnlineService {
         return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).search(mediaURL: mediaURL)
     }
 
-    public static func download(_ hit: OnlineSubtitleHit,
+    @MainActor public static func download(_ hit: OnlineSubtitleHit,
                                 userAgent: String = SubtitleOnlineService.defaultUserAgent) async throws -> Data {
         let agent = userAgent == "TemporaryUserAgent" ? "Flayer v0.2.0" : userAgent
         return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).download(hit)

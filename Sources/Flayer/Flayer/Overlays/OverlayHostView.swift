@@ -44,7 +44,7 @@ struct OverlayHostView: View {
             case .properties(let url):
                 FilePropertiesView(session: session, url: url).transition(pop)
             case .nasBrowser:
-                NASBrowserView(session: session).transition(pop)
+                DriveBrowserView(session: session, host: .overlay).transition(pop)
             }
         }
         .focusSection()
@@ -152,7 +152,7 @@ struct LiveOpenSheet: View {
                 FlowChips(items: session.liveDetector.supportedPlatforms.map { ($0.displayName, $0.brandColorHex) })
             }
 
-            Text(FL("Flayer 本身不读取系统浏览器 Cookie；仅开启“设置 › 账号”的 Google 选项时，辅助程序才为 YouTube 地址读取。不绕过登录、付费或 DRM。"))
+            Text(FL("只有在“设置 › 账号”中开启“使用浏览器中的登录状态”并按“读取”时，Flayer 才读取浏览器。不绕过登录、付费或 DRM。"))
                 .flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
 
             HStack(spacing: FlayerSpace.sm) {

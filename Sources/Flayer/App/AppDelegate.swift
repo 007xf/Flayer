@@ -4,14 +4,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private var flayerWindowController: FlayerWindowController?
     private var flayerSession: FlayerSession?
+    /// The menu-bar item (新 Flayer frontend only); it follows 在菜单栏中显示 Flayer and plays no part in how long the app runs.
+    private var statusItemController: FlayerStatusItemController?
     /// The running audio effects controller of the Flayer frontend; nil under `--classic-ui`.
     @MainActor var audioEffects: AudioEffectController? { flayerSession?.controller.commandRuntime?.mediaService?.audioEffects }
     private var settingsWindowController: SettingsWindowController?
     private var playInfoWindowController: PlayInfoWindowController?
     private var settingsObserver: NSObjectProtocol?
     private var openMediaObserver: NSObjectProtocol?
-    private var externalOpenService: FlayerExternalOpenService?
+    @MainActor private(set) var externalOpenService: FlayerExternalOpenService?
     private var pendingOpenURLs: [URL] = []
+    private var pendingLinkCount = 0
+    private var pendingLinkOverflow = false
+    private var startupOpensDrained = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Must precede MenuBuilder and AppState.shared: both read the real
@@ -24,20 +29,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MenuBuilder.buildMainMenu()
         Task { @MainActor in
             let app = AppState.shared
-            let external = FlayerExternalOpenService { request in
-                // The classic UI retains its existing engine. The new frontend
-                // constructs this service with its PlaybackCoordinator instead.
-                switch request.source {
-                case .url(let url):
-                    if url.isFileURL { app.openFiles([url]) } else { app.openURL(url.absoluteString) }
-                case .files(let urls): app.openFiles(urls)
-                case .folder(let url), .playlist(let url): app.openFiles([url])
-                default: throw FlayerError(category: .unsupportedFormat, message: FL("经典界面不支持这种打开方式"))
-                }
-            }
-            external.onError = { app.osd($0.message) }
-            self.externalOpenService = external
-            NSApp.servicesProvider = external
             let arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
             if CLIParser.requestedHelp(in: arguments) { print(CLIHelp.helpText()); NSApp.terminate(nil); return }
             let options = CLIParser.parse(arguments: arguments)
@@ -53,19 +44,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
                 return
             }
+            BrowserCookieImport.sweepAbandonedImports()
+            MPVNetworkCacheSession.app.prepareForApplication()
             DeepLXConfiguration.migrateLegacyToken()
             self.installSettingsObserver(arguments: arguments)
             self.installOpenMediaObserver(arguments: arguments)
             self.installPlayInfoObserver()
             if SettingsWindowKind.forLaunch(arguments: arguments) == .classic {
+                let external = self.makeExternalOpenService { request in
+                    // The classic UI retains its existing engine.
+                    switch request.source {
+                    case .url(let url):
+                        if url.isFileURL { app.openFiles([url]) } else { app.openURL(url.absoluteString) }
+                    case .files(let urls): app.openFiles(urls)
+                    case .folder(let url), .playlist(let url): app.openFiles([url])
+                    default: throw FlayerError(category: .unsupportedFormat, message: FL("经典界面不支持这种打开方式"))
+                    }
+                }
+                external.onError = { app.osd($0.message) }
+                self.externalOpenService = external
+                NSApp.servicesProvider = external
                 self.mainWindowController = MainWindowController(app: app)
                 self.mainWindowController?.showWindow(nil)
                 app.handleLaunchOptions(options)
                 self.applyClipboardAndDeviceSwitches(app: app, options: options)
                 NSApp.activate(ignoringOtherApps: true)
-                let pending = self.pendingOpenURLs
-                self.pendingOpenURLs.removeAll()
-                if !pending.isEmpty { await external.open(pending) }
+                self.scheduleFlayerUpdateCheck()
+                self.enqueuePendingOpens(using: external)
                 return
             }
             // New Flayer frontend: one PlaybackCoordinator owns playback; the classic
@@ -83,7 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Outside opens go through the session like the menus do: open preferences
             // (autoplay, resume, live quality) apply and failures reach the error card.
-            let flayerExternal = FlayerExternalOpenService { [weak session] request in
+            // The question for flayer:// links and Services-menu addresses is installed before anything can be drained, and held until
+            // the player window exists (a link may have launched the app).
+            let linkLaunch = FlayerLinkLaunch.begin()
+            let flayerExternal = self.makeExternalOpenService { [weak session] request in
                 guard let session else { throw CancellationError() }
                 try await session.openForBatch(request)
             }
@@ -100,17 +108,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let controller = FlayerWindowController(session: session)
             self.flayerWindowController = controller
             controller.showWindow(nil)
+            // 显示 Flayer 窗口 takes the same path as a Dock click: showMainWindow().
+            let statusItem = FlayerStatusItemController(session: session, bringForward: { [weak self] in
+                MainActor.assumeIsolated { self?.showMainWindow() }
+            })
+            statusItem.start()
+            self.statusItemController = statusItem
             // Optional observation on the unchanged production launch path.
             // A state-file-only run still initializes AppState and normal stores.
             FlayerUITestSupport.start(session: session)
-            let pending = self.pendingOpenURLs
-            self.pendingOpenURLs.removeAll()
             // 启动时打开上次的文件 is decided with the action switches, which it must not suppress.
             let opened = session.openLaunchFiles(options)
-            session.applyLaunchActions(options, openedMedia: opened || !pending.isEmpty,
+            session.applyLaunchActions(options, openedMedia: opened || self.hasPendingDirectOpens,
                                        reopeningLast: FlayerPreferencesStore.shared.value.reopenLastOnLaunch)
             NSApp.activate(ignoringOtherApps: true)
-            if !pending.isEmpty { await flayerExternal.open(pending) }
+            self.scheduleFlayerUpdateCheck()
+            linkLaunch.finish(window: controller.window) { self.enqueuePendingOpens(using: flayerExternal) }
             HelperComponentUpdater.scheduleWeeklyCheck(enabled: FlayerPreferencesStore.shared.value.componentUpdateWeeklyCheck)
             HelperComponentUpdater.scheduleBundledReconciliation()
         }
@@ -148,7 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let session else { return }
             FlayerSettingsWindowController.show(pane: pane, session: session)
         }
-        let external = FlayerExternalOpenService { [weak session] request in
+        let linkLaunch = FlayerLinkLaunch.begin()
+        let external = makeExternalOpenService { [weak session] request in
             guard let session else { throw CancellationError() }
             try await session.openForBatch(request)
         }
@@ -159,10 +173,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.showWindow(nil)
         FlayerUITestSupport.start(session: session)
         let options = CLIParser.parse(arguments: arguments)
-        let pending = pendingOpenURLs; pendingOpenURLs.removeAll()
-        session.applyLaunchActions(options, openedMedia: session.openLaunchFiles(options) || !pending.isEmpty)
+        session.applyLaunchActions(options, openedMedia: session.openLaunchFiles(options) || hasPendingDirectOpens)
         NSApp.activate(ignoringOtherApps: true)
-        if !pending.isEmpty { await external.open(pending) }
+        linkLaunch.finish(window: window.window) { enqueuePendingOpens(using: external) }
+    }
+
+    @MainActor private func makeExternalOpenService(
+        open: @escaping FlayerExternalOpenService.OpenHandler
+    ) -> FlayerExternalOpenService {
+        FlayerExternalOpenService(
+            rememberedHosts: { FlayerPreferencesStore.shared.value.rememberedLinkHosts },
+            rememberHost: { FlayerPreferencesStore.shared.rememberLinkHost($0) },
+            open: open
+        )
+    }
+
+    /// Launch-time URLs that open media without a decision. A flayer:// link may still be
+    /// cancelled or refused, so it must not suppress reopen-last or the launch actions.
+    private var hasPendingDirectOpens: Bool {
+        pendingOpenURLs.contains { $0.scheme?.lowercased() != "flayer" }
+    }
+
+    @MainActor @discardableResult
+    private func enqueuePendingOpens(using service: FlayerExternalOpenService) -> Task<Void, Never>? {
+        let urls = pendingOpenURLs
+        let overflow = pendingLinkOverflow
+        pendingOpenURLs.removeAll()
+        pendingLinkCount = 0
+        pendingLinkOverflow = false
+        startupOpensDrained = true
+        let task = urls.isEmpty ? nil : service.enqueue(urls)
+        if overflow { service.reportLinkOverflow() }
+        return task
+    }
+
+    @MainActor private func scheduleFlayerUpdateCheck() {
+        Task { await FlayerUpdateChecker.shared.checkAutomaticallyIfDue() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            if startupOpensDrained, !FlayerUITestEnvironment.requested { scheduleFlayerUpdateCheck() }
+        }
     }
 
     /// Recovered CLI switches that map to host capabilities: /clipboard reads the
@@ -229,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FlayerLaunchState.windowReopened = true
         if let controller = flayerWindowController {
             controller.showWindow(nil)
-            controller.window?.makeKeyAndOrderFront(nil)
+            FlayerWindowRaise.raise(controller.window)
         } else {
             mainWindowController?.showWindow(nil)
         }
@@ -243,12 +295,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        Task { @MainActor in
-            if let externalOpenService { self.showMainWindow(); await externalOpenService.open(urls) }
-            else {
+        MainActor.assumeIsolated {
+            if let externalOpenService, startupOpensDrained {
+                externalOpenService.enqueue(urls)
+                showMainWindow()
+            } else {
                 // Launch Services may deliver URLs before didFinishLaunching.
-                // Keep the encoded scheme until the validated router is ready.
-                self.pendingOpenURLs.append(contentsOf: urls)
+                // Apply the same link cap until the validated router is ready.
+                for url in urls {
+                    if url.scheme?.lowercased() == "flayer" {
+                        guard pendingLinkCount < FlayerExternalOpenService.maximumPendingLinks else {
+                            pendingLinkOverflow = true
+                            continue
+                        }
+                        pendingLinkCount += 1
+                    }
+                    pendingOpenURLs.append(url)
+                }
             }
         }
     }
@@ -260,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let session = flayerSession else { return .terminateNow }
-            if FlayerPreferencesStore.shared.value.confirmQuitWhilePlaying, session.isPlaying {
+            if FlayerPreferencesStore.shared.value.confirmQuitWhilePlaying, session.isPlaybackRunning {
                 let alert = NSAlert()
                 alert.messageText = FL("正在播放，确定退出 Flayer？")
                 alert.informativeText = FL("播放位置会被记住，下次可以从这里继续。")
@@ -282,6 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        defer { MPVNetworkCacheSession.app.finish() }
+        MainActor.assumeIsolated { statusItemController?.stop() }
         // A language relaunch waits for this exit; the quit can no longer be cancelled.
         MainActor.assumeIsolated { _ = FlayerLanguageChoice.confirmPendingRelaunch() }
         if FlayerUITestEnvironment.requested {
@@ -293,6 +358,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     session.controller.library.close()
                 }
                 FlayerUITestSupport.stop()
+            }
+            if ProcessInfo.processInfo.environment["FLAYER_UI_TEST_KEEP_DEFAULTS"] != "1" {
+                FlayerUITestEnvironment.removeOwnDefaultsDomain()
             }
             return
         }

@@ -30,6 +30,7 @@ enum InputPaneLayout {
 struct InputSettingsPane: View {
     let session: FlayerSession
     @Bindable private var ui: FlayerUIState
+    @Bindable private var store = FlayerPreferencesStore.shared
     @Bindable private var bindings = FlayerKeyBindings.shared
     @StateObject private var query = FlayerLocal("")
     @StateObject private var onlyBound = FlayerLocal(false)
@@ -45,6 +46,8 @@ struct InputSettingsPane: View {
                 Section(FL("键位")) {
                     Toggle(FL("使用经典默认键位（Ctrl → ⌘，Alt → ⌥）"), isOn: $bindings.useClassicLayout)
                     Toggle(FL("停用 Flayer 内置单键快捷键（空格、方向键、F、M 等）"), isOn: $ui.options.ignoreDefaultShortcuts)
+                    Toggle(FL("长按 → / ← 变速播放"), isOn: $store.value.holdArrowScrub)
+                    SettingsNote(text: FL("按住 → 以 2× 快进，按住 ← 以约 2× 倒放，松开即恢复；轻按仍按步长跳转。"))
                     SettingsNote(text: FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。"))
                 }
                 Section(FL("鼠标与触控板")) {
@@ -76,8 +79,8 @@ struct InputSettingsPane: View {
     private var formHeight: CGFloat {
         InputPaneLayout.formHeight(paneWidth: paneWidth.value,
                                    toggles: [FL("使用经典默认键位（Ctrl → ⌘，Alt → ⌥）"), FL("停用 Flayer 内置单键快捷键（空格、方向键、F、M 等）"),
-                                             FL("触控板左右轻扫快进快退、捏合缩放画面")],
-                                   notes: [FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。"), FL("滚轮调节音量；双击画面切换全屏；单击暂停或播放。")])
+                                             FL("长按 → / ← 变速播放"), FL("触控板左右轻扫快进快退、捏合缩放画面")],
+                                   notes: [FL("按住 → 以 2× 快进，按住 ← 以约 2× 倒放，松开即恢复；轻按仍按步长跳转。"), FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。"), FL("滚轮调节音量；双击画面切换全屏；单击暂停或播放。")])
     }
 
     /// The search field, the filter, the count and the reset button: one row when they fit, else the reset button (with the count)

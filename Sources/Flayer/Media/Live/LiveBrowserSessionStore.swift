@@ -11,7 +11,7 @@ public protocol LiveCookieProviding: Sendable {
 }
 
 /// Dedicated, per-platform WebKit stores for Flayer's own live browser.
-/// No default WebKit store, Safari database, Chrome profile or system cookies are read.
+/// Manual sign-ins and approved browser imports use the same stores.
 @MainActor
 public final class LiveBrowserSessionStore {
     public let httpSession: LiveHTTPSession
@@ -74,12 +74,16 @@ public final class LiveBrowserSessionStore {
     /// The platform's sign-in state from the cookies in its own store (`LoginState`). A platform whose store was never
     /// created is signed out without creating it.
     public func signInState(for platform: LoginPlatform) async -> AccountSignIn {
+        await signInState(for: platform, now: Date())
+    }
+
+    private func signInState(for platform: LoginPlatform, now: Date) async -> AccountSignIn {
         guard hasStore(for: platform.id) else { return .signedOut }
         let store = dataStore(for: platform.id)
         let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
             store.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
         }
-        return LoginState.evaluate(cookies, platform: platform)
+        return LoginState.evaluate(cookies, platform: platform, now: now)
     }
 
     /// Signs a platform out: clears its own store and its native session cookies, and nothing of any other platform.
@@ -91,6 +95,18 @@ public final class LiveBrowserSessionStore {
     }
 }
 
+extension LiveBrowserSessionStore: BrowserCookieImportStore {
+    func storeBrowserCookies(_ cookies: [HTTPCookie], for platform: LoginPlatform, now: Date) async -> Int {
+        guard !cookies.isEmpty, !platform.usesGoogleSignIn else { return 0 }
+        let existing = await signInState(for: platform, now: now)
+        // Keep an existing account intact. Overlaying another account's cookies can mix its sessions.
+        guard existing == .signedOut else { return 0 }
+        let store = dataStore(for: platform.id).httpCookieStore
+        for cookie in cookies { await store.setCookie(cookie) }
+        return cookies.count
+    }
+}
+
 extension LiveBrowserSessionStore: LiveCookieProviding {
     /// The pages a visit loads to obtain visitor cookies; platforms not listed have none.
     static let visitorPages: [String: URL] = [
@@ -99,6 +115,7 @@ extension LiveBrowserSessionStore: LiveCookieProviding {
     ]
 
     public func storedCookies(platformID: String) async -> [HTTPCookie] {
+        guard hasStore(for: platformID) else { return [] }
         await synchronizeCookies(platformID: platformID)
         return await httpSession.store.cookiesForPlatform(platformID)
     }

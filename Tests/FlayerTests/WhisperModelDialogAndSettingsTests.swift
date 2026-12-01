@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import Testing
@@ -14,8 +15,11 @@ struct WhisperModelDialogAndSettingsTests {
         enum Step { case succeed, fail(WhisperDownloadError), hold }
         private let lock = NSLock()
         private var steps: [String: [Step]]
-        private(set) var calls: [String] = []
-        private(set) var cancelCount = 0
+        private var started: [String] = []
+        private var cancellations = 0
+        private var callWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+        var calls: [String] { lock.withLock { started } }
+        var cancelCount: Int { lock.withLock { cancellations } }
         private var held: CheckedContinuation<URL, Error>?
         private var cancelRequested = false
         let folder: URL
@@ -23,12 +27,14 @@ struct WhisperModelDialogAndSettingsTests {
         init(folder: URL, steps: [String: [Step]] = [:]) { self.folder = folder; self.steps = steps }
 
         func download(_ entry: WhisperModelEntry, progress: @escaping @Sendable (WhisperDownloadProgress) -> Void) async throws -> URL {
-            lock.lock()
-            calls.append(entry.fileName)
-            cancelRequested = false
-            let step: Step = steps[entry.fileName]?.isEmpty == false ? steps[entry.fileName]!.removeFirst() : .succeed
-            lock.unlock()
+            let (step, waiters): (Step, [CheckedContinuation<Void, Never>]) = lock.withLock {
+                started.append(entry.fileName)
+                cancelRequested = false
+                let step: Step = steps[entry.fileName]?.isEmpty == false ? steps[entry.fileName]!.removeFirst() : .succeed
+                return (step, callWaiters.removeValue(forKey: entry.fileName) ?? [])
+            }
             progress(WhisperDownloadProgress(receivedBytes: entry.bytes / 2, expectedBytes: entry.bytes, bytesPerSecond: 1_000_000))
+            for waiter in waiters { waiter.resume() }
             switch step {
             case .succeed: return folder.appendingPathComponent(entry.fileName)
             case .fail(let error): throw error
@@ -42,8 +48,19 @@ struct WhisperModelDialogAndSettingsTests {
             }
         }
 
+        func waitForCall(_ name: String) async {
+            await withCheckedContinuation { continuation in
+                let alreadyStarted = lock.withLock {
+                    guard !started.contains(name) else { return true }
+                    callWaiters[name, default: []].append(continuation)
+                    return false
+                }
+                if alreadyStarted { continuation.resume() }
+            }
+        }
+
         func cancel() {
-            lock.lock(); cancelCount += 1; cancelRequested = true; let continuation = held; held = nil; lock.unlock()
+            lock.lock(); cancellations += 1; cancelRequested = true; let continuation = held; held = nil; lock.unlock()
             continuation?.resume(throwing: WhisperDownloadError.cancelled)
         }
     }
@@ -93,6 +110,25 @@ struct WhisperModelDialogAndSettingsTests {
         let vadOnly = Self.model(Self.vadOnly, Scripted(folder: Self.folder), Outcomes())
         #expect(vadOnly.selectedModel == nil && vadOnly.sizeText == WhisperModelCatalog.sizeText(885_098))
         #expect(vadOnly.sourceText == "huggingface.co/ggml-org/whisper-vad")
+    }
+
+    @MainActor @Test func consentUsesTheSelectedPublishersAndLicencesAndDownloadsTheChosenAddOn() async throws {
+        let vad = try #require(WhisperModelCatalog.entry(forFileName: "ggml-silero-v6.2.0.bin"))
+        var requirement = Self.needsModel()
+        requirement.vadEntry = vad
+        let downloader = Scripted(folder: Self.folder), outcomes = Outcomes()
+        let model = Self.model(requirement, downloader, outcomes)
+        model.selectedID = "ggml-kotoba-whisper-v2.0"
+        #expect(model.groupedChoices.map(\.group) == [.recommended, .general, .japanese, .english, .addOn])
+        #expect(model.consentEntries.map(\.publisher) == ["Kotoba Technologies", "ggml-org"])
+        #expect(model.licenceText == "apache-2.0\nmit")
+        #expect(model.sourceText == "huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml\nhuggingface.co/ggml-org/whisper-vad")
+        #expect(model.pending.map(\.bytes) == [1_519_521_155, 885_098])
+        model.start()
+        await model.waitForDownload()
+        #expect(downloader.calls == ["ggml-kotoba-whisper-v2.0.bin", "ggml-silero-v6.2.0.bin"])
+        #expect(outcomes.list == [.ready(model: Self.folder.appendingPathComponent("ggml-kotoba-whisper-v2.0.bin"),
+                                         vad: Self.folder.appendingPathComponent("ggml-silero-v6.2.0.bin"))])
     }
 
     // MARK: Downloading
@@ -163,9 +199,12 @@ struct WhisperModelDialogAndSettingsTests {
     @MainActor @Test func cancellingARunningDownloadStopsItAndAnswersCancelled() async {
         let downloader = Scripted(folder: Self.folder, steps: ["ggml-small-q5_1.bin": [.hold]]), outcomes = Outcomes()
         let model = Self.model(Self.needsModel(), downloader, outcomes)
+        let updates = AsyncStream.makeStream(of: WhisperDownloadProgress?.self)
+        let subscription = model.$progress.sink { updates.continuation.yield($0) }
+        defer { subscription.cancel(); updates.continuation.finish() }
         model.start()
-        for _ in 0..<200 where downloader.calls.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
-        for _ in 0..<200 where model.progress?.receivedBytes == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        await downloader.waitForCall("ggml-small-q5_1.bin")
+        for await progress in updates.stream where (progress?.receivedBytes ?? 0) > 0 { break }
         model.cancel()
         await model.waitForDownload()
         #expect(downloader.cancelCount >= 1)
@@ -178,7 +217,7 @@ struct WhisperModelDialogAndSettingsTests {
         let downloader = Scripted(folder: Self.folder, steps: [WhisperModelLayout.vadModelName: [.hold]]), outcomes = Outcomes()
         let model = Self.model(Self.needsModel(), downloader, outcomes)
         model.start()
-        for _ in 0..<400 where !downloader.calls.contains(WhisperModelLayout.vadModelName) { try? await Task.sleep(for: .milliseconds(5)) }
+        await downloader.waitForCall(WhisperModelLayout.vadModelName)
         model.cancel()
         await model.waitForDownload()
         #expect(outcomes.list == [.ready(model: Self.folder.appendingPathComponent("ggml-small-q5_1.bin"), vad: nil)])
@@ -188,7 +227,7 @@ struct WhisperModelDialogAndSettingsTests {
         let downloader = Scripted(folder: Self.folder, steps: ["ggml-small-q5_1.bin": [.hold]]), outcomes = Outcomes()
         let model = Self.model(Self.needsModel(), downloader, outcomes)
         model.start()
-        for _ in 0..<200 where downloader.calls.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+        await downloader.waitForCall("ggml-small-q5_1.bin")
         model.abort()
         await model.waitForDownload()
         #expect(downloader.cancelCount >= 1)
@@ -204,20 +243,37 @@ struct WhisperModelDialogAndSettingsTests {
         }
     }
 
-    /// The dialog is sized once when it opens, so the three states must ask for the same height in every language.
-    @MainActor @Test func theThreeStatesAreAsTallAsEachOtherInEveryLanguage() {
+    @MainActor private static func pageHeight(_ phase: WhisperModelDownloadModel.Phase) -> CGFloat {
+        let model = Self.model(Self.needsModel(), Scripted(folder: Self.folder), Outcomes())
+        model.showForSnapshot(phase: phase, progress: WhisperDownloadProgress(receivedBytes: 1, expectedBytes: 2, bytesPerSecond: 1), current: WhisperModelCatalog.recommended)
+        return FlayerDialog.hostingView(width: FlayerMetrics.dialogWidth, content: WhisperModelDownloadView(model: model)).fittingSize.height
+    }
+
+    /// The dialog is as tall as the page it shows: only the consent page with the model list is tall, and the progress and failure
+    /// pages (which lie over each other, so a failed run does not change the height) do not carry its blank space.
+    @MainActor @Test func theDialogIsAsTallAsItsPageAndOnlyTheModelListPageIsTall() {
         for language in FlayerL10n.Language.allCases {
-            var heights: [CGFloat] = []
             FlayerL10n.$override.withValue(language) {
-                for phase in [WhisperModelDownloadModel.Phase.consent, .downloading, .failed(.checksumMismatch), .failed(.notEnoughSpace(needed: 1_624_555_275, available: 999))] {
-                    let model = Self.model(Self.needsModel(), Scripted(folder: Self.folder), Outcomes())
-                    model.showForSnapshot(phase: phase, progress: WhisperDownloadProgress(receivedBytes: 1, expectedBytes: 2, bytesPerSecond: 1), current: WhisperModelCatalog.recommended)
-                    let hosting = FlayerDialog.hostingView(width: FlayerMetrics.dialogWidth, content: WhisperModelDownloadView(model: model))
-                    heights.append(hosting.fittingSize.height)
-                }
+                let consent = Self.pageHeight(.consent)
+                let progress = Self.pageHeight(.downloading)
+                let checksum = Self.pageHeight(.failed(.checksumMismatch))
+                let space = Self.pageHeight(.failed(.notEnoughSpace(needed: 1_624_555_275, available: 999)))
+                #expect(progress == checksum && progress == space, "\(language.rawValue): progress and failure pages are one height (\(progress), \(checksum), \(space))")
+                #expect(consent - progress >= 150, "\(language.rawValue): the list page is taller than the progress page by the list (\(consent) against \(progress))")
             }
-            #expect(Set(heights).count == 1, "\(language.rawValue): \(heights)")
         }
+    }
+
+    /// The list opens with the selected row in view: the scroll target is the selected id, for the first, a middle and the last row.
+    @MainActor @Test func theListOpensScrolledToTheSelectedRow() {
+        let model = Self.model(Self.needsModel(), Scripted(folder: Self.folder), Outcomes())
+        let ids = model.selectableIDs
+        #expect(ids.count >= 3)
+        for id in [ids[0], ids[ids.count / 2], ids[ids.count - 1]] {
+            model.selectedID = id
+            #expect(WhisperModelGroupedList.initialScrollTarget(model: model, scrolledToEnd: false) == id)
+        }
+        #expect(WhisperModelGroupedList.initialScrollTarget(model: model, scrolledToEnd: true) == nil, "the end-of-list snapshot keeps its own position")
     }
 
     // MARK: Settings list
@@ -295,11 +351,13 @@ struct WhisperModelDialogAndSettingsTests {
 
     @Test func theArgumentsGetTheVADOptionsOnlyWithAModelFile() {
         let plain = WhisperCLITranscriber.arguments(modelPath: "/m/ggml-small-q5_1.bin", audioPath: "/t/a.wav", language: "en", outputBase: "/t/out", useGPU: true, vadModelPath: nil)
-        #expect(plain == ["--model", "/m/ggml-small-q5_1.bin", "--file", "/t/a.wav", "--language", "en", "--output-srt", "--output-file", "/t/out"])
+        #expect(plain == ["--model", "/m/ggml-small-q5_1.bin", "--file", "/t/a.wav", "--language", "en", "--output-srt", "--output-file", "/t/out", "--suppress-nst"])
         let withVAD = WhisperCLITranscriber.arguments(modelPath: "/m/ggml-small-q5_1.bin", audioPath: "/t/a.wav", language: "en", outputBase: "/t/out", useGPU: true, vadModelPath: "/m/ggml-silero-v5.1.2.bin")
-        #expect(withVAD == plain + ["--vad", "--vad-model", "/m/ggml-silero-v5.1.2.bin"])
+        let tuning = ["--vad-speech-pad-ms", "200", "--vad-min-silence-duration-ms", "400",
+                      "--vad-min-speech-duration-ms", "150", "--vad-threshold", "0.4", "--vad-max-speech-duration-s", "30"]
+        #expect(withVAD == plain + ["--vad", "--vad-model", "/m/ggml-silero-v5.1.2.bin"] + tuning)
         let cpu = WhisperCLITranscriber.arguments(modelPath: "/m/x.bin", audioPath: "/t/a.wav", language: "auto", outputBase: "/t/out", useGPU: false, vadModelPath: "/m/v.bin")
-        #expect(cpu.contains("--no-gpu") && cpu.suffix(3) == ["--vad", "--vad-model", "/m/v.bin"])
+        #expect(cpu.contains("--no-gpu") && Array(cpu.suffix(3 + tuning.count)) == ["--vad", "--vad-model", "/m/v.bin"] + tuning)
     }
 
     @Test func aRunIsRepeatedWithoutVADOnlyWhenWhisperRejectedTheOptions() {
@@ -341,20 +399,41 @@ struct WhisperModelDialogAndSettingsTests {
         let whisper: URL
         let log: URL
         let media: URL
+
+        func writeVAD(name: String = WhisperModelLayout.vadModelName, in folder: URL? = nil) throws -> URL {
+            let url = (folder ?? model.deletingLastPathComponent()).appendingPathComponent(name)
+            try (Data("lmgg".utf8) + Data(count: 100_000)).write(to: url)
+            return url
+        }
+
+        func transcriber(vad: WhisperVADSelection = .automatic, managedFolder: URL? = nil, ffmpeg: URL? = nil) -> WhisperCLITranscriber {
+            let resolver = WhisperVADResolver(managedFolder: managedFolder, discoveredFolders: [], bundledFolder: nil)
+            return WhisperCLITranscriber(modelURL: model, executableURL: whisper, ffmpegURL: ffmpeg ?? self.ffmpeg,
+                                         vad: vad, vadResolver: resolver, scratchDirectory: root,
+                                         ffprobeURL: root.appendingPathComponent("missing-ffprobe"))
+        }
     }
 
     private static func kit(whisper body: String) throws -> Kit {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-FakeWhisper-" + UUID().uuidString, isDirectory: true)
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Flayer-FakeWhisper-" + UUID().uuidString, isDirectory: true)
         let models = root.appendingPathComponent("Models", isDirectory: true)
         try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
         let model = models.appendingPathComponent("ggml-small-q5_1.bin")
         try Data(count: 16).write(to: model)
         let ffmpeg = root.appendingPathComponent("ffmpeg"), whisper = root.appendingPathComponent("whisper-cli"), log = root.appendingPathComponent("runs.log")
-        try "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n".write(to: ffmpeg, atomically: true, encoding: .utf8)
-        try "#!/bin/sh\necho \"$*\" >> '\(log.path)'\n\(body)\n".write(to: whisper, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nwhile [ \"$1\" != -i ]; do shift; done\ninput=$2\nfor last; do :; done\n/bin/cp \"$input\" \"$last\"\n".write(to: ffmpeg, atomically: true, encoding: .utf8)
+        // Advertise the older SRT output so the capability query is distinct from an actual recognition run.
+        try "#!/bin/sh\nif [ \"$1\" = --help ]; then echo --output-srt >&2; exit 0; fi\necho \"$*\" >> '\(log.path)'\n\(body)\n"
+            .write(to: whisper, atomically: true, encoding: .utf8)
         for script in [ffmpeg, whisper] { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path) }
         let media = root.appendingPathComponent("clip.wav")
-        try Data(count: 4).write(to: media)
+        // One 16-bit sample in a mono, 16 kHz PCM WAV.
+        try Data([
+            0x52, 0x49, 0x46, 0x46, 38, 0, 0, 0, 0x57, 0x41, 0x56, 0x45,
+            0x66, 0x6d, 0x74, 0x20, 16, 0, 0, 0, 1, 0, 1, 0,
+            0x80, 0x3e, 0, 0, 0x00, 0x7d, 0, 0, 2, 0, 16, 0,
+            0x64, 0x61, 0x74, 0x61, 2, 0, 0, 0, 0, 0
+        ]).write(to: media)
         return Kit(root: root, model: model, ffmpeg: ffmpeg, whisper: whisper, log: log, media: media)
     }
 
@@ -376,37 +455,61 @@ struct WhisperModelDialogAndSettingsTests {
     @Test func aPresentVADModelIsPassedToWhisper() async throws {
         let kit = try Self.kit(whisper: Self.writesSRT)
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        let vad = kit.model.deletingLastPathComponent().appendingPathComponent(WhisperModelLayout.vadModelName)
-        try Data(count: 8).write(to: vad)
-        let transcriber = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
+        let vad = try kit.writeVAD()
+        let transcriber = kit.transcriber()
         #expect(transcriber.resolvedVADModelURL == vad)
         let cues = try await transcriber.transcribe(mediaURL: kit.media, language: "en", progress: nil)
         #expect(cues.map(\.text) == ["Hello world"])
         let runs = Self.runs(kit)
         #expect(runs.count == 1 && runs[0].contains("--vad --vad-model \(vad.path)"))
         #expect(transcriber.lastNote == nil)
+        #expect(transcriber.lastRunSummary?.vadRequested == true)
+        #expect(transcriber.lastRunSummary?.vadRan == false)
+    }
+
+    @Test func preparedWAVGoesStraightToWhisper() async throws {
+        let kit = try Self.kit(whisper: Self.writesSRT)
+        defer { try? FileManager.default.removeItem(at: kit.root) }
+        let missingFFmpeg = kit.root.appendingPathComponent("missing-ffmpeg")
+        let transcriber: AITranscriber = kit.transcriber(ffmpeg: missingFFmpeg)
+        let cues = try await transcriber.transcribe(audioURL: kit.media, language: "en", progress: nil)
+        #expect(cues.map(\.text) == ["Hello world"])
+        #expect(Self.runs(kit).count == 1)
+        #expect(Self.runs(kit).first?.contains("--file \(kit.media.path)") == true)
     }
 
     @Test func theLegacyVADFileIsPassedToo() async throws {
         let kit = try Self.kit(whisper: Self.writesSRT)
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        let legacy = kit.model.deletingLastPathComponent().appendingPathComponent("silero-vad-16k.bin")
-        try Data(count: 8).write(to: legacy)
-        let transcriber = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
+        let legacy = try kit.writeVAD(name: "silero-vad-16k.bin")
+        let transcriber = kit.transcriber()
         _ = try await transcriber.transcribe(mediaURL: kit.media, language: "en", progress: nil)
         #expect(Self.runs(kit).first?.contains("--vad-model \(legacy.path)") == true)
+    }
+
+    @Test func automaticRunnerPassesAValidVADFromTheInjectedManagedFolder() async throws {
+        let kit = try Self.kit(whisper: Self.writesSRT)
+        defer { try? FileManager.default.removeItem(at: kit.root) }
+        let managed = kit.root.appendingPathComponent("Managed Models", isDirectory: true)
+        try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
+        let vad = try kit.writeVAD(name: "ggml-silero-v6.2.0.bin", in: managed)
+        let transcriber = kit.transcriber(managedFolder: managed)
+        #expect(transcriber.resolvedVADModelURL == vad)
+        _ = try await transcriber.transcribe(audioURL: kit.media, language: "en", progress: nil)
+        #expect(Self.runs(kit).count == 1)
+        #expect(Self.runs(kit).first?.contains("--vad-model \(vad.path)") == true)
     }
 
     @Test func withoutAVADFileOrWhenDisabledNoVADOptionIsPassed() async throws {
         let kit = try Self.kit(whisper: Self.writesSRT)
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        let none = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
+        let none = kit.transcriber()
         #expect(none.resolvedVADModelURL == nil)
         _ = try await none.transcribe(mediaURL: kit.media, language: "en", progress: nil)
-        try Data(count: 8).write(to: kit.model.deletingLastPathComponent().appendingPathComponent(WhisperModelLayout.vadModelName))
-        let disabled = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg, vad: .disabled)
+        _ = try kit.writeVAD()
+        let disabled = kit.transcriber(vad: .disabled)
         _ = try await disabled.transcribe(mediaURL: kit.media, language: "en", progress: nil)
-        let explicit = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg, vad: .file(URL(fileURLWithPath: "/nonexistent/vad.bin")))
+        let explicit = kit.transcriber(vad: .file(kit.root.appendingPathComponent("absent-vad.bin")))
         #expect(explicit.resolvedVADModelURL == nil)
         let runs = Self.runs(kit)
         #expect(runs.count == 2 && runs.allSatisfy { !$0.contains("--vad") })
@@ -422,18 +525,20 @@ struct WhisperModelDialogAndSettingsTests {
         """
         let kit = try Self.kit(whisper: body)
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        try Data(count: 8).write(to: kit.model.deletingLastPathComponent().appendingPathComponent(WhisperModelLayout.vadModelName))
-        let transcriber = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
+        _ = try kit.writeVAD()
+        let transcriber = kit.transcriber()
         let cues = try await FlayerL10n.$override.withValue(.zhHans) { try await transcriber.transcribe(mediaURL: kit.media, language: "en", progress: nil) }
         #expect(cues.count == 1)
         let runs = Self.runs(kit)
         #expect(runs.count == 2, "exactly one repeat")
         #expect(runs[0].contains("--vad") && !runs[1].contains("--vad"))
         #expect(transcriber.lastNote == "这台 Mac 上的 whisper-cli 不支持语音检测，这次转写没有使用语音检测。")
+        #expect(transcriber.lastRunSummary?.vadRequested == true)
+        #expect(transcriber.lastRunSummary?.vadRan == false)
         // The next run starts without a stale note.
         let clean = try Self.kit(whisper: Self.writesSRT)
         defer { try? FileManager.default.removeItem(at: clean.root) }
-        let again = WhisperCLITranscriber(modelURL: clean.model, executableURL: clean.whisper, ffmpegURL: clean.ffmpeg)
+        let again = clean.transcriber()
         _ = try await again.transcribe(mediaURL: clean.media, language: "en", progress: nil)
         #expect(again.lastNote == nil)
     }
@@ -441,25 +546,26 @@ struct WhisperModelDialogAndSettingsTests {
     @Test func aFailureThatIsNotAboutVADIsNotRepeated() async throws {
         let kit = try Self.kit(whisper: "echo 'ggml_metal_init: out of memory' >&2\nexit 3")
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        try Data(count: 8).write(to: kit.model.deletingLastPathComponent().appendingPathComponent(WhisperModelLayout.vadModelName))
-        let transcriber = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
+        _ = try kit.writeVAD()
+        let transcriber = kit.transcriber()
         await #expect(throws: AITranscriberError.self) { try await transcriber.transcribe(mediaURL: kit.media, language: "en", progress: nil) }
         #expect(Self.runs(kit).count == 1)
         #expect(transcriber.lastNote == nil)
     }
 
     @Test func theModelsOfARunAreInUseWhileItRunsAndFreeAfterwards() async throws {
-        let kit = try Self.kit(whisper: "sleep 3\n" + Self.writesSRT)
+        let kit = try Self.kit(whisper: Self.writesSRT)
         defer { try? FileManager.default.removeItem(at: kit.root) }
-        let vad = kit.model.deletingLastPathComponent().appendingPathComponent(WhisperModelLayout.vadModelName)
-        try Data(count: 8).write(to: vad)
-        let transcriber = WhisperCLITranscriber(modelURL: kit.model, executableURL: kit.whisper, ffmpegURL: kit.ffmpeg)
-        let run = Task { try await transcriber.transcribe(mediaURL: kit.media, language: "en", progress: nil) }
-        for _ in 0..<500 where !WhisperModelUsage.shared.isInUse(kit.model) { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(WhisperModelUsage.shared.isInUse(kit.model))
-        #expect(WhisperModelUsage.shared.isInUse(vad))
-        run.cancel()
-        _ = try? await run.value
+        let vad = try kit.writeVAD()
+        let transcriber = kit.transcriber()
+        await #expect(throws: CancellationError.self) {
+            try await transcriber.transcribe(audioURL: kit.media, language: "en", progress: { fraction in
+                guard fraction == 0 else { return }
+                #expect(WhisperModelUsage.shared.isInUse(kit.model))
+                #expect(WhisperModelUsage.shared.isInUse(vad))
+                transcriber.cancel()
+            })
+        }
         #expect(!WhisperModelUsage.shared.isInUse(kit.model) && !WhisperModelUsage.shared.isInUse(vad))
     }
 }

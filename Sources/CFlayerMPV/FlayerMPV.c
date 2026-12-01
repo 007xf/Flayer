@@ -379,9 +379,55 @@ flayer_mpv_event flayer_mpv_poll(flayer_mpv *p) {
     if (e->event_id == MPV_EVENT_START_FILE && e->data) out.playlist_entry_id = ((mpv_event_start_file *)e->data)->playlist_entry_id;
     if (e->event_id == MPV_EVENT_END_FILE && e->data) { mpv_event_end_file *end = e->data; out.end_reason = end->reason; out.error = end->error; out.playlist_entry_id = end->playlist_entry_id; }
     if (e->event_id == MPV_EVENT_PROPERTY_CHANGE && e->data) { const char *name = ((mpv_event_property *)e->data)->name; if (name) out.property_name = strdup(name); }
+    if (e->event_id == MPV_EVENT_COMMAND_REPLY && e->data) out.command_result = &((mpv_event_command *)e->data)->result;
     return out;
 }
 void flayer_mpv_event_release(flayer_mpv_event *event) { free(event->property_name); event->property_name = NULL; }
+
+static const mpv_node *node_field(const mpv_node *node, const char *key, mpv_format format) {
+    if (!node || node->format != MPV_FORMAT_NODE_MAP || !node->u.list) return NULL;
+    const mpv_node_list *list = node->u.list;
+    for (int i = 0; i < list->num; i++) {
+        if (list->values[i].format == format && !strcmp(list->keys[i], key)) return &list->values[i];
+    }
+    return NULL;
+}
+
+/* screenshot-raw returns a BGR0 frame. Sample it while the reply owns the
+ * bytes, so no full-size copy escapes libmpv and no screenshot touches disk. */
+int flayer_mpv_poster_frame(const flayer_mpv_event *event, int maximum_edge, uint8_t *rgb, size_t bytes, int *width, int *height) {
+    const mpv_node *result = event->command_result;
+    const mpv_node *w = node_field(result, "w", MPV_FORMAT_INT64);
+    const mpv_node *h = node_field(result, "h", MPV_FORMAT_INT64);
+    const mpv_node *stride = node_field(result, "stride", MPV_FORMAT_INT64);
+    const mpv_node *format = node_field(result, "format", MPV_FORMAT_STRING);
+    const mpv_node *data = node_field(result, "data", MPV_FORMAT_BYTE_ARRAY);
+    if (event->error < 0 || !w || !h || !stride || !format || !data || strcmp(format->u.string, "bgr0") ||
+        maximum_edge < 1 || !data->u.ba || !data->u.ba->data) return 0;
+    int64_t sw = w->u.int64, sh = h->u.int64, pitch = stride->u.int64;
+    if (sw < 1 || sh < 1 || sw > 16384 || sh > 16384 || pitch < sw * 4 || pitch > 1048576 ||
+        (uint64_t)((sh - 1) * pitch + sw * 4) > data->u.ba->size) return 0;
+
+    int64_t longest = sw > sh ? sw : sh;
+    int64_t edge = longest < maximum_edge ? longest : maximum_edge;
+    int dw = (int)(sw * edge / longest), dh = (int)(sh * edge / longest);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if ((size_t)dw * dh * 3 > bytes) return 0;
+    const uint8_t *source = data->u.ba->data;
+    for (int y = 0; y < dh; y++) {
+        const uint8_t *row = source + y * sh / dh * pitch;
+        for (int x = 0; x < dw; x++) {
+            const uint8_t *pixel = row + x * sw / dw * 4;
+            *rgb++ = pixel[2];
+            *rgb++ = pixel[1];
+            *rgb++ = pixel[0];
+        }
+    }
+    *width = dw;
+    *height = dh;
+    return 1;
+}
 /* Local JSON encoder for property nodes. Ownership is ordinary malloc, separate
  * from libmpv's allocator; no subtitle text or network headers are logged. */
 typedef struct { char *data; size_t len, cap; int error; } json_buffer;

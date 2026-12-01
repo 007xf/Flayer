@@ -127,7 +127,7 @@ struct LinkFailureAndCookieTests {
             #expect(error.message.contains("Cookie") && error.message.contains("钥匙串") && error.message.contains("完全磁盘访问") && error.message.contains("账号"), "\(error.message)")
             #expect(!error.message.contains("没有返回可播放"), "not the generic message")
             let flayer = error.flayerError
-            #expect(flayer.recoveries.contains(.openSettings(.live)) && flayer.recoveries.contains(.retry))
+            #expect(flayer.recoveries == [.retry], "Accounts is named in the message and the Live settings button is gone")
             #expect(!flayer.message.contains("/") && flayer.detail == nil, "no raw helper text")
         }
         // The message belongs to the option: without it, the same helper answer is the generic failure.
@@ -145,6 +145,146 @@ struct LinkFailureAndCookieTests {
             let message = LinkFailure.error(.browserCookiesUnreadable, context: LinkContext(url: URL(string: "https://www.youtube.com/watch?v=abc")!)).message
             #expect(!FlayerLocalizationTests.hasCJK(message) && message.contains("Keychain") && message.contains("Full Disk Access") && message.contains("Accounts"), "\(message)")
         }
+    }
+
+    @Test func aCookieWarningOnSuccessfulResolutionKeepsTheStreamsAndAddsOneWarning() async throws {
+        let playable = try success()
+        let warning = Data("WARNING: cannot decrypt v10 cookies: no key found\n".utf8)
+        let helper = ScriptedHelper([.init(stdout: playable.stdout, exitCode: 0, stderr: warning)])
+        let resolver = NativeLiveResolver(session: .init(store: .init()), capabilities: ytDLP, runner: helper)
+        let page = URL(string: "https://www.youtube.com/watch?v=fixture0001")!
+        let result = try await resolver.resolve(url: page, probe: false, options: .init(googleCookieBrowser: .chrome))
+        #expect(result.selected.height == 480)
+        #expect(result.browserCookieReadFailure == .keychainAccess)
+        #expect(result.warnings.filter { $0 == BrowserCookieReadFailure.keychainAccess.message }.count == 1)
+        let runs = await helper.runs
+        #expect(runs.count == 1)
+        let run = try #require(runs.first)
+        #expect(run.arguments.contains("--cookies-from-browser") && !run.arguments.contains("--no-warnings"))
+    }
+
+    @Test func anUnreadableBrowserStoreFallsBackToOneAnonymousYouTubeExtraction() async throws {
+        let unreadable = Data("ERROR: could not find chrome cookies database in /invented/profile/dir\n".utf8)
+        let helper = ScriptedHelper([.init(stdout: Data(), exitCode: 1, stderr: unreadable), try success()])
+        let page = "https://www.youtube.com/@fixture/live"
+        let liveRoom = LiveRoomInfo(platform: .init(id: "youtube", displayName: "YouTube", brandColorHex: 0),
+                                    roomID: "fixture", pageURL: URL(string: page)!, title: "")
+        let tools = LiveToolCapabilities(streamlink: URL(fileURLWithPath: "/fixture/streamlink"), ytDLP: ytDLP.ytDLP)
+        let session = LiveHTTPSession(store: LiveSessionStore())
+        await session.store.importCookies([cookie("LOGIN_INFO", "FIXTURE-OWN-YT", domain: ".youtube.com")], platformID: "youtube")
+        let result = try await NativeLiveResolver.helperResolution(room: liveRoom, session: session, capabilities: tools,
+                                                                   runner: helper, options: .init(googleCookieBrowser: .chrome))
+        #expect(result.provider == .ytDLP && result.candidates.first?.height == 480)
+        #expect(result.browserCookieReadFailure == .profileMissing)
+        let runs = await helper.runs
+        #expect(runs.count == 2)
+        let browserRun = try #require(runs.first)
+        let anonymousRun = try #require(runs.dropFirst().first)
+        #expect(browserRun.arguments.contains("--cookies-from-browser") && browserRun.arguments.contains("chrome"))
+        #expect(!anonymousRun.arguments.contains("--cookies-from-browser"))
+        // The browser run carries none of Flayer's own cookies; the retry without the browser route keeps using them.
+        #expect(runs.allSatisfy { $0.urlLine == page })
+        #expect(browserRun.cookieFile == nil)
+        #expect(anonymousRun.cookieFile?.contains("FIXTURE-OWN-YT") == true)
+    }
+
+    @Test func aCookieFailureDoesNotMaskTheAnonymousRetrysOwnFailure() async throws {
+        let unreadable = Data("ERROR: could not find chrome cookies database in /invented/profile/dir\n".utf8)
+        let page = "https://www.youtube.com/watch?v=fixture0001"
+        let cases: [(LiveToolFailureKind?, FlayerError.Category?)] = [
+            (.videoUnavailable, nil), (.regionBlocked, .liveRegionBlocked), (.drmProtected, .drmProtected), (.offline, nil)
+        ]
+        for (kind, category) in cases {
+            let helper = ScriptedHelper([.init(stdout: Data(), exitCode: 1, failureKind: .browserCookiesUnreadable, stderr: unreadable), failure(kind)])
+            do {
+                _ = try await NativeLiveResolver.helperResolution(room: room(page), capabilities: ytDLP, runner: helper, options: .init(googleCookieBrowser: .chrome))
+                Issue.record("must fail")
+            } catch let error as NativeLiveError {
+                #expect(error.message != BrowserCookieReadFailure.profileMissing.message, "\(String(describing: kind)): \(error.message)")
+                if let category { #expect(error.category == category) }
+                #expect(error.browserCookieReadFailure == .profileMissing, "the coordinator can still announce it")
+            }
+        }
+        // A missing sign-in is the one failure the unreadable store can explain.
+        for kind in [LiveToolFailureKind?.none, .loginRequired, .membershipRequired] {
+            let helper = ScriptedHelper([.init(stdout: Data(), exitCode: 1, failureKind: .browserCookiesUnreadable, stderr: unreadable), failure(kind)])
+            do {
+                _ = try await NativeLiveResolver.helperResolution(room: room(page), capabilities: ytDLP, runner: helper, options: .init(googleCookieBrowser: .chrome))
+                Issue.record("must fail")
+            } catch let error as NativeLiveError {
+                #expect(error.message == BrowserCookieReadFailure.profileMissing.message, "\(String(describing: kind))")
+            }
+        }
+    }
+
+    @Test func aRankingFailureKeepsItsOwnMeaningAndCarriesTheCookieFailure() async throws {
+        let playable = try success()
+        let warning = Data("WARNING: cannot decrypt v10 cookies: no key found\n".utf8)
+        let helper = ScriptedHelper([.init(stdout: playable.stdout, exitCode: 0, stderr: warning)])
+        let resolver = NativeLiveResolver(session: .init(store: .init()), capabilities: ytDLP, runner: helper)
+        let page = URL(string: "https://www.youtube.com/watch?v=fixture0001")!
+        do {
+            _ = try await resolver.resolve(url: page, policy: .maximumHeight(100), probe: false, options: .init(googleCookieBrowser: .chrome))
+            Issue.record("the 480p stream is above the cap")
+        } catch let error as NativeLiveError {
+            #expect(error.message != BrowserCookieReadFailure.keychainAccess.message)
+            #expect(error.browserCookieReadFailure == .keychainAccess)
+        }
+    }
+
+    @Test func theBrowserRouteAsksYtDlpFirstOnAYouTubeLivePageAndStreamlinkFirstWithoutIt() async throws {
+        let tools = LiveToolCapabilities(streamlink: URL(fileURLWithPath: "/fixture/streamlink"), ytDLP: URL(fileURLWithPath: "/fixture/yt-dlp"))
+        let page = "https://www.youtube.com/@fixture/live"
+        let liveRoom = LiveRoomInfo(platform: .init(id: "youtube", displayName: "YouTube", brandColorHex: 0), roomID: "fixture", pageURL: URL(string: page)!, title: "")
+        func firstTool(_ browser: YtDlpBrowser?) async -> String? {
+            let helper = ScriptedHelper([])
+            _ = try? await NativeLiveResolver.helperResolution(room: liveRoom, capabilities: tools, runner: helper, options: .init(googleCookieBrowser: browser))
+            return await helper.runs.first.map { $0.arguments.contains("--ignore-config") ? "yt-dlp" : "streamlink" }
+        }
+        #expect(await firstTool(.chrome) == "yt-dlp")
+        #expect(await firstTool(nil) == "streamlink")
+    }
+
+    @Test func theDefaultYtDlpInvocationStillSilencesWarningsAndTheBrowserRouteDoesNot() {
+        let file = URL(fileURLWithPath: "/fixture/request.txt")
+        #expect(LiveResolver.arguments(for: .ytDLP, requestFile: file).contains("--no-warnings"))
+        #expect(!LiveResolver.arguments(for: .ytDLP, requestFile: file, includeWarnings: true).contains("--no-warnings"))
+    }
+
+    @Test func theProcessRunnerKeepsStderrOnlyForTheBrowserRoute() async throws {
+        let sh = URL(fileURLWithPath: "/bin/sh")
+        let withRoute = try await LiveProcessRunner().run(executable: sh, arguments: ["-c", "echo FIXTURE-DIAGNOSTIC >&2", "--cookies-from-browser", "chrome"], timeout: 10)
+        #expect(String(decoding: withRoute.stderr, as: UTF8.self).contains("FIXTURE-DIAGNOSTIC"))
+        let without = try await LiveProcessRunner().run(executable: sh, arguments: ["-c", "echo FIXTURE-DIAGNOSTIC >&2"], timeout: 10)
+        #expect(without.stderr.isEmpty)
+    }
+
+    @MainActor @Test func playbackEmitsOneCookieWarningPerOpenAcrossRefreshes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = MediaLibrary(databaseURL: directory.appendingPathComponent("library.sqlite"))
+        let playlist = PlaylistStore(fileURL: directory.appendingPathComponent("playlist.json"), persistHistory: false)
+        let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: false),
+                                               playlist: playlist, library: library, commandDefaults: .standard)
+        defer { library.close() }
+        let first = coordinator.generation
+        let warning = BrowserCookieReadFailure.keychainAccess
+        coordinator.announceBrowserCookieReadFailure(warning, token: first)
+        coordinator.announceBrowserCookieReadFailure(warning, token: first)
+        coordinator.announceBrowserCookieReadFailure(.profileMissing, token: first)
+        coordinator.close()
+        coordinator.announceBrowserCookieReadFailure(.unknown, token: first)
+        coordinator.announceBrowserCookieReadFailure(warning, token: coordinator.generation)
+        let end = "fixture end"
+        coordinator.announceMessage(end, symbol: nil)
+
+        var notices: [FlayerEvent] = []
+        for await event in coordinator.events {
+            if event == .message(end, symbol: nil) { break }
+            if case .message = event { notices.append(event) }
+        }
+        #expect(notices == Array(repeating: .message(warning.message, symbol: "exclamationmark.triangle"), count: 2))
     }
 
     // MARK: Visitor cookies (B4)

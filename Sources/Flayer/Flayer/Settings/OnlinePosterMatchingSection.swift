@@ -55,10 +55,14 @@ struct OnlinePosterMatchingSection: View {
     @Bindable private var store = FlayerPreferencesStore.shared
     @StateObject private var model: OnlinePosterSettingsModel
     @StateObject private var keyText = FlayerLocal("")
+    /// The key field was asked for while the built-in key is in use ("改用自己的密钥…").
+    @StateObject private var fieldRevealed: FlayerLocal<Bool>
 
-    init(session: FlayerSession, model: OnlinePosterSettingsModel? = nil) {
+    /// `startsRevealed` only seeds the snapshot gallery with the field already open.
+    init(session: FlayerSession, model: OnlinePosterSettingsModel? = nil, startsRevealed: Bool = false) {
         self.session = session
         _model = StateObject(wrappedValue: model ?? OnlinePosterSettingsModel())
+        _fieldRevealed = StateObject(wrappedValue: FlayerLocal(startsRevealed))
     }
 
     static let tmdbNotice = "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
@@ -68,7 +72,8 @@ struct OnlinePosterMatchingSection: View {
     var body: some View {
         Group {
             Toggle(FL("在线匹配海报"), isOn: $store.value.onlinePosterMatching)
-            SettingsNote(text: FL("开启后，已播放视频清理后的标题（取自文件名、文件夹名或 NFO，其中的人名也会发送）会发送给下列服务以查找海报；不会发送路径、未处理的文件名或账户信息。"))
+            SettingsNote(text: FL("开启后，已播放视频、在「NAS 与媒体库」中浏览的文件夹以及在其中打开详情页的视频清理后的标题（取自文件名、文件夹名或 NFO，其中的人名也会发送）会发送给下列服务以查找海报和剧照；不会发送路径、未处理的文件名或账户信息。"))
+            SettingsNote(text: FL("打开详情页时，还会向 TMDB 请求简介、演职员表和分集列表（发送 TMDB 编号、季数和界面语言），并从 image.tmdb.org 下载图片；简介与演职员表会在本地缓存 7 天。"))
             service(name: "Bangumi", address: "https://bgm.tv", line: Self.bangumiLine)
             service(name: "TVmaze", address: "https://www.tvmaze.com", line: Self.tvmazeLine)
             tmdbRow
@@ -101,22 +106,47 @@ struct OnlinePosterMatchingSection: View {
         }
     }
 
+    /// Three states, so that an empty field is never read as a key that has to be pasted: the built-in key in use (one row and a
+    /// button), the person's own key (one row and a remove button), and, with neither, the field itself.
     @ViewBuilder private var tmdbKeyRows: some View {
         if model.hasSavedKey {
             LabeledContent(FL("TMDB 密钥")) {
                 HStack {
-                    Label(FL("已保存"), systemImage: "checkmark.circle.fill").foregroundStyle(FlayerPalette.success)
+                    Label {
+                        Text(FL("正在使用你自己的密钥")).foregroundStyle(FlayerPalette.textSecondary)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(FlayerPalette.success)
+                    }
                     SettingsButton(FL("移除")) { model.remove() }
                 }
             }
-        } else {
-            SettingsFieldRow(label: FL("TMDB v3 密钥（保存在钥匙串）"), text: $keyText.value, isSecure: true)
-            HStack {
-                SettingsButton(FL("保存密钥")) { model.save(keyText.value); keyText.value = "" }.disabled(keyText.value.isEmpty)
+            if model.hasBuiltInKey {
+                SettingsNote(text: FL("已保存的密钥优先于 Flayer 内置的 TMDB 密钥。"))
             }
-        }
-        if model.hasBuiltInKey {
-            SettingsNote(text: model.hasSavedKey ? FL("已保存的密钥优先于 Flayer 内置的 TMDB 密钥。") : FL("正在使用 Flayer 内置的 TMDB 密钥。"))
+        } else if model.hasBuiltInKey && !fieldRevealed.value {
+            LabeledContent(FL("TMDB 密钥")) {
+                HStack {
+                    Text(FL("正在使用内置密钥")).foregroundStyle(FlayerPalette.textSecondary)
+                    SettingsButton(FL("改用自己的密钥…")) { fieldRevealed.value = true }
+                }
+            }
+        } else {
+            SettingsFieldRow(label: FL("TMDB 密钥"), text: $keyText.value, prompt: FL("TMDB v3 API 密钥"), isSecure: true)
+            HStack {
+                Spacer()
+                if model.hasBuiltInKey {
+                    SettingsButton(FL("取消")) { keyText.value = ""; fieldRevealed.value = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+                SettingsButton(FL("保存密钥")) {
+                    model.save(keyText.value)
+                    keyText.value = ""
+                    if model.hasSavedKey { fieldRevealed.value = false }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(keyText.value.isEmpty)
+            }
+            SettingsNote(text: model.hasBuiltInKey ? FL("密钥保存在钥匙串中。取消后继续使用内置密钥。") : FL("密钥保存在钥匙串中。"))
         }
     }
 }

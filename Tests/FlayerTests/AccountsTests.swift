@@ -330,17 +330,24 @@ struct GoogleBrowserLoginTests {
 
     @Test func theSettingNeedsTheSwitchAndTheConfirmation() {
         let notice = GoogleBrowserLoginSetting.currentNoticeVersion
+        #expect(notice == 2)
         #expect(GoogleBrowserLoginSetting.off.browser(defaultBrowser: .chrome) == nil)
         #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: 0, chosen: .chrome).browser(defaultBrowser: .safari) == nil, "unconfirmed: never present")
-        #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: notice - 1, chosen: .chrome).browser(defaultBrowser: .safari) == nil, "an older notice")
+        #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: 1, chosen: .chrome).browser(defaultBrowser: .safari) == nil, "the prior YouTube-only notice")
         #expect(GoogleBrowserLoginSetting(enabled: false, confirmedNoticeVersion: notice, chosen: .chrome).browser(defaultBrowser: .safari) == nil, "switched off")
         #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: notice, chosen: .chrome).browser(defaultBrowser: .safari) == .chrome, "the chosen browser wins")
         #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: notice, chosen: nil).browser(defaultBrowser: .safari) == .safari, "the system default")
         #expect(GoogleBrowserLoginSetting(enabled: true, confirmedNoticeVersion: notice, chosen: nil).browser(defaultBrowser: nil) == nil, "an unmapped default asks for a choice")
     }
 
-    @MainActor @Test func theCoordinatorHandsTheResolverOnlyAConfirmedChoice() {
-        let coordinator = PlaybackCoordinator()
+    @MainActor @Test func theCoordinatorHandsTheResolverOnlyAConfirmedChoice() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-account-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: false),
+            playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
+            library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")))
+        defer { coordinator.library.close() }
         #expect(coordinator.liveRankingOptions.googleCookieBrowser == nil)
         coordinator.configuration.googleBrowserLogin = .init(enabled: true, confirmedNoticeVersion: 0, chosen: .chrome)
         #expect(coordinator.liveRankingOptions.googleCookieBrowser == nil)

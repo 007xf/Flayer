@@ -2,8 +2,7 @@ import Foundation
 
 // MARK: - Presets and preferences
 
-/// The services of the settings popup. The list and the addresses are constants in this one place; a model name is never part of a
-/// preset (the providers rename theirs), only a grey example for the field.
+/// The services of the settings popup, including addresses and model hints.
 public enum OpenAICompatiblePresets {
     public struct Preset: Equatable, Sendable {
         public let id: String
@@ -11,8 +10,18 @@ public enum OpenAICompatiblePresets {
         public let baseURL: String
         /// A model name shown grey in the empty field. An example only: it is never filled in.
         public let exampleModel: String
+        /// Preferred model, when the preset specifies one and the server lists it.
+        public let defaultModelID: String?
         /// The service works without a key (a local server).
         public let keyOptional: Bool
+
+        fileprivate init(id: String, baseURL: String, exampleModel: String, defaultModelID: String? = nil, keyOptional: Bool) {
+            self.id = id
+            self.baseURL = baseURL
+            self.exampleModel = exampleModel
+            self.defaultModelID = defaultModelID
+            self.keyOptional = keyOptional
+        }
     }
 
     public static let customID = "custom"
@@ -69,8 +78,7 @@ public enum OpenAICompatiblePreferences {
 
     /// The origin of an address (scheme, host and port, lower case): `https://api.deepseek.com`. nil when the address is not usable.
     public static func origin(ofBaseURL baseURL: String) -> String? {
-        guard let configuration = try? OpenAICompatibleConfiguration(baseURL: baseURL, model: "x") else { return nil }
-        return OpenAICompatibleConfiguration.origin(of: configuration.baseURL)
+        (try? OpenAICompatibleEndpoint(baseURL: baseURL))?.origin
     }
 
     /// The Keychain account of the key for `baseURL`; nil when the address is not usable.
@@ -105,10 +113,11 @@ public enum OpenAICompatiblePreferences {
 // MARK: - Configuration and failures
 
 public struct OpenAICompatibleConfiguration: Equatable, Sendable {
-    public let baseURL: URL
+    fileprivate let endpoint: OpenAICompatibleEndpoint
+    public var baseURL: URL { endpoint.baseURL }
     public let model: String
-    public let keyAccount: String
-    public let timeout: TimeInterval
+    public var keyAccount: String { endpoint.keyAccount }
+    public var timeout: TimeInterval { endpoint.timeout }
     /// Extra attempts of a failed batch (the spec: two).
     public let maximumRetries: Int
 
@@ -117,26 +126,21 @@ public struct OpenAICompatibleConfiguration: Equatable, Sendable {
     /// so that the key stored for one address is never read for another.
     public init(baseURL: String, model: String, keyAccount: String? = nil,
                 timeout: TimeInterval = 30, maximumRetries: Int = 2) throws {
-        var text = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while text.hasSuffix("/") { text.removeLast() }
-        guard !text.isEmpty, text.count <= 2048, let url = URL(string: text), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
-              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)) else {
-            throw SubtitleTranslationError.openAI(.invalidAddress)
-        }
+        let endpoint = try OpenAICompatibleEndpoint(baseURL: baseURL, keyAccount: keyAccount, timeout: timeout)
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { throw SubtitleTranslationError.openAI(.missingModel) }
-        guard name.count <= 200, !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw SubtitleTranslationError.openAI(.missingModel)
-        }
-        self.baseURL = url
+        guard Self.isValidModelName(name) else { throw SubtitleTranslationError.openAI(.missingModel) }
+        self.endpoint = endpoint
         self.model = name
-        self.keyAccount = keyAccount ?? OpenAICompatiblePreferences.keyAccountPrefix + Self.origin(of: url)
-        self.timeout = min(120, max(1, timeout.isFinite ? timeout : 30))
         self.maximumRetries = min(3, max(0, maximumRetries))
     }
 
-    /// `scheme://host[:port]`, lower case.
+    fileprivate static func isValidModelName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 200 && !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    }
+
+    /// `<base>/chat/completions`.
+    public var requestURL: URL { baseURL.appendingPathComponent("chat").appendingPathComponent("completions") }
+
     static func origin(of url: URL) -> String {
         let host = (url.host ?? "").lowercased()
         let shown = host.contains(":") ? "[\(host)]" : host
@@ -145,13 +149,37 @@ public struct OpenAICompatibleConfiguration: Equatable, Sendable {
         let port = url.port.flatMap { ($0 == 443 && scheme == "https") || ($0 == 80 && scheme == "http") ? nil : $0 }
         return scheme + "://" + shown + (port.map { ":\($0)" } ?? "")
     }
-
-    /// `<base>/chat/completions`.
-    public var requestURL: URL { URL(string: baseURL.absoluteString + "/chat/completions") ?? baseURL }
 }
 
-/// Why a request to the service failed, in the terms of the human messages. None of these values carries a response body, a header or
-/// the key; `unrecognized` carries the HTTP status number only.
+/// Shared address, credential scope and request timeout. Listing can start with only an address.
+fileprivate struct OpenAICompatibleEndpoint: Equatable, Sendable {
+    let baseURL: URL
+    let keyAccount: String
+    let timeout: TimeInterval
+
+    init(baseURL: String, keyAccount: String? = nil, timeout: TimeInterval = 30) throws {
+        var text = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        guard !text.isEmpty, text.count <= 2048, let url = URL(string: text), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)) else {
+            throw SubtitleTranslationError.openAI(.invalidAddress)
+        }
+        self.baseURL = url
+        self.keyAccount = keyAccount ?? OpenAICompatiblePreferences.keyAccountPrefix + OpenAICompatibleConfiguration.origin(of: url)
+        self.timeout = min(120, max(1, timeout.isFinite ? timeout : 30))
+    }
+
+    var origin: String { OpenAICompatibleConfiguration.origin(of: baseURL) }
+    var modelsURL: URL { baseURL.appendingPathComponent("models") }
+}
+
+public enum OpenAICompatibleModelListing: Equatable, Sendable {
+    case available([String])
+    case unsupported
+}
+
+/// A classified failure. An unrecognized reply may carry a sanitized reason for display.
 public enum OpenAICompatibleFailure: Error, Equatable, Sendable {
     case invalidAddress
     case missingModel
@@ -159,13 +187,13 @@ public enum OpenAICompatibleFailure: Error, Equatable, Sendable {
     case authentication
     /// 402, or 429/403/400 with insufficient-quota or balance wording
     case insufficientQuota
-    /// 404, or a model_not_found reply
+    /// 404 or a reply identifying an unknown model
     case modelNotFound
     /// 429 otherwise; `retryAfter` is the header's seconds
     case rateLimited(retryAfter: TimeInterval?)
     /// Transport errors: DNS, connection, timeout, TLS
     case unreachable
-    case unrecognized(status: Int?)
+    case unrecognized(status: Int?, reason: String? = nil)
 
     /// Retrying cannot help: the same request would be refused again.
     var isFatal: Bool {
@@ -175,7 +203,7 @@ public enum OpenAICompatibleFailure: Error, Equatable, Sendable {
         }
     }
 
-    /// The failure as the one sentence the settings and the job show (the exact texts of the spec).
+    /// The localized message for settings and job notices.
     public var humanMessage: String {
         switch self {
         case .invalidAddress: return FL("接口地址不正确：需要 https 地址，本机服务可以用 http。")
@@ -185,7 +213,10 @@ public enum OpenAICompatibleFailure: Error, Equatable, Sendable {
         case .modelNotFound: return FL("找不到这个模型，请检查模型名。")
         case .rateLimited: return FL("请求太频繁，请稍后再试。")
         case .unreachable: return FL("连不上接口地址，请检查网络和地址。")
-        case .unrecognized: return FL("接口返回了无法识别的内容。")
+        case .unrecognized(_, let reason):
+            let generic = FL("接口返回了无法识别的内容。")
+            guard let reason else { return generic }
+            return FL("\(verbatim: generic) 接口原因：\(verbatim: reason)")
         }
     }
 
@@ -199,13 +230,13 @@ public enum OpenAICompatibleFailure: Error, Equatable, Sendable {
         case .modelNotFound: return "the model was not found"
         case .rateLimited: return "too many requests (HTTP 429)"
         case .unreachable: return "the address could not be reached"
-        case .unrecognized(let status): return status.map { "unrecognized reply (HTTP \($0))" } ?? "unrecognized reply"
+        case .unrecognized(let status, _): return status.map { "unrecognized reply (HTTP \($0))" } ?? "unrecognized reply"
         }
     }
 
     /// "HTTP 418" for an unrecognized reply, else nil.
     public var detail: String? {
-        if case .unrecognized(let status?) = self { return "HTTP \(status)" }
+        if case .unrecognized(let status?, _) = self { return "HTTP \(status)" }
         return nil
     }
 }
@@ -223,8 +254,9 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     /// The fixed sentence of the connection test. User text is never sent by the test.
     public static let testSentence = "Good morning."
     static let maximumResponseBytes = 1024 * 1024
-    /// An error body is only classified; no more than this is read.
+    /// The most bytes read from an error body.
     static let maximumErrorBytes = 64 * 1024
+    private static let unsupportedListingStatuses: Set<Int> = [404, 405]
 
     private let configuration: OpenAICompatibleConfiguration
     private let credentials: any TranslationCredentialStoring
@@ -306,6 +338,65 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
         } catch let failure as OpenAICompatibleFailure { throw SubtitleTranslationError.openAI(failure) }
     }
 
+    /// Fetches the model list without requiring a model name or accepting a key from the caller.
+    public static func listModels(baseURL: String, credentials: any TranslationCredentialStoring = TranslationCredentialStore(),
+                                  session: URLSession? = nil) async throws -> OpenAICompatibleModelListing {
+        let endpoint = try OpenAICompatibleEndpoint(baseURL: baseURL)
+        let transport = session ?? makeSession(timeout: endpoint.timeout)
+        defer { if session == nil { transport.finishTasksAndInvalidate() } }
+        return try await listModels(endpoint: endpoint, credentials: credentials, session: transport)
+    }
+
+    /// Uses the chat probe's credential scope, transport and timeout.
+    func listModels() async throws -> OpenAICompatibleModelListing {
+        try await Self.listModels(endpoint: configuration.endpoint, credentials: credentials, session: session)
+    }
+
+    private static func listModels(endpoint: OpenAICompatibleEndpoint, credentials: any TranslationCredentialStoring,
+                                   session: URLSession) async throws -> OpenAICompatibleModelListing {
+        do {
+            let (request, key) = try Self.request(to: endpoint.modelsURL, method: "GET", endpoint: endpoint, credentials: credentials)
+            let (data, http) = try await send(request, using: session, ignoringBodyFor: unsupportedListingStatuses)
+            if unsupportedListingStatuses.contains(http.statusCode) { return .unsupported }
+            guard (200..<300).contains(http.statusCode) else { throw failure(status: http.statusCode, headers: http, body: data, key: key) }
+            guard let ids = modelIDs(in: data, key: key) else { throw unrecognized(status: http.statusCode, body: data, key: key) }
+            return .available(ids)
+        } catch let failure as OpenAICompatibleFailure { throw SubtitleTranslationError.openAI(failure) }
+    }
+
+    private static func modelIDs(in data: Data, key: String?) -> [String]? {
+        let json = try? JSONSerialization.jsonObject(with: data)
+        let envelope = json as? [String: Any]
+        let standardList = envelope?["data"] as? [Any]
+        guard let rows = standardList ?? json as? [Any] ?? envelope?["models"] as? [Any] else { return nil }
+        let echoesKey = OpenAICompatibleServerReason.modelIDEchoDetector(for: key)
+        var seen = Set<String>()
+        var ids: [String] = []
+        var timestamps: [Double] = []
+        for row in rows {
+            let object = row as? [String: Any]
+            let candidate = standardList == nil
+                ? (object?["id"] as? String ?? object?["name"] as? String ?? row as? String)
+                : object?["id"] as? String
+            guard let id = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  OpenAICompatibleConfiguration.isValidModelName(id), !seen.contains(id),
+                  !echoesKey(id) else { continue }
+            seen.insert(id)
+            ids.append(id)
+            if let created = object?["created"] as? Double { timestamps.append(created) }
+        }
+        // A fully timestamped list ordered by creation time is a provider-supplied order signal.
+        if timestamps.count == ids.count, let first = timestamps.first, let last = timestamps.last, first != last,
+           zip(timestamps, timestamps.dropFirst()).allSatisfy({ pair in first < last ? pair.0 <= pair.1 : pair.0 >= pair.1 }) {
+            return ids
+        }
+        let locale = Locale(identifier: "en_US_POSIX")
+        return ids.sorted { lhs, rhs in
+            let order = lhs.compare(rhs, options: [.caseInsensitive, .numeric], locale: locale)
+            return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+        }
+    }
+
     /// Short backoff, or the server's Retry-After up to 30 seconds on a 429.
     static func delay(after failure: OpenAICompatibleFailure, attempt: Int) -> TimeInterval {
         let backoff = 0.5 * pow(2, Double(attempt))
@@ -316,50 +407,66 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     // MARK: One request
 
     private func perform(_ lines: [String], before: [String], after: [String], source: String, target: String) async throws -> [String] {
-        var request = URLRequest(url: configuration.requestURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = configuration.timeout
-        request.httpShouldHandleCookies = false
+        let (baseRequest, key) = try Self.request(to: configuration.requestURL, method: "POST", endpoint: configuration.endpoint, credentials: credentials)
+        var request = baseRequest
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        // The key is read now, for this request only. An empty or absent key sends no header (local servers need none).
-        if let key = try credentials.token(for: configuration.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
-            guard !key.contains(where: { $0.isNewline || $0 == "\0" }) else { throw OpenAICompatibleFailure.authentication }
-            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        }
         let body = ChatRequest(model: configuration.model, messages: Self.messages(lines: lines, before: before, after: after, source: source, target: target),
                                temperature: 0.2, stream: false)
         request.httpBody = try JSONEncoder().encode(body)
-        let (data, http) = try await send(request)
-        guard (200..<300).contains(http.statusCode) else { throw Self.failure(status: http.statusCode, headers: http, body: data) }
+        let (data, http) = try await Self.send(request, using: session)
+        guard (200..<300).contains(http.statusCode) else { throw Self.failure(status: http.statusCode, headers: http, body: data, key: key) }
         guard let reply = try? JSONDecoder().decode(ChatResponse.self, from: data),
-              let content = reply.choices.first?.message.content else {
-            throw OpenAICompatibleFailure.unrecognized(status: http.statusCode)
-        }
-        guard let outputs = Self.parseNumbered(content, count: lines.count) else {
-            throw OpenAICompatibleFailure.unrecognized(status: http.statusCode)
+              let content = reply.choices.first?.message.content,
+              let outputs = Self.parseNumbered(content, count: lines.count) else {
+            throw Self.unrecognized(status: http.statusCode, body: data, key: key)
         }
         return outputs
+    }
+
+    private static func request(to url: URL, method: String, endpoint: OpenAICompatibleEndpoint,
+                                credentials: any TranslationCredentialStoring) throws -> (URLRequest, String?) {
+        try Task.checkCancellation()
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: endpoint.timeout)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // Read only the key for this endpoint, at the time of the request.
+        guard let key = try credentials.token(for: endpoint.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else { return (request, nil) }
+        guard !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw OpenAICompatibleFailure.authentication
+        }
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        return (request, key)
     }
 
     /// Sends the request and reads the body while counting it: a body larger than the limit (1 MiB for an answer, 64 KiB for an error
     /// body) is cut off when the count reaches it, so that a misbehaving server cannot fill memory before a size check. An answer
     /// that declares or reaches more than the limit is not an answer; an error body is simply read no further.
-    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private static func send(_ request: URLRequest, using session: URLSession, ignoringBodyFor statuses: Set<Int> = []) async throws -> (Data, HTTPURLResponse) {
         let bytes: URLSession.AsyncBytes, response: URLResponse
-        do { (bytes, response) = try await session.bytes(for: request) }
+        do { (bytes, response) = try await session.bytes(for: request, delegate: TranslationNoRedirectDelegate()) }
         catch let error as URLError {
             if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
             throw OpenAICompatibleFailure.unreachable
         }
         guard let http = response as? HTTPURLResponse else { throw OpenAICompatibleFailure.unrecognized(status: nil) }
+        if statuses.contains(http.statusCode) {
+            bytes.task.cancel()
+            try Task.checkCancellation()
+            return (Data(), http)
+        }
         let succeeded = (200..<300).contains(http.statusCode)
         let limit = succeeded ? Self.maximumResponseBytes : Self.maximumErrorBytes
-        if succeeded, http.expectedContentLength > Int64(limit) { throw OpenAICompatibleFailure.unrecognized(status: http.statusCode) }
+        if succeeded, http.expectedContentLength > Int64(limit) {
+            bytes.task.cancel()
+            throw OpenAICompatibleFailure.unrecognized(status: http.statusCode)
+        }
         var data = Data()
         do {
             for try await byte in bytes {
                 if data.count >= limit {
+                    bytes.task.cancel()
                     if succeeded { throw OpenAICompatibleFailure.unrecognized(status: http.statusCode) }
                     break
                 }
@@ -375,10 +482,15 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
 
     // MARK: Errors
 
-    /// Classifies an HTTP error. The body is read only to find the provider's error code and wording; none of it is kept or shown.
-    static func failure(status: Int, headers: HTTPURLResponse, body: Data) -> OpenAICompatibleFailure {
-        let marker = errorMarker(body)
+    /// Classifies the provider's error and sanitizes the display reason for replies with no matching category.
+    static func failure(status: Int, headers: HTTPURLResponse, body: Data, key: String? = nil) -> OpenAICompatibleFailure {
+        let fields = OpenAICompatibleServerReason.fields(in: body)
+        let marker = [fields.code, fields.type, fields.message].compactMap { $0 }.joined(separator: " ").lowercased()
         if marker.contains("model_not_found") || marker.contains("model not found") || marker.contains("does not exist") && marker.contains("model") {
+            return .modelNotFound
+        }
+        if [400, 404, 422].contains(status),
+           unknownModelWords.contains(where: marker.contains) || marker.range(of: modelUnavailablePattern, options: .regularExpression) != nil {
             return .modelNotFound
         }
         let quotaWording = quotaWords.contains { marker.contains($0) }
@@ -391,10 +503,19 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
             if quotaWording { return .insufficientQuota }
             let seconds = headers.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
             return .rateLimited(retryAfter: seconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil })
-        case 400: return quotaWording ? .insufficientQuota : .unrecognized(status: status)
-        default: return .unrecognized(status: status)
+        case 400 where quotaWording: return .insufficientQuota
+        default: return .unrecognized(status: status, reason: fields.message.flatMap { OpenAICompatibleServerReason.sanitize($0, key: key) })
         }
     }
+
+    private static func unrecognized(status: Int, body: Data, key: String?) -> OpenAICompatibleFailure {
+        let reason = OpenAICompatibleServerReason.fields(in: body).message.flatMap { OpenAICompatibleServerReason.sanitize($0, key: key) }
+        return .unrecognized(status: status, reason: reason)
+    }
+
+    private static let unknownModelWords = ["model not exist", "model_not_exist", "invalid model", "unknown model", "no such model",
+                                            "模型不存在"] // l10n-ignore
+    private static let modelUnavailablePattern = #"\bmodel\b[^\r\n]{0,240}\bis\s+not\s+available\b"#
 
     private static let quotaWords = ["insufficient_quota", "insufficient quota", "insufficient_balance", "insufficient balance", "insufficient funds",
                                      "insufficient credit", "exceeded your current quota", "quota exceeded", "not enough balance", "out of credit",
@@ -402,12 +523,6 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
 
     /// Wording some providers use in their Chinese error messages; matched against server text, never shown.
     private static let chineseQuotaWords = ["余额", "额度"]  // l10n-ignore
-
-    /// code + type + message of the provider's error object, lower-cased; empty when the body is not that.
-    private static func errorMarker(_ body: Data) -> String {
-        guard body.count <= 64 * 1024, let reply = try? JSONDecoder().decode(ErrorEnvelope.self, from: body) else { return "" }
-        return [reply.error?.code?.text, reply.error?.type, reply.error?.message].compactMap { $0 }.joined(separator: " ").lowercased()
-    }
 
     // MARK: Prompt
 
@@ -485,21 +600,5 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     private struct ChatResponse: Decodable {
         struct Choice: Decodable { struct Message: Decodable { let content: String? }; let message: Message }
         let choices: [Choice]
-    }
-    private struct ErrorEnvelope: Decodable {
-        struct Detail: Decodable {
-            let code: FlexibleText?, type: String?, message: String?
-        }
-        let error: Detail?
-    }
-    /// An error code that a provider sends as a string or as a number.
-    private struct FlexibleText: Decodable {
-        let text: String
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            if let value = try? container.decode(String.self) { text = value }
-            else if let value = try? container.decode(Int.self) { text = String(value) }
-            else { text = "" }
-        }
     }
 }

@@ -17,9 +17,8 @@ struct PosterUpdate: @unchecked Sendable {
 /// - The poster resolver (side-car, embedded cover, generated poster, online match) runs at most `maximumConcurrentPipelines` titles
 ///   at a time. A title is queued only while some view still wants it: when its tile disappears before the run has started, the run
 ///   never starts; a run that has started finishes and its result stays in the poster cache.
-/// - Nothing here waits for the network: the first run of a title leaves the online step out, so the generated poster appears
-///   without it; a second run asks the services (when matching is on and the title may be asked about) and the result replaces the
-///   generated poster.
+/// - A cached poster or an offline placeholder appears before online matching or frame sampling. The next pass follows the
+///   artwork source order, and a better result replaces the placeholder through the same stream.
 /// - In a snapshot run the store is passive: it serves only the images that were seeded and starts no work.
 @MainActor
 final class FlayerPosterStore: ObservableObject {
@@ -27,7 +26,9 @@ final class FlayerPosterStore: ObservableObject {
     nonisolated static let defaultConcurrentPipelines = 3
 
     /// Follows 记录播放历史. With it off nothing is identified, generated or fetched; only a poster that is already stored is shown.
-    var recordsHistory = true
+    var recordsHistory = true {
+        didSet { if !recordsHistory { frameWakes.removeAll() } }
+    }
     /// Online matching is switched on and services are installed: titles whose poster is only generated are asked about once per session.
     var onlineActive = false
     /// Serves seeded images only (snapshots).
@@ -63,14 +64,17 @@ final class FlayerPosterStore: ObservableObject {
         var latest: PosterFile?
         var phase = Phase.idle
         var task: Task<Void, Never>?
-        /// Which run owns the entry now (a run that was cancelled and replaced must not touch it when it ends).
         var run = 0
+        /// Playback may offer a frame while a run is suspended. Check that frame after the running pass finishes.
+        var frameRefreshRequested = false
         init(title: HomeTitle) { key = title.key; self.title = title }
     }
 
     private var entries: [String: Entry] = [:]
     private var pending: [String] = []
     private var running = 0
+    /// Unique across entries, including a new entry for a title whose old run is still finishing after a clear.
+    private var nextRun = 0
     private var revision = 0
     private var seeded: [String: NSImage] = [:]
     /// The newest poster file published for a title, kept after its tile has gone, so that a tile built later (the other home page,
@@ -82,6 +86,10 @@ final class FlayerPosterStore: ObservableObject {
     /// Keys the online pass has been run for in this session.
     private var askedOnline = Set<String>()
     private var seenGeneration: Int
+    private var decodeGeneration = 0
+    /// Playback can happen while the tile is absent. A play can bypass the sampling cooldown; an offered frame
+    /// only asks the resolver to look again with its current sampling policy.
+    private var frameWakes: [(url: URL, retrySampler: Bool)] = []
 
     /// Counters for tests.
     private(set) var pipelinesStarted = 0
@@ -130,8 +138,18 @@ final class FlayerPosterStore: ObservableObject {
         return PosterUpdate(image: image, source: file.source, revision: file.revision)
     }
 
+    /// The same poster file the wall last published, when it still exists.
+    func publishedFile(for title: HomeTitle) -> URL? {
+        syncGeneration()
+        guard let file = published[title.key], FileManager.default.fileExists(atPath: file.url.path) else { return nil }
+        return file.url
+    }
+
     /// A ready-made image for a title (snapshots and tests): views get it at once and no work is started for the title.
     func seed(_ image: NSImage, forKey key: String) { seeded[key] = image }
+
+    /// Clears all seeded snapshot/test images so later scenes start without leftover posters.
+    func clearSeeded() { seeded.removeAll() }
 
     /// The picture bytes of a candidate (or any image data) decoded for a row of the match dialog.
     func decode(_ data: Data, pixelWidth: Int) async -> NSImage? {
@@ -144,12 +162,36 @@ final class FlayerPosterStore: ObservableObject {
     /// Everything decoded or checked is forgotten and the titles on screen are run again: after a clear, a changed key or a change of
     /// the online configuration.
     func invalidateAll() {
-        cache.removeAll()
+        dropDecodedImages()
         published.removeAll()
         checked.removeAll()
         askedOnline.removeAll()
         seenGeneration = artworkStore?.currentGeneration ?? 0
         for entry in entries.values { restart(entry) }
+    }
+
+    /// A history clear removes the titles themselves. Old subscriptions must not repopulate the cleared cache
+    /// before the fresh home model reaches the screen.
+    func discardHistory() {
+        dropDecodedImages()
+        published.removeAll()
+        checked.removeAll()
+        askedOnline.removeAll()
+        frameWakes.removeAll()
+        seenGeneration = artworkStore?.currentGeneration ?? 0
+        pending.removeAll()
+        for entry in entries.values {
+            entry.task?.cancel()
+            for subscriber in entry.subscribers.values { subscriber.continuation.finish() }
+        }
+        entries.removeAll()
+    }
+
+    private func dropDecodedImages() {
+        decodeGeneration += 1
+        cache.removeAll()
+        for task in inflight.values { task.cancel() }
+        inflight.removeAll()
     }
 
     /// One title decided differently (an image or a match was chosen, or the automatic poster restored): its run starts again.
@@ -165,6 +207,33 @@ final class FlayerPosterStore: ObservableObject {
         askedOnline.removeAll()
         for entry in entries.values where !entry.subscribers.isEmpty { restart(entry) }
     }
+
+    func playbackOpened(_ url: URL) {
+        requestFrameCheck(for: url, retrySampler: true)
+    }
+
+    func playbackFrameAvailable(for url: URL) {
+        requestFrameCheck(for: url, retrySampler: false)
+    }
+
+    private func requestFrameCheck(for url: URL, retrySampler: Bool) {
+        guard recordsHistory, !isPassive else { return }
+        syncGeneration()
+        let url = Self.frameURL(url)
+        let retry = retrySampler || frameWakes.contains { $0.url == url && $0.retrySampler }
+        frameWakes.removeAll { $0.url == url }
+        frameWakes.append((url, retry))
+        if frameWakes.count > 64 { frameWakes.removeFirst() }
+        for entry in entries.values where !entry.subscribers.isEmpty && entry.title.items.contains(where: { Self.frameURL($0.url) == url }) {
+            switch entry.phase {
+            case .idle: enqueue(entry)
+            case .queued: break
+            case .running: entry.frameRefreshRequested = true
+            }
+        }
+    }
+
+    private static func frameURL(_ url: URL) -> URL { url.isFileURL ? url.standardizedFileURL : url }
 
     private func restart(_ entry: Entry) {
         entry.latest = nil
@@ -194,7 +263,9 @@ final class FlayerPosterStore: ObservableObject {
             guard !entry.subscribers.isEmpty else { entry.phase = .idle; entries[key] = nil; continue }
             running += 1
             entry.phase = .running
-            entry.run += 1
+            nextRun += 1
+            entry.run = nextRun
+            entry.frameRefreshRequested = false
             let run = entry.run
             pipelinesStarted += 1
             entry.task = Task { [weak self] in
@@ -208,7 +279,12 @@ final class FlayerPosterStore: ObservableObject {
         running -= 1
         if let entry = entries[key], entry.run == run {
             if entry.phase == .running { entry.phase = .idle }
-            if entry.subscribers.isEmpty { entries[key] = nil }
+            entry.task = nil
+            if entry.subscribers.isEmpty {
+                entries[key] = nil
+            } else if entry.frameRefreshRequested {
+                enqueue(entry)
+            }
         }
         pump()
     }
@@ -231,25 +307,31 @@ final class FlayerPosterStore: ObservableObject {
     // MARK: One title
 
     private func runPipeline(key: String) async {
-        guard let entry = entries[key] else { return }
+        guard !Task.isCancelled, let entry = entries[key] else { return }
         let title = entry.title
+        let items = title.artworkItems
+        let urls = Set(items.map { Self.frameURL($0.url) })
+        let wakes = frameWakes.filter { urls.contains($0.url) }
+        frameWakes.removeAll { urls.contains($0.url) }
         if let store = artworkStore {
             let lookup = await Task.detached(priority: .userInitiated) { store.lookup(key: key) }.value
             if case .ready(let record, let url) = lookup { publish(key: key, url: url, source: record.source) }
         }
         guard !Task.isCancelled, !isPassive, recordsHistory, let resolver else { return }
         if !checked.contains(key) || entries[key]?.latest == nil {
-            let outcome = await resolver.resolve(seriesKey: key, items: title.artworkItems, force: false, onlineAllowed: false)
-            guard !Task.isCancelled else { return }
+            let outcome = await resolver.resolve(seriesKey: key, items: items, force: false, onlineAllowed: false, allowFrameSampling: false)
+            guard !Task.isCancelled, recordsHistory else { return }
             checked.insert(key)
             if let url = outcome.fileURL { publish(key: key, url: url, source: outcome.source) }
         }
-        guard onlineActive, !askedOnline.contains(key) else { return }
         let source = entries[key]?.latest?.source
         guard source == nil || source == .generated || source == .miss else { return }
-        askedOnline.insert(key)
-        let outcome = await resolver.resolve(seriesKey: key, items: title.artworkItems, force: false, onlineAllowed: true)
-        guard !Task.isCancelled else { return }
+        let askOnline = onlineActive && !askedOnline.contains(key)
+        let retryDue = await resolver.frameRetryDue(forKey: key, items: items)
+        guard !Task.isCancelled, recordsHistory, askOnline || retryDue || !wakes.isEmpty else { return }
+        if askOnline { askedOnline.insert(key) }
+        let outcome = await resolver.resolve(seriesKey: key, items: items, force: false, onlineAllowed: askOnline, retryFrames: wakes.contains { $0.retrySampler })
+        guard !Task.isCancelled, recordsHistory else { return }
         if let url = outcome.fileURL { publish(key: key, url: url, source: outcome.source) }
     }
 
@@ -263,8 +345,11 @@ final class FlayerPosterStore: ObservableObject {
     }
 
     private func deliver(_ file: PosterFile, to subscriber: Subscriber) {
+        let generation = decodeGeneration
         Task { @MainActor [weak self] in
-            guard let self, let image = await self.image(at: file.url, pixelWidth: subscriber.pixelWidth), file.revision >= subscriber.delivered else { return }
+            guard let self, generation == self.decodeGeneration,
+                  let image = await self.image(at: file.url, pixelWidth: subscriber.pixelWidth),
+                  generation == self.decodeGeneration, file.revision >= subscriber.delivered else { return }
             subscriber.delivered = file.revision
             subscriber.continuation.yield(PosterUpdate(image: image, source: file.source, revision: file.revision))
         }
@@ -273,9 +358,10 @@ final class FlayerPosterStore: ObservableObject {
     // MARK: Decoding
 
     /// The poster file decoded at `pixelWidth`, from the cache when it is there. Concurrent callers share one decode.
-    func image(at url: URL, pixelWidth: Int) async -> NSImage? {
-        let key = PosterImageKey(path: url.path, pixelWidth: pixelWidth)
+    func image(at url: URL, pixelWidth: Int, cacheGeneration: Int? = nil) async -> NSImage? {
+        let key = PosterImageKey(path: url.path, pixelWidth: pixelWidth, cacheGeneration: cacheGeneration)
         if let hit = cache.image(for: key) { return hit }
+        let generation = decodeGeneration
         let task: Task<DecodedPoster?, Never>
         if let running = inflight[key] {
             task = running
@@ -285,6 +371,7 @@ final class FlayerPosterStore: ObservableObject {
             inflight[key] = task
         }
         let decoded = await task.value
+        guard generation == decodeGeneration else { return nil }
         inflight[key] = nil
         guard let decoded else { return nil }
         if let hit = cache.image(for: key) { return hit }

@@ -1,8 +1,8 @@
 import Foundation
 
 /// A playable item: local file, stream URL or device source.
-public struct MediaSource: Identifiable, Hashable, Codable {
-    public enum Kind: String, Codable { case file, url, device, screen, tv, dvd, cd, virtual }
+public struct MediaSource: Identifiable, Hashable, Codable, Sendable {
+    public enum Kind: String, Codable, Sendable { case file, url, device, screen, tv, dvd, cd, virtual }
 
     public var id: UUID = UUID()
     public var url: URL

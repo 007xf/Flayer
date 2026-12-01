@@ -448,6 +448,20 @@ enum FlayerChoiceControl {
 ///
 /// `label` is the accessibility label of the control. `control: .system` draws the system's pickers (settings forms). The
 /// label is never cut: it takes the row's width in the stacked form.
+/// Dims a row label to `FlayerPalette.textTertiary` (at least 4.5:1) when the row is disabled in the environment,
+/// leaving enabled labels completely untouched.
+struct FlayerDisabledLabelStyle: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        if isEnabled { content } else { content.foregroundStyle(FlayerPalette.textTertiary) }
+    }
+}
+
+extension View {
+    func flayerDisabledLabel() -> some View { modifier(FlayerDisabledLabelStyle()) }
+}
+
 struct FlayerChoiceRow<Value: Hashable, Label: View>: View {
     let label: String
     @Binding var selection: Value
@@ -462,22 +476,24 @@ struct FlayerChoiceRow<Value: Hashable, Label: View>: View {
     @ViewBuilder var rowLabel: Label
     @Environment(\.flayerTextScale) private var textScale
 
+    private var styledLabel: some View { rowLabel.flayerDisabledLabel() }
+
     var body: some View {
         FlayerArrangedRow {
             HStack(alignment: .center, spacing: spacing) {
-                rowLabel.fixedSize(horizontal: true, vertical: false)
+                styledLabel.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 if preferPopup { popup } else { segmented }
             }
         } narrowest: {
             HStack(alignment: .center, spacing: spacing) {
-                rowLabel.fixedSize(horizontal: true, vertical: false)
+                styledLabel.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 popup
             }
         } stacked: {
             VStack(alignment: .leading, spacing: stackedSpacing) {
-                rowLabel.fixedSize(horizontal: false, vertical: true)
+                styledLabel.fixedSize(horizontal: false, vertical: true)
                 FlayerSegmentPopup(label: label, selection: $selection, items: pairs, form: .fullWidth, disabled: disabledValues)
             }
         }
@@ -815,6 +831,8 @@ struct FlayerAdaptiveRow<Label: View, Control: View>: View {
     @ViewBuilder var label: Label
     @ViewBuilder var control: Control
 
+    private var styledLabel: some View { label.flayerDisabledLabel() }
+
     var body: some View {
         FlayerArrangedRow {
             sideBySide
@@ -822,7 +840,7 @@ struct FlayerAdaptiveRow<Label: View, Control: View>: View {
             sideBySide
         } stacked: {
             VStack(alignment: .leading, spacing: stackedSpacing) {
-                label.fixedSize(horizontal: false, vertical: true)
+                styledLabel.fixedSize(horizontal: false, vertical: true)
                 control.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -830,7 +848,7 @@ struct FlayerAdaptiveRow<Label: View, Control: View>: View {
 
     private var sideBySide: some View {
         HStack(alignment: .center, spacing: spacing) {
-            label.fixedSize(horizontal: true, vertical: false)
+            styledLabel.fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
             control.frame(minWidth: minimumControlWidth)
         }

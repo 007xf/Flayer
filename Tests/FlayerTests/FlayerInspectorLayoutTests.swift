@@ -9,11 +9,17 @@ import Testing
 @MainActor struct FlayerInspectorLayoutTests {
     static let languages: [FlayerL10n.Language] = [.ru, .de, .es, .fr, .ptBR, .ja, .ko, .en, .zhHant, .zhHans]
 
-    private func fixture() throws -> FlayerRenderFixture {
+    private func withFixture(_ body: (FlayerRenderFixture, FlayerPreferencesStore) throws -> Void) throws {
         _ = NSApplication.shared
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-inspector-layout-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        return try FlayerRenderFixture(work: work)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let preferences = FlayerPreferencesStore(fileURL: work.appendingPathComponent("preferences.json"))
+        try FlayerPreferencesStore.$scopedStore.withValue(preferences) {
+            let fixture = try FlayerRenderFixture(work: work)
+            defer { fixture.library.close() }
+            try body(fixture, preferences)
+        }
     }
 
     /// The size a tab asks for when it is offered `width`: a row that cannot shrink makes it larger than the offer.
@@ -29,24 +35,25 @@ import Testing
     // MARK: Nothing wider than the panel
 
     @Test func noInspectorTabAsksForMoreThanThePanelHas() throws {
-        let fixture = try fixture()
-        fixture.apply(.playing)
-        let session = fixture.session
-        let width = InspectorFit.contentWidth(textScale: 1)
-        for language in Self.languages {
-            FlayerL10n.$override.withValue(language) {
-                for mode in PictureEffectMode.allCases {
-                    FlayerPreferencesStore.shared.value.pictureEffects.mode = mode
-                    let tabs: [(String, AnyView)] = [
-                        ("subtitles", AnyView(tab(SubtitleTab(session: session)))),
-                        ("chapters", AnyView(tab(ChaptersTab(session: session)))),
-                        ("audio", AnyView(tab(AudioTab(session: session)))),
-                        ("video/\(mode.rawValue)", AnyView(tab(VideoTab(session: session)))),
-                        ("info", AnyView(tab(InfoTab(session: session)))),
-                    ]
-                    for (name, view) in tabs {
-                        let demanded = demandedWidth(view, offered: width)
-                        #expect(demanded <= width + 0.5, "\(language) \(name) asks for \(demanded) pt in a \(width) pt panel")
+        try withFixture { fixture, preferences in
+            fixture.apply(.playing)
+            let session = fixture.session
+            let width = InspectorFit.contentWidth(textScale: 1)
+            for language in Self.languages {
+                FlayerL10n.$override.withValue(language) {
+                    for mode in PictureEffectMode.allCases {
+                        preferences.value.pictureEffects.mode = mode
+                        let tabs: [(String, AnyView)] = [
+                            ("subtitles", AnyView(tab(SubtitleTab(session: session)))),
+                            ("chapters", AnyView(tab(ChaptersTab(session: session)))),
+                            ("audio", AnyView(tab(AudioTab(session: session)))),
+                            ("video/\(mode.rawValue)", AnyView(tab(VideoTab(session: session)))),
+                            ("info", AnyView(tab(InfoTab(session: session)))),
+                        ]
+                        for (name, view) in tabs {
+                            let demanded = demandedWidth(view, offered: width)
+                            #expect(demanded <= width + 0.5, "\(language) \(name) asks for \(demanded) pt in a \(width) pt panel")
+                        }
                     }
                 }
             }
@@ -54,17 +61,18 @@ import Testing
     }
 
     @Test func theVideoTabKeepsItsWidthInTheWidestInterfaceTextSize() throws {
-        let fixture = try fixture()
-        fixture.apply(.playing)
-        let session = fixture.session
-        let scale: CGFloat = 1.25
-        let width = InspectorFit.contentWidth(textScale: scale)
-        for language in Self.languages {
-            FlayerL10n.$override.withValue(language) {
-                FlayerPreferencesStore.shared.value.pictureEffects.mode = .anime
-                let view = tab(VideoTab(session: session)).environment(\.flayerTextScale, scale)
-                let demanded = demandedWidth(view, offered: width)
-                #expect(demanded <= width + 0.5, "\(language) video tab at 125 % asks for \(demanded) pt in \(width) pt")
+        try withFixture { fixture, preferences in
+            fixture.apply(.playing)
+            let session = fixture.session
+            let scale: CGFloat = 1.25
+            let width = InspectorFit.contentWidth(textScale: scale)
+            for language in Self.languages {
+                FlayerL10n.$override.withValue(language) {
+                    preferences.value.pictureEffects.mode = .anime
+                    let view = tab(VideoTab(session: session)).environment(\.flayerTextScale, scale)
+                    let demanded = demandedWidth(view, offered: width)
+                    #expect(demanded <= width + 0.5, "\(language) video tab at 125 % asks for \(demanded) pt in \(width) pt")
+                }
             }
         }
     }
@@ -138,14 +146,15 @@ import Testing
     }
 
     @Test func thePlaybackInfoCardStaysInsideItsWidthInEveryLanguage() throws {
-        let fixture = try fixture()
-        fixture.apply(.playing)
-        for language in Self.languages {
-            FlayerL10n.$override.withValue(language) {
-                let controller = NSHostingController(rootView: PlaybackInfoHUD(session: fixture.session))
-                let size = controller.sizeThatFits(in: CGSize(width: PlaybackInfoHUD.maximumWidth, height: 20_000))
-                #expect(size.width <= PlaybackInfoHUD.maximumWidth + 0.5, "\(language): card asks for \(size.width)")
-                if language == .zhHans { #expect(abs(size.width - FlayerMetrics.hudWidth) < 0.5, "Simplified Chinese keeps 340 pt") }
+        try withFixture { fixture, _ in
+            fixture.apply(.playing)
+            for language in Self.languages {
+                FlayerL10n.$override.withValue(language) {
+                    let controller = NSHostingController(rootView: PlaybackInfoHUD(session: fixture.session))
+                    let size = controller.sizeThatFits(in: CGSize(width: PlaybackInfoHUD.maximumWidth, height: 20_000))
+                    #expect(size.width <= PlaybackInfoHUD.maximumWidth + 0.5, "\(language): card asks for \(size.width)")
+                    if language == .zhHans { #expect(abs(size.width - FlayerMetrics.hudWidth) < 0.5, "Simplified Chinese keeps 340 pt") }
+                }
             }
         }
     }

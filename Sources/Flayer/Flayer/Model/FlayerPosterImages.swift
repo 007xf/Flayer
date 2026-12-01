@@ -54,6 +54,7 @@ enum PosterDecoder {
 struct PosterImageKey: Hashable, Sendable {
     let path: String
     let pixelWidth: Int
+    var cacheGeneration: Int? = nil
 }
 
 /// Decoded posters in memory, least recently used out first once the bytes of the bitmaps pass the limit. A picture larger

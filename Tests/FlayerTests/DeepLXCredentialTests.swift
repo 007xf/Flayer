@@ -158,9 +158,7 @@ struct DeepLXCredentialTests {
     private let endpointPreference = "flayer.translate.deeplxEndpoint"
 
     private func withMigrationDefaults(address: String, _ test: (UserDefaults) throws -> Void) throws {
-        let suite = "flayer.deeplx.migration.tests." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try #require(FlayerFixtureDefaults(suiteName: nil))
         defaults.set(address, forKey: endpointPreference)
         try test(defaults)
     }

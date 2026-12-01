@@ -3,6 +3,10 @@ import SwiftUI
 /// 简索: one navigator over files, subtitles, albums, addresses, remote
 /// locations, bookmarks, menus, live rooms and the current playlist.
 struct QuickSearchView: View {
+    @MainActor
+    static func seekBookmark(_ mark: FlayerBookmark, on session: FlayerSession) {
+        session.controller.seek(.absolute(mark.time))
+    }
     let session: FlayerSession
     let initialScope: FlayerQuickSearchScope
     @StateObject private var state = QuickSearchState()
@@ -344,14 +348,14 @@ private final class QuickSearchState: ObservableObject {
                     s.presentURL()
                 }, at: 0)
                 items.insert(QuickSearchItem(id: "nas", title: FL("浏览 SMB / Jellyfin / Emby…"), subtitle: FL("NAS 共享与媒体服务器"), subtitleIsUniform: true, symbol: "server.rack") { s in
-                    s.ui.overlay = .nasBrowser
+                    s.presentDriveBrowser()
                 }, at: 1)
             }
             return items
         case .bookmarks:
             let current = session.model.bookmarks.map { mark in
                 QuickSearchItem(id: "cb\(mark.id)", title: mark.title, subtitle: FL("当前媒体 · \(FlayerFormat.time(mark.time))"), symbol: "bookmark.fill") { s in
-                    s.controller.seek(.absolute(mark.time))
+                    QuickSearchView.seekBookmark(mark, on: s)
                 }
             }
             let stored = libraryBookmarks.filter { matches($0.title + $0.url.lastPathComponent) }.map { mark in

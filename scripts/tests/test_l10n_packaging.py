@@ -238,6 +238,33 @@ class PackagerWiringTests(unittest.TestCase):
     def test_no_hard_coded_language_pair_is_left(self):
         self.assertIsNone(re.search(r"\('zh-Hans', \{'Localizable'", self.source))
 
+    def test_the_minimum_system_is_checked_per_document_and_language(self):
+        """The English phrase must be in README.md and the Chinese phrase in README.zh-CN.md; either missing stops the build."""
+        import ast, pathlib, tempfile
+        tree = ast.parse(self.source)
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'readme_minimum_problems')
+        scope = {'pathlib': pathlib}
+        exec(compile(ast.Module([node], []), 'package-flayer.py', 'exec'), scope)
+        check = scope['readme_minimum_problems']
+        english, chinese = 'The app needs macOS 15.0 or later.', '应用需要 macOS 15.0 及以上。'
+
+        def folder(files):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            for name, text in files.items(): (pathlib.Path(directory.name) / name).write_text(text, encoding='utf-8')
+            return pathlib.Path(directory.name)
+        both = {'README.md': english, 'README.zh-CN.md': chinese}
+        self.assertEqual(check(folder(both), '15.0'), [])
+        self.assertEqual(len(check(folder({**both, 'README.md': 'nothing'}), '15.0')), 1)
+        self.assertEqual(len(check(folder({**both, 'README.zh-CN.md': 'nothing'}), '15.0')), 1)
+        # The Chinese phrase in README.md does not stand in for the one in README.zh-CN.md, nor the English one in the other file.
+        self.assertEqual(len(check(folder({'README.md': english + chinese, 'README.zh-CN.md': english}), '15.0')), 1)
+        self.assertEqual(len(check(folder({'README.md': chinese, 'README.zh-CN.md': chinese}), '15.0')), 1)
+        # A tree with a single README.md (the full tree) needs both phrases in it.
+        self.assertEqual(check(folder({'README.md': english + chinese}), '15.0'), [])
+        self.assertEqual(len(check(folder({'README.md': english}), '15.0')), 1)
+        self.assertIn("readme_problems = readme_minimum_problems(root, minimum_system)", self.source)
+
 
 if __name__ == '__main__':
     unittest.main()

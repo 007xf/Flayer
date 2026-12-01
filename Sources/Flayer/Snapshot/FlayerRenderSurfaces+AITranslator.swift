@@ -31,6 +31,8 @@ extension FlayerRenderSurfaces {
         }
     }
 
+    private static let openAIFixtureModels = ["deepseek-chat", "deepseek-reasoner", "example-large", "example-small"]
+
     static let aiTranslator: [FlayerRenderSurface] = [
         openAISettings("settings-translation-openai-empty", model: { OpenAICompatibleSettingsModel(persists: false) },
                        note: "Nothing entered: the preset is Custom, the fields show their placeholders."),
@@ -44,6 +46,32 @@ extension FlayerRenderSurfaces {
             OpenAICompatibleSettingsModel(persists: false, baseURL: "https://api.deepseek.com", model: "deepseek-chta", preset: "deepseek", keyStored: true,
                                           test: .failed(OpenAICompatibleFailure.modelNotFound.humanMessage))
         }, note: "The connection test failed: the model name is not known to the service."),
+        openAISettings("settings-translation-openai-models-loaded", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "deepseek-chat", preset: "custom", keyStored: true,
+                                          modelList: .loaded(openAIFixtureModels))
+        }, note: "The model list was loaded: the pop-up (chevrons) and the refresh button sit at the model field; the line under it counts the models. The pop-up holds \(openAIFixtureModels.joined(separator: ", ")); a menu cannot be opened offscreen."),
+        openAISettings("settings-translation-openai-models-loading", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "", preset: "custom", keyStored: true, modelList: .loading)
+        }, note: "The list is being fetched: a spinner replaces the refresh symbol, the line under the field says so."),
+        openAISettings("settings-translation-openai-models-unsupported", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "local-model", preset: "custom", keyStored: true,
+                                          modelList: .unsupported)
+        }, note: "The endpoint has no models route: the model name stays free text and the line under it says so."),
+        openAISettings("settings-translation-openai-model-not-in-list", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "deepseek-chta", preset: "custom", keyStored: true,
+                                          modelList: .loaded(openAIFixtureModels))
+        }, note: "A typed model the loaded list does not contain: the line under the field says the endpoint does not have it; nothing is blocked."),
+        openAISettings("settings-translation-openai-models-failed", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "", preset: "custom", keyStored: true,
+                                          modelList: .failed(OpenAICompatibleFailure.authentication.humanMessage))
+        }, note: "Loading the list failed with a refused key: the back end's sentence in the result-line style under the model field."),
+        openAISettings("settings-translation-openai-test-model-missing", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://models.example.invalid/v1", model: "deepseek-chta", preset: "custom", keyStored: true,
+                                          test: .failed(OpenAICompatibleFailure.modelNotFound.humanMessage), modelList: .loaded(openAIFixtureModels))
+        }, note: "The test failed because the endpoint does not have the model; the check also brought the endpoint's list, which fills the pop-up."),
+        openAISettings("settings-translation-openai-keychain-denied", model: {
+            OpenAICompatibleSettingsModel(persists: false, baseURL: "https://api.deepseek.com", model: "deepseek-chat", preset: "deepseek", keyStored: true, keyAccessDenied: true)
+        }, note: "The Keychain refused the stored key in this session: the notice under the fields and the Save button that retries next to Test Connection."),
         .init(name: "overlay-translate-openai", group: "overlay", usesWindowSize: true, overVideo: true) { env in
             // The sheet opens with the third engine chosen and a configured service; both are read once or only for this picture.
             TranslateSheet.snapshotEngine.set(.openAICompatible)

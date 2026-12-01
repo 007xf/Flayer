@@ -10,6 +10,8 @@ typedef struct {
     uint64_t reply_id;
     char *property_name;
     uint64_t hook_id;
+    /* Borrowed until the next poll on the same client. */
+    const void *command_result;
 } flayer_mpv_event;
 /* Client APIs are serialized by MPVBackend. Render APIs never invoke client APIs.
  * The renderer reference retains the wrapper, so detached layers remain safe after close. */
@@ -65,6 +67,7 @@ void flayer_mpv_free_string(flayer_mpv *, char *);
 void flayer_mpv_free_json(char *);
 flayer_mpv_event flayer_mpv_poll(flayer_mpv *);
 void flayer_mpv_event_release(flayer_mpv_event *);
+int flayer_mpv_poster_frame(const flayer_mpv_event *, int maximum_edge, uint8_t *rgb, size_t bytes, int *width, int *height);
 const char *flayer_mpv_error(flayer_mpv *, int code);
 int64_t flayer_mpv_copy_frame(flayer_mpv *, uint8_t *, size_t);
 int64_t flayer_mpv_frame_revision(flayer_mpv *);

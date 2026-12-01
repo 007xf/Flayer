@@ -65,9 +65,24 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
     private let douyinHost = FlayerDouyinDanmakuHost()
     private var keyMonitor: Any?
     private var clickMonitor: Any?
+    private var historyMonitor: Any?
     /// Keyboard navigation (Tab) moved focus last, not a click. With 键盘导航 on AppKit also
     /// makes a clicked switch or pop-up menu first responder; that focus must not take the player keys.
-    private(set) var focusMovedByKeyboard = false
+    var focusMovedByKeyboard: Bool { session.ui.keyboardFocus.focusMovedByKeyboard }
+    /// Tap versus hold on ← and →. Tests replace it with one that has a manual clock.
+    var holdSeek: FlayerHoldSeekDriver
+    private var appResignObserver: NSObjectProtocol?
+    private var menuTrackingObserver: NSObjectProtocol?
+    private var lastPlaybackRunning = false
+    private var lastOverlayOpen = false
+    private var lastHoldContext = HoldContext()
+
+    /// What a running hold cannot survive a change of: another media, the mini player, full screen.
+    private struct HoldContext: Equatable {
+        var source: URL?
+        var isMini = false
+        var isFullscreen = false
+    }
     private weak var chromeView: FlayerChromeHostingView?
     private var observation: Task<Void, Never>?
     private var lastLiveRoom: String?
@@ -107,6 +122,7 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
     init(session: FlayerSession) {
         self.session = session
         self.menus = FlayerMenuBuilder(session: session)
+        self.holdSeek = FlayerHoldSeekDriver(session: session)
         session.customBinding = { FlayerKeyBindings.shared.command(for: $0) }
         let window = FlayerWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 720),
@@ -132,6 +148,13 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         session.controller.douyinDanmakuPresentationHost = douyinHost
         buildContent()
         installKeyMonitor()
+        appResignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.holdSeek.cancel(.focusLost) }
+        }
+        // A menu (the menu bar, a context menu) takes the key-up of a held arrow; the window stays key, so nothing else would end the hold.
+        menuTrackingObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.holdSeek.cancel(.focusLost) }
+        }
         observeState()
         NSApp.mainMenu = menus.mainMenu()
         window.alphaValue = session.ui.options.windowOpacity
@@ -143,6 +166,9 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         observation?.cancel()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
+        if let menuTrackingObserver { NotificationCenter.default.removeObserver(menuTrackingObserver) }
+        if let historyMonitor { NSEvent.removeMonitor(historyMonitor) }
     }
 
     private func buildContent() {
@@ -197,6 +223,10 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         let ui = session.ui
         let model = session.model
         let visible = (ui.chromeVisible || model.media == nil) && !ui.isDesktopMode
+        // Playback started running (a slow open finished): the idle delay may have passed while the source was opening.
+        let running = session.isPlaybackRunning
+        if FlayerUIState.shouldRescheduleHide(wasRunning: lastPlaybackRunning, isRunning: running) { ui.scheduleHide() }
+        lastPlaybackRunning = running
         canvasView?.showsMedia = session.hasMedia
         let appearance = Self.windowAppearance(showsMedia: session.hasMedia)
         if window?.appearance?.name != appearance?.name { window?.appearance = appearance }
@@ -212,7 +242,7 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         danmakuView.fontScale = ui.danmakuFontScale
         danmakuView.density = ui.danmakuDensity
         danmakuView.filter = ui.danmakuFilter
-        danmakuView.paused = model.media != nil && !session.isPlaying
+        danmakuView.paused = model.media != nil && !session.isPlaybackRunning
         danmakuView.rate = model.live == nil ? model.rate : 1
         let room = (ui.danmakuEnabled && model.live?.danmakuAvailable == true) ? model.live?.roomID : nil
         let vod = (ui.danmakuEnabled && model.live == nil) ? ui.vodDanmaku.flatMap { $0.belongs(to: model.media?.sourceURL) ? $0 : nil } : nil
@@ -233,6 +263,29 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         applyTopmost()
         applySubtitleLift()
         applyFrameProfile()
+        applyKeyOwnership()
+    }
+
+    /// An overlay opening, another media, the mini player and full screen end a running hold; an overlay closing gives
+    /// the keys back to the player (the sheet's field editor may still be first responder).
+    func applyKeyOwnership() {
+        let ui = session.ui
+        let overlayOpen = ui.overlay != .none
+        let context = HoldContext(source: session.model.media?.sourceURL, isMini: ui.isMiniMode, isFullscreen: ui.isFullscreen)
+        if overlayOpen != lastOverlayOpen {
+            lastOverlayOpen = overlayOpen
+            if overlayOpen { holdSeek.cancel(.interrupted) } else { restoreKeysToPlayer() }
+        }
+        if context != lastHoldContext {
+            lastHoldContext = context
+            holdSeek.cancel(.interrupted)
+        }
+    }
+
+    /// After a sheet or overlay closes: Space and the arrows control playback again, not a leftover field editor or control.
+    func restoreKeysToPlayer() {
+        guard window?.firstResponder !== chromeView else { return }
+        resignControlFocus()
     }
 
     /// Audio-only and video media remember separate window frames. Mini mode and full
@@ -257,7 +310,7 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
     /// Moves mpv-rendered subtitles above the floating transport while it is visible.
     private func applySubtitleLift() {
         let ui = session.ui
-        let visible = session.hasMedia && !ui.isMiniMode && (ui.chromeVisible || !session.isPlaying) && ui.overlay == .none
+        let visible = session.hasMedia && !ui.isMiniMode && (ui.chromeVisible || !session.isPlaybackRunning) && ui.overlay == .none
         let height = window?.contentView?.bounds.height ?? 0
         let atBottom = session.controller.commandRuntime?.videoService?.preferences.subtitlesAtBottom == true
         let lift = visible && height > 200 && !atBottom ? min(30, FlayerMetrics.transportClearance(windowWidth: window?.contentView?.bounds.width ?? 0) / height * 100) : 0
@@ -273,7 +326,7 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         switch ui.options.topmost {
         case .off: floating = ui.isMiniMode
         case .always: floating = true
-        case .playing: floating = session.isPlaying || ui.isMiniMode
+        case .playing: floating = session.isPlaybackRunning || ui.isMiniMode
         case .fullscreen: floating = ui.isFullscreen || ui.isMiniMode
         }
         let level: NSWindow.Level = floating ? .floating : .normal
@@ -370,7 +423,11 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         return result
     }
 
+    /// Internal test hook overriding `window.toggleFullScreen(nil)` so headless tests can assert fullscreen exits without opening a Space.
+    internal var fullscreenToggler: ((Bool) -> Void)?
+
     private func toggleFullscreen(stretch: Bool) {
+        if let fullscreenToggler { fullscreenToggler(stretch); return }
         guard let window else { return }
         let entering = !window.styleMask.contains(.fullScreen)
         if entering, stretch, let services = session.controller.commandRuntime?.mpvServices, services.isAvailable {
@@ -521,41 +578,153 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Keyboard
 
     private func installKeyMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
-            // The field editor owns normal typing and a focused control owns Space, Return and
-            // the arrows, but an overlay's Escape dismissal must also work while its search field has focus.
-            let context = self.keyContext(in: window)
-            switch FlayerKeyRouting.route(keyCode: event.keyCode, flags: event.modifierFlags, context) {
-            case .passThrough:
-                self.noteFocusMove(event)
-                if !context.overlayActive && (event.keyCode == FlayerKeyRouting.tab || context.controlFocused || context.textEditing) {
-                    self.session.ui.noteActivity()
-                }
-                return event
-            case .closeOverlay:
-                self.session.ui.overlay = .none
-                return nil
-            case .resignControlFocus:
-                self.resignControlFocus()
-                return nil
-            case .player:
-                if self.handleKey(event) { return nil }
-                self.noteFocusMove(event)
-                return event
-            }
+            return self.handleMonitored(event, in: window)
         }
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            if let self, event.window === self.window { self.noteFocusMove(event) }
+        // Two-finger history swipe and mouse button 4 go back from a title page.
+        historyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.swipe, .otherMouseDown]) { [weak self] event in
+            guard let self, event.window === self.window, self.session.ui.navigation.route.titleKey != nil, !self.session.hasMedia,
+                  self.session.ui.overlay == .none else { return event }
+            let back = event.type == .swipe
+                ? FlayerKeyRouting.goesBackFromPointer(swipeDeltaX: event.deltaX, otherButton: nil)
+                : FlayerKeyRouting.goesBackFromPointer(swipeDeltaX: nil, otherButton: event.buttonNumber)
+            guard back else { return event }
+            self.session.ui.navigation.back()
+            return nil
+        }
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if let self, event.window === self.window, self.handleMouseDown(event) { return nil }
             return event
+        }
+    }
+
+    /// The window's key monitor: nil consumes the event.
+    func handleMonitored(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
+        if event.type == .keyUp { return holdSeek.keyUp(event) ? nil : event }
+        session.ui.disarmDoubleClick()   // a key press ends the chance of a double-click that opened a title page
+        // The field editor owns normal typing and a focused control owns Space, Return and
+        // the arrows, but an overlay's Escape dismissal must also work while its search field has focus.
+        let context = keyContext(in: window)
+        // A title page goes back on Escape and ⌘[ even while one of its buttons has keyboard focus (the primary button has it on arrival).
+        if FlayerKeyRouting.goesBackFromTitlePage(keyCode: event.keyCode, flags: event.modifierFlags, route: session.ui.navigation.route,
+                                                  hasMedia: session.hasMedia, context: context) {
+            session.ui.navigation.back()
+            return nil
+        }
+        let route = FlayerKeyRouting.route(keyCode: event.keyCode, flags: event.modifierFlags, context)
+        // ← and → tell a tap from a hold first; only the player's bare arrows enter it, a focused control or an overlay never.
+        if holdSeek.keyDown(event, routedToPlayer: route == .player) { return nil }
+        switch route {
+        case .passThrough:
+            if context.driveBrowserOnScreen && !context.textEditing {
+                let modifiers = FlayerKeyRouting.chordModifiers(event.modifierFlags)
+                if !context.overlayActive, event.keyCode == FlayerKeyRouting.escape {
+                    if session.hasDriveBrowserLoaded, session.driveBrowser.handleEscape(host: .page) {
+                        return nil
+                    }
+                    if context.controlFocused {
+                        resignControlFocus()
+                        return nil
+                    }
+                    if handleKey(event) { return nil }
+                }
+                if (!context.overlayActive || session.ui.overlay == .nasBrowser),
+                   !context.controlFocused, modifiers.isEmpty, session.hasDriveBrowserLoaded {
+                    let browser = session.driveBrowser
+                    if (123...126).contains(event.keyCode), browser.detail == nil, !browser.isRoot, browser.form == nil,
+                       !browser.hasKeyboardItemFocus {
+                        session.ui.keyboardFocus.setKeyboardNavigating(true)
+                        session.ui.keyboardFocus.setFocusMovedByKeyboard(true)
+                        browser.requestInitialItemFocus()
+                        return nil
+                    }
+                    if event.keyCode == FlayerKeyRouting.backspace, !browser.isRoot, browser.form == nil,
+                       !browser.hasKeyboardItemFocus {
+                        browser.goUp()
+                        return nil
+                    }
+                }
+            }
+            noteFocusMove(event)
+            if !context.overlayActive && (event.keyCode == FlayerKeyRouting.tab || context.controlFocused || context.textEditing) {
+                session.ui.noteActivity()
+            }
+            return event
+        case .closeOverlay:
+            // Escape clears the drive browser's filter, else selection, else closes the panel (spec 1.2).
+            if session.ui.overlay == .nasBrowser, session.driveBrowser.handleEscape(host: .overlay) { return nil }
+            session.ui.overlay = .none
+            return nil
+        case .resignControlFocus:
+            resignControlFocus()
+            return nil
+        case .player:
+            if handleKey(event) { return nil }
+            noteFocusMove(event)
+            return event
+        }
+    }
+
+    /// A click or right-click in the window: it can open a menu or a sheet that takes the arrow's key-up, so a running hold
+    /// ends; a left click also hands the keys back to the player (see `noteFocusMove`).
+    ///
+    /// A click that opened a title's page leaves the double-click rule armed (`HomeNavigation.armedDoubleClick`). The page has replaced
+    /// the poster by the time the second click arrives, so it is handled here: a left mouse-down with a click count of 2 or more plays
+    /// the title and is consumed (the result is true), so that it cannot press a control of the page under the pointer. Any other
+    /// mouse-down disarms. The result is whether the event is consumed.
+    @discardableResult
+    func handleMouseDown(_ event: NSEvent) -> Bool {
+        holdSeek.cancel(.interrupted)
+        noteFocusMove(event)
+        let ui = session.ui
+        if session.hasDriveBrowserLoaded, session.driveBrowser.armedDoubleClick != nil {
+            guard event.type == .leftMouseDown, ui.driveBrowserOnScreen(hasMedia: session.hasMedia) else {
+                session.disarmDriveDoubleClick()
+                ui.disarmDoubleClick()
+                return false
+            }
+            if let target = session.driveBrowser.takeDoubleClickPlay(clickCount: event.clickCount) {
+                session.driveBrowser.playQueue(target.entry, queue: target.ordered, fromStart: false)
+                return true
+            }
+            return false
+        }
+        guard event.type == .leftMouseDown, ui.overlay == .none, !session.hasMedia else {
+            ui.disarmDoubleClick()
+            return false
+        }
+        guard ui.navigation.armedDoubleClick != nil else { return false }
+        guard let title = ui.navigation.playForSecondClick(clickCount: event.clickCount) else { return false }
+        HomeTitleActions(session: session).perform(.play, on: title)
+        widenOrigin(for: title)
+        return true
+    }
+
+    /// The files of a title as its page lists them (read from the library). Replaceable so that a test needs no library.
+    var titleFilesOverride: ((HomeTitle) async -> Set<URL>)?
+    /// The running widening of the return origin (kept so that a test can wait for it).
+    private(set) var originWidening: Task<Void, Never>?
+
+    /// A page's own play button records every file of the title; the second click plays before the page has read them, so the origin
+    /// starts with the files the wall knows and is widened here once the full list is read.
+    private func widenOrigin(for title: HomeTitle) {
+        originWidening?.cancel()
+        originWidening = Task { [weak self] in
+            guard let self else { return }
+            let urls: Set<URL>
+            if let override = self.titleFilesOverride { urls = await override(title) }
+            else { urls = Set(await self.session.home.titleDetail.localDetails(for: title).files.map(\.url)) }
+            guard !Task.isCancelled else { return }
+            self.session.ui.navigation.widenOrigin(key: title.key, urls: urls)
         }
     }
 
     /// A Tab that reaches AppKit moves keyboard focus; a click puts focus wherever it landed.
     func noteFocusMove(_ event: NSEvent) {
         switch event.type {
-        case .keyDown: if event.keyCode == FlayerKeyRouting.tab { focusMovedByKeyboard = true }
-        case .leftMouseDown: focusMovedByKeyboard = false
+        case .keyDown: if event.keyCode == FlayerKeyRouting.tab { session.ui.keyboardFocus.setFocusMovedByKeyboard(true) }
+        case .leftMouseDown: session.ui.keyboardFocus.setFocusMovedByKeyboard(false)
         default: break
         }
     }
@@ -573,14 +742,17 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         return FlayerKeyContext(overlayActive: session.ui.overlay != .none,
                                 textEditing: textView != nil,
                                 markedText: textView?.hasMarkedText() == true,
-                                controlFocused: session.ui.keyboardFocus.isActive || appKitControl,
-                                fullKeyboardAccess: fullKeyboardAccess)
+                                // A control the mouse focused (a click on a button or a slider) does not keep the keys:
+                                // only focus the user moved with Tab does.
+                                controlFocused: session.ui.keyboardFocus.holdsKeys || appKitControl,
+                                fullKeyboardAccess: fullKeyboardAccess,
+                                driveBrowserOnScreen: session.ui.driveBrowserOnScreen(hasMedia: session.hasMedia))
     }
 
     /// Escape on a focused control, or a click on the picture: the player keys apply again.
     func resignControlFocus() {
         session.ui.keyboardFocus.clear()
-        focusMovedByKeyboard = false
+        session.ui.keyboardFocus.setFocusMovedByKeyboard(false)
         guard let window else { return }
         window.makeFirstResponder(nil)
         if let chromeView { window.makeFirstResponder(chromeView) }
@@ -596,6 +768,8 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         }
         if let binding = session.customBinding?(event), session.controller.state(of: binding).isEnabled {
             ui.noteActivity()
+            // A held Space repeats; a repeat that reached the toggle through a binding would undo the press.
+            if event.isARepeat, session.isPlayPauseToggle(binding) { return true }
             session.perform(binding)
             return true
         }
@@ -606,7 +780,10 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         ui.noteActivity()
         guard let key = FlayerBuiltInKey(keyCode: event.keyCode) else { return false }
         switch key {
-        case .playPause: session.togglePlay()
+        case .playPause:
+            // A held Space repeats; each repeat would toggle again and undo the press.
+            if event.isARepeat { return true }
+            session.togglePlay()
         case .seekBack: session.seekRelative(-(shift ? prefs.seekStepLong : prefs.seekStepShort))
         case .seekForward: session.seekRelative(shift ? prefs.seekStepLong : prefs.seekStepShort)
         case .volumeUp: session.changeVolume(by: prefs.volumeStep)
@@ -624,8 +801,8 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         case .bookmark: session.controller.addBookmark(title: nil); ui.showOSD(FL("已添加书签"), symbol: "bookmark")
         case .frameForward: session.controller.seek(.frames(1))
         case .frameBack: session.controller.seek(.frames(-1))
-        case .inspector: ui.toggleInspector()
-        case .playlist: ui.toggleInspector(.playlist)
+        case .inspector: if session.inspectorCanShow { ui.toggleInspector() }
+        case .playlist: if session.inspectorCanShow { ui.toggleInspector(.playlist) }
         case .snapshot: session.snapshot()
         case .subtitleBrowser: ui.overlay = .subtitleBrowser
         }
@@ -651,7 +828,12 @@ final class FlayerWindowController: NSWindowController, NSWindowDelegate {
         if let video = session.controller.commandRuntime?.videoService { Task { await video.setFullscreen(false, clearBottom: 0) } }
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        holdSeek.cancel(.focusLost)
+    }
+
     func windowWillClose(_ notification: Notification) {
+        holdSeek.cancel(.focusLost)
         session.controller.stop()
     }
 }

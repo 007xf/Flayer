@@ -12,28 +12,50 @@ struct WhisperModelsSettingsSection: View {
         _model = StateObject(wrappedValue: model ?? WhisperModelListModel())
     }
 
+    private var isEmpty: Bool { model.rows.isEmpty && model.discovered.isEmpty }
+
     var body: some View {
-        Section(FL("已下载模型")) {
-            // The rows of the list decide together whether they fit on one line (D5).
-            FlayerArrangementGroup {
-                if model.rows.isEmpty {
-                    caption(FL("还没有下载模型。"))
+        Group {
+            Section(FL("已下载模型")) {
+                // The rows of the list decide together whether they fit on one line (D5).
+                FlayerArrangementGroup {
+                    if isEmpty {
+                        if model.isSearching {
+                            HStack(spacing: FlayerSpace.sm) {
+                                ProgressView().controlSize(.small)
+                                caption(FL("正在查找 Whisper 模型…"))
+                            }
+                            .accessibilityElement(children: .combine)
+                        } else {
+                            caption(FL("没有在这台 Mac 上找到 Whisper 模型。"))
+                        }
+                    }
+                    ForEach(model.rows) { row in
+                        WhisperModelRow(row: row, verification: model.available(row)?.verification) { confirmDelete(row) }
+                    }
                 }
-                ForEach(model.rows) { row in
-                    WhisperModelRow(row: row) { confirmDelete(row) }
+                // Two capsules, each as wide as its text; a row too narrow for both wraps (G2c). With no model the download is the primary one.
+                FlayerFlowLayout(spacing: FlayerSpace.sm) {
+                    SettingsButton(FL("下载模型…"), prominent: isEmpty && !model.isSearching) { download() }
+                        .disabled(manualRequirement == nil)
+                    SettingsButton(FL("在访达中显示")) { reveal() }
+                }
+                .background(FlayerDialogWindowReader(holder: host))
+                caption(FL("模型只保存在这台 Mac 上。删除后，下次转写会再次询问是否下载。"))
+                if let text = model.message { caption(text) }
+            }
+            if !model.discovered.isEmpty {
+                // Found elsewhere: usable in place, never deleted from here.
+                Section(FL("在这台 Mac 上发现的模型")) {
+                    FlayerArrangementGroup {
+                        ForEach(model.discovered) { found in DiscoveredWhisperModelRow(model: found) }
+                    }
+                    caption(FL("这些模型不在 Flayer 的文件夹里，只能使用，不能在这里删除。"))
                 }
             }
-            // Two capsules, each as wide as its text; a row too narrow for both wraps (G2c).
-            FlayerFlowLayout(spacing: FlayerSpace.sm) {
-                SettingsButton(FL("下载模型…")) { download() }
-                    .disabled(manualRequirement == nil)
-                SettingsButton(FL("在访达中显示")) { reveal() }
-            }
-            .background(FlayerDialogWindowReader(holder: host))
-            caption(FL("模型只保存在这台 Mac 上。删除后，下次转写会再次询问是否下载。"))
-            if let text = model.message { caption(text) }
         }
         .onAppear { WhisperPartialFiles.removeStale(in: model.folder); model.refresh() }
+        .task { if model.searchesOnAppear { await model.search() } }
     }
 
     /// A grey note under the rows: the settings caption style, as `SettingsNote` draws it.
@@ -49,7 +71,7 @@ struct WhisperModelsSettingsSection: View {
         guard let requirement = manualRequirement else { return }
         let window = host.window
         Task { @MainActor in
-            _ = await WhisperModelDownloadDialog.present(requirement, window: window)
+            _ = await WhisperModelDownloadDialog.present(requirement, window: window, isManual: true)
             model.refresh()
         }
     }
@@ -76,6 +98,8 @@ struct WhisperModelsSettingsSection: View {
 /// above and size and button below it.
 struct WhisperModelRow: View {
     let row: WhisperInstalledModel
+    /// Whether the search verified the file (its hash matched the catalogue); nil while no search result is known.
+    var verification: WhisperAvailableModel.Verification? = nil
     let onDelete: () -> Void
 
     var body: some View {
@@ -110,6 +134,7 @@ struct WhisperModelRow: View {
             // A file name the person chose may be long and has no word breaks: two lines at most, cut in the middle (G2d), the whole name as the tooltip.
             Text(verbatim: row.displayName).multilineTextAlignment(.leading).lineLimit(2).truncationMode(.middle).help(row.displayName)
             if row.isRecommended { FlayerBadge(text: FL("推荐"), tone: .accent) }
+            if let verification { FlayerBadge(text: verification == .verified ? FL("已验证") : FL("未验证"), tone: verification == .verified ? .success : .warning) }
         }
     }
 
@@ -120,5 +145,24 @@ struct WhisperModelRow: View {
     private var deleteButton: some View {
         SettingsButton(FL("删除", context: "model"), role: .destructive, action: onDelete)
             .accessibilityLabel(FL("删除 \(row.displayName)"))
+    }
+}
+
+/// A model found elsewhere on this Mac: its name and size, where it was found and whether it is verified (the search's own wording).
+/// Read only: there is no delete button, the file is not Flayer's.
+struct DiscoveredWhisperModelRow: View {
+    let model: WhisperAvailableModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+            HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
+                Text(verbatim: model.displayName).lineLimit(2).truncationMode(.middle).help(model.url.path)
+                Spacer(minLength: 0)
+                Text(verbatim: model.sizeText).foregroundStyle(FlayerPalette.textSecondary).monospacedDigit().fixedSize()
+                FlayerBadge(text: model.verificationText, tone: model.verification == .verified ? .success : .warning)
+            }
+            Text(verbatim: model.sourceText).settingsCaption().lineLimit(1).truncationMode(.middle)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

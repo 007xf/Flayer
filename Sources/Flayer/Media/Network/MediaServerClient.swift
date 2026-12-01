@@ -5,13 +5,22 @@ import Foundation
 /// tests use an in-memory store.
 public protocol MediaServerTokenStoring: Sendable {
     func token(for account: String) throws -> String?
+    func hasToken(for account: String) -> Bool
     func setToken(_ token: String?, for account: String) throws
+}
+
+public extension MediaServerTokenStoring {
+    func hasToken(for account: String) -> Bool {
+        guard let token = try? token(for: account) else { return false }
+        return MediaServerClient.isUsableToken(token)
+    }
 }
 
 public struct MediaServerKeychainStore: MediaServerTokenStoring {
     public let service: String
     public init(service: String = "org.flayer.mediaserver") { self.service = service }
     public func token(for account: String) throws -> String? { try TranslationCredentialStore(service: service).token(for: account) }
+    public func hasToken(for account: String) -> Bool { TranslationCredentialStore(service: service).hasToken(for: account) }
     public func setToken(_ token: String?, for account: String) throws { try TranslationCredentialStore(service: service).setToken(token, for: account) }
 }
 
@@ -21,7 +30,7 @@ public struct MediaServerKeychainStore: MediaServerTokenStoring {
 /// header, never in a URL. Errors carry no URL or response text.
 public actor MediaServerClient {
     public static let clientName = "Flayer"
-    public static let clientVersion = "0.3.0"
+    public static let clientVersion = "0.5.6"
     public static let deviceName = "Mac"
     static let jsonLimit = 8 * 1024 * 1024
     static let imageLimit = 4 * 1024 * 1024
@@ -125,7 +134,7 @@ public actor MediaServerClient {
         _ = try? await send("POST", url("/Sessions/Logout"), token: token)
     }
 
-    public var hasToken: Bool { (try? storedToken()) != nil }
+    public var hasToken: Bool { tokens.hasToken(for: account.keychainAccount) }
 
     // MARK: Browsing
 

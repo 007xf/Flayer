@@ -13,6 +13,12 @@ enum FlayerFileFacts {
         bytes.formatted(ByteCountFormatStyle(style: .file, allowedUnits: .all, spellsOutZero: false, includesActualByteCount: false, locale: locale))
     }
 
+    /// Binary byte count (1024-based: 8 GiB formats as "8 GB" / "8 Go" / "8 ГБ") in the interface language's locale.
+    /// Used where capacities and usage share power-of-two limits (network video cache) so used, cap, picker and alerts agree.
+    static func memorySize(_ bytes: Int64) -> String {
+        bytes.formatted(ByteCountFormatStyle(style: .memory, allowedUnits: .all, spellsOutZero: false, includesActualByteCount: false, locale: locale))
+    }
+
     static func date(_ date: Date) -> String {
         date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale))
     }

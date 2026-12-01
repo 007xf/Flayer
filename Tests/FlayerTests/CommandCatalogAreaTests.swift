@@ -130,9 +130,7 @@ struct CommandCatalogSystemTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-finish-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let suite = "flayer.system.tests." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")))

@@ -86,14 +86,16 @@ enum FlayerRenderImages {
         }
     }
 
-    /// A placeholder poster: a gradient whose hue follows `seed`, with a simple play mark. 16:9.
-    static func poster(seed: Int, size: NSSize = NSSize(width: 324, height: 184)) -> NSImage {
+    /// A placeholder poster: a gradient whose hue follows `seed`, with a simple play mark unless `playMark` is off
+    /// (portraits and stills, where the mark would read as part of the interface). 16:9.
+    static func poster(seed: Int, size: NSSize = NSSize(width: 324, height: 184), playMark: Bool = true) -> NSImage {
         NSImage(size: size, flipped: false) { rect in
             let hue = CGFloat((seed * 47) % 100) / 100
             gradient([(0, NSColor(hue: hue, saturation: 0.45, brightness: 0.55, alpha: 1)), (1, NSColor(hue: (hue + 0.12).truncatingRemainder(dividingBy: 1), saturation: 0.6, brightness: 0.28, alpha: 1))])
                 .draw(in: rect, angle: 315)
             NSColor.white.withAlphaComponent(0.18).setFill()
             NSBezierPath(ovalIn: NSRect(x: rect.width * 0.62, y: rect.height * 0.25, width: rect.height * 0.9, height: rect.height * 0.9)).fill()
+            guard playMark else { return true }
             NSColor.white.withAlphaComponent(0.55).setFill()
             let play = NSBezierPath()
             play.move(to: NSPoint(x: rect.midX - 10, y: rect.midY - 14)); play.line(to: NSPoint(x: rect.midX + 14, y: rect.midY)); play.line(to: NSPoint(x: rect.midX - 10, y: rect.midY + 14)); play.close()

@@ -138,4 +138,46 @@ struct PosterFrameSamplerTests {
         let choice = try #require(await PosterFrameSampler.choose(from: video).choice)
         #expect(choice.handling == .toneMapped(.hlg))
     }
+
+    @Test func localArgumentsPinProtocolWhitelistForLibraryAndFormatWhitelistForDriveBrowser() throws {
+        // priv:S2: library local reads get `-protocol_whitelist file` only; drive-browser local reads
+        // additionally get the exact same `-format_whitelist` as the remote path, before `-i`.
+        let path = "/Volumes/Media/clip.mkv"
+        let info = PosterVideoInfo()
+
+        func optionValue(_ flag: String, in args: [String]) -> String? {
+            guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+            return args[idx + 1]
+        }
+
+        let remoteProbe = PosterFrameSampler.remoteProbeArguments(address: "http://127.0.0.1:9999/tok/media")
+        let remoteFormat = try #require(optionValue("-format_whitelist", in: remoteProbe))
+        #expect(remoteFormat == PosterFrameSampler.safeContainerFormatWhitelist)
+
+        // Library local reads: protocol whitelist only, NO format whitelist.
+        let libProbe = PosterFrameSampler.localProbeArguments(input: path, restrictFormats: false)
+        let libFrame = PosterFrameSampler.localFrameArguments(input: path, seconds: 5, info: info, restrictFormats: false)
+        for args in [libProbe, libFrame] {
+            let inputIdx = try #require(args.firstIndex(of: "-i"))
+            let protoIdx = try #require(args.firstIndex(of: "-protocol_whitelist"))
+            #expect(protoIdx < inputIdx)
+            #expect(args[protoIdx + 1] == "file")
+            #expect(!args.contains("-format_whitelist"), "library local reads must not restrict formats: \(args)")
+        }
+
+        // Drive-browser local reads: protocol whitelist AND the exact remote format whitelist.
+        let driveProbe = PosterFrameSampler.localProbeArguments(input: path, restrictFormats: true)
+        let driveFrame = PosterFrameSampler.localFrameArguments(input: path, seconds: 5, info: info, restrictFormats: true)
+        for args in [driveProbe, driveFrame] {
+            let inputIdx = try #require(args.firstIndex(of: "-i"))
+            let protoIdx = try #require(args.firstIndex(of: "-protocol_whitelist"))
+            let formatIdx = try #require(args.firstIndex(of: "-format_whitelist"))
+            #expect(protoIdx < inputIdx && formatIdx < inputIdx)
+            #expect(args[protoIdx + 1] == "file")
+            #expect(args[formatIdx + 1] == remoteFormat)
+            for dangerous in ["hls", "dash", "concat", "sdp", "rtsp"] {
+                #expect(!args[formatIdx + 1].split(separator: ",").contains(Substring(dangerous)))
+            }
+        }
+    }
 }

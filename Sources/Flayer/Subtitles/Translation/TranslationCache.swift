@@ -1,23 +1,33 @@
 import Foundation
 import CryptoKit
+import os
 
 /// On-disk entries contain only AES-GCM sealed translations. Source sentences
 /// exist only as SHA-256 lookup keys; the encryption key is held in Keychain.
 public actor TranslationCacheStore {
     private struct Entry: Codable { let created: Date; let sealed: Data }
+    private static let clearGenerations = OSAllocatedUnfairLock(initialState: [URL: UInt64]())
     public let directory: URL
     private let encryptionKey: SymmetricKey
     private let maximumAge: TimeInterval
     private let maximumEntries: Int
+    private let jobGeneration: UInt64?
     private var writes = 0
 
     public init(directory: URL, encryptionKey: Data, maximumAge: TimeInterval = 30 * 86400,
                 maximumEntries: Int = 10000) throws {
+        try self.init(directory: directory, encryptionKey: encryptionKey, maximumAge: maximumAge,
+                      maximumEntries: maximumEntries, jobGeneration: nil)
+    }
+
+    init(directory: URL, encryptionKey: Data, maximumAge: TimeInterval = 30 * 86400,
+         maximumEntries: Int = 10000, jobGeneration: UInt64?) throws {
         guard directory.isFileURL, encryptionKey.count == 32 else { throw SubtitleTranslationError.invalidDestination }
-        self.directory = directory
+        self.directory = Self.canonical(directory)
         self.encryptionKey = SymmetricKey(data: encryptionKey)
         self.maximumAge = max(0, maximumAge)
         self.maximumEntries = max(1, min(50000, maximumEntries))
+        self.jobGeneration = jobGeneration
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
     }
@@ -38,7 +48,7 @@ public actor TranslationCacheStore {
         return SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     public func value(for key: String) -> String? {
-        guard validKey(key) else { return nil }
+        guard Self.validKey(key), jobGeneration.map({ $0 == Self.generation(directory: directory) }) ?? true else { return nil }
         let url = file(key)
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 256 * 1024,
               let data = try? Data(contentsOf: url), let entry = try? JSONDecoder().decode(Entry.self, from: data),
@@ -53,18 +63,86 @@ public actor TranslationCacheStore {
         return text
     }
     public func put(_ text: String, for key: String) throws {
-        guard validKey(key), !text.isEmpty, text.utf8.count <= 128 * 1024 else { throw SubtitleTranslationError.invalidTranslation }
+        guard Self.validKey(key), !text.isEmpty, text.utf8.count <= 128 * 1024 else { throw SubtitleTranslationError.invalidTranslation }
         let sealed = try AES.GCM.seal(Data(text.utf8), using: encryptionKey, authenticating: Data(key.utf8))
         guard let combined = sealed.combined else { throw SubtitleTranslationError.invalidResponse }
         let url = file(key)
-        try JSONEncoder().encode(Entry(created: Date(), sealed: combined)).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let data = try JSONEncoder().encode(Entry(created: Date(), sealed: combined))
+        let (directory, jobGeneration) = (self.directory, self.jobGeneration)
+        try Self.clearGenerations.withLock { generations in
+            guard jobGeneration.map({ $0 == generations[directory, default: 0] }) ?? true else { throw CancellationError() }
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
         writes += 1
         if writes == 1 || writes % 64 == 0 { try prune() }
     }
     public func clear() throws {
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        for url in files where url.pathExtension == "cache" { try FileManager.default.removeItem(at: url) }
+        try Self.clear(directory: directory)
+    }
+
+    static func generation(directory: URL) -> UInt64 {
+        let directory = canonical(directory)
+        return clearGenerations.withLock { $0[directory, default: 0] }
+    }
+
+    /// The key of a folder in the generation table. Symlinks (`/var` -> `/private/var`) are resolved on the nearest
+    /// existing ancestor, so the key is the same before and after the folder is created.
+    static func canonical(_ url: URL) -> URL {
+        let manager = FileManager.default
+        var existing = url.standardizedFileURL
+        var tail: [String] = []
+        while existing.path != "/", !manager.fileExists(atPath: existing.path) {
+            tail.insert(existing.lastPathComponent, at: 0)
+            existing = existing.deletingLastPathComponent()
+        }
+        var resolved = existing.resolvingSymlinksInPath()
+        for component in tail { resolved.appendPathComponent(component, isDirectory: true) }
+        return resolved
+    }
+
+    /// Removes the tombstone folder. The default runs on a background queue so that clearing never waits for
+    /// thousands of unlinks (the caller may be the main actor). Tests replace it to observe the tombstone.
+    nonisolated(unsafe) static var tombstoneRemover: @Sendable (URL) -> Void = { url in
+        DispatchQueue.global(qos: .utility).async { removeTombstones(for: url) }
+    }
+    private static let tombstoneMarker = ".retired-"
+
+    /// Deletes `tombstone` and any older tombstone of the same folder left behind by a quit in the middle.
+    static func removeTombstones(for tombstone: URL) {
+        let manager = FileManager.default
+        try? manager.removeItem(at: tombstone)
+        let parent = tombstone.deletingLastPathComponent()
+        let prefix = tombstone.lastPathComponent.components(separatedBy: tombstoneMarker).first.map { $0 + tombstoneMarker } ?? ""
+        guard !prefix.isEmpty, let siblings = try? manager.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
+        for url in siblings where url.lastPathComponent.hasPrefix(prefix) { try? manager.removeItem(at: url) }
+    }
+
+    /// Clearing needs neither a cache instance nor access to the encryption key. The folder is dedicated to the
+    /// cache: under the lock it is renamed to a tombstone and made again (two metadata operations, whatever the
+    /// number of entries). Names that are not cache entries are moved back (a name listing, no unlinks) and the
+    /// tombstone is deleted in the background. Writes that began before the clear are refused by the generation,
+    /// which is bumped in the same critical section.
+    static func clear(directory: URL) throws {
+        guard directory.isFileURL else { throw SubtitleTranslationError.invalidDestination }
+        let directory = canonical(directory)
+        let tombstone: URL? = try clearGenerations.withLock { generations in
+            generations[directory, default: 0] &+= 1
+            let manager = FileManager.default
+            guard manager.fileExists(atPath: directory.path) else { return nil }
+            let tombstone = directory.deletingLastPathComponent()
+                .appendingPathComponent(directory.lastPathComponent + tombstoneMarker + UUID().uuidString, isDirectory: true)
+            try manager.moveItem(at: directory, to: tombstone)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            return tombstone
+        }
+        guard let tombstone else { return }
+        let manager = FileManager.default
+        for url in (try? manager.contentsOfDirectory(at: tombstone, includingPropertiesForKeys: nil)) ?? []
+        where !(url.pathExtension == "cache" && validKey(url.deletingPathExtension().lastPathComponent)) {
+            try? manager.moveItem(at: url, to: directory.appendingPathComponent(url.lastPathComponent))
+        }
+        tombstoneRemover(tombstone)
     }
     private func prune() throws {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
@@ -76,7 +154,7 @@ public actor TranslationCacheStore {
         for url in ordered.prefix(max(0, ordered.count - maximumEntries)) { try? FileManager.default.removeItem(at: url) }
     }
     private func file(_ key: String) -> URL { directory.appendingPathComponent(key + ".cache") }
-    private func validKey(_ key: String) -> Bool { key.count == 64 && key.allSatisfy { $0.isHexDigit && !$0.isUppercase } }
+    private static func validKey(_ key: String) -> Bool { key.count == 64 && key.allSatisfy { $0.isHexDigit && !$0.isUppercase } }
 }
 
 /// No invented placeholder tokens are sent to providers. A glossary match is

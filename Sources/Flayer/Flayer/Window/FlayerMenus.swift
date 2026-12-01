@@ -26,7 +26,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         menu.addItem(item(FL("打开直播网页…"), key: "l", modifiers: .command) { $0.presentLive() })
         menu.addItem(item(FL("简索…"), key: "f", modifiers: .command) { $0.ui.overlay = .quickSearch(.files) })
         menu.addItem(item(FL("翻译字幕…"), key: "t", modifiers: .command) { $0.ui.overlay = .translate })
-        menu.addItem(item(FL("检查器"), key: "i", modifiers: [.command, .option]) { $0.ui.toggleInspector() })
+        menu.addItem(item(FL("检查器"), key: "i", modifiers: [.command, .option], needsInspectorStage: true) { $0.ui.toggleInspector() })
         menu.addItem(.separator())
         for node in catalogTree { menu.addItem(menuItem(for: node)) }
         return menu
@@ -40,6 +40,11 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         let about = NSMenuItem(title: FL("关于 Flayer"), action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         appMenu.addItem(about)
+        // Standard place: right under 关于. Settings opens on the update row (通用) and the check runs, so the result is seen there.
+        appMenu.addItem(item(FL("检查更新…"), key: "", modifiers: []) { session in
+            session.onShowSettings?(.general)
+            Task { @MainActor in await FlayerUpdateStatusModel.shared.check() }
+        })
         appMenu.addItem(.separator())
         appMenu.addItem(item(FL("设置…"), key: ",", modifiers: .command) { $0.onShowSettings?(nil) })
         appMenu.addItem(.separator())
@@ -59,7 +64,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         file.addItem(item(FL("直播浏览器…"), key: "l", modifiers: [.command, .shift]) { LiveBrowserWindowController.show(session: $0) })
         file.addItem(item(FL("简索…"), key: "f", modifiers: .command) { $0.ui.overlay = .quickSearch(.files) })
         file.addItem(item(FL("收藏夹…"), key: "", modifiers: []) { $0.ui.overlay = .favorites })
-        file.addItem(item(FL("NAS 与媒体库…"), key: "", modifiers: []) { $0.ui.overlay = .nasBrowser })
+        file.addItem(item(FL("NAS 与媒体库…"), key: "n", modifiers: [.command, .shift]) { $0.presentDriveBrowser() })
         file.addItem(.separator())
         file.addItem(item(FL("加载字幕…"), key: "", modifiers: []) { $0.loadExternal(kind: .subtitle) })
         file.addItem(item(FL("加载外部音轨…"), key: "", modifiers: []) { $0.loadExternal(kind: .audio) })
@@ -112,20 +117,36 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         subtitles.addItem(item(FL("字幕浏览器"), key: "", modifiers: []) { $0.ui.overlay = .subtitleBrowser })
         subtitles.addItem(item(FL("弹弹play 弹幕…"), key: "", modifiers: []) { FlayerDandanplayPanel.show(session: $0) })
         subtitles.addItem(.separator())
-        subtitles.addItem(item(FL("字幕设置…"), key: "", modifiers: []) { $0.ui.toggleInspector(.subtitles) })
+        subtitles.addItem(item(FL("字幕设置…"), key: "", modifiers: [], needsInspectorStage: true) { $0.ui.toggleInspector(.subtitles) })
         subtitles.addItem(item(FL("字幕样式与翻译偏好…"), key: "", modifiers: []) { $0.onShowSettings?(.subtitles) })
         main.addItem(submenuItem(subtitles))
 
         let view = NSMenu(title: FL("显示"))
         view.addItem(item(FL("命令面板…"), key: "k", modifiers: .command) { $0.ui.overlay = .palette })
-        view.addItem(item(FL("检查器"), key: "i", modifiers: [.command, .option]) { $0.ui.toggleInspector() })
-        view.addItem(item(FL("播放列表"), key: "p", modifiers: [.command, .shift]) { $0.ui.toggleInspector(.playlist) })
-        view.addItem(item(FL("媒体信息"), key: "i", modifiers: .command) { $0.ui.toggleInspector(.info) })
+        view.addItem(item(FL("检查器"), key: "i", modifiers: [.command, .option], needsInspectorStage: true) { $0.ui.toggleInspector() })
+        view.addItem(item(FL("播放列表"), key: "p", modifiers: [.command, .shift], needsInspectorStage: true) { $0.ui.toggleInspector(.playlist) })
+        view.addItem(item(FL("媒体信息"), key: "i", modifiers: .command, needsInspectorStage: true) { $0.ui.toggleInspector(.info) })
         view.addItem(item(FL("字幕浏览器"), key: "d", modifiers: [.command, .option]) { $0.ui.overlay = .subtitleBrowser })
         view.addItem(item(FL("场景浏览"), key: "", modifiers: []) { $0.ui.overlay = .sceneBrowser(.time) })
         view.addItem(item(FL("章节与书签浏览"), key: "", modifiers: []) { $0.ui.overlay = .sceneBrowser(.chapters) })
         view.addItem(item(FL("画中画"), key: "", modifiers: []) { $0.togglePictureInPicture() })
         view.addItem(item(FL("迷你模式"), key: "m", modifiers: [.command, .option]) { $0.onWindowCommand?(.toggleMini) })
+        view.addItem(.separator())
+        // The drive browser's own items (enabled while it is on screen). ⌘1 / ⌘2 are Ctrl+1 / Ctrl+2 of the classic layout: the key router
+        // lets the browser have them first while it has key focus (`FlayerKeyRouting.isDriveBrowserChord`).
+        view.addItem(item(FL("以网格显示"), key: "1", modifiers: .command, needsDriveBrowser: true, checked: { $0.driveBrowserLayout == .grid }) { _ in
+            FlayerPreferencesStore.shared.value.driveBrowserLayout = .grid
+        })
+        view.addItem(item(FL("以列表显示"), key: "2", modifiers: .command, needsDriveBrowser: true, checked: { $0.driveBrowserLayout == .list }) { _ in
+            FlayerPreferencesStore.shared.value.driveBrowserLayout = .list
+        })
+        view.addItem(item(FL("显示字幕文件"), key: "", modifiers: [], needsDriveBrowser: true, checked: { $0.driveBrowserShowsSubtitles }) { _ in
+            FlayerPreferencesStore.shared.value.driveBrowserShowsSubtitles.toggle()
+        })
+        view.addItem(item(FL("标记为已看"), key: "u", modifiers: [.command, .shift], needsDriveBrowser: true, marksDriveItems: true) {
+            $0.driveBrowser.markFromMenu(in: $0.driveBrowser.preferredVisibleEntries())
+        })
+        view.addItem(item(FL("刷新"), key: "r", modifiers: .command, needsDriveBrowser: true) { $0.driveBrowser.reload() })
         view.addItem(.separator())
         // ⌘0 stays free for the classic layout (Ctrl+0 按文件夹), so 标准 has no key.
         view.addItem(item(FL("放大界面文字"), key: "=", modifiers: .command) { [weak self] in self?.stepTextSize($0, by: 1) })
@@ -172,8 +193,24 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
 
     private final class Action: NSObject {
         let run: (FlayerSession) -> Void
-        init(_ run: @escaping (FlayerSession) -> Void) { self.run = run }
+        /// True for the items that open the inspector (检查器, 播放列表, 媒体信息, 字幕设置…): the inspector is drawn only while a video is shown outside mini mode.
+        let needsInspectorStage: Bool
+        /// True for the items that act on the drive browser (以网格显示, 以列表显示, 显示字幕文件): enabled only while it is on screen.
+        let needsDriveBrowser: Bool
+        /// True for 标记为已看 / 标记为未看 (⌘⇧U): its title and whether it is enabled follow the browser's selection or focused video.
+        let marksDriveItems: Bool
+        /// The preference a checkmark item mirrors.
+        let checked: ((FlayerPreferences) -> Bool)?
+        init(_ run: @escaping (FlayerSession) -> Void, needsInspectorStage: Bool = false, needsDriveBrowser: Bool = false,
+             marksDriveItems: Bool = false, checked: ((FlayerPreferences) -> Bool)? = nil) {
+            self.run = run; self.needsInspectorStage = needsInspectorStage; self.needsDriveBrowser = needsDriveBrowser
+            self.marksDriveItems = marksDriveItems; self.checked = checked
+        }
     }
+
+    /// Whether 显示 › 检查器 can do anything: the inspector is drawn only while media is shown and not in mini mode, so on the
+    /// home screen the item would flip a hidden state without any visible effect.
+    static func inspectorItemEnabled(hasMedia: Bool, isMiniMode: Bool) -> Bool { hasMedia && !isMiniMode }
 
     /// 界面文字大小 one step up or down; 0 returns to 标准.
     private func stepTextSize(_ session: FlayerSession, by delta: Int) {
@@ -183,12 +220,14 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         session.ui.showOSD(FL("界面文字大小：\(size.title)"), symbol: "textformat.size")
     }
 
-    private func item(_ title: String, key: String, modifiers: NSEvent.ModifierFlags,
+    private func item(_ title: String, key: String, modifiers: NSEvent.ModifierFlags, needsInspectorStage: Bool = false,
+                      needsDriveBrowser: Bool = false, marksDriveItems: Bool = false, checked: ((FlayerPreferences) -> Bool)? = nil,
                       run: @escaping (FlayerSession) -> Void) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(runAction(_:)), keyEquivalent: key)
         item.keyEquivalentModifierMask = modifiers
         item.target = self
-        item.representedObject = Action(run)
+        item.representedObject = Action(run, needsInspectorStage: needsInspectorStage, needsDriveBrowser: needsDriveBrowser,
+                                        marksDriveItems: marksDriveItems, checked: checked)
         return item
     }
 
@@ -230,7 +269,28 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         session.perform(FlayerCommandID(rawValue: raw))
     }
 
+    /// True when the player window is key (or when no window is key yet, e.g. in headless unit tests).
+    static func mainWindowAcceptsDriveMenu(keyWindow: NSWindow? = NSApp.keyWindow) -> Bool {
+        guard let keyWindow else { return true }
+        return keyWindow.windowController is FlayerWindowController
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(runAction(_:)), let action = menuItem.representedObject as? Action, action.needsDriveBrowser {
+            if let checked = action.checked { menuItem.state = checked(FlayerPreferencesStore.shared.value) ? .on : .off }
+            guard let session, Self.mainWindowAcceptsDriveMenu() else { return false }
+            guard session.ui.driveBrowserOnScreen(hasMedia: session.hasMedia) else { return false }
+            if action.marksDriveItems {
+                let target = session.driveBrowser.markMenu(in: session.driveBrowser.preferredVisibleEntries())
+                menuItem.title = target.markWatched ? FL("标记为已看") : FL("标记为未看")
+                return target.isEnabled
+            }
+            return true
+        }
+        if menuItem.action == #selector(runAction(_:)), let action = menuItem.representedObject as? Action, action.needsInspectorStage {
+            guard let session else { return false }
+            return Self.inspectorItemEnabled(hasMedia: session.hasMedia, isMiniMode: session.ui.isMiniMode)
+        }
         guard menuItem.action == #selector(runCommand(_:)),
               let session, let raw = menuItem.representedObject as? String else { return true }
         let id = FlayerCommandID(rawValue: raw)

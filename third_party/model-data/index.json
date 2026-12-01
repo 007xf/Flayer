@@ -1,0 +1,40 @@
+{
+  "description": "The speech-detection (VAD) model that the application ships and where it comes from. scripts/package-flayer.py copies the file to Contents/Resources/ModelData/ in both editions, checks its SHA-256 and size against this record, writes the licence text and the attribution lines below into Contents/Resources/Licenses/ModelData-Silero-VAD/, and refuses to package without the file. The application looks for the file under the name ModelDataLocator.bundledVADFileName and uses it only when its size and SHA-256 equal this record; it is the last place looked at, after the models folder and the known Whisper folders.",
+  "files": [
+    {
+      "file": "ggml-silero-v5.1.2.bin",
+      "dest": "ModelData/ggml-silero-v5.1.2.bin",
+      "bytes": 885098,
+      "sha256": "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+      "format": "GGML model file (whisper.cpp VAD format) of the Silero VAD v5.1.2 weights",
+      "use": "voice activity detection for whisper-cli (--vad --vad-model): transcription skips the parts without speech; loaded at run time from a separate file, it is not linked into any program",
+      "licence": "MIT",
+      "licenceFile": "LICENSE-Silero-VAD.txt",
+      "licenceFileSHA256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b",
+      "licenceFileBytes": 1075,
+      "copyright": "Copyright (c) 2020-present Silero Team",
+      "modified": false,
+      "modification": "None by the Flayer project: the file is the ggml conversion published by ggml-org/whisper-vad, byte for byte (its size and SHA-256 are the ones of the download catalogue, WhisperModelCatalog.vad).",
+      "source": {
+        "model": "Silero VAD v5.1.2 (snakers4/silero-vad), converted to the ggml format by the whisper.cpp project",
+        "repository": "https://huggingface.co/ggml-org/whisper-vad",
+        "downloadURL": "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
+        "modelCardURL": "https://huggingface.co/ggml-org/whisper-vad/resolve/main/README.md",
+        "modelCardSHA256": "6c1077880c654e84e103c34d2f7560e058ee62fecd2bc868db0249641c5d247e",
+        "modelCardLicence": "mit (licence field of the model card; the repository holds no licence file)",
+        "upstreamRepository": "https://github.com/snakers4/silero-vad",
+        "upstreamTag": "v5.1.2",
+        "licenceURL": "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/LICENSE",
+        "licenceFileOrigin": "LICENSE of the upstream repository at tag v5.1.2, 1075 bytes, identical to LICENSE-Silero-VAD.txt"
+      }
+    }
+  ],
+  "attribution": [
+    "Silero VAD v5.1.2 (voice activity detector), in the ggml conversion published by the whisper.cpp project. Data file: ggml-silero-v5.1.2.bin.",
+    "Copyright (c) 2020-present Silero Team.",
+    "Licensed under the MIT License (the text is in LICENSE-Silero-VAD.txt). The model is not covered by the GNU General Public License of the program.",
+    "Source: https://github.com/snakers4/silero-vad (tag v5.1.2) and https://huggingface.co/ggml-org/whisper-vad (the ggml file, licence field mit).",
+    "Unchanged: the file is the published ggml conversion, byte for byte.",
+    "Provided \"AS IS\", without warranty of any kind."
+  ]
+}

@@ -291,7 +291,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         guard let platform = state.platformID else { return }
         let alert = NSAlert()
         alert.messageText = FL("清除此平台在 Flayer 中的登录数据？")
-        alert.informativeText = FL("只影响 Flayer 内置浏览器，不会影响系统浏览器。")
+        alert.informativeText = BrowserAccountsNoticeText.platformSignOut
         alert.addButton(withTitle: FL("清除"))
         alert.addButton(withTitle: FL("取消"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }

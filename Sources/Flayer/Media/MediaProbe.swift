@@ -4,7 +4,22 @@ import AVFoundation
 /// Probes media with AVFoundation without starting playback.
 public enum MediaProbe {
     public static func metadata(for source: MediaSource, network: NetworkSettings) async throws -> MediaMetadata {
-        let asset = makeAsset(source: source, network: network)
+        try await libraryMetadata(for: source, network: network).metadata
+    }
+
+    static func metadata(for source: MediaSource, asset: AVURLAsset) async throws -> MediaMetadata {
+        try await libraryMetadata(for: source, asset: asset).metadata
+    }
+
+    static func libraryMetadata(for source: MediaSource, network: NetworkSettings) async throws
+        -> (metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?) {
+        try await libraryMetadata(for: source, asset: makeAsset(source: source, network: network))
+    }
+
+    /// The library records counts only when AVFoundation could read the track type. A failed query and a
+    /// successful query that found zero tracks both leave the ordinary metadata array empty.
+    static func libraryMetadata(for source: MediaSource, asset: AVURLAsset) async throws
+        -> (metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?) {
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             let result = await readMetadata(asset: asset, source: source)
@@ -13,7 +28,8 @@ public enum MediaProbe {
         }, onCancel: { asset.cancelLoading() })
     }
 
-    private static func readMetadata(asset: AVURLAsset, source: MediaSource) async -> MediaMetadata {
+    private static func readMetadata(asset: AVURLAsset, source: MediaSource) async
+        -> (metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?) {
         var meta = MediaMetadata()
 
         let duration = (try? await asset.load(.duration)).map(CMTimeGetSeconds) ?? 0
@@ -59,8 +75,8 @@ public enum MediaProbe {
             videoIndex += 1
         }
 
-        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        for (index, track) in audioTracks.enumerated() {
+        let audioTracks = try? await asset.loadTracks(withMediaType: .audio)
+        for (index, track) in (audioTracks ?? []).enumerated() {
             var info = MediaTrack(id: index, kind: .audio)
             if let formats = try? await track.load(.formatDescriptions), let format = formats.first {
                 let desc = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
@@ -73,8 +89,8 @@ public enum MediaProbe {
             meta.audioTracks.append(info)
         }
 
-        let subtitleTracks = (try? await asset.loadTracks(withMediaType: .subtitle)) ?? []
-        for (index, track) in subtitleTracks.enumerated() {
+        let subtitleTracks = try? await asset.loadTracks(withMediaType: .subtitle)
+        for (index, track) in (subtitleTracks ?? []).enumerated() {
             var info = MediaTrack(id: index, kind: .subtitle)
             info.language = await languageCode(from: track)
             meta.subtitleTracks.append(info)
@@ -93,7 +109,7 @@ public enum MediaProbe {
                 meta.chapters.append(chapter)
             }
         }
-        return meta
+        return (meta, audioTracks?.count, subtitleTracks?.count)
     }
 
     static func makeAsset(source: MediaSource, network: NetworkSettings) -> AVURLAsset {

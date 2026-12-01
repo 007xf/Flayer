@@ -118,6 +118,7 @@ public enum SubtitleTranslationService {
         var replacements: [(Range<String.Index>, String)] = []
         var warnings: [String] = []
         var skipped = 0
+        var identicalCues = 0
         progress?(.init(completedSegments: 0, totalSegments: total))
         // A translator that takes numbered batches gets the whole text in a first pass; the pass fills `cache`, so that the loop below
         // finds every answer there. Units whose batch failed are in `failedKeys`: their cues keep the original text.
@@ -143,6 +144,7 @@ public enum SubtitleTranslationService {
                 continue
             }
             var contextFragments: [String]?
+            var addedStyleWarning = false
             if options.translateWholeCue, plan.visibleCount > 1 {
                 let visibleRuns: [(String, Int)] = plan.tokens.compactMap { token in
                     if case .visible(let prefix, let text, let suffix) = token {
@@ -160,10 +162,17 @@ public enum SubtitleTranslationService {
                         _ = try validated(candidate, format: format)
                         cache[key] = candidate
                     }
+                    if mode == .bilingual, identicalText(candidate, plain) {
+                        identicalCues += 1
+                        completed += plan.visibleCount
+                        progress?(.init(completedSegments: completed, totalSegments: total))
+                        continue
+                    }
                     contextFragments = proportionalFragments(candidate.trimmingCharacters(in: .whitespacesAndNewlines),
                                                              weights: visibleRuns.map(\.1))
                     if !warnings.contains(FL("跨样式文本按整句翻译，译文按原文字数比例分配到样式段；请复核样式与词语的对应。")) {
                         warnings.append(FL("跨样式文本按整句翻译，译文按原文字数比例分配到样式段；请复核样式与词语的对应。"))
+                        addedStyleWarning = true
                     }
                 } catch is CancellationError { throw CancellationError() }
                 catch {
@@ -200,6 +209,12 @@ public enum SubtitleTranslationService {
             if mode == .translatedOnly {
                 replacement = (format == .ass || format == .ssa) ? layoutTags + translated : translated
             }
+            else if identicalText(original, translated) {
+                identicalCues += 1
+                // The cue is written unchanged, so the redistribution this cue triggered needs no review.
+                if addedStyleWarning { warnings.removeAll { $0 == FL("跨样式文本按整句翻译，译文按原文字数比例分配到样式段；请复核样式与词语的对应。") } }
+                continue
+            }
             else if format == .ass || format == .ssa {
                 // Reset to the event's named base style before replaying its override tags.
                 let style = plan.payload.styleName
@@ -222,10 +237,17 @@ public enum SubtitleTranslationService {
         if !failedCues.isEmpty {
             warnings.append(FL("有 \(failedCues.count) 句翻译失败，已保留原文：第 \(cueRanges(failedCues)) 句"))
         }
+        if identicalCues > 0 {
+            warnings.append(FL("有 \(identicalCues) 句的译文与原文相同，未重复写出。"))
+        }
         var result = text
         // Source indices remain valid because replacements are applied back to front.
         for (range, replacement) in replacements.reversed() { result.replaceSubrange(range, with: replacement) }
         return .init(text: result, translatedSegmentCount: completed, skippedCueCount: skipped, warnings: warnings)
+    }
+
+    private static func identicalText(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.trimmingCharacters(in: .whitespacesAndNewlines) == rhs.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: Batches

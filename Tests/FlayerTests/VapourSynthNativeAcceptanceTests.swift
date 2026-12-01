@@ -21,8 +21,7 @@ import Testing
         try writeScript(script)
         let ffmpeg = try #require(BackendToolLocator.executable("ffmpeg"))
         #expect(try await BackendProcess.run(executable:ffmpeg,arguments:["-v","error","-f","lavfi","-i","color=c=black:s=160x90:r=10:d=20","-c:v","libx264","-pix_fmt","yuv420p",movie.path]).status == 0)
-        let suite = "flayer.vapoursynth.tests."+UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName:suite));defer { defaults.removePersistentDomain(forName:suite) }
+        let defaults = TemporaryDefaults.make()
         var prefs = FlayerSystemCommandService.Preferences();prefs.preventScreensaver = false;prefs.similarFiles = .selected
         defaults.set(try JSONEncoder().encode(prefs),forKey:FlayerSystemCommandService.defaultsKey)
         let library = MediaLibrary(databaseURL:dir.appendingPathComponent("03 library.sqlite"))

@@ -170,7 +170,7 @@ public final class FlayerMediaCommandService {
             try? await services?.set("sub-speed", number: 1)
             update { $0.subtitleFPS = nil }
         }
-        if preferences.saveTranslation { try? saveTranslationBeside(output) }
+        if preferences.saveTranslation { try? saveTranslationBeside(output, generation: generation) }
         return output
     }
 
@@ -224,7 +224,7 @@ public final class FlayerMediaCommandService {
         preserve = false
         c.subtitleEditing.didRelocatePublishedOutput(from: staging, to: destination)
         relocated = true
-        if preferences.saveTranslation { try? saveTranslationBeside(destination) }
+        if preferences.saveTranslation { try? saveTranslationBeside(destination, generation: generation) }
         return destination
     }
 
@@ -255,8 +255,9 @@ public final class FlayerMediaCommandService {
 
     private func subtitlePublicationError(_ message: String) -> FlayerError { .init(category: .unsupportedFormat, message: message) }
 
-    private func saveTranslationBeside(_ subtitle: URL) throws {
-        guard let job = coordinator?.model.translationJobs.last, case .finished(let translated) = job.state,
+    private func saveTranslationBeside(_ subtitle: URL, generation: UInt64) throws {
+        guard let coordinator, coordinator.item.generation == generation,
+              let job = coordinator.translationService.currentItemJobs.last, case .finished(let translated) = job.state,
               FileManager.default.fileExists(atPath: translated.path) else { return }
         let target = subtitle.deletingPathExtension().appendingPathExtension(job.targetLanguage).appendingPathExtension(translated.pathExtension)
         guard !FileManager.default.fileExists(atPath: target.path) else { return }

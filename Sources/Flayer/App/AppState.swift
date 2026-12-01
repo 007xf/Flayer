@@ -376,6 +376,7 @@ public final class AppState: ObservableObject {
                 subtitles.load(url: saved, for: AVURLAsset(url: source.url))
                 osd("Subtitle loaded: \(hit.fileName)", duration: 3)
                 autoTranslateSubtitlesIfEnabled()
+            } catch is CancellationError {
             } catch {
                 osd("Subtitle search failed: \(error.localizedDescription)", duration: 4)
             }
@@ -424,8 +425,7 @@ public final class AppState: ObservableObject {
     }
 
     private func saveDownloadedSubtitle(_ data: Data, hit: OnlineSubtitleHit, for source: MediaSource) throws -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/Subtitles", isDirectory: true)
+        let base = FlayerSubtitleCaches.application.classicOnline
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         let format = hit.format.isEmpty ? "srt" : hit.format.lowercased()
         let name = "\(source.url.deletingPathExtension().lastPathComponent).\(hit.language).\(format)"
@@ -659,15 +659,17 @@ public final class AppState: ObservableObject {
             return
         }
         osd("Downloading subtitle…", duration: 2)
+        let cache = FlayerSubtitleCaches.application
+        let generation = cache.downloadGeneration
         Task {
             do {
                 let (data, response) = try await URLSession.shared.data(from: url)
+                guard generation == cache.downloadGeneration else { return }
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     osd("Subtitle download failed: HTTP " + String(http.statusCode))
                     return
                 }
-                let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-                    .appendingPathComponent("Flayer/Subtitles", isDirectory: true)
+                let base = cache.classicOnline
                 try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
                 let ext = url.pathExtension.isEmpty ? "srt" : url.pathExtension.lowercased()
                 let file = base.appendingPathComponent("downloaded-" + String(UUID().uuidString.prefix(8)) + "." + ext)
@@ -708,13 +710,19 @@ public final class AppState: ObservableObject {
     }
 
     private func recordRecentURL(_ url: URL) {
-        guard FlayerPreferencesStore.shared.value.persistHistory, !url.isFileURL,
-              let saved = MediaPersistence.source(forURL: url) else { return }
-        let url = saved.url
-        var urls = recentURLs.compactMap { MediaPersistence.source(forURL: $0)?.url }.filter { $0.absoluteString != url.absoluteString }
-        urls.insert(url, at: 0)
-        recentURLs = Array(urls.prefix(10))
+        guard FlayerPreferencesStore.shared.value.persistHistory,
+              let urls = Self.updatedRecentURLs(adding: url, to: recentURLs) else { return }
+        recentURLs = urls
         UserDefaults.standard.set(recentURLs.map(\.absoluteString), forKey: Self.recentURLsKey)
+    }
+
+    static func updatedRecentURLs(adding url: URL, to existing: [URL],
+                                  drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> [URL]? {
+        guard !url.isFileURL, let saved = MediaPersistence.source(forURL: url, drives: drives) else { return nil }
+        var urls = existing.compactMap { MediaPersistence.source(forURL: $0, drives: drives)?.url }
+            .filter { $0.absoluteString != saved.url.absoluteString }
+        urls.insert(saved.url, at: 0)
+        return Array(urls.prefix(10))
     }
 
     public func openRecentURL(_ url: URL) {
@@ -969,9 +977,9 @@ private extension Publisher where Output == AppSettings, Failure == Never {
 }
 
 public enum AppInfo {
-    public static let version = "0.3.0"
+    public static let version = "0.5.6"
     public static let name = "Flayer"
-    public static let build = "2"
+    public static let build = "6"
     /// The copyright and licence line shown in the About panel and written to the bundle's NSHumanReadableCopyright.
     public static let copyright = "Copyright © 2026 Flayer contributors. Licensed under the GNU General Public License, version 3 or later."
 }

@@ -42,9 +42,7 @@ import Testing
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-volume-acceptance-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: folder) }
-        let suite = "flayer.systemvolume.tests." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let library = MediaLibrary(databaseURL: folder.appendingPathComponent("01 library.sqlite"))
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("02 playlist.json"), defaults: defaults), library: library, commandDefaults: defaults)

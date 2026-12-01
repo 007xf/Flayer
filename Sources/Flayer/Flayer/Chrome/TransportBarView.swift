@@ -96,7 +96,7 @@ struct TransportBarView: View {
             TransportPlayButton(session: session)
             if controls.contains(.seekForward) { seekButton(10, symbol: "goforward.10", label: FL("前进 10 秒")) }
             if controls.contains(.next) { nextButton }
-            timeline(clearance: FlayerSpace.xl)
+            timeline(barInset: FlayerSpace.sm + (FlayerMetrics.transportRowHeight - FlayerMetrics.transportScrubberHeight) / 2)
             qualityMenu.padding(.horizontal, FlayerSpace.sm)
             HStack(spacing: FlayerSpace.xxs) {
                 VolumeControl(session: session, compact: false)
@@ -115,7 +115,7 @@ struct TransportBarView: View {
 
     private var twoRows: some View {
         VStack(spacing: FlayerSpace.gap) {
-            timeline(clearance: FlayerSpace.lg + FlayerSpace.xs)
+            timeline(barInset: FlayerSpace.control)
             HStack(spacing: FlayerSpace.xs) {
                 HStack(spacing: FlayerSpace.xxs) {
                     seekButton(-10, symbol: "gobackward.10", label: FL("后退 10 秒"))
@@ -141,7 +141,7 @@ struct TransportBarView: View {
 
     /// Elapsed, timeline and duration (or the live timeline), as one flexible group.
     @ViewBuilder
-    private func timeline(clearance: CGFloat) -> some View {
+    private func timeline(barInset: CGFloat) -> some View {
         if model.live != nil && model.duration == nil {
             LiveTimelineView(session: session)
         } else {
@@ -151,7 +151,7 @@ struct TransportBarView: View {
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .flayerLineLimitOutsideZh(1)
                     .frame(minWidth: FlayerMetrics.transportTimeWidth, alignment: .trailing)
-                ScrubberView(session: session, previewClearance: clearance)
+                ScrubberView(session: session, barInset: barInset)
                 Button {
                     ui.showRemainingTime.toggle()
                 } label: {
@@ -277,65 +277,161 @@ struct WebQualityMenu: View {
 private final class ScrubberState: ObservableObject {
     @Published var hoverFraction: Double?
     @Published var dragFraction: Double?
-    @Published var thumbnail: CGImage?
+    @Published var preview = ScrubberPreviewState()
     var thumbnailTask: Task<Void, Never>?
-    var lastThumbnailSecond = -1
+}
+
+/// Where a time span or a marker lands on the seek bar. Everything is clamped to the bar: while the duration is
+/// still unknown (a stream that is loading) nothing is placed, so a buffered range can never be drawn wider than the bar.
+enum ScrubberGeometry {
+    /// The horizontal span of `lower...upper` seconds on a bar `width` points wide, or nil when there is nothing to draw.
+    static func span(from lower: Double, to upper: Double, duration: Double?, width: CGFloat) -> (x: CGFloat, width: CGFloat)? {
+        guard let duration, duration.isFinite, duration > 0, lower.isFinite, upper.isFinite, width > 0 else { return nil }
+        let a = min(max(lower / duration, 0), 1), b = min(max(upper / duration, 0), 1)
+        guard b > a else { return nil }
+        return (CGFloat(a) * width, CGFloat(b - a) * width)
+    }
+
+    /// The horizontal position of a marker at `time` seconds, or nil when the duration is unknown or the time is outside the bar.
+    static func position(of time: Double, duration: Double?, width: CGFloat) -> CGFloat? {
+        guard let duration, duration.isFinite, duration > 0, time.isFinite, time >= 0, time <= duration, width > 0 else { return nil }
+        return CGFloat(time / duration) * width
+    }
 }
 
 struct ScrubberView: View {
+    @MainActor
+    static func commitSeek(fraction: Double, duration: Double, on session: FlayerSession) {
+        session.controller.seek(.absolute(fraction * duration), precision: .keyframe)
+    }
     let session: FlayerSession
-    /// Distance from the top of the timeline to the bottom of the preview bubble, so the bubble clears the bar around it.
-    var previewClearance: CGFloat = FlayerSpace.xl
+    /// Distance from the top of the scrubber to the top of the glass bar around it; the preview card sits a fixed gap above that.
+    var barInset: CGFloat = FlayerSpace.sm
     @StateObject private var state = ScrubberState()
+    @StateObject private var transition = ScrubberPreviewTransition()
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerScrubberPreview) private var previewOverride
     private var model: FlayerPlayerModel { session.model }
+
+    /// Keyed by `PlaybackItemState.identity` so a thumbnail from another item is never shown (spec section 7).
+    private var previewItemIdentity: String {
+        Self.previewItemIdentity(itemIdentity: session.controller.item.identity, model: model)
+    }
+
+    static func previewItemIdentity(itemIdentity: UInt64?, model: FlayerPlayerModel) -> String {
+        if let itemIdentity { return "item:\(itemIdentity)" }
+        return "\(model.media?.sourceURL?.absoluteString ?? "")|\(model.media?.title ?? "")"
+    }
+
+    private var displayedBufferedRanges: [ClosedRange<Double>] {
+        ScrubberTimelineRanges.displayedBufferedRanges(
+            buffered: model.bufferedRanges,
+            cacheStatus: session.controller.remoteCacheStatus,
+            itemIdentity: session.controller.item.identity,
+            duration: model.duration
+        )
+    }
+
+    struct PreviewPresentation {
+        let image: CGImage?
+        let isTall: Bool
+        let imageOpacity: Double
+    }
+
+    @MainActor
+    static func previewPresentation(
+        override previewOverride: FlayerScrubberPreviewOverride?,
+        showsThumbnail: Bool,
+        transition: ScrubberPreviewTransition,
+        preview: ScrubberPreviewState,
+        hoveredSecond: Int
+    ) -> PreviewPresentation {
+        let liveImage = transition.displayedImage
+        let picture = previewOverride != nil ? previewOverride?.image : liveImage
+        let shown = showsThumbnail ? picture : nil
+        let isTall = showsThumbnail && (previewOverride != nil ? shown != nil : transition.isTall)
+        let imageOpacity: Double = {
+            guard previewOverride == nil, shown != nil else { return 1 }
+            if transition.isPendingShrink { return ScrubberPreviewTransition.dimmedOpacity }
+            return preview.isPictureStale(forHoveredSecond: hoveredSecond) ? 0.6 : 1
+        }()
+        return PreviewPresentation(image: shown, isTall: isTall, imageOpacity: imageOpacity)
+    }
+
+    @MainActor
+    static func applyThumbnailResult(
+        preview: inout ScrubberPreviewState,
+        transition: ScrubberPreviewTransition,
+        currentItem: String,
+        requestedItem: String,
+        second: Int,
+        image: CGImage?,
+        reduceMotion: Bool
+    ) {
+        if preview.switchItem(to: currentItem) {
+            transition.switchItem(to: currentItem)
+        }
+        let kept = preview.complete(requestedFor: requestedItem, second: second, image: image)
+        transition.receive(image: kept ? image : nil, forItem: requestedItem, reduceMotion: reduceMotion)
+    }
 
     var body: some View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
             let duration = max(model.duration ?? 0, 0.001)
             let played = state.dragFraction ?? min(max(model.position / duration, 0), 1)
-            let active = state.hoverFraction != nil || state.dragFraction != nil
+            let hover = previewOverride?.fraction ?? state.dragFraction ?? state.hoverFraction
+            let active = hover != nil
             let track: CGFloat = active ? FlayerMetrics.scrubberHoverHeight : FlayerMetrics.scrubberHeight
             let options = session.ui.options
             ZStack(alignment: .leading) {
                 Capsule().fill(FlayerPalette.trackBackground).frame(height: track)
-                ForEach(Array(model.bufferedRanges.enumerated()), id: \.offset) { _, range in
-                    Capsule().fill(FlayerPalette.trackBuffered)
-                        .frame(width: max(0, CGFloat((range.upperBound - range.lowerBound) / duration) * width), height: track)
-                        .offset(x: CGFloat(range.lowerBound / duration) * width)
+                ForEach(Array(displayedBufferedRanges.enumerated()), id: \.offset) { _, range in
+                    if let span = ScrubberGeometry.span(from: range.lowerBound, to: range.upperBound, duration: model.duration, width: width) {
+                        Capsule().fill(FlayerPalette.trackBuffered)
+                            .frame(width: span.width, height: track)
+                            .offset(x: span.x)
+                    }
                 }
-                if let a = model.abLoop.start {
-                    let b = model.abLoop.end ?? model.position
+                if let a = model.abLoop.start,
+                   let span = ScrubberGeometry.span(from: a, to: max(model.abLoop.end ?? model.position, a), duration: model.duration, width: width)
+                    ?? ScrubberGeometry.position(of: a, duration: model.duration, width: width).map({ (x: $0, width: CGFloat(0)) }) {
                     Rectangle().fill(FlayerPalette.loopRange)
-                        .frame(width: max(2, CGFloat((b - a) / duration) * width), height: track + 4)
-                        .offset(x: CGFloat(a / duration) * width)
+                        .frame(width: min(max(2, span.width), width - span.x), height: track + 4)
+                        .offset(x: span.x)
                 }
                 Capsule().fill(FlayerPalette.played).frame(width: max(track, CGFloat(played) * width), height: track)
                 if options.seekbarShowsMarkers {
                     ForEach(model.chapters.dropFirst()) { chapter in
-                        Rectangle().fill(FlayerPalette.chapterMarker)
-                            .frame(width: FlayerMetrics.scrubMarkerWidth, height: track)
-                            .offset(x: CGFloat(chapter.start / duration) * width - FlayerMetrics.scrubMarkerWidth / 2)
+                        if let x = ScrubberGeometry.position(of: chapter.start, duration: model.duration, width: width) {
+                            Rectangle().fill(FlayerPalette.chapterMarker)
+                                .frame(width: FlayerMetrics.scrubMarkerWidth, height: track)
+                                .offset(x: x - FlayerMetrics.scrubMarkerWidth / 2)
+                        }
                     }
                     ForEach(model.bookmarks) { mark in
-                        Circle().fill(FlayerPalette.warning).frame(width: FlayerMetrics.scrubBookmarkDiameter, height: FlayerMetrics.scrubBookmarkDiameter)
-                            .offset(x: CGFloat(mark.time / duration) * width - FlayerMetrics.scrubBookmarkDiameter / 2, y: -track)
+                        if let x = ScrubberGeometry.position(of: mark.time, duration: model.duration, width: width) {
+                            Circle().fill(FlayerPalette.warning).frame(width: FlayerMetrics.scrubBookmarkDiameter, height: FlayerMetrics.scrubBookmarkDiameter)
+                                .offset(x: x - FlayerMetrics.scrubBookmarkDiameter / 2, y: -track)
+                        }
                     }
+                }
+                if let hover, state.dragFraction == nil {
+                    Rectangle().fill(FlayerPalette.textPrimary.opacity(0.7))
+                        .frame(width: FlayerMetrics.scrubMarkerWidth, height: FlayerMetrics.scrubberHoverHeight + 4)
+                        .offset(x: CGFloat(hover) * width - FlayerMetrics.scrubMarkerWidth / 2)
+                        .allowsHitTesting(false)
                 }
                 Circle().fill(FlayerPalette.played)
                     .frame(width: active ? FlayerMetrics.scrubThumbDiameter : 0, height: active ? FlayerMetrics.scrubThumbDiameter : 0)
                     .flayerShadow(.thumb)
                     .offset(x: CGFloat(played) * width - FlayerMetrics.scrubThumbDiameter / 2)
-                if let hover = state.dragFraction ?? state.hoverFraction,
-                   options.seekbarShowsTime || (options.seekbarShowsThumbnail && state.thumbnail != nil) {
-                    previewBubble(time: hover * duration)
-                        .offset(x: min(max(CGFloat(hover) * width - FlayerMetrics.scrubPreviewWidth / 2, 0), width - FlayerMetrics.scrubPreviewWidth),
-                                y: -previewClearance - FlayerMetrics.transportScrubberHeight / 2 - previewHeight / 2)
-                        .allowsHitTesting(false)
-                }
             }
-            .frame(maxHeight: .infinity)
+            // The scrubber's own size, always: the preview card below is an overlay and never part of this layout.
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .background(GeometryReader { track in
+                Color.clear.preference(key: FlayerScrubberTrackFrameKey.self, value: track.frame(in: .global))
+            })
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
@@ -345,6 +441,7 @@ struct ScrubberView: View {
                     requestThumbnail(at: fraction * duration)
                 case .ended:
                     state.hoverFraction = nil
+                    if state.dragFraction == nil { resetPreview() }
                 }
             }
             .gesture(DragGesture(minimumDistance: 0)
@@ -358,11 +455,42 @@ struct ScrubberView: View {
                     guard model.capabilities.canSeek else { return }
                     let fraction = min(max(Double(gesture.location.x / width), 0), 1)
                     state.dragFraction = nil
-                    session.controller.seek(.absolute(fraction * duration))
+                    if state.hoverFraction == nil { resetPreview() }
+                    Self.commitSeek(fraction: fraction, duration: duration, on: session)
                 })
             .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: active)
+            // After every gesture and hover modifier, so the card is outside the hit area and takes no part in layout.
+            .overlay(alignment: .bottomLeading) {
+                if let hover {
+                    let hoveredSecond = Int(hover * duration)
+                    let presentation = Self.previewPresentation(
+                        override: previewOverride,
+                        showsThumbnail: options.seekbarShowsThumbnail,
+                        transition: transition,
+                        preview: state.preview,
+                        hoveredSecond: hoveredSecond
+                    )
+                    if options.seekbarShowsTime || presentation.image != nil {
+                        previewBubble(time: hover * duration, image: presentation.image, isTall: presentation.isTall, imageOpacity: presentation.imageOpacity)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .offset(x: ScrubberPreviewGeometry.originX(fraction: hover, width: width, cardWidth: FlayerMetrics.scrubPreviewWidth),
+                                    y: -(proxy.size.height + ScrubberPreviewGeometry.clearance(barInset: barInset)))
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+            }
         }
         .frame(height: FlayerMetrics.transportScrubberHeight)
+        .onChange(of: previewItemIdentity) { _, newItem in
+            state.thumbnailTask?.cancel()
+            state.thumbnailTask = nil
+            state.preview.switchItem(to: newItem)
+            transition.switchItem(to: newItem)
+        }
+        .onChange(of: model.capabilities.supportsThumbnails) { _, supported in
+            if !supported { resetPreview() }
+        }
         // Keyboard navigation: ←/→ seek like the player keys (⇧ for the long step), ↑/↓ keep the volume.
         .flayerKeyAdjustable { press in
             let prefs = FlayerPreferencesStore.shared.value
@@ -384,48 +512,80 @@ struct ScrubberView: View {
         }
     }
 
-    /// Height of the preview bubble: with a picture, or just the time.
-    private var previewHeight: CGFloat {
-        state.thumbnail == nil || !session.ui.options.seekbarShowsThumbnail ? FlayerMetrics.scrubPreviewShortHeight : FlayerMetrics.scrubPreviewTallHeight
-    }
-
-    private func previewBubble(time: Double) -> some View {
-        VStack(spacing: FlayerSpace.xs) {
-            if let image = state.thumbnail, session.ui.options.seekbarShowsThumbnail {
+    private func previewBubble(time: Double, image: CGImage?, isTall: Bool, imageOpacity: Double) -> some View {
+        let showsTime = session.ui.options.seekbarShowsTime
+        let bubbleHeight: CGFloat? = showsTime
+            ? (isTall ? FlayerMetrics.scrubPreviewTallHeight : FlayerMetrics.scrubPreviewShortHeight)
+            : (image != nil ? FlayerMetrics.scrubPreviewImageHeight + FlayerSpace.xs * 2 : nil)
+        return VStack(spacing: 0) {
+            if let image, isTall {
                 Image(decorative: image, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: FlayerMetrics.scrubPreviewImageWidth, height: FlayerMetrics.scrubPreviewImageHeight)
                     .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous))
+                    .opacity(imageOpacity)
+                    .padding(.top, FlayerSpace.xs)
+                    .transition(.opacity)
             }
-            if session.ui.options.seekbarShowsTime {
+            if showsTime {
+                Spacer(minLength: 0)
                 HStack(spacing: FlayerSpace.gap) {
                     Text(FlayerFormat.time(time)).flayerFont(.time).foregroundStyle(FlayerPalette.textPrimary)
                     if let chapter = model.chapters.last(where: { $0.start <= time }) {
                         Text(chapter.title).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
                     }
                 }
+                .padding(.horizontal, FlayerSpace.xs)
+                .frame(minHeight: FlayerMetrics.scrubPreviewShortHeight - FlayerSpace.xs * 2)
+                .padding(.bottom, FlayerSpace.xs)
             }
         }
-        .padding(FlayerSpace.xs)
-        .frame(width: FlayerMetrics.scrubPreviewWidth)
+        .padding(.bottom, showsTime ? 0 : FlayerSpace.xs)
+        .frame(width: FlayerMetrics.scrubPreviewWidth, height: bubbleHeight, alignment: .bottom)
+        .clipped()
         .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
         .flayerShadow(.popover)
-        .frame(height: previewHeight, alignment: .bottom)
+    }
+
+    /// Forgets the picture and any request in flight (the pointer left, or the source cannot make pictures).
+    private func resetPreview() {
+        state.thumbnailTask?.cancel()
+        state.thumbnailTask = nil
+        state.preview.clear()
+        transition.resetWithoutAnimation()
     }
 
     private func requestThumbnail(at seconds: Double) {
-        guard model.capabilities.supportsThumbnails, session.ui.options.seekbarShowsThumbnail else { return }
+        guard previewOverride == nil else { return }
+        let item = previewItemIdentity
+        if state.preview.switchItem(to: item) {
+            transition.switchItem(to: item)
+        }
+        guard model.capabilities.supportsThumbnails, session.ui.options.seekbarShowsThumbnail else {
+            resetPreview()
+            return
+        }
         let second = Int(seconds)
-        guard second != state.lastThumbnailSecond else { return }
-        state.lastThumbnailSecond = second
+        guard state.preview.beginRequest(second: second) else { return }
         state.thumbnailTask?.cancel()
-        state.thumbnailTask = Task { @MainActor [state, session] in
+        let reduceMotion = self.reduceMotion
+        state.thumbnailTask = Task { @MainActor [state, transition, session] in
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled else { return }
             let image = await session.controller.thumbnail(at: Double(second), maxPixelWidth: 344)
             guard !Task.isCancelled else { return }
-            state.thumbnail = image
+            // The item may have changed while the picture was being made; both state and transition drop stale results.
+            let currentItem = ScrubberView.previewItemIdentity(itemIdentity: session.controller.item.identity, model: session.model)
+            ScrubberView.applyThumbnailResult(
+                preview: &state.preview,
+                transition: transition,
+                currentItem: currentItem,
+                requestedItem: item,
+                second: second,
+                image: image,
+                reduceMotion: reduceMotion
+            )
         }
     }
 }
@@ -642,7 +802,9 @@ struct VolumeControl: View {
     var body: some View {
         let model = session.model
         HStack(spacing: FlayerSpace.xs) {
-            FlayerIconButton(symbol: volumeSymbol(model), label: model.isMuted ? FL("取消静音") : FL("静音")) {
+            FlayerIconButton(symbol: FlayerVolumeGlyph.symbol(volume: model.volume, isMuted: model.isMuted),
+                             label: model.isMuted ? FL("取消静音") : FL("静音"),
+                             variableValue: FlayerVolumeGlyph.variableValue(volume: model.volume, isMuted: model.isMuted)) {
                 session.toggleMute()
             }
             if hovering.value || focusInside.value || snapshot?.expandedControls == true {
@@ -666,12 +828,6 @@ struct VolumeControl: View {
         }
     }
 
-    private func volumeSymbol(_ model: FlayerPlayerModel) -> String {
-        if model.isMuted || model.volume == 0 { return "speaker.slash.fill" }
-        if model.volume < 0.34 { return "speaker.wave.1.fill" }
-        if model.volume < 0.67 { return "speaker.wave.2.fill" }
-        return "speaker.wave.3.fill"
-    }
 }
 
 struct SpeedMenu: View {

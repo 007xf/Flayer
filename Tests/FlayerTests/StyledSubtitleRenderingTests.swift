@@ -96,7 +96,7 @@ struct StyledSubtitleRenderingTests {
         let runtime: CommandCatalogRuntime
         var errors: [String] = []
         private var listener: Task<Void, Never>?
-        private let suite: String
+        private let defaults: UserDefaults
 
         init() async throws {
             folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-styled-subtitles-" + UUID().uuidString)
@@ -108,8 +108,7 @@ struct StyledSubtitleRenderingTests {
             guard generated.status == 0 else { throw MPVBackendError.operation("FFmpeg test fixture failed") }
             try SubtitleFontTests.fixtureFont.write(to: folder.appendingPathComponent("Fonts/FlayerFixtureBlock.ttf"))
             try StyledSubtitleRenderingTests.styledASS.write(to: ass, atomically: true, encoding: .utf8)
-            suite = "flayer.styled.subtitles." + UUID().uuidString
-            let defaults = UserDefaults(suiteName: suite)!
+            defaults = TemporaryDefaults.make()
             c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
                 playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
                 library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: defaults)
@@ -123,7 +122,6 @@ struct StyledSubtitleRenderingTests {
         func close() async {
             listener?.cancel()
             await c.shutdown(); c.library.close()
-            UserDefaults.standard.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: folder)
         }
 

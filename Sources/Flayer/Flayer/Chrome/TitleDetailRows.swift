@@ -1,0 +1,786 @@
+import AppKit
+import SwiftUI
+
+// The sections under the header card: cast, episodes (a series) or files (a film), and the details. Each is built from the plain rows of
+// `TitleDetailPageModel`; the views only draw them.
+
+/// A key in the episode list or the cast row, and where it moves.
+enum TitleDetailListKeys {
+    enum Key: Equatable { case up, down, home, end, pageUp, pageDown }
+
+    /// The index a key moves to from `index` in a list of `count` rows, `page` rows to a screen; nil when the key leaves the list in place.
+    static func move(from index: Int, count: Int, key: Key, page: Int) -> Int? {
+        guard count > 0, index >= 0, index < count else { return nil }
+        let step = max(page, 1)
+        let target: Int
+        switch key {
+        case .up: target = index - 1
+        case .down: target = index + 1
+        case .home: target = 0
+        case .end: target = count - 1
+        case .pageUp: target = index - step
+        case .pageDown: target = index + step
+        }
+        let clamped = min(max(target, 0), count - 1)
+        return clamped == index ? nil : clamped
+    }
+}
+
+/// The sections below the card. Its body is a flat run of children (no modifiers on the whole), so that the episodes' pinned header
+/// belongs to the page's lazy stack.
+struct TitleDetailSections: View {
+    @ObservedObject var model: TitleDetailModel
+    let session: FlayerSession
+    let innerWidth: CGFloat
+    let compact: Bool
+    var isOverlay = false
+
+    @Environment(\.flayerTextScale) private var textScale
+
+    private var width: CGFloat { TitleDetailLayout.sectionWidth(innerWidth: innerWidth) }
+    private var local: TitleDetailLocal { model.local }
+
+    var body: some View {
+        let cast = TitleDetailCast.items(model.tmdb)
+        let info = TitleDetailInfo.rows(local: local, tmdb: model.tmdb)
+        let loading = model.enrichment == .loading
+        if local.kind == .series {
+            episodes
+            castSection(cast, loading: loading)
+        } else {
+            castSection(cast, loading: loading)
+            files
+        }
+        if !info.isEmpty {
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                FlayerSectionHeader(title: FL("详细信息"), count: nil)
+                TitleDetailInfoPanel(rows: info, innerWidth: width)
+            }
+            .frame(maxWidth: width, alignment: .leading)
+            .id("detail-info")
+        }
+    }
+
+    // MARK: Cast
+
+    @ViewBuilder private func castSection(_ cast: [TitleDetailCast.Item], loading: Bool) -> some View {
+        if !cast.isEmpty {
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                FlayerSectionHeader(title: FL("演职员"), count: TitleDetailCast.countText(cast.count))
+                TitleDetailCastRow(items: cast, images: model.images, available: width)
+            }
+            .frame(maxWidth: width, alignment: .leading)
+            .id("detail-cast")
+        } else if loading {
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                FlayerSectionHeader(title: FL("演职员"), count: nil)
+                TitleDetailCastSkeleton()
+            }
+            .frame(maxWidth: width, alignment: .leading)
+        }
+    }
+
+    // MARK: Files
+
+    @ViewBuilder private var files: some View {
+        let rows = TitleDetailFiles.rows(local: local, missing: model.missing)
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                FlayerSectionHeader(title: FL("文件"), count: TitleDetailFiles.countText(rows.count))
+                if model.drive != nil {
+                    LazyVStack(spacing: FlayerSpace.sm) {
+                        ForEach(rows) { row in
+                            TitleDetailFileRowView(row: row, drive: model.drive, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
+                        }
+                    }
+                } else {
+                    VStack(spacing: FlayerSpace.sm) {
+                        ForEach(rows) { row in
+                            TitleDetailFileRowView(row: row, drive: nil, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: width, alignment: .leading)
+        }
+    }
+
+    // MARK: Episodes
+
+    @ViewBuilder private var episodes: some View {
+        if let group = selectedGroup {
+            let options = TitleDetailEpisodes.options(local)
+            let number = group.seasonNumber
+            let season = number.flatMap { model.seasonData[$0] }
+            let tmdbReady = model.tmdb != nil
+            let isDrive = model.drive != nil
+            let episodesHeading = isDrive ? FL("剧集", context: "episodes") : FL("剧集")
+            let rows = TitleDetailEpisodes.rows(group: group, local: local, season: season, tmdbReady: tmdbReady, missing: model.missing,
+                                                driveFacts: { model.drive?.episodeFacts(for: $0) })
+            let summary = TitleDetailEpisodes.summary(group: group, local: local, tmdbSeason: number.flatMap { model.tmdb?.seasonCount($0) },
+                                                     showsSeasonName: !options.isEmpty)
+            Section {
+                TitleDetailEpisodeList(rows: rows, compact: compact, model: model, session: session, groupID: group.id,
+                                       play: { play(fileID: $0, fromStart: $1) }, reveal: { reveal(fileID: $0) })
+                    .frame(maxWidth: width, alignment: .leading)
+                    .padding(.top, -FlayerSpace.xl)
+            } header: {
+                VStack(alignment: .leading, spacing: FlayerSpace.control) {
+                    HStack(alignment: .center, spacing: FlayerSpace.lg) {
+                        FlayerSectionHeader(title: episodesHeading, count: (!isDrive && options.isEmpty) ? TitleDetailFormat.count(local.files.count) : nil)
+                            .fixedSize(horizontal: true, vertical: false)
+                        if !options.isEmpty {
+                            FlayerFittingSegmented(label: episodesHeading, selection: Binding(get: { group.id }, set: { model.select(season: $0) }),
+                                                   items: options.map { FlayerSegmentItem(value: $0.id, title: $0.title) }, menuForm: .compact)
+                                .frame(maxWidth: FlayerMetrics.detailSeasonPickerMaxWidth)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                    if !summary.isEmpty { Text(summary).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }
+                }
+                .padding(.vertical, FlayerSpace.sm)
+                .frame(maxWidth: width, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if isOverlay {
+                        Color.clear
+                    } else {
+                        FlayerPalette.Surface.background.padding(.horizontal, -FlayerMetrics.homeMargin)
+                    }
+                }
+            }
+        }
+    }
+
+    private var selectedGroup: TitleDetailSeason? {
+        let id = model.selectedSeason ?? TitleDetailEpisodes.initialSeason(local)
+        return local.seasons.first { $0.id == id } ?? local.seasons.first
+    }
+
+    // MARK: Actions
+
+    private func play(fileID: Int64, fromStart: Bool) {
+        guard let file = local.files.first(where: { $0.id == fileID }), !model.missing.contains(fileID) else { return }
+        model.play(fromStart ? file.playFromStartRequest : file.continueRequest, session: session)
+    }
+
+    private func reveal(fileID: Int64) {
+        guard let file = local.files.first(where: { $0.id == fileID }), file.url.isFileURL else { return }
+        session.home.revealer([file.url])
+    }
+}
+
+// MARK: - Cast
+
+struct TitleDetailCastRow: View {
+    let items: [TitleDetailCast.Item]
+    let images: [TMDBDetailImage: NSImage]
+    let available: CGFloat
+
+    @StateObject private var firstVisible = FlayerLocal(0)
+    @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    private var itemWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailCastItemWidth, scale: textScale) }
+    private var pitch: CGFloat { itemWidth + FlayerMetrics.detailCastGap }
+    private var overflows: Bool { TitleDetailLayout.castOverflows(count: items.count, itemWidth: itemWidth, available: available) }
+    private var visibleCount: Int { max(Int((available + FlayerMetrics.detailCastGap) / pitch), 1) }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack {
+                FlayerScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: FlayerMetrics.detailCastGap) {
+                        ForEach(items) { item in
+                            TitleDetailCastItem(item: item, image: item.profile.flatMap { images[$0] }, width: itemWidth).id(item.id)
+                        }
+                    }
+                    .padding(.vertical, FlayerSpace.xxs)
+                }
+                .onScrollGeometryChange(for: Int.self, of: { Int(($0.contentOffset.x + pitch / 2) / max(pitch, 1)) }, action: { _, index in
+                    if firstVisible.value != index { firstVisible.value = index }
+                })
+                .mask(fade)
+                if overflows { chevrons { proxy.scrollTo($0, anchor: .leading) } }
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    /// The trailing 60 pt of an overflowing row fade into the page.
+    @ViewBuilder private var fade: some View {
+        if overflows {
+            HStack(spacing: 0) {
+                Rectangle().fill(Color.black)
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: FlayerMetrics.detailCastFade)
+            }
+        } else {
+            Rectangle().fill(Color.black)
+        }
+    }
+
+    private func chevrons(scrollTo: @escaping (Int) -> Void) -> some View {
+        HStack {
+            if firstVisible.value > 0 {
+                FlayerIconButton(symbol: "chevron.left", label: FL("上一页演职员"), size: FlayerMetrics.iconButton) { page(by: -visibleCount, scrollTo: scrollTo) }
+                    .background(Circle().fill(FlayerPalette.Surface.background))
+            }
+            Spacer(minLength: 0)
+            FlayerIconButton(symbol: "chevron.right", label: FL("更多演职员"), size: FlayerMetrics.iconButton) { page(by: visibleCount, scrollTo: scrollTo) }
+                .background(Circle().fill(FlayerPalette.Surface.background))
+        }
+        .frame(height: FlayerMetrics.detailCastAvatar, alignment: .center)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .padding(.top, FlayerSpace.xxs)
+    }
+
+    private func page(by delta: Int, scrollTo: (Int) -> Void) {
+        let target = min(max(firstVisible.value + delta, 0), items.count - 1)
+        withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { scrollTo(target) }
+    }
+}
+
+struct TitleDetailCastItem: View {
+    let item: TitleDetailCast.Item
+    let image: NSImage?
+    let width: CGFloat
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: FlayerSpace.gap) {
+            ZStack {
+                Circle().fill(FlayerPalette.selectedFill)
+                Text(item.initial).flayerFont(size: FlayerMetrics.detailCastInitial, weight: .semibold).foregroundStyle(FlayerPalette.textTertiary)
+                if let image {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                }
+            }
+            .frame(width: FlayerMetrics.detailCastAvatar, height: FlayerMetrics.detailCastAvatar)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+            .accessibilityHidden(true)
+            VStack(spacing: FlayerSpace.xxs) {
+                Text(item.name).flayerFont(.cardCaption, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                if let role = item.role {
+                    Text(role).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .frame(width: width)
+        }
+        .frame(width: width)
+        .help(item.role.map { item.name + " " + $0 } ?? item.name)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.name)
+        .accessibilityValue(item.role ?? "")
+    }
+}
+
+/// Five avatars and two bars in the cast's place while TMDB data loads.
+struct TitleDetailCastSkeleton: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: FlayerMetrics.detailCastGap) {
+            ForEach(0..<5, id: \.self) { _ in
+                VStack(spacing: FlayerSpace.gap) {
+                    Circle().fill(FlayerPalette.selectedFill).frame(width: FlayerMetrics.detailCastAvatar, height: FlayerMetrics.detailCastAvatar)
+                    RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.selectedFill)
+                        .frame(width: FlayerMetrics.detailCastSkeletonWide, height: FlayerMetrics.detailSkeletonBar)
+                    RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.selectedFill)
+                        .frame(width: FlayerMetrics.detailCastSkeletonNarrow, height: FlayerMetrics.detailSkeletonBar)
+                }
+                .frame(width: FlayerMetrics.detailCastItemWidth)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(TitleDetailText.loading)
+    }
+}
+
+// MARK: - Details
+
+struct TitleDetailInfoPanel: View {
+    let rows: [(label: String, value: String)]
+    let innerWidth: CGFloat
+
+    var body: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: FlayerSpace.xl, alignment: .topLeading), count: TitleDetailLayout.detailColumns(innerWidth: innerWidth))
+        LazyVGrid(columns: columns, alignment: .leading, spacing: FlayerMetrics.detailInfoRowGap) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                    Text(row.label).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    Text(row.value).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal).padding(.vertical, FlayerSpace.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+    }
+}
+
+// MARK: - Files
+
+struct TitleDetailFileRowView: View {
+    let row: TitleDetailFiles.Row
+    var drive: DriveDetailBinding? = nil
+    let play: (Bool) -> Void
+    let reveal: () -> Void
+
+    @StateObject private var hovering = FlayerLocal(false)
+    @StateObject private var anchor = HomeMenuAnchor()
+    @Bindable private var preferences = FlayerPreferencesStore.shared
+    @FocusState private var focused: Bool
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
+    private var menu: [TitleDetailRowMenu.Entry] {
+        TitleDetailRowMenu.entries(isMissing: row.isMissing, offersFromStart: true, canReveal: row.canReveal,
+                                   marking: row.isDrive ? .init(isWatched: row.isWatched) : nil)
+    }
+    private var markingOn: Bool {
+        guard let drive else { return false }
+        _ = preferences.value.persistHistory
+        return drive.historyOn()
+    }
+
+    private func run(_ entry: TitleDetailRowMenu.Entry) {
+        switch entry {
+        case .play: play(false)
+        case .playFromStart: play(true)
+        case .reveal: reveal()
+        case .markWatched: drive?.mark(fileID: row.id, watched: true)
+        case .markUnwatched: drive?.mark(fileID: row.id, watched: false)
+        case .copyName: drive?.copyFileName(fileID: row.id)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: FlayerMetrics.actionCardGap) {
+            RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill)
+                .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
+                .overlay(Image(systemName: "film").font(.flayerGlyph(FlayerMetrics.actionIconSymbolSize)).foregroundStyle(FlayerPalette.textSecondary))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                Text(row.name).flayerFont(.rowLabel).foregroundStyle(row.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textPrimary)
+                    .lineLimit(1).truncationMode(.middle)
+                if row.isMissing {
+                    HStack(spacing: FlayerSpace.gap) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(11)).foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+                        Text(TitleDetailFiles.missingLine(folder: row.folder)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                } else {
+                    if let folder = row.folder { FlayerPathLabel(path: folder, style: .cardCaption, maxLines: 1, tone: .secondary) }
+                    FlayerFlowLayout(spacing: FlayerSpace.gap) {
+                        ForEach(Array(row.badges.enumerated()), id: \.offset) { _, badge in FlayerBadge(text: badge) }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            if row.canReveal {
+                FlayerIconButton(symbol: "folder", label: FL("在访达中显示"), size: FlayerMetrics.iconButton, action: reveal).focusable(false)
+            }
+        }
+        .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal).padding(.vertical, FlayerSpace.pill)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(hovering.value && !row.isMissing ? AnyShapeStyle(FlayerPalette.fillSubtle) : AnyShapeStyle(FlayerPalette.quietFill)))
+        .contentShape(shape)
+        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.md), isFocused: focused))
+        .overlay { if row.isPinned { shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth).allowsHitTesting(false) } }
+        .onHover { hovering.value = $0 }
+        .onTapGesture { if !row.isMissing { play(false) } }
+        .focusable(!row.isMissing)
+        .focused($focused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.return], phases: .down) { press in
+            guard !row.isMissing else { return .handled }
+            play(press.modifiers.contains(.command))
+            return .handled
+        }
+        .background(HomeMenuAnchorView(anchor: anchor))
+        .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
+            guard !menu.isEmpty else { return .handled }
+            anchor.popUp(groups: [menu.filter { markingOn || !TitleDetailRowMenu.isMarking($0) }.map { entry in (title: TitleDetailRowMenu.title(of: entry), run: { run(entry) }) }])
+            return .handled
+        }
+        .contextMenu {
+            ForEach(menu, id: \.self) { entry in
+                Button(TitleDetailRowMenu.title(of: entry)) { run(entry) }.disabled(TitleDetailRowMenu.isMarking(entry) && !markingOn)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.name)
+        .accessibilityValue(row.isMissing ? FL("找不到文件") : row.badges.joined(separator: ", "))
+        .accessibilityAction(named: Text(FL("播放"))) { if !row.isMissing { play(false) } }
+        .accessibilityAction(named: Text(TitleDetailText.playFromStart)) { if !row.isMissing { play(true) } }
+        .accessibilityAction(named: Text(FL("在访达中显示"))) { if row.canReveal { reveal() } }
+        .modifier(DriveRowMarkAccessibilityAction(isDrive: row.isDrive, isWatched: row.isWatched, markingOn: markingOn) {
+            drive?.mark(fileID: row.id, watched: !row.isWatched)
+        })
+    }
+}
+
+/// Attaches the mark-watched VoiceOver action only to drive rows so library title pages never list a dead action.
+private struct DriveRowMarkAccessibilityAction: ViewModifier {
+    let isDrive: Bool
+    let isWatched: Bool
+    let markingOn: Bool
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if isDrive {
+            content.accessibilityAction(named: Text(isWatched ? FL("标记为未看") : FL("标记为已看"))) {
+                if markingOn { action() }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Episodes
+
+/// The rows of the selected season. The list is one stop of the Tab order (the focused row, or the first one); the arrow keys, Home,
+/// End and the page keys move between rows. The list is lazy, so a key asks for a row by writing its id to `pending`: the row takes
+/// focus when it has been built (and is the entry), the way the wall grid does for tiles.
+struct TitleDetailEpisodeList: View {
+    let rows: [TitleDetailEpisodes.Row]
+    let compact: Bool
+    @ObservedObject var model: TitleDetailModel
+    let session: FlayerSession
+    let groupID: TitleDetailSeason.ID
+    let play: (Int64, Bool) -> Void
+    let reveal: (Int64) -> Void
+
+    @FocusState private var focused: Int64?
+    @StateObject private var pending = FlayerLocal<Int64?>(nil)
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    /// The row that stands for the list in the Tab order: the one a key asked for, else the one that has focus, else the next-up row,
+    /// else the first. A row that is missing never takes focus.
+    private var entry: Int64? {
+        pending.value ?? focused ?? rows.first(where: { $0.isPinned && !$0.isMissing })?.id ?? rows.first(where: { $0.isNextUp && !$0.isMissing })?.id
+            ?? rows.first(where: { !$0.isMissing })?.id
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            LazyVStack(spacing: FlayerMetrics.detailEpisodeRowGap) {
+                ForEach(rows) { row in
+                    TitleDetailEpisodeRowView(row: row, compact: compact, model: model, isEntry: row.id == entry, focus: $focused, pending: pending,
+                                              play: { play(row.id, $0) }, reveal: { reveal(row.id) })
+                        .id(row.id)
+                }
+            }
+            .id(groupID)
+            .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+            .onAppear { scrollToPinned { proxy.scrollTo($0, anchor: UnitPoint(x: 0.5, y: 0.35)) } }
+            .focusSection()
+            .onChange(of: groupID) { pending.value = nil }
+            .onKeyPress(keys: [.upArrow, .downArrow, .home, .end, .pageUp, .pageDown]) { press in
+                let playable = rows.filter { !$0.isMissing }
+                guard let current = pending.value ?? focused, let index = playable.firstIndex(where: { $0.id == current }) else { return .ignored }
+                let key: TitleDetailListKeys.Key
+                switch press.key {
+                case .upArrow: key = .up
+                case .downArrow: key = .down
+                case .home: key = .home
+                case .end: key = .end
+                case .pageUp: key = .pageUp
+                default: key = .pageDown
+                }
+                guard let next = TitleDetailListKeys.move(from: index, count: playable.count, key: key, page: 6) else { return .handled }
+                let id = playable[next].id
+                pending.value = id
+                // The focused row is kept clear of the pinned header: it is brought in below it.
+                withAnimation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.35))
+                }
+                return .handled
+            }
+        }
+    }
+}
+
+extension TitleDetailEpisodeList {
+    /// A drive page opened on a file far down its folder brings that row into view (drive-browser spec 5.2); a row among the first ones is
+    /// on screen already. A snapshot is photographed where it stands.
+    fileprivate func scrollToPinned(_ scroll: @escaping (Int64) -> Void) {
+        guard !FlayerSnapshotMode.isActive, let index = rows.firstIndex(where: \.isPinned), DriveDetailText.scrollsToPinned(index: index) else { return }
+        let id = rows[index].id
+        DispatchQueue.main.async { scroll(id) }
+    }
+}
+
+struct TitleDetailEpisodeRowView: View {
+    let row: TitleDetailEpisodes.Row
+    let compact: Bool
+    @ObservedObject var model: TitleDetailModel
+    let isEntry: Bool
+    let focus: FocusState<Int64?>.Binding
+    let pending: FlayerLocal<Int64?>
+    let play: (Bool) -> Void
+    let reveal: () -> Void
+
+    @StateObject private var hovering = FlayerLocal(false)
+    @StateObject private var anchor = HomeMenuAnchor()
+    @Bindable private var preferences = FlayerPreferencesStore.shared
+    @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
+    /// Drive episode rows without an overview tighten their still to 112 × 63 so rows do not leave empty space below the caption.
+    private var tightDriveRow: Bool { row.isDrive && row.overview == .none }
+    private var stillSize: CGSize { TitleDetailLayout.stillSize(compact: compact || tightDriveRow) }
+    private var statusWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailEpisodeStatusWidth, scale: textScale) }
+    private var playTitle: String { row.isResumable ? TitleDetailText.resume : FL("播放") }
+    private var menu: [TitleDetailRowMenu.Entry] {
+        TitleDetailRowMenu.entries(isMissing: row.isMissing, offersFromStart: row.isResumable, canReveal: row.canReveal,
+                                   marking: row.isDrive ? .init(isWatched: row.isWatched) : nil)
+    }
+    private var markingOn: Bool {
+        guard let drive = model.drive else { return false }
+        _ = preferences.value.persistHistory
+        return drive.historyOn()
+    }
+
+    private func run(_ entry: TitleDetailRowMenu.Entry) {
+        switch entry {
+        case .play: play(false)
+        case .playFromStart: play(true)
+        case .reveal: reveal()
+        case .markWatched: model.drive?.mark(fileID: row.id, watched: true)
+        case .markUnwatched: model.drive?.mark(fileID: row.id, watched: false)
+        case .copyName: model.drive?.copyFileName(fileID: row.id)
+        }
+    }
+
+    /// A key asked for this row: it takes focus once it is built and has become the entry (a row that is already on screen sees `isEntry`
+    /// change, a row that was not built yet is built with it set).
+    private func claimFocusIfAsked() {
+        guard pending.value == row.id, isEntry, !row.isMissing else { return }
+        focus.wrappedValue = row.id
+        pending.value = nil
+    }
+
+    private var fill: AnyShapeStyle {
+        if row.isNextUp { return AnyShapeStyle(FlayerPalette.selectedFill) }
+        return hovering.value && !row.isMissing ? AnyShapeStyle(FlayerPalette.fillHover) : AnyShapeStyle(Color.clear)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: FlayerSpace.lg) {
+            still
+            VStack(alignment: .leading, spacing: FlayerMetrics.detailEpisodeTextGap) {
+                if row.isNextUp { nextUpEyebrow }
+                Text(row.title).flayerFont(.cardTitle).foregroundStyle(row.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textPrimary)
+                    .lineLimit(1).truncationMode(.tail)
+                caption
+                if !row.badges.isEmpty && !row.isMissing {
+                    FlayerFlowLayout(spacing: FlayerSpace.gap) { ForEach(Array(row.badges.enumerated()), id: \.offset) { _, badge in FlayerBadge(text: badge) } }
+                        .padding(.top, 1)
+                }
+                overview
+                if compact && row.isNextUp && !row.isMissing { nextUpButton.padding(.top, FlayerSpace.xs) }
+            }
+            .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
+            Spacer(minLength: 0)
+            if !compact { statusColumn }
+        }
+        .padding(FlayerMetrics.detailEpisodeRowPadding)
+        .frame(maxWidth: .infinity, minHeight: (compact || tightDriveRow) ? stillSize.height + FlayerMetrics.detailEpisodeRowPadding * 2 : FlayerMetrics.detailEpisodeRowMinHeight, alignment: .topLeading)
+        .background(shape.fill(fill))
+        .contentShape(shape)
+        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.md), isFocused: focus.wrappedValue == row.id))
+        .overlay { if row.isPinned { shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth).allowsHitTesting(false) } }
+        .onHover { hovering.value = $0 }
+        .onTapGesture { if !row.isMissing { play(false) } }
+        .focusable(isEntry && !row.isMissing)
+        .focused(focus, equals: row.id)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.return], phases: .down) { press in
+            guard !row.isMissing else { return .handled }
+            play(press.modifiers.contains(.command))
+            return .handled
+        }
+        .onAppear { claimFocusIfAsked() }
+        .onChange(of: isEntry) { claimFocusIfAsked() }
+        .background(HomeMenuAnchorView(anchor: anchor))
+        .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
+            guard !menu.isEmpty else { return .handled }
+            anchor.popUp(groups: [menu.filter { markingOn || !TitleDetailRowMenu.isMarking($0) }.map { entry in (title: TitleDetailRowMenu.title(of: entry), run: { run(entry) }) }])
+            return .handled
+        }
+        .contextMenu {
+            ForEach(menu, id: \.self) { entry in
+                Button(TitleDetailRowMenu.title(of: entry)) { run(entry) }.disabled(TitleDetailRowMenu.isMarking(entry) && !markingOn)
+            }
+        }
+        .task(id: row.localFrame) { if model.drive == nil, row.still == nil, let frame = row.localFrame { model.requestFrame(frame) } }
+        .task(id: row.still) { if let still = row.still { model.request(still, width: FlayerMetrics.detailStillPixelWidth) } }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityValue(row.accessibilityValue)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text(FL("播放"))) { if !row.isMissing { play(false) } }
+        .accessibilityAction(named: Text(TitleDetailText.playFromStart)) { if !row.isMissing && row.isResumable { play(true) } }
+        .accessibilityAction(named: Text(FL("在访达中显示"))) { if row.canReveal { reveal() } }
+        .modifier(DriveRowMarkAccessibilityAction(isDrive: row.isDrive, isWatched: row.isWatched, markingOn: markingOn) {
+            model.drive?.mark(fileID: row.id, watched: !row.isWatched)
+        })
+    }
+
+    // MARK: Parts
+
+    private var stillImage: NSImage? {
+        if let still = row.still, let image = model.images[still] { return image }
+        return row.localFrame.flatMap { model.frames[$0] }
+    }
+
+    @ViewBuilder private var still: some View {
+        if let drivePicture = model.drivePicture(for: row.id, order: row.order) {
+            DriveDetailStillFace(picture: drivePicture, size: stillSize, progress: row.progress, isWatched: row.status == .watched, isMissing: row.isMissing)
+                .id(ObjectIdentifier(drivePicture))
+        } else {
+            stillBox(image: stillImage)
+        }
+    }
+
+    private func stillBox(image: NSImage?) -> some View {
+        ZStack {
+            Rectangle().fill(FlayerPalette.fillHover)
+                .overlay(Image(systemName: "film").font(.flayerGlyph(FlayerMetrics.posterPlaceholderGlyph)).foregroundStyle(FlayerPalette.textTertiary))
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+            }
+        }
+        .frame(width: stillSize.width, height: stillSize.height)
+        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
+        .overlay(alignment: .bottom) {
+            if let progress = row.progress, progress > 0 {
+                HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
+                                height: FlayerMetrics.posterProgressHeight, rounded: false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if row.status == .watched {
+                Image(systemName: "checkmark").font(.flayerGlyph(FlayerMetrics.posterBadgeGlyph, weight: .bold)).foregroundStyle(FlayerPalette.OnImage.badgeGlyph)
+                    .frame(width: FlayerMetrics.posterBadge, height: FlayerMetrics.posterBadge).background(Circle().fill(FlayerPalette.OnImage.badgeFill))
+                    .padding(FlayerMetrics.posterBadgeInset)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+        .opacity(row.isMissing ? 0.5 : 1)
+        .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: image.map(ObjectIdentifier.init))
+    }
+
+    @ViewBuilder private var caption: some View {
+        if row.isMissing {
+            HStack(spacing: FlayerSpace.gap) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(11)).foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+                Text(TitleDetailFiles.missingLine(folder: row.folder)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        } else {
+            HStack(spacing: FlayerSpace.md) {
+                Text(row.caption).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
+                if compact, let status = statusText {
+                    Text(status).flayerFont(.cardCaption, emphasized: true).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var overview: some View {
+        switch row.overview {
+        case .text(let text):
+            Text(text).flayerFont(.body).foregroundStyle(FlayerPalette.textSecondary).lineSpacing(3).lineLimit(compact ? 1 : 2).truncationMode(.tail)
+                .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
+        case .placeholder:
+            Text(FL("暂无本集简介")).flayerFont(.body).foregroundStyle(FlayerPalette.textTertiary).lineLimit(1)
+        case .none:
+            EmptyView()
+        }
+    }
+
+    private var statusText: String? {
+        switch row.status {
+        case .watched: return FL("已看完")
+        case .remaining(let text): return text
+        case .none: return nil
+        }
+    }
+
+    /// 接着看 in the primary text colour (the accent colour is only 3:1 on the selected fill, and this is small text) with an accent dot.
+    private var nextUpEyebrow: some View {
+        HStack(spacing: FlayerSpace.gap) {
+            Circle().fill(FlayerPalette.accent).frame(width: FlayerMetrics.detailNextUpMarker, height: FlayerMetrics.detailNextUpMarker).accessibilityHidden(true)
+            Text(TitleDetailText.nextUp).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textPrimary)
+        }
+    }
+
+    private var nextUpButton: some View {
+        FlayerPillButton(title: playTitle, symbol: "play.fill", style: .prominent, size: .compact) { play(false) }.focusable(false)
+    }
+
+    private var statusColumn: some View {
+        VStack(alignment: .trailing, spacing: FlayerSpace.gap) {
+            if row.isNextUp && !row.isMissing {
+                nextUpButton
+            } else if !row.isMissing {
+                // Always laid out, so that the status text under it does not jump when the pointer arrives.
+                let shown = hovering.value
+                FlayerIconButton(symbol: "play.fill", label: TitleDetailEpisodes.playLabel(for: row), size: FlayerMetrics.iconButton) { play(false) }.focusable(false)
+                    .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
+                    .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
+            }
+            if let status = statusText {
+                Text(status).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+            }
+        }
+        .frame(width: statusWidth, alignment: .trailing)
+    }
+}
+
+/// Observes a per-row `DriveTilePicture` so drive detail rows follow the 250 ms rule, shared 60-request gate,
+/// cancel on disappear, and drop decoded images when scrolled off screen.
+private struct DriveDetailStillFace: View {
+    @ObservedObject var picture: DriveTilePicture
+    let size: CGSize
+    let progress: Double?
+    let isWatched: Bool
+    let isMissing: Bool
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(FlayerPalette.fillHover)
+                .overlay(Image(systemName: "film").font(.flayerGlyph(FlayerMetrics.posterPlaceholderGlyph)).foregroundStyle(FlayerPalette.textTertiary))
+            if let image = picture.image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
+        .overlay(alignment: .bottom) {
+            if let progress, progress > 0 {
+                HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
+                                height: FlayerMetrics.posterProgressHeight, rounded: false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isWatched {
+                Image(systemName: "checkmark").font(.flayerGlyph(FlayerMetrics.posterBadgeGlyph, weight: .bold)).foregroundStyle(FlayerPalette.OnImage.badgeGlyph)
+                    .frame(width: FlayerMetrics.posterBadge, height: FlayerMetrics.posterBadge).background(Circle().fill(FlayerPalette.OnImage.badgeFill))
+                    .padding(FlayerMetrics.posterBadgeInset)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+        .opacity(isMissing ? 0.5 : 1)
+        .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: picture.image.map(ObjectIdentifier.init))
+        .onAppear { picture.appear() }
+        .onDisappear { picture.disappear() }
+    }
+}

@@ -112,16 +112,25 @@ final class WhisperModelListModel: ObservableObject {
     }
 
     @Published private(set) var rows: [WhisperInstalledModel] = []
+    /// The models the search found on this Mac (the same list the transcription panel shows). Flayer's own copies are in `rows` too.
+    @Published private(set) var inventory: WhisperModelInventory?
+    @Published private(set) var isSearching = false
     @Published var message: String?
+    /// The settings page searches the known folders when it appears; a snapshot or a test turns that off and injects the result.
+    var searchesOnAppear = true
     let folder: URL
     private let usage: WhisperModelUsage
     private let listFiles: (URL) -> [WhisperFolderFile]
     private let removeFile: (URL) throws -> Void
+    /// The search of the known folders; a test hands in one over a temporary folder so that nothing outside it is read.
+    private let discovery: WhisperModelDiscovery
 
     init(folder: URL = WhisperModelLayout.defaultModelFolder, usage: WhisperModelUsage = .shared,
+         discovery: WhisperModelDiscovery = .shared,
          listFiles: @escaping (URL) -> [WhisperFolderFile] = { WhisperProvisioning.files(in: $0) },
          removeFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         self.folder = folder
+        self.discovery = discovery
         self.usage = usage
         self.listFiles = listFiles
         self.removeFile = removeFile
@@ -129,6 +138,25 @@ final class WhisperModelListModel: ObservableObject {
     }
 
     func refresh() { rows = WhisperModelListing.rows(folder: folder, files: listFiles(folder)) }
+
+    /// Models found outside Flayer's folder: usable in place, never deleted from here.
+    var discovered: [WhisperAvailableModel] {
+        (inventory?.models ?? []).filter { if case .discovered = $0.source { return true } else { return false } }
+    }
+
+    /// The search result of a file in Flayer's folder (verified by its hash), for the badge of its row.
+    func available(_ row: WhisperInstalledModel) -> WhisperAvailableModel? {
+        inventory?.models.first { $0.url.standardizedFileURL == row.url.standardizedFileURL }
+    }
+
+    func apply(_ inventory: WhisperModelInventory) { self.inventory = inventory }
+
+    /// Searches the known folders (the panel's search); nothing is deleted or moved.
+    func search() async {
+        isSearching = true
+        defer { isSearching = false }
+        if let found = try? await discovery.refresh() { inventory = found }
+    }
 
     func isInUse(_ row: WhisperInstalledModel) -> Bool { usage.isInUse(row.url) }
 

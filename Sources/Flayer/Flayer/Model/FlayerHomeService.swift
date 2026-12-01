@@ -33,6 +33,7 @@ final class FlayerHomeService {
     let preferences: FlayerPreferencesStore
     let model: FlayerHomeModelStore
     let posters: FlayerPosterStore
+    let titleDetail: FlayerTitleDetailService
     let resolver: ArtworkResolver?
     /// nil in an isolated run, or when the owner passed none.
     let online: OnlineArtworkService?
@@ -44,8 +45,12 @@ final class FlayerHomeService {
     /// Clears the playlist thumbnail cache (the other cache the 清除缩略图缓存 command empties).
     var thumbnailCacheClearer: @MainActor () -> Void
     private let transcriptCache: FlayerTranscriptCache?
+    private let translationCacheDirectory: @MainActor () -> URL?
     private let classicRecentURLsClearer: @MainActor () -> Void
     private let playlistAutosaveClearer: @MainActor () -> Void
+    private let artworkPlaybackCaptureInvalidator: @MainActor () -> Void
+    /// Clears the byte cache of network videos (cached bytes reveal what was watched).
+    private let remoteCacheClearer: @MainActor () -> Void
 
     private var started = false
     private var applying: Task<Void, Never>?
@@ -63,21 +68,35 @@ final class FlayerHomeService {
          opener: @escaping (FlayerOpenRequest) -> Void = { _ in },
          revealer: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
          thumbnailCacheClearer: @escaping @MainActor () -> Void = {}, transcriptCache: FlayerTranscriptCache? = nil,
+         translationCacheDirectory: @escaping @MainActor () -> URL? = { nil },
          classicRecentURLsClearer: @escaping @MainActor () -> Void = {},
-         playlistAutosaveClearer: @escaping @MainActor () -> Void = {}) {
+         playlistAutosaveClearer: @escaping @MainActor () -> Void = {},
+         artworkPlaybackCaptureInvalidator: @escaping @MainActor () -> Void = {},
+         remoteCacheClearer: @escaping @MainActor () -> Void = {}) {
         self.library = library
-        self.preferences = preferences ?? .shared
+        let preferences = preferences ?? .shared
+        let isPassive = isPassive ?? FlayerSnapshotMode.isActive
+        self.preferences = preferences
         self.online = online
         self.resolver = library.artworkResolver
         self.model = FlayerHomeModelStore(library: library, builder: builder)
-        self.posters = FlayerPosterStore(artworkStore: library.artworkStore, resolver: library.artworkResolver,
-                                         byteLimit: posterByteLimit ?? FlayerPosterStore.defaultByteLimit, isPassive: isPassive ?? FlayerSnapshotMode.isActive)
+        let artworkStore = library.artworkStore
+        let posters = FlayerPosterStore(artworkStore: artworkStore, resolver: library.artworkResolver,
+                                        byteLimit: posterByteLimit ?? FlayerPosterStore.defaultByteLimit, isPassive: isPassive)
+        self.posters = posters
+        let detailReader = TitleDetailLocalReader(databaseURL: library.databaseURL, fileExists: builder.fileExists, acceptsRemote: builder.acceptsRemote)
+        self.titleDetail = FlayerTitleDetailService(reader: detailReader, store: artworkStore, posters: posters, online: online,
+                                                   allowsMatching: { preferences.value.onlinePosterMatching },
+                                                   recordsHistory: { preferences.value.persistHistory }, isPassive: isPassive)
         self.opener = opener
         self.revealer = revealer
         self.thumbnailCacheClearer = thumbnailCacheClearer
         self.transcriptCache = transcriptCache
+        self.translationCacheDirectory = translationCacheDirectory
         self.classicRecentURLsClearer = classicRecentURLsClearer
         self.playlistAutosaveClearer = playlistAutosaveClearer
+        self.remoteCacheClearer = remoteCacheClearer
+        self.artworkPlaybackCaptureInvalidator = artworkPlaybackCaptureInvalidator
         applyPreferences()
     }
 
@@ -96,7 +115,7 @@ final class FlayerHomeService {
         preferenceTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let store = self?.applyPreferencesReturningStore() else { return }
-                await FlayerObservation.nextChange { _ = store.value.persistHistory; _ = store.value.onlinePosterMatching }
+                await FlayerObservation.nextChange { _ = store.value.persistHistory; _ = store.value.onlinePosterMatching; _ = store.value.driveFrameReading }
             }
         }
         configurationObserver = NotificationCenter.default.addObserver(forName: OnlinePosterSettingsModel.changedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -110,6 +129,9 @@ final class FlayerHomeService {
     func applyPreferences() {
         let recordsHistory = preferences.value.persistHistory
         let matching = preferences.value.onlinePosterMatching
+        let frameReading = preferences.value.driveFrameReading
+        library.artworkStore?.setFrameWorkEnabled(recordsHistory)
+        if !recordsHistory { library.cancelPlaybackMetadataProbes() }
         posters.recordsHistory = recordsHistory
         let active = online?.isolated == false && matching && recordsHistory
         if posters.onlineActive != active {
@@ -121,6 +143,7 @@ final class FlayerHomeService {
         applying = Task { [online] in
             await previous?.value
             await resolver.setRecordsHistory(recordsHistory)
+            await resolver.setDriveFrameReading(frameReading)
             if let online { await resolver.applyOnline(online, switchOn: matching) } else { await resolver.setProviders([]); await resolver.setOnlineEnabled(false) }
         }
     }
@@ -158,6 +181,7 @@ final class FlayerHomeService {
     /// Returns once the resolver has the switch, so a search made right after finds matching on.
     func turnOnOnlineMatching() async {
         preferences.value.onlinePosterMatching = true
+        preferences.value.onlinePosterNoticeVersion = FlayerPreferences.currentOnlinePosterNoticeVersion
         preferences.value.onlinePosterNoticeDismissed = true
         applyPreferences()
         await settled()
@@ -168,12 +192,14 @@ final class FlayerHomeService {
     /// 清除播放历史: the history, the recent list and everything the wall derived from it (identification rows, automatic posters);
     /// the home screen is empty afterwards. Favorites and bookmarks stay.
     func clearPlayHistory() {
-        library.clearHistory()
+        artworkPlaybackCaptureInvalidator()
+        library.clearHistory(translationCacheDirectory: translationCacheDirectory())
         classicRecentURLsClearer()
         playlistAutosaveClearer()
         thumbnailCacheClearer()
         transcriptCache?.clear()
-        posters.invalidateAll()
+        remoteCacheClearer()
+        posters.discardHistory()
         model.refresh()
     }
 
@@ -183,6 +209,26 @@ final class FlayerHomeService {
         library.artworkStore?.clearCache()
         posters.invalidateAll()
         model.refresh()
+    }
+
+    // MARK: Playback artwork
+
+    func artworkPlaybackOpened(_ url: URL) {
+        guard preferences.value.persistHistory else { return }
+        posters.playbackOpened(url)
+    }
+
+    @discardableResult
+    func artworkPlaybackFrame(_ frame: RGBFrame, for url: URL, generation: Int) -> Task<Void, Never>? {
+        guard preferences.value.persistHistory, !posters.isPassive,
+              let resolver, let store = library.artworkStore, store.currentGeneration == generation,
+              let token = store.frameWorkToken else { return nil }
+        return Task { [weak self] in
+            guard await resolver.offerPlaybackFrame(frame, for: url, generation: generation, frameToken: token),
+                  let self, self.preferences.value.persistHistory,
+                  store.currentGeneration == generation, store.frameWorkToken == token else { return }
+            self.posters.playbackFrameAvailable(for: url)
+        }
     }
 
     // MARK: Per-title actions

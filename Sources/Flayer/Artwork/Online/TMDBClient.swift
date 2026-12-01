@@ -7,7 +7,7 @@ import Foundation
 /// the configuration cannot be read, `https://image.tmdb.org/t/p/` and `w500`). The key travels only in the query of
 /// the request to the API host. A 401 turns the client off for the rest of its life without any message: later lookups
 /// throw `unavailable` at once and send nothing.
-public final class TMDBClient: OnlineArtworkClient, @unchecked Sendable {
+public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @unchecked Sendable {
     public let service = ArtworkService.tmdb
     public let queue: ArtworkRequestQueue
     public let clock: any ArtworkClock
@@ -52,14 +52,49 @@ public final class TMDBClient: OnlineArtworkClient, @unchecked Sendable {
         return ArtworkURL.make(host: service.apiHost, path: media == .movie ? "/3/search/movie" : "/3/search/tv", query: items)
     }
 
-    private func send(_ url: URL) async throws -> Any {
-        do { return try await fetchJSON(url) } catch ArtworkOnlineError.unauthorized {
+    private func send(_ url: URL, maySend: (@Sendable () async -> Bool)? = nil) async throws -> Any {
+        do { return try await fetchJSON(url, maySend: maySend) } catch ArtworkOnlineError.unauthorized {
             turnOff()
             throw ArtworkOnlineError.unavailable
         }
     }
 
+    func detailCacheDataIsSafe(_ data: Data) -> Bool { data.range(of: Data(secret.reveal().utf8)) == nil }
+
+    /// The existing v3 key is confined to the exact TMDB API request. Errors from an injected transport may carry URLs,
+    /// so callers of the detail service get only the artwork error vocabulary.
+    func detailJSON(path: String, language: String, maySend: @escaping @Sendable () async -> Bool) async throws -> [String: Any]? {
+        guard isAvailable else { throw ArtworkOnlineError.unavailable }
+        guard let url = ArtworkURL.make(host: service.apiHost, path: path, query: [("language", language), ("api_key", secret.reveal())]) else {
+            throw ArtworkOnlineError.badResponse
+        }
+        do {
+            let request = ArtworkHTTPRequest(service: service, url: url, headers: ["User-Agent": userAgent, "Accept": "application/json"],
+                                             followsRedirects: false)
+            let response = try await queue.send(request, maySend: maySend)
+            guard detailCacheDataIsSafe(response.body), let result = ArtworkJSON.root(response.body) as? [String: Any] else {
+                throw ArtworkOnlineError.badResponse
+            }
+            return result
+        } catch ArtworkOnlineError.http(404) {
+            return nil
+        } catch ArtworkOnlineError.unauthorized {
+            turnOff()
+            throw ArtworkOnlineError.unavailable
+        } catch let error as ArtworkOnlineError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ArtworkOnlineError.network
+        }
+    }
+
     public func match(for query: ArtworkQuery) async throws -> ArtworkMatch? {
+        try await match(for: query, maySend: nil)
+    }
+
+    func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
         guard isAvailable else { throw ArtworkOnlineError.unavailable }
         guard !Self.cleanedTitle(query).isEmpty else { return nil }
         // Title first, then the alternate title; for each, the media of the kind. The year is not sent: a server-side year filter
@@ -67,9 +102,9 @@ public final class TMDBClient: OnlineArtworkClient, @unchecked Sendable {
         for title in query.titles where !Self.cleanedTitle(title).isEmpty {
             for media in Self.media(for: query.kind) {
                 guard let url = searchURL(media, title: title) else { continue }
-                guard let object = try await send(url) as? [String: Any], let rows = object["results"] as? [Any] else { throw ArtworkOnlineError.badResponse }
+                guard let object = try await send(url, maySend: maySend) as? [String: Any], let rows = object["results"] as? [Any] else { throw ArtworkOnlineError.badResponse }
                 guard let chosen = Self.choose(from: rows, for: query, media: media) else { continue }
-                let (base, size) = try await posterBase()
+                let (base, size) = try await posterBase(maySend: maySend)
                 guard let url = ArtworkNetworkPolicy.imageURL(from: base + size + chosen.path, service: service) else { continue }
                 return ArtworkMatch(provider: service.rawValue, providerID: chosen.id, title: chosen.title, year: chosen.year, imageURL: url, similarity: chosen.similarity,
                                     contentFacts: chosen.contentFacts)
@@ -151,18 +186,19 @@ public final class TMDBClient: OnlineArtworkClient, @unchecked Sendable {
     }
 
     /// The service's own picture address and size, asked once per client; the defaults when it cannot be read.
-    private func posterBase() async throws -> (String, String) {
+    private func posterBase(maySend: (@Sendable () async -> Bool)? = nil) async throws -> (String, String) {
         if let cached = cachedImageBase() { return cached }
         var result = (Self.defaultImageBase, "w500")
         if let url = ArtworkURL.make(host: service.apiHost, path: "/3/configuration", query: [("api_key", secret.reveal())]) {
             do {
-                if let object = try await send(url) as? [String: Any], let images = object["images"] as? [String: Any],
+                if let object = try await send(url, maySend: maySend) as? [String: Any], let images = object["images"] as? [String: Any],
                    let base = ArtworkJSON.string(images["secure_base_url"]), base.hasSuffix("/"),
                    ArtworkNetworkPolicy.imageURL(from: base, service: service) != nil {
                     let sizes = (images["poster_sizes"] as? [Any])?.compactMap { ArtworkJSON.string($0) } ?? []
                     result = (base, sizes.isEmpty ? "w500" : Self.nearestPosterSize(sizes))
                 }
-            } catch ArtworkOnlineError.unavailable { throw ArtworkOnlineError.unavailable }
+            } catch ArtworkOnlineError.disabled { throw ArtworkOnlineError.disabled }
+            catch ArtworkOnlineError.unavailable { throw ArtworkOnlineError.unavailable }
             catch is CancellationError { throw CancellationError() }
             catch { /* the defaults */ }
         }

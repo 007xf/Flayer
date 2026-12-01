@@ -296,9 +296,7 @@ import Testing
     @Test func secondarySubtitlesStayPlainUnlessAsked() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let suite = "flayer.sub.routing." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let c = coordinator(folder)
         let media = FlayerMediaCommandService(coordinator: c, defaults: defaults)
         c.commandRuntime?.mediaService = media
@@ -324,9 +322,7 @@ import Testing
 
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let suite = "flayer.sub.routing." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         defaults.set(data, forKey: FlayerMediaCommandService.defaultsKey)
         let service = FlayerMediaCommandService(coordinator: coordinator(folder), defaults: defaults)
         #expect(service.preferences.keepSubtitleSync, "Older stored preferences are not reset")

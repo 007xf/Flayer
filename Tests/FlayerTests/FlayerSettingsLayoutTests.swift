@@ -99,8 +99,8 @@ struct FlayerSettingsLayoutTests {
     // MARK: Keyboard pane (P12)
 
     @Test func theKeyboardFormKeepsItsHeightWhenTheHintsFitAndGrowsWhenTheyWrap() {
-        let toggles = ["使用经典默认键位（Ctrl → ⌘，Alt → ⌥）", "停用 Flayer 内置单键快捷键（空格、方向键、F、M 等）", "触控板左右轻扫快进快退、捏合缩放画面"]
-        let notes = ["优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。", "滚轮调节音量；双击画面切换全屏；单击暂停或播放。"]
+        let toggles = ["使用经典默认键位（Ctrl → ⌘，Alt → ⌥）", "停用 Flayer 内置单键快捷键（空格、方向键、F、M 等）", "长按 → / ← 变速播放", "触控板左右轻扫快进快退、捏合缩放画面"]
+        let notes = ["按住 → 以 2× 快进，按住 ← 以约 2× 倒放，松开即恢复；轻按仍按步长跳转。", "优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。", "滚轮调节音量；双击画面切换全屏；单击暂停或播放。"]
         #expect(InputPaneLayout.formHeight(paneWidth: 640, toggles: toggles, notes: notes) == FlayerMetrics.settingsKeyListHeight)
         #expect(InputPaneLayout.formHeight(paneWidth: 0, toggles: toggles, notes: notes) == FlayerMetrics.settingsKeyListHeight)
         let spanish = ["Usa la rueda para ajustar el volumen, haz doble clic en el vídeo para alternar la pantalla completa y un clic para reproducir o pausar."]
@@ -132,12 +132,12 @@ struct FlayerSettingsLayoutTests {
 
     @Test func theGoogleNoticeSheetGrowsWithItsContentUpToTheScreen() {
         let minimum = FlayerMetrics.accountsNoticeMinHeight
-        #expect(AccountsGoogleNoticeView.clampedHeight(10, screenHeight: 900) == minimum)
-        #expect(AccountsGoogleNoticeView.clampedHeight(700.2, screenHeight: 900) == 701)
-        #expect(AccountsGoogleNoticeView.clampedHeight(850, screenHeight: 1000) == 850)
-        #expect(AccountsGoogleNoticeView.clampedHeight(850, screenHeight: 800) == 800 - FlayerMetrics.accountsNoticeScreenMargin)
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: 5000) == FlayerMetrics.accountsNoticeMaxHeight)
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: nil) == FlayerMetrics.accountsNoticeMaxHeight)
+        #expect(AccountsBrowserNoticeView.clampedHeight(10, screenHeight: 900) == minimum)
+        #expect(AccountsBrowserNoticeView.clampedHeight(700.2, screenHeight: 900) == 701)
+        #expect(AccountsBrowserNoticeView.clampedHeight(850, screenHeight: 1000) == 850)
+        #expect(AccountsBrowserNoticeView.clampedHeight(850, screenHeight: 800) == 800 - FlayerMetrics.accountsNoticeScreenMargin)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: 5000) == FlayerMetrics.accountsNoticeMaxHeight)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: nil) == FlayerMetrics.accountsNoticeMaxHeight)
     }
 
     // MARK: Pop-up rows (D16) and field rows that decide together (D5)
@@ -515,7 +515,11 @@ struct FlayerSettingsLayoutTests {
             library: MediaLibrary(databaseURL: tempDir.appendingPathComponent("library.sqlite"))
         )
         let session = FlayerSession(controller: coordinator)
-        let whisperList = WhisperModelListModel(folder: tempDir.appendingPathComponent("Models", isDirectory: true), listFiles: { _ in [] })
+        let modelsFolder = tempDir.appendingPathComponent("Models", isDirectory: true)
+        // The search runs over the temporary folder only: nothing of the real model folders is read or hashed.
+        let whisperList = WhisperModelListModel(folder: modelsFolder,
+                                                discovery: WhisperModelDiscovery(modelFolder: modelsFolder, roots: [modelsFolder]),
+                                                listFiles: { _ in [] })
         inLanguage(.ko) {
             let paneWidth = 860 - FlayerSettingsSidebarMetrics.current.ideal
             let host = settled(ExtensionsSettingsPane(session: session, whisperModels: whisperList).formStyle(.grouped), width: paneWidth)

@@ -54,8 +54,7 @@ import Testing
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-loopback-remote-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let suite = "flayer.area.acceptance.remote." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: directory.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: directory.appendingPathComponent("library.sqlite")), commandDefaults: defaults)
@@ -107,11 +106,11 @@ import Testing
                 "frameAfterSHA256": SHA256.hash(data: second.rgba).map { String(format: "%02x", $0) }.joined(),
                 "videoTracks": after.tracks.filter { $0.kind == "video" }.count, "audioTracks": after.tracks.filter { $0.kind == "audio" }.count]
             runtime.shutdown(); await c.shutdown(); c.library.close()
-            defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: directory)
             return result
         } catch {
             runtime.shutdown(); await c.shutdown(); c.library.close()
-            defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: directory)
             throw error
         }
     }

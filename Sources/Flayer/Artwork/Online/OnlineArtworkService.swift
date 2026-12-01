@@ -2,7 +2,7 @@ import Foundation
 
 /// UI-test and snapshot runs are isolated: no online request is made and no secret store is touched. The same two
 /// signals the other services use: the `FLAYER_UI_TEST_ROOT` data root of a packaged GUI test, and the snapshot renderer
-/// (`--render-ui`, which sets that variable and `FlayerSnapshotMode`).
+/// (`--render-ui`, which scopes its data root and sets `FlayerSnapshotMode`).
 public enum ArtworkOnlineEnvironment {
     public static var isIsolated: Bool { FlayerUITestEnvironment.requested || FlayerSnapshotMode.isActive }
 }

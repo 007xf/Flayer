@@ -11,9 +11,9 @@ extension AudioSettingsEnvironment {
         var memory = AudioDeviceMemory()
         memory.setDelayOffset(0.12, uid: "fixture-airpods", name: "AirPods Pro", recognised: .airPods)
         memory.setSurroundOverride(true, uid: "fixture-airpods", name: "AirPods Pro", recognised: .airPods)
-        memory.setSurroundOverride(false, uid: "fixture-usb", name: "USB 耳机", recognised: .wiredHeadphones)  // l10n-ignore
-        memory.setClassOverride(.externalSpeakers, uid: "fixture-hdmi", name: "HDMI 外接设备", recognised: .unknown)  // l10n-ignore
-        memory.setDelayOffset(-0.04, uid: "fixture-hdmi", name: "HDMI 外接设备", recognised: .unknown)  // l10n-ignore
+        memory.setSurroundOverride(false, uid: "fixture-usb", name: FlayerRenderSampleText.pick("USB 耳机", latin: "USB Headset"), recognised: .wiredHeadphones)  // l10n-ignore
+        memory.setClassOverride(.externalSpeakers, uid: "fixture-hdmi", name: FlayerRenderSampleText.pick("HDMI 外接设备", latin: "HDMI External Device"), recognised: .unknown)  // l10n-ignore
+        memory.setDelayOffset(-0.04, uid: "fixture-hdmi", name: FlayerRenderSampleText.pick("HDMI 外接设备", latin: "HDMI External Device"), recognised: .unknown)  // l10n-ignore
         return memory
     }
 

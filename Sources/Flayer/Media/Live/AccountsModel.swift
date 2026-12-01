@@ -1,8 +1,8 @@
 import Foundation
+import Observation
 
 // Platform logins kept inside Flayer: which platforms have one, how a sign-in is recognised from the platform's own
-// store, where the sign-in window may go, and the single option that borrows a Google sign-in from the user's own browser.
-// Pure values and rules only (no web view, no network); the windows and the settings pane build on them.
+// store, where the sign-in window may go, and the YouTube-specific playback path for the browser sign-in option.
 
 /// How a platform's sign-in is recognised from its cookies in Flayer's own store.
 public enum LoginCookieRule: Equatable, Sendable {
@@ -13,7 +13,7 @@ public enum LoginCookieRule: Equatable, Sendable {
 }
 
 /// The state shown for a platform in 设置 › 账号.
-public enum AccountSignIn: Equatable, Sendable {
+public enum AccountSignIn: String, Codable, Equatable, Sendable {
     case signedIn, hasLoginInfo, signedOut
 }
 
@@ -27,12 +27,14 @@ public struct LoginPlatform: Equatable, Sendable {
     public let partnerDomains: [String]
 
     public var displayName: String { LinkPlatforms.displayName(forID: id) }
+    /// This platform signs in in the user's browser because its sign-in page refuses embedded web views.
+    public var usesGoogleSignIn: Bool { id == "youtube" }
 
     /// The platform's own domains: where its pages live (the link table) plus the domains its cookies are scoped to.
     public var ownDomains: [String] {
         var domains = LinkPlatforms.table.first { $0.id == id }?.domains ?? []
         // Google's own domain is never "YouTube's own": signing in there is refused (see `LoginNavigation`).
-        let cookieDomains = (LivePlatformMatcher.cookieDomains[id] ?? []).filter { !(id == "youtube" && $0 == "google.com") }
+        let cookieDomains = (LivePlatformMatcher.cookieDomains[id] ?? []).filter { !(usesGoogleSignIn && $0 == "google.com") }
         for domain in cookieDomains where !domains.contains(domain) { domains.append(domain) }
         return domains
     }
@@ -168,7 +170,7 @@ public final class LoginRetryOnce {
     public func cancel() { action = nil }
 }
 
-// MARK: - Google sign-in from the user's own browser
+// MARK: - Browser sign-in choice and YouTube playback
 
 /// The browser names the page helper accepts for reading cookies. The option value is always one of these names.
 public enum YtDlpBrowser: String, CaseIterable, Sendable, Codable {
@@ -213,7 +215,7 @@ public enum YtDlpBrowser: String, CaseIterable, Sendable, Codable {
 /// What the user chose in 设置 › 账号. It reaches the resolver only through `browser(defaultBrowser:)`.
 public struct GoogleBrowserLoginSetting: Equatable, Sendable {
     /// The notice's version that must be confirmed before the option can work (raise it when the notice changes).
-    public static let currentNoticeVersion = 1
+    public static let currentNoticeVersion = 2
     public static let off = GoogleBrowserLoginSetting()
 
     public var enabled: Bool
@@ -246,4 +248,158 @@ public enum GoogleBrowserLogin {
 
     /// The helper's arguments for reading the browser's cookies: the name only, never a path or a profile.
     public static func arguments(browser: YtDlpBrowser) -> [String] { ["--cookies-from-browser", browser.rawValue] }
+}
+
+/// The YouTube probe for the chosen browser, used by the Accounts pane and playback warnings.
+/// Its result is confined to memory and describes the current effective browser choice.
+@MainActor
+@Observable
+public final class YouTubeBrowserAccountModel {
+    public struct Result: Equatable, Sendable {
+        public let outcome: YouTubeBrowserSessionOutcome
+        public let checkedAt: Date
+    }
+
+    public enum State: Equatable, Sendable {
+        case optInRequired
+        case browserUnavailable
+        case notChecked
+        case checking
+        case checked(Result)
+
+        public var statusText: String {
+            switch self {
+            case .optInRequired: FL("未登录")
+            case .browserUnavailable: FL("读取失败")
+            case .notChecked: FL("尚未检测")
+            case .checking: FL("正在检测…")
+            case .checked(let result): result.outcome.statusText
+            }
+        }
+
+        public var detailText: String? {
+            switch self {
+            case .optInRequired: FL("请先开启并确认使用浏览器中的登录状态。")
+            case .browserUnavailable: FL("系统默认浏览器 Flayer 无法读取，请选择要使用的浏览器。")
+            case .notChecked, .checking: nil
+            case .checked(let result): result.outcome == .signedIn ? nil : result.outcome.message
+            }
+        }
+    }
+
+    public static var checkButtonTitle: String { FL("检测") }
+    /// The one instance of the app: the Settings option and the YouTube row read the same result.
+    public static let shared = YouTubeBrowserAccountModel()
+    public private(set) var state: State = .optInRequired
+    private var hasBrowserLoginInfo = false
+
+    private let checker: YouTubeBrowserSessionCheck
+    private let now: () -> Date
+    @ObservationIgnored private var setting: GoogleBrowserLoginSetting = .off
+    @ObservationIgnored private var defaultBrowser: YtDlpBrowser?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var checkTask: Task<YouTubeBrowserSessionOutcome, any Error>?
+
+    public convenience init() {
+        self.init(checker: .init(), now: Date.init)
+    }
+
+    init(checker: YouTubeBrowserSessionCheck, now: @escaping () -> Date) {
+        self.checker = checker
+        self.now = now
+    }
+
+    /// A model standing in one fixed state, for pictures of the settings pane. Its checker has no helper and no runner of a process,
+    /// so a stray `check()` ends at once with "解析器不可用" and starts nothing.
+    convenience init(seededState state: State) {
+        self.init(checker: .init(executable: nil, runner: LiveProcessRunner()), now: Date.init)
+        self.state = state
+    }
+
+    public var canCheck: Bool {
+        switch state {
+        case .notChecked, .checked: true
+        case .optInRequired, .browserUnavailable, .checking: false
+        }
+    }
+
+    /// Call on first display and whenever the user's choice, confirmation or default browser changes.
+    /// A previous result can still be used when an explicit choice makes a default-browser change irrelevant.
+    public func update(setting: GoogleBrowserLoginSetting, defaultBrowser: YtDlpBrowser?) {
+        let previousBrowser = self.setting.browser(defaultBrowser: self.defaultBrowser)
+        self.setting = setting
+        self.defaultBrowser = defaultBrowser
+        let browser = setting.browser(defaultBrowser: defaultBrowser)
+        if let browser, browser == previousBrowser { return }
+
+        resetCheck()
+        hasBrowserLoginInfo = false
+        if !setting.enabled || !setting.isConfirmed {
+            state = .optInRequired
+        } else {
+            state = browser == nil ? .browserUnavailable : .notChecked
+        }
+    }
+
+    /// Records the import's name/domain observation for display while the separate YouTube probe is pending.
+    func noteBrowserImport(hasYouTubeCookies: Bool) {
+        guard setting.browser(defaultBrowser: defaultBrowser) != nil else { return }
+        resetCheck()
+        hasBrowserLoginInfo = hasYouTubeCookies
+        state = .notChecked
+    }
+
+    func rowSignIn(ownStoreState: AccountSignIn) -> BrowserAccountRowState {
+        if case .checked(let result) = state, result.outcome == .signedIn { return .verifiedInBrowser }
+        if ownStoreState != .signedOut { return .ownStore(ownStoreState) }
+        if hasBrowserLoginInfo { return .browserLoginInfo }
+        if case .checked(let result) = state, case .cookieStoreUnreadable = result.outcome { return .browserReadFailed }
+        return .ownStore(.signedOut)
+    }
+
+    /// Compatibility for the current pane while it moves to the combined row model.
+    public func youTubeRowStatus(ownStoreSignedIn: Bool) -> (text: String, detail: String?) {
+        let row = rowSignIn(ownStoreState: ownStoreSignedIn ? .signedIn : .signedOut)
+        if case .checked(let result) = state, case .cookieStoreUnreadable = result.outcome {
+            return (row.statusText, result.outcome.message)
+        }
+        return (row.statusText, nil)
+    }
+
+    private func resetCheck() {
+        generation &+= 1
+        checkTask?.cancel()
+        checkTask = nil
+    }
+
+    /// Playback of a YouTube address reported that the browser's cookies could not be read: the row shows it too.
+    /// Ignored while the option is off or a check is running (that check's own result wins).
+    func notePlaybackFailure(_ failure: BrowserCookieReadFailure) {
+        switch state {
+        case .optInRequired, .browserUnavailable, .checking: return
+        case .notChecked, .checked: state = .checked(.init(outcome: .cookieStoreUnreadable(failure), checkedAt: now()))
+        }
+    }
+
+    /// Runs one user-requested check. Changing the effective route cancels it and discards late results.
+    public func check() async {
+        guard canCheck, !Task.isCancelled else { return }
+        let currentGeneration = generation
+        let task = Task { [checker, setting, defaultBrowser] in
+            try await checker.check(setting: setting, defaultBrowser: defaultBrowser)
+        }
+        checkTask = task
+        state = .checking
+        defer {
+            if generation == currentGeneration {
+                checkTask = nil
+                if state == .checking { state = .notChecked }
+            }
+        }
+
+        let outcome = try? await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+        guard let outcome, generation == currentGeneration, !Task.isCancelled else { return }
+        if outcome == .signedIn || outcome == .signedOut { hasBrowserLoginInfo = false }
+        state = .checked(.init(outcome: outcome, checkedAt: now()))
+    }
 }

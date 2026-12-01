@@ -71,12 +71,20 @@ struct VideoCommandSettingsSections: View {
                 Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[0] },
                                        set: { v in video.update { $0.resizeTarget[0] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
                         in: 160...7680, step: 16) {
-                    LabeledContent(FL("目标宽度"), value: "\(video.preferences.resizeTarget[0])")
+                    LabeledContent {
+                        Text("\(video.preferences.resizeTarget[0])").flayerDisabledLabel()
+                    } label: {
+                        Text(FL("目标宽度")).flayerDisabledLabel()
+                    }
                 }
                 Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[1] },
                                        set: { v in video.update { $0.resizeTarget[1] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
                         in: 90...4320, step: 16) {
-                    LabeledContent(FL("目标高度"), value: "\(video.preferences.resizeTarget[1])")
+                    LabeledContent {
+                        Text("\(video.preferences.resizeTarget[1])").flayerDisabledLabel()
+                    } label: {
+                        Text(FL("目标高度")).flayerDisabledLabel()
+                    }
                 }
             }
             .disabled(video.preferences.resize == .none)
@@ -258,7 +266,7 @@ struct OnlineSubtitleSettingsSection: View {
 
     private func refresh() {
         guard !FlayerUITestEnvironment.requested else { return }
-        hasKey.value = ((try? store.token(for: account)) ?? nil)?.isEmpty == false
+        hasKey.value = store.hasToken(for: account)
     }
 
     private func save(_ value: String?) {

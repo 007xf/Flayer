@@ -1,42 +1,217 @@
 import AppKit
 import CryptoKit
 import Foundation
+import os
+
+/// In-memory `UserDefaults` replacement used by headless snapshot renders (`--render-ui`) and render tests.
+/// Every read and write stays in process memory so no `cfprefsd` domain or plist file is ever created.
+final class FlayerInMemoryDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private nonisolated(unsafe) var storage: [String: Any] = [:]
+    private nonisolated(unsafe) var registered: [String: Any] = [:]
+
+    init() {
+        super.init(suiteName: nil)!
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    func reset() {
+        withLock { storage.removeAll() }
+    }
+
+    var isEmpty: Bool {
+        withLock { storage.isEmpty }
+    }
+
+    override func object(forKey defaultName: String) -> Any? {
+        withLock { storage[defaultName] ?? registered[defaultName] }
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        withLock {
+            if let value { storage[defaultName] = value }
+            else { storage.removeValue(forKey: defaultName) }
+        }
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        withLock { _ = storage.removeValue(forKey: defaultName) }
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        switch object(forKey: defaultName) {
+        case let value as String: return value
+        case let value as NSNumber: return value.stringValue
+        default: return nil
+        }
+    }
+
+    override func array(forKey defaultName: String) -> [Any]? {
+        object(forKey: defaultName) as? [Any]
+    }
+
+    override func dictionary(forKey defaultName: String) -> [String: Any]? {
+        object(forKey: defaultName) as? [String: Any]
+    }
+
+    override func data(forKey defaultName: String) -> Data? {
+        object(forKey: defaultName) as? Data
+    }
+
+    override func stringArray(forKey defaultName: String) -> [String]? {
+        object(forKey: defaultName) as? [String]
+    }
+
+    override func integer(forKey defaultName: String) -> Int {
+        switch object(forKey: defaultName) {
+        case let value as Int: return value
+        case let value as NSNumber: return value.intValue
+        case let value as String: return Int(value) ?? 0
+        default: return 0
+        }
+    }
+
+    override func float(forKey defaultName: String) -> Float {
+        switch object(forKey: defaultName) {
+        case let value as Float: return value
+        case let value as NSNumber: return value.floatValue
+        case let value as String: return Float(value) ?? 0
+        default: return 0
+        }
+    }
+
+    override func double(forKey defaultName: String) -> Double {
+        switch object(forKey: defaultName) {
+        case let value as Double: return value
+        case let value as NSNumber: return value.doubleValue
+        case let value as String: return Double(value) ?? 0
+        default: return 0
+        }
+    }
+
+    override func bool(forKey defaultName: String) -> Bool {
+        switch object(forKey: defaultName) {
+        case let value as Bool: return value
+        case let value as NSNumber: return value.boolValue
+        case let value as String: return (value as NSString).boolValue
+        default: return false
+        }
+    }
+
+    override func url(forKey defaultName: String) -> URL? {
+        if let value = object(forKey: defaultName) as? URL { return value }
+        if let value = object(forKey: defaultName) as? String {
+            return URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
+        }
+        if let value = object(forKey: defaultName) as? Data {
+            return try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSURL.self, from: value) as URL?
+        }
+        return nil
+    }
+
+    override func set(_ value: Int, forKey defaultName: String) { set(value as Any, forKey: defaultName) }
+    override func set(_ value: Float, forKey defaultName: String) { set(value as Any, forKey: defaultName) }
+    override func set(_ value: Double, forKey defaultName: String) { set(value as Any, forKey: defaultName) }
+    override func set(_ value: Bool, forKey defaultName: String) { set(value as Any, forKey: defaultName) }
+    override func set(_ url: URL?, forKey defaultName: String) { set(url as Any?, forKey: defaultName) }
+
+    override func register(defaults registrationDictionary: [String: Any]) {
+        withLock {
+            for (key, value) in registrationDictionary { registered[key] = value }
+        }
+    }
+
+    override func dictionaryRepresentation() -> [String: Any] {
+        withLock { registered.merging(storage) { _, stored in stored } }
+    }
+
+    override func synchronize() -> Bool { true }
+    override func removePersistentDomain(forName domainName: String) {}
+    override func persistentDomain(forName domainName: String) -> [String: Any]? { nil }
+    override func setPersistentDomain(_ domain: [String: Any], forName domainName: String) {}
+}
 
 /// Explicit, opt-in data root for packaged GUI acceptance. Merely changing the
 /// bundle identifier does not isolate the application's file-backed library.
 enum FlayerUITestEnvironment {
-    static let requested = ProcessInfo.processInfo.environment["FLAYER_UI_TEST_ROOT"] != nil
-    static let rootURL: URL? = {
-        guard let raw = ProcessInfo.processInfo.environment["FLAYER_UI_TEST_ROOT"], raw.hasPrefix("/"),
-              !raw.contains("\0") else { return nil }
-        let parent = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
-        guard parent.path != "/", parent.path != NSHomeDirectory() else { return nil }
-        let root = parent.appendingPathComponent("01 UI隔离数据", isDirectory: true)  // l10n-ignore
-        do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let info = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard info.isDirectory == true, info.isSymbolicLink != true else { return nil }
-            return root
-        } catch { return nil }
-    }()
-    /// The name of the preferences domain that belongs to this isolated data root (nil without one).
-    static let suiteName: String? = {
-        guard let rootURL else { return nil }
-        let key = SHA256.hash(data: Data(rootURL.path.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        return "flayer.system.tests.ui." + key
-    }()
-    static let defaults: UserDefaults? = suiteName.flatMap { UserDefaults(suiteName: $0) }
+    @TaskLocal static var renderRoot: URL? = nil
+    /// In-memory defaults store injected by snapshot runs (`--render-ui`) and render tests so they never
+    /// create a persistent `UserDefaults` domain or plist in `~/Library/Preferences`.
+    @TaskLocal static var renderDefaults: FlayerInMemoryDefaults? = nil
+    private static let launchRootPath = ProcessInfo.processInfo.environment["FLAYER_UI_TEST_ROOT"]
+    private static let launchRoot: URL? = launchRootPath.flatMap { parent in
+        guard parent.hasPrefix("/"), !parent.contains("\0") else { return nil }
+        return try? prepareRoot(in: URL(fileURLWithPath: parent, isDirectory: true))
+    }
+    /// Set for the whole run of the `--render-ui` command-line process: work that runs outside the render task
+    /// (SwiftUI-created tasks, main-queue callbacks, detached tasks) must still see the isolated root.
+    private static let processWideRoot = OSAllocatedUnfairLock<URL?>(initialState: nil)
+    private static let processWideDefaults = OSAllocatedUnfairLock<FlayerInMemoryDefaults?>(initialState: nil)
+    static var requested: Bool { renderRoot != nil || processWideRoot.withLock { $0 } != nil || launchRootPath != nil }
+    static var rootURL: URL? { renderRoot ?? processWideRoot.withLock { $0 } ?? launchRoot }
+    static var activeInMemoryDefaults: FlayerInMemoryDefaults? { renderDefaults ?? processWideDefaults.withLock { $0 } }
 
-    /// Removes this root's own preferences domain, and no other, together with the empty file the system leaves for it. The
-    /// renderer calls it when a run ends: it set the root itself and the root is scratch, so the domain that mirrors it must
-    /// not outlive it. Only the one file named after this suite is touched.
+    /// Makes `root` the data root of the whole process while `body` runs. A normal launch never calls this.
+    static func withProcessWideRoot<T>(_ root: URL, _ body: () throws -> T) rethrows -> T {
+        setProcessWideRoot(root)
+        defer { setProcessWideRoot(nil) }
+        return try body()
+    }
+    static func setProcessWideRoot(_ root: URL?) { processWideRoot.withLock { $0 = root } }
+
+    /// Makes `defaults` the in-memory defaults store of the whole process while `body` runs (the command-line renderer only).
+    static func withProcessWideDefaults<T>(_ defaults: FlayerInMemoryDefaults, _ body: () throws -> T) rethrows -> T {
+        setProcessWideDefaults(defaults)
+        defer { setProcessWideDefaults(nil) }
+        return try body()
+    }
+    static func setProcessWideDefaults(_ defaults: FlayerInMemoryDefaults?) { processWideDefaults.withLock { $0 = defaults } }
+
+    static func validatedRoot(in parent: URL) throws -> URL {
+        let root = parent.standardizedFileURL.appendingPathComponent("01 UI隔离数据", isDirectory: true)  // l10n-ignore
+        let canonicalParent = parent.resolvingSymlinksInPath().standardizedFileURL
+        let home = (FlayerIsolatedDefaults.accountHome ?? FileManager.default.homeDirectoryForCurrentUser)
+            .resolvingSymlinksInPath().standardizedFileURL
+        let forbidden = ["Library/Application Support/Flayer", "Library/Caches/Flayer"].map {
+            home.appendingPathComponent($0, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let canonicalRoot = canonicalParent.appendingPathComponent(root.lastPathComponent, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonicalParent.path != "/", canonicalParent.path != home.path,
+              !forbidden.contains(where: { canonicalRoot == $0 || canonicalRoot.hasPrefix($0 + "/") }) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        return root
+    }
+
+    static func prepareRoot(in parent: URL) throws -> URL {
+        let root = try validatedRoot(in: parent)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let info = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard info.isDirectory == true, info.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
+        return root
+    }
+
+    /// The name of the preferences domain that belongs to this isolated data root (nil without one).
+    static var suiteName: String? { rootURL.map(suiteName(for:)) }
+    static func suiteName(for root: URL) -> String {
+        let key = SHA256.hash(data: Data(root.path.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "flayer.system.tests.ui." + key
+    }
+    static var defaults: UserDefaults? {
+        if let active = activeInMemoryDefaults { return active }
+        return suiteName.flatMap { UserDefaults(suiteName: $0) }
+    }
+
+    /// Called after the final write in the renderer or after shutdown in the packaged GUI.
     static func removeOwnDefaultsDomain() {
         guard let suiteName else { return }
-        UserDefaults.standard.removePersistentDomain(forName: suiteName)
-        UserDefaults.standard.synchronize()  // flush the removal so that the file is final before it is deleted
-        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
-        let file = library.appendingPathComponent("Preferences", isDirectory: true).appendingPathComponent(suiteName + ".plist")
-        try? FileManager.default.removeItem(at: file)
+        FlayerIsolatedDefaults.removeDomain(suiteName)
     }
 }
 

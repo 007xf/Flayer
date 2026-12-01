@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 @MainActor
 final class FlayerSession {
     let controller: PlaybackCoordinator
-    let ui = FlayerUIState()
+    let ui: FlayerUIState
     let liveDetector = LiveSiteRegistry.standard
     weak var window: NSWindow?
     var onToggleFullscreen: (() -> Void)?
@@ -29,45 +29,153 @@ final class FlayerSession {
     lazy var home = FlayerHomeService(library: controller.library, online: FlayerHomeService.defaultOnlineService(),
                                       opener: { [weak self] request in self?.open(request) },
                                       thumbnailCacheClearer: { FlayerThumbnailCache.shared.clear() },
-                                      transcriptCache: .shared, classicRecentURLsClearer: clearClassicRecentURLs,
-                                      playlistAutosaveClearer: controller.playlist.clearAutosave)
+                                      transcriptCache: .shared,
+                                      translationCacheDirectory: { [weak controller] in controller?.translationService.configuration.cacheDirectory },
+                                      classicRecentURLsClearer: clearClassicRecentURLs,
+                                      playlistAutosaveClearer: controller.playlist.clearAutosave,
+                                      artworkPlaybackCaptureInvalidator: { [weak controller] in controller?.invalidateArtworkPlaybackCapture() },
+                                      remoteCacheClearer: { [weak controller] in controller?.clearRemoteCache() })
 
-    init(controller: PlaybackCoordinator, clearClassicRecentURLs: @escaping @MainActor () -> Void = {}) {
+    private var driveBrowserStorage: NASBrowserState?
+
+    /// True once `driveBrowser` has been created or replaced (lets window/menu hooks skip lazy creation at launch).
+    var hasDriveBrowserLoaded: Bool { driveBrowserStorage != nil }
+
+    func disarmDriveDoubleClick() { driveBrowserStorage?.disarmDoubleClick() }
+
+    /// The drive browser's state. It lives here, not in its view, so that it survives playback (the page host is torn down while media
+    /// plays and the panel host is rebuilt each time it opens). Render fixtures replace it.
+    var driveBrowser: NASBrowserState {
+        get {
+            if let existing = driveBrowserStorage { return existing }
+            let state = NASBrowserState(environment: .live(session: self),
+                                        services: .live(library: controller.library, online: home.online,
+                                                        remoteCache: controller.remoteCache ?? (ArtworkOnlineEnvironment.isIsolated ? nil : .shared)))
+            state.openDetail = { [weak state] entry in state?.showDetail(entry) }
+            state.onMarkRefused = { [weak self] in self?.ui.showOSD(FL("无法更新观看状态"), symbol: "exclamationmark.triangle") }
+            driveBrowserStorage = state
+            return state
+        }
+        set { driveBrowserStorage = newValue }
+    }
+
+    /// 文件 › NAS 与媒体库…, ⌘⇧N, the sidebar row and the search entry: the page of the home column while nothing plays, the panel over the video
+    /// while media is open (drive-browser spec 1.2).
+    func presentDriveBrowser() {
+        switch DriveBrowserHost.forEntryPoint(hasMedia: hasMedia) {
+        case .overlay: ui.overlay = .nasBrowser
+        case .page:
+            ui.overlay = .none
+            ui.navigation.select(.drives)
+        }
+    }
+
+    init(controller: PlaybackCoordinator, ui: FlayerUIState? = nil,
+         clearClassicRecentURLs: @escaping @MainActor () -> Void = {}) {
         self.controller = controller
+        let ui = ui ?? FlayerUIState()
+        self.ui = ui
         self.clearClassicRecentURLs = clearClassicRecentURLs
         ui.video = controller.currentVideoAdjustments
         ui.audio = controller.currentAudioSettings
-        ui.isPlaying = { [weak controller] in
-            guard let controller else { return false }
-            if case .playing = controller.model.phase { return true }
-            return false
+        // Auto-hide follows playback that is really running (playing, or a short buffering stall), not the pause control:
+        // while a source opens or loads the controls stay visible.
+        ui.isPlaying = { [weak controller] in controller?.isPlaybackRunning ?? false }
+        ui.onDisarmDoubleClick = { [weak self] in self?.disarmDriveDoubleClick() }
+        controller.onArtworkPlaybackSourceChanged = { [weak controller] url in
+            controller?.library.artworkStore?.setArtworkPlaybackSource(url)
+        }
+        controller.onArtworkPlaybackOpened = { [weak self] url in self?.home.artworkPlaybackOpened(url) }
+        controller.onArtworkPlaybackFrame = { [weak self] url, frame, generation in
+            self?.home.artworkPlaybackFrame(frame, for: url, generation: generation)
+        }
+        controller.onItemGenerationChanged = { [weak self] reopeningSameFile in
+            // Comments and a typed subtitle belong to the file: repeat-one and engine switches keep them.
+            guard let self, !reopeningSameFile else { return }
+            self.danmakuLoad &+= 1
+            self.ui.vodDanmaku = nil
+            self.ui.manualSubtitle = nil
         }
         installCommandRuntime()
         consumeEvents()
         observeMedia()
+        observeHold()
     }
 
     deinit {
-        eventTask?.cancel(); openTask?.cancel(); mediaTask?.cancel(); mediaServer.pending?.cancel()
+        eventTask?.cancel(); openTask?.cancel(); mediaTask?.cancel(); holdTask?.cancel(); mediaServer.pending?.cancel()
         // A media-server stream still reports stopped and deletes its subtitle files.
         if let stream = mediaServer.active { Task { @MainActor in stream.finish() } }
     }
 
     private var mediaTask: Task<Void, Never>?
+    private var holdTask: Task<Void, Never>?
 
-    /// Comments loaded for one file go away once a different file is playing, whichever
-    /// path changed it (queue, auto-advance, Finder). Reopening the same file keeps them.
-    /// A media-server stream also follows the phase (end of file, failure).
+    /// The coordinator ends a hold by itself (the start of the media, the live edge, a failure): the pill goes with it.
+    private func observeHold() {
+        let hold = controller.holdPlayback
+        holdTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await FlayerObservation.nextChange { _ = hold.direction }
+                guard let self else { return }
+                if hold.direction == nil, self.ui.holdIndicator != nil { self.ui.holdIndicator = nil }
+            }
+        }
+    }
+
+    /// True while a non-file source is open or opening (used to pause drive frame reads).
+    var isNetworkMediaOpenOrOpening: Bool {
+        guard hasMedia else { return false }
+        if let url = model.media?.sourceURL { return !url.isFileURL }
+        if isOpening, case .url(let url)? = controller.lastOpenRequest?.source { return !url.isFileURL }
+        return false
+    }
+
+    /// Preferences store attached to this session (isolated stores in tests; `.shared` in the live app).
+    weak var attachedPreferences: FlayerPreferencesStore?
+
+    /// Keeps the drive browser's picture policy in sync with playback and preference state even when no browser view is mounted.
+    func syncDrivePicturePolicy(preferences: FlayerPreferences? = nil) {
+        guard let browser = driveBrowserStorage else { return }
+        let prefs = preferences ?? attachedPreferences?.value ?? FlayerPreferencesStore.shared.value
+        browser.applyPicturePolicy(DrivePicturePolicy(preferences: prefs,
+                                                      networkMediaOpen: isNetworkMediaOpenOrOpening))
+    }
+
+    /// Media server reporting and navigation follow the current media and phase.
     private func observeMedia() {
         let model = controller.model
         mediaTask = Task { [weak self] in
             while !Task.isCancelled {
+                self?.clearStaleError()
                 await FlayerObservation.nextChange { _ = model.media?.sourceURL; _ = model.phase }
                 guard let self else { return }
-                if let url = model.media?.sourceURL, let vod = self.ui.vodDanmaku, !vod.belongs(to: url) { self.ui.vodDanmaku = nil }
                 self.mediaServerMediaChanged()
+                self.ui.navigation.mediaChanged(url: model.media?.sourceURL, hasMedia: self.hasMedia)
+                if self.hasMedia { self.disarmDriveDoubleClick() }
+                if model.phase == .playing, let url = model.media?.sourceURL {
+                    self.driveBrowserStorage?.playbackSucceeded(url: url)
+                }
+                self.syncDrivePicturePolicy()
             }
         }
+    }
+
+    // MARK: - Speech subtitles
+
+    func transcriptionInput() throws -> TranscriptionInput { try controller.transcriptionInput() }
+
+    func cachedTranscript(for input: TranscriptionInput, variant: TranscriptVariant) async -> CachedTranscript? {
+        await controller.cachedTranscript(for: input, variant: variant)
+    }
+
+    func useCachedTranscript(_ entry: CachedTranscript, for input: TranscriptionInput) async throws -> Bool {
+        try await controller.useCachedTranscript(entry, for: input)
+    }
+
+    func makeTranscriptionJob(for input: TranscriptionInput, speech: AITranscriber, engine: TranscriptVariant.Engine,
+                              model: URL? = nil, options: TranscriptionPipelineOptions) -> PlaybackTranscriptionJob {
+        PlaybackTranscriptionJob(coordinator: controller, input: input, speech: speech, engine: engine, model: model, options: options)
     }
 
     // MARK: - Opening
@@ -102,12 +210,13 @@ final class FlayerSession {
         }
         openTask?.cancel()
         ui.lastError = nil
-        ui.vodDanmaku = nil
         let original = routed
         let request = applyingPreferences(to: routed)
         let resumed = original.startTime == nil ? request.startTime : nil
         let task = Task { [weak self] in
             guard let self else { return }
+            defer { self.syncDrivePicturePolicy() }
+            let generation = self.controller.generation &+ (request.appendToPlaylist ? 0 : 1)
             do {
                 try await self.controller.open(request, attachingSubtitles: subtitles, selecting: selectingSubtitles, languages: subtitleLanguages)
                 // The library may not know the duration yet: never resume into the last seconds.
@@ -120,9 +229,11 @@ final class FlayerSession {
             } catch is CancellationError {
             } catch let error as FlayerError {
                 // A newer session.open cancelled this one: its failure is no longer about what is on screen.
-                if error.category != .cancelled, !Task.isCancelled { self.report(error) }
+                if error.category != .cancelled, !Task.isCancelled, self.controller.generation == generation { self.report(error) }
             } catch {
-                if !Task.isCancelled { self.report(FlayerError(category: .internalError, message: error.localizedDescription)) }
+                if !Task.isCancelled, self.controller.generation == generation {
+                    self.report(FlayerError(category: .internalError, message: error.localizedDescription))
+                }
             }
         }
         openTask = task
@@ -583,6 +694,9 @@ final class FlayerSession {
 
     // MARK: - Transport intents
 
+    /// Whether the inspector is drawn at all: only while media is shown and not in mini mode.
+    var inspectorCanShow: Bool { FlayerMenuBuilder.inspectorItemEnabled(hasMedia: hasMedia, isMiniMode: ui.isMiniMode) }
+
     var hasMedia: Bool {
         switch model.phase {
         case .idle: return false
@@ -612,21 +726,54 @@ final class FlayerSession {
     /// `ui.lastError` while it still describes the current playback.
     var currentError: FlayerError? { errorGeneration == controller.generation ? ui.lastError : nil }
 
+    private func clearStaleError() {
+        if ui.lastError != nil, errorGeneration != controller.generation { ui.lastError = nil }
+    }
+
     /// Retries the request that failed, even though its media was never loaded.
     /// `livePolicy` retries a live room at another quality (降低画质 on the home page).
-    func retryLastOpen(livePolicy: FlayerLiveQualityPolicy? = nil) {
-        if retryMediaServerItem() { return }
+    @discardableResult
+    func retryLastOpen(livePolicy: FlayerLiveQualityPolicy? = nil) -> Task<Void, Never>? {
+        if retryMediaServerItem() { return nil }
         // A quality switch that failed together with the way back runs again where the video was.
         if livePolicy == nil, controller.hasLostWebQualitySwitch {
             runWebQualitySwitch { try await $0.retryLostWebQualitySwitch() }
-            return
+            return nil
         }
         var request: FlayerOpenRequest
         if let last = controller.lastOpenRequest { request = last }
         else if let url = model.media?.sourceURL { request = .init(source: .url(url)) }
-        else { return }
+        else { return nil }
         if let livePolicy { request.livePolicy = livePolicy }
-        open(request)
+        return open(request)
+    }
+
+    /// 重试 on an error card. The card stays while the reopen runs (its 重试 reads 正在重试… and is disabled); a success clears it and
+    /// a new failure replaces it. A second press while that retry runs does nothing. Returns the task that ends with the retry (tests).
+    @discardableResult
+    func retryFromErrorCard(_ error: FlayerError) -> Task<Void, Never>? {
+        guard ui.retryingError == nil, let task = retryLastOpen() else { return nil }
+        ui.retryingError = error
+        return Task { @MainActor [weak self] in
+            await task.value
+            if let self, self.ui.retryingError == error { self.ui.retryingError = nil }
+        }
+    }
+
+    /// Snapshots name the drive of the failed request here (their registry has no drives); nil in the app.
+    var snapshotFailedOpenDriveName: String?
+
+    /// The display name of the drive that served the request that failed to open (for example "PikPak WebDAV"); nil when that
+    /// request was not a drive file.
+    var failedOpenDriveName: String? {
+        if let snapshotFailedOpenDriveName { return snapshotFailedOpenDriveName }
+        let url: URL
+        switch controller.lastOpenRequest?.source {
+        case .url(let value)?: url = value
+        case .files(let urls)? where urls.count == 1: url = urls[0]
+        default: return nil
+        }
+        return RemoteDriveRegistry.live.owner(of: url)?.displayName
     }
 
     /// Picks a quality of the open web video (nil: automatic). The coordinator reports the new
@@ -649,33 +796,79 @@ final class FlayerSession {
         return false
     }
 
-    var isPlaying: Bool {
-        // A quality switch can show the stream it replaces, or a new one loading paused: the control
-        // shows what plays once it is ready, which is what the play/pause toggle acts on then. A video
-        // that has ended shows Play until Play or a seek moves it (`transportHasEnded`).
-        if controller.webQuality.isSwitching { return !controller.transportHasEnded && controller.webQuality.playsAfterSwitch }
-        if case .playing = model.phase { return true }
-        if case .buffering = model.phase { return true }
-        return false
-    }
+    /// What the play / pause control shows and Space does: playing, buffering, or an open that will start on its own.
+    var isPlaying: Bool { controller.wantsPauseControl }
+
+    /// Playback that is really running: playing or a short buffering stall. Not an open, a load or a quality switch that
+    /// has not started yet. Chrome auto-hide, the subtitle lift, the danmaku clock, the window level and the quit
+    /// confirmation follow this, so a source that never started keeps its controls and does not ask "quit while playing?".
+    var isPlaybackRunning: Bool { controller.isPlaybackRunning }
 
     func togglePlay() {
-        guard model.media != nil else { return }
+        guard model.media != nil || controller.hasOpenInFlight else { return }
         controller.togglePlayPause()
     }
 
+    /// An arrow key or a button seeks. A refusal is shown as an OSD with its reason (once a second per reason, so a key
+    /// held with repeat does not flood), never dropped silently.
     func seekRelative(_ seconds: Double) {
-        guard model.capabilities.canSeek else { return }
-        controller.seek(.relative(seconds))
+        if let reason = controller.seekRelative(seconds) {
+            showSeekRefusal(reason)
+            return
+        }
         ui.showOSD(seconds > 0 ? FL("快进 \(Int(seconds)) 秒") : FL("快退 \(Int(-seconds)) 秒"),
                    symbol: seconds > 0 ? "goforward" : "gobackward")
+    }
+
+    private var lastSeekRefusalFeedback: (reason: FlayerSeekRefusal, time: TimeInterval)?
+
+    func showSeekRefusal(_ reason: FlayerSeekRefusal) {
+        let now = controller.playbackClock()
+        if let last = lastSeekRefusalFeedback, last.reason == reason, now - last.time < 1 { return }
+        lastSeekRefusalFeedback = (reason, now)
+        ui.showOSD(reason.message, symbol: "exclamationmark.triangle")
+    }
+
+    /// Whether a catalog command is the play/pause toggle (the classic layout binds Space to it).
+    func isPlayPauseToggle(_ command: FlayerCommandID) -> Bool {
+        controller.commandRuntime?.catalog.record(for: command)?.action?.name == "togglePlay"
+    }
+
+    /// The relative step in seconds a catalog command seeks by; nil for any other command.
+    func relativeSeekStep(of command: FlayerCommandID) -> Double? {
+        guard let action = controller.commandRuntime?.catalog.record(for: command)?.action, action.name == "seekRelative" else { return nil }
+        return action.number
+    }
+
+    /// Starts a held arrow's temporary 2x play or rewind. A refusal says why in an OSD; success shows the persistent pill.
+    /// `explainNotPlaying: false` keeps the "not playing" refusal silent, for a caller that steps instead.
+    @discardableResult
+    func beginHoldPlayback(_ direction: FlayerHoldDirection, explainNotPlaying: Bool = true) -> FlayerHoldOutcome {
+        let outcome = controller.beginHoldPlayback(direction)
+        switch outcome {
+        case .started(let rate):
+            let indicator = FlayerHoldIndicator(direction: direction, rate: rate)
+            ui.holdIndicator = indicator
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                 userInfo: [.announcement: indicator.accessibilityLabel, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        case .refused(let reason):
+            if reason == .notPlaying, !explainNotPlaying { break }
+            ui.showOSD(reason.message, symbol: "exclamationmark.triangle")
+        }
+        return outcome
+    }
+
+    func endHoldPlayback() {
+        controller.endHoldPlayback()
+        ui.holdIndicator = nil
     }
 
     func changeVolume(by delta: Double) {
         if controller.commandRuntime?.mediaService?.preferences.controlsSystemVolume == true, let volume = FlayerSystemVolume.volume {
             let next = min(max(volume + Float(delta), 0), 1)
             FlayerSystemVolume.setVolume(next)
-            ui.showOSD(FL("系统音量 \(Int((next * 100).rounded()))%"), symbol: "speaker.wave.2", level: Double(next))
+            ui.showOSD(FL("系统音量 \(Int((next * 100).rounded()))%"), symbol: FlayerVolumeGlyph.symbol(volume: Double(next), isMuted: false), level: Double(next),
+                       symbolValue: FlayerVolumeGlyph.variableValue(volume: Double(next), isMuted: false))
             return
         }
         let next = min(max(model.volume + delta, 0), 2)
@@ -804,11 +997,12 @@ final class FlayerSession {
         case .openURL: presentURL()
         case .openLive: presentLive()
         case .fullscreen, .fullscreenStretch: onToggleFullscreen?()
-        case .playInfo: ui.inspectorTab = .info; ui.inspectorVisible = true
-        case .inspector: ui.toggleInspector()
-        case .playlist: ui.toggleInspector(.playlist)
+        // The inspector is drawn only while media is shown outside mini mode: elsewhere these would flip a state nobody can see.
+        case .playInfo: guard inspectorCanShow else { break }; ui.inspectorTab = .info; ui.inspectorVisible = true
+        case .inspector: guard inspectorCanShow else { break }; ui.toggleInspector()
+        case .playlist: guard inspectorCanShow else { break }; ui.toggleInspector(.playlist)
         case .translate: ui.overlay = .translate
-        case .onlineSubtitles: ui.toggleInspector(.subtitles)
+        case .onlineSubtitles: guard inspectorCanShow else { break }; ui.toggleInspector(.subtitles)
         case .loadSubtitle: loadExternal(kind: .subtitle)
         case .loadAudio: loadExternal(kind: .audio)
         case .about: FlayerAboutPanel.show()
@@ -835,8 +1029,9 @@ final class FlayerSession {
             ui.showOSD(text, symbol: symbol)
         case .volumeChanged(let volume, let muted):
             ui.showOSD(muted ? FL("静音") : FL("音量 \(Int((volume * 100).rounded()))%"),
-                       symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                       level: muted ? 0 : min(volume / 2, 1))
+                       symbol: FlayerVolumeGlyph.symbol(volume: volume, isMuted: muted),
+                       level: muted ? 0 : min(volume / 2, 1),
+                       symbolValue: FlayerVolumeGlyph.variableValue(volume: volume, isMuted: muted))
         case .rateChanged(let rate):
             ui.showOSD(FL("播放速度 \(FlayerFormat.rate(rate))"), symbol: "speedometer")
         case .seeked:

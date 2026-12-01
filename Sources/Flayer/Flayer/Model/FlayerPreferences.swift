@@ -13,10 +13,26 @@ struct FlayerPreferences: Codable, Equatable {
     var reopenLastOnLaunch = false
     var confirmQuitWhilePlaying = false
     var persistHistory = true
-    /// 在线海报匹配: titles of played videos are sent to Bangumi, TVmaze and TMDB to find posters. On by default; the
-    /// notice on the home screen is shown once (`onlinePosterNoticeDismissed`).
+    /// 在菜单栏中显示 Flayer: the status item with the now-playing and recent-items menu. On by default.
+    var showMenuBarItem = true
+    /// Current version of the online poster matching notice (v2 adds network-drive folders and detail pages).
+    static let currentOnlinePosterNoticeVersion = 2
+    /// 在线海报匹配: titles of played videos, folders browsed in network drives, and drive videos whose detail page is opened
+    /// are sent to Bangumi, TVmaze and TMDB to find posters and stills. On by default; the notice is shown until answered at
+    /// `currentOnlinePosterNoticeVersion`.
     var onlinePosterMatching = true
+    /// Legacy v1 dismissal flag kept for backward-compatible decoding; an old `true` with `onlinePosterNoticeVersion < 2` does not
+    /// acknowledge v2.
     var onlinePosterNoticeDismissed = false
+    /// Version of the online poster matching notice the user answered (0 = never, or legacy v1 only).
+    var onlinePosterNoticeVersion = 0
+    var onlinePosterNoticeAcknowledged: Bool { onlinePosterNoticeVersion >= Self.currentOnlinePosterNoticeVersion }
+    /// Flayer's own launch/activation update check, independent of the helper checker.
+    var appUpdateWeeklyCheck = true
+    var appUpdateLastCheck: Date?
+    var appUpdateLastAnnouncedVersion: String?
+    /// External-link approvals granted on this Mac, always sorted and lowercased.
+    fileprivate(set) var rememberedLinkHosts: [String] = []
 
     // 外观（界面文字大小；字幕和弹幕字号各自设置）
     var interfaceTextSize: FlayerTextSize = .standard
@@ -25,6 +41,7 @@ struct FlayerPreferences: Codable, Equatable {
     var autoplay = true
     var seekStepShort = 5.0
     var seekStepLong = 30.0
+    var holdArrowScrub = true
     var volumeStep = 0.05
     var rememberVolume = true
     var lastVolume = 1.0
@@ -56,6 +73,7 @@ struct FlayerPreferences: Codable, Equatable {
 
     // 字幕
     var subtitleStyle = FlayerSubtitleStyle()
+    var autoReuseTranscripts = true
 
     // 字幕翻译（引擎、目标语言、DeepLX 地址与 TranslateSheet 共用 AppStorage 键）
     var translationMode: FlayerTranslationMode = .bilingual
@@ -81,12 +99,14 @@ struct FlayerPreferences: Codable, Equatable {
     /// Weekly launch-time check of the parsing helpers' releases; it only reports, never installs.
     var componentUpdateWeeklyCheck = false
 
-    // 账号：使用浏览器中的 Google 登录状态（只用于 YouTube 地址；默认关闭，须先确认说明）
+    // Browser sign-in. Keep the original keys so the existing choice survives and notice version 1 can be refused.
     var googleBrowserLoginEnabled = false
     /// The version of the notice the user confirmed (0 = never). The option works only when this is current.
     var googleBrowserNoticeVersion = 0
     /// A `YtDlpBrowser` name; empty = the system default browser.
     var googleBrowserName = ""
+    var youtubeBrowserReadPaused = false
+    var browserAccountLastRead: BrowserAccountsReadRecord?
 
     // 截图（保存位置与命名由 FlayerSystemCommandService 管理）
     var snapshotCopyToPasteboard = false
@@ -106,6 +126,19 @@ struct FlayerPreferences: Codable, Equatable {
     var mediaServerDeviceID = ""
     var mediaServerReportProgress = true
 
+    // 网络视频缓存（远程文件的字节缓存；随“记录播放历史”：历史关闭时不写入，清除历史时一并清除）
+    var remoteCacheEnabled = true
+    /// Cap of the cache folder in bytes (8 GiB by default).
+    var remoteCacheCapacity: Int64 = FlayerPreferences.defaultRemoteCacheCapacity
+    static let defaultRemoteCacheCapacity: Int64 = 8 * 1024 * 1024 * 1024
+
+    // NAS 与媒体库 browser. Preferences, independent of the history switch: they say nothing about what was watched.
+    var driveBrowserLayout: DriveBrowserLayout = .grid
+    var driveBrowserSort = DriveBrowserSort()
+    var driveBrowserShowsSubtitles = false
+    /// 读取视频画面 per remote drive, keyed by `RemoteDriveProvider.id`; a missing key means on.
+    var driveFrameReading: [String: Bool] = [:]
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -118,12 +151,20 @@ struct FlayerPreferences: Codable, Equatable {
         reopenLastOnLaunch = v(.reopenLastOnLaunch, defaults.reopenLastOnLaunch)
         confirmQuitWhilePlaying = v(.confirmQuitWhilePlaying, defaults.confirmQuitWhilePlaying)
         persistHistory = v(.persistHistory, defaults.persistHistory)
+        showMenuBarItem = v(.showMenuBarItem, defaults.showMenuBarItem)
+        autoReuseTranscripts = v(.autoReuseTranscripts, defaults.autoReuseTranscripts)
         onlinePosterMatching = v(.onlinePosterMatching, defaults.onlinePosterMatching)
         onlinePosterNoticeDismissed = v(.onlinePosterNoticeDismissed, defaults.onlinePosterNoticeDismissed)
+        onlinePosterNoticeVersion = v(.onlinePosterNoticeVersion, defaults.onlinePosterNoticeVersion)
+        appUpdateWeeklyCheck = v(.appUpdateWeeklyCheck, defaults.appUpdateWeeklyCheck)
+        appUpdateLastCheck = v(.appUpdateLastCheck, defaults.appUpdateLastCheck)
+        appUpdateLastAnnouncedVersion = v(.appUpdateLastAnnouncedVersion, defaults.appUpdateLastAnnouncedVersion)
+        rememberedLinkHosts = Self.normalizedLinkHosts(v(.rememberedLinkHosts, defaults.rememberedLinkHosts))
         interfaceTextSize = v(.interfaceTextSize, defaults.interfaceTextSize)
         autoplay = v(.autoplay, defaults.autoplay)
         seekStepShort = v(.seekStepShort, defaults.seekStepShort)
         seekStepLong = v(.seekStepLong, defaults.seekStepLong)
+        holdArrowScrub = v(.holdArrowScrub, defaults.holdArrowScrub)
         volumeStep = v(.volumeStep, defaults.volumeStep)
         rememberVolume = v(.rememberVolume, defaults.rememberVolume)
         lastVolume = v(.lastVolume, defaults.lastVolume)
@@ -168,6 +209,8 @@ struct FlayerPreferences: Codable, Equatable {
         googleBrowserLoginEnabled = v(.googleBrowserLoginEnabled, defaults.googleBrowserLoginEnabled)
         googleBrowserNoticeVersion = v(.googleBrowserNoticeVersion, defaults.googleBrowserNoticeVersion)
         googleBrowserName = v(.googleBrowserName, defaults.googleBrowserName)
+        youtubeBrowserReadPaused = v(.youtubeBrowserReadPaused, defaults.youtubeBrowserReadPaused)
+        browserAccountLastRead = v(.browserAccountLastRead, defaults.browserAccountLastRead)
         snapshotCopyToPasteboard = v(.snapshotCopyToPasteboard, defaults.snapshotCopyToPasteboard)
         httpProxy = v(.httpProxy, defaults.httpProxy)
         autoSelectSubtitles = v(.autoSelectSubtitles, defaults.autoSelectSubtitles)
@@ -181,7 +224,22 @@ struct FlayerPreferences: Codable, Equatable {
             .compactMap(\.value) ?? [])
         mediaServerDeviceID = v(.mediaServerDeviceID, defaults.mediaServerDeviceID)
         mediaServerReportProgress = v(.mediaServerReportProgress, defaults.mediaServerReportProgress)
+        remoteCacheEnabled = v(.remoteCacheEnabled, defaults.remoteCacheEnabled)
+        remoteCacheCapacity = max(0, v(.remoteCacheCapacity, defaults.remoteCacheCapacity))
+        driveBrowserLayout = v(.driveBrowserLayout, defaults.driveBrowserLayout)
+        driveBrowserSort = v(.driveBrowserSort, defaults.driveBrowserSort)
+        driveBrowserShowsSubtitles = v(.driveBrowserShowsSubtitles, defaults.driveBrowserShowsSubtitles)
+        driveFrameReading = v(.driveFrameReading, defaults.driveFrameReading)
         version = FlayerPreferences.currentVersion
+    }
+
+    /// 读取视频画面 of one remote drive (on unless switched off).
+    func readsDriveFrames(driveID: String) -> Bool { driveFrameReading[driveID] ?? true }
+
+    mutating func setReadsDriveFrames(_ enabled: Bool, driveID: String) { driveFrameReading[driveID] = enabled }
+
+    fileprivate static func normalizedLinkHosts(_ hosts: [String]) -> [String] {
+        Set(hosts.filter { !$0.isEmpty }.map { $0.lowercased() }).sorted()
     }
 
     var engine: FlayerEngineKind? {
@@ -192,10 +250,21 @@ struct FlayerPreferences: Codable, Equatable {
         }
     }
 
-    /// 设置 › 账号's Google option as the resolver sees it.
-    var googleBrowserLogin: GoogleBrowserLoginSetting {
+    var browserAccountsSetting: GoogleBrowserLoginSetting {
         GoogleBrowserLoginSetting(enabled: googleBrowserLoginEnabled, confirmedNoticeVersion: googleBrowserNoticeVersion,
                                   chosen: YtDlpBrowser(rawValue: googleBrowserName))
+    }
+
+    /// The browser choice the YouTube resolver sees. The import's results and cookie-name signal never reach it.
+    var googleBrowserLogin: GoogleBrowserLoginSetting {
+        var setting = browserAccountsSetting
+        setting.enabled = setting.enabled && !youtubeBrowserReadPaused
+        return setting
+    }
+
+    static var localBrowserAccountKeys: [String] {
+        [CodingKeys.googleBrowserLoginEnabled, .googleBrowserNoticeVersion, .googleBrowserName,
+         .youtubeBrowserReadPaused, .browserAccountLastRead].map(\.stringValue)
     }
 
     var qualityPreset: MPVVideoQualityPreset { MPVVideoQualityPreset(rawValue: videoQuality) ?? .high }
@@ -249,7 +318,20 @@ struct LossyDecodable<Value: Decodable>: Decodable {
 @MainActor
 @Observable
 final class FlayerPreferencesStore {
-    static let shared = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL)
+    @TaskLocal static var scopedStore: FlayerPreferencesStore? = nil
+    private static let applicationStore = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL, publishesApplicationPreferences: true)
+    /// The store of the `--render-ui` process while it renders; `shared` answers it outside the task-local scope too.
+    private static var processWideStore: FlayerPreferencesStore?
+    static var shared: FlayerPreferencesStore { scopedStore ?? processWideStore ?? applicationStore }
+    private var isApplicationStore: Bool { publishesApplicationPreferences && Self.scopedStore == nil && Self.processWideStore == nil }
+
+    /// Makes `store` the shared store of the whole process while `body` runs (the command-line renderer only).
+    static func withProcessWideStore<T>(_ store: FlayerPreferencesStore, _ body: () throws -> T) rethrows -> T {
+        processWideStore = store
+        defer { processWideStore = nil }
+        return try body()
+    }
+    static func setProcessWideStore(_ store: FlayerPreferencesStore?) { processWideStore = store }
 
     typealias MediaServerSessionEnding = @Sendable (MediaServerAccount, String, String) async -> Void
     nonisolated private static let defaultEndMediaServerSession: MediaServerSessionEnding = { account, token, deviceID in
@@ -266,10 +348,15 @@ final class FlayerPreferencesStore {
     private(set) var lastApplyError: String?
     @ObservationIgnored private weak var session: FlayerSession?
     @ObservationIgnored private var mediaTask: Task<Void, Never>?
+    @ObservationIgnored private var driveFrameCleanupTasks: [Task<Void, Never>] = []
     /// The file this store reads and writes: `fileURL` for the app, a temporary file in tests.
     @ObservationIgnored private let storageURL: URL
+    @ObservationIgnored private let publishesApplicationPreferences: Bool
     @ObservationIgnored private let mediaServerTokens: any MediaServerTokenStoring
     @ObservationIgnored private let endMediaServerSession: MediaServerSessionEnding
+    /// Coordinator reset when per-drive frame switches or saved drives change in Settings (live:F5).
+    /// Nil defaults to `RemoteDrivePictureCoordinator.shared` when `isApplicationStore` is true.
+    @ObservationIgnored var drivePictureCoordinator: RemoteDrivePictureCoordinator?
 
     /// The stored value of "online poster matching", read straight from the file so the process-wide switch is right
     /// from its first use, before any store exists. Missing or unreadable means the default (on).
@@ -280,14 +367,15 @@ final class FlayerPreferencesStore {
 
     nonisolated static var fileURL: URL {
         if let root = FlayerUITestEnvironment.rootURL { return root.appendingPathComponent("01 设置.json") }  // l10n-ignore
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("Flayer/preferences.json")
+        return FlayerStorageLocations.applicationSupport.appendingPathComponent("preferences.json")
     }
 
     /// The app uses `shared`; tests make a store on a temporary file.
     init(fileURL: URL, mediaServerTokens: any MediaServerTokenStoring = MediaServerKeychainStore(),
-         endMediaServerSession: @escaping MediaServerSessionEnding = FlayerPreferencesStore.defaultEndMediaServerSession) {
+         endMediaServerSession: @escaping MediaServerSessionEnding = FlayerPreferencesStore.defaultEndMediaServerSession,
+         publishesApplicationPreferences: Bool = false) {
         storageURL = fileURL
+        self.publishesApplicationPreferences = publishesApplicationPreferences
         self.mediaServerTokens = mediaServerTokens
         self.endMediaServerSession = endMediaServerSession
         if let data = try? Data(contentsOf: fileURL), let decoded = try? JSONDecoder().decode(FlayerPreferences.self, from: data) {
@@ -298,19 +386,27 @@ final class FlayerPreferencesStore {
     }
 
     private func save() {
-        if self === Self.shared { OnlineArtworkSwitch.shared.isOn = value.onlinePosterMatching }
+        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = value.onlinePosterMatching }
         do {
             try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try encoded().write(to: storageURL, options: .atomic)
+            try encoded(value).write(to: storageURL, options: .atomic)
         } catch {
             lastApplyError = FL("无法保存设置：\(error.localizedDescription)")
         }
     }
 
-    private func encoded() throws -> Data {
+    private func encoded(_ preferences: FlayerPreferences) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(value)
+        return try encoder.encode(preferences)
+    }
+
+    func rememberLinkHost(_ host: String) {
+        value.rememberedLinkHosts = FlayerPreferences.normalizedLinkHosts(value.rememberedLinkHosts + [host])
+    }
+
+    func clearRememberedLinkHosts() {
+        value.rememberedLinkHosts = []
     }
 
     // MARK: Applying
@@ -319,18 +415,22 @@ final class FlayerPreferencesStore {
     func attach(to session: FlayerSession) {
         migrateLegacyLoudness(session.controller)
         self.session = session
+        session.attachedPreferences = self
         let c = session.controller
         let p = value
         publishWebDAVServers(includingQuarkFS: true)
-        if self === Self.shared { OnlineArtworkSwitch.shared.isOn = p.onlinePosterMatching }
+        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = p.onlinePosterMatching }
         c.configuration.defaultEngine = p.engine
         c.configuration.hardwareDecoding = p.hardwareDecoding
         c.configuration.videoQuality = p.qualityPreset
         c.configuration.hdrNativeDisplay = p.hdrNativeDisplay
         c.configuration.mpvEDROutput = p.mpvEDROutput
         c.configuration.persistHistory = p.persistHistory
+        c.configuration.autoReuseTranscripts = p.autoReuseTranscripts
+        c.configuration.automaticallyResumeNetworkPlayback = p.resumePlayback
         c.configuration.liveRanking.preferModernCodec = p.livePreferModernCodec
         c.configuration.googleBrowserLogin = p.googleBrowserLogin
+        applyRemoteCache(to: c, attaching: true)
         Self.applyWebVideoQuality(p, old: nil, to: c)
         applyTrackLanguages(to: c)
         applyProxy(to: c)
@@ -350,6 +450,8 @@ final class FlayerPreferencesStore {
         // re-applying the remembered preset here would overwrite a chain edited since.
         attachPictureEffects(to: c)
         attachAudioEffects(to: c)
+        let driveFramesDirs = c.library.artworkDirectories
+        enqueueDriveFrameCleanup { DriveFrameCache(directories: driveFramesDirs).purgeExpiredOnceAtLaunch() }
     }
 
     /// The legacy 音量标准化 toggle becomes the loudness choice of the audio effects once, before the stored audio settings are written:
@@ -397,7 +499,7 @@ final class FlayerPreferencesStore {
     /// The app's drive groups: the QuarkFS bridge once, the saved servers whenever they change. Only the
     /// shared store registers, so stores made by tests never reach the real registry.
     private func publishWebDAVServers(includingQuarkFS: Bool = false) {
-        guard self === Self.shared, !FlayerUITestEnvironment.requested else { return }
+        guard isApplicationStore, !FlayerUITestEnvironment.requested else { return }
         if includingQuarkFS { RemoteDriveRegistry.live.setProviders([QuarkFSBridge().provider()], for: .quarkFS) }
         RemoteDriveRegistry.live.setProviders(WebDAVDriveProvider.providers(servers: value.webDAVServers), for: .webDAV)
     }
@@ -441,10 +543,18 @@ final class FlayerPreferencesStore {
         if p.webVideoQuality != old.webVideoQuality { c.setWebVideoQualityDefault(p.webVideoQualityChoice) }
     }
 
+    /// The application's own store hands the process-wide byte cache to the player; stores made by tests and
+    /// the renderer leave the player without one (every source then plays directly).
+    private func applyRemoteCache(to c: PlaybackCoordinator, attaching: Bool) {
+        if attaching, isApplicationStore, c.remoteCache == nil { c.remoteCache = .shared }
+        c.configureRemoteCache(enabled: value.remoteCacheEnabled, capacity: value.remoteCacheCapacity)
+        c.remoteCacheHistoryDidChange(value.persistHistory)
+    }
+
     private func applyProxy(to c: PlaybackCoordinator) {
         let proxy = value.httpProxy.trimmingCharacters(in: .whitespaces)
         c.configuration.httpProxy = URL(string: proxy)?.scheme.map { ["http", "https", "socks5"].contains($0.lowercased()) } == true ? proxy : nil
-        if self === Self.shared { WebDAVClient.proxyURL = c.configuration.httpProxy.flatMap { URL(string: $0) } }
+        if isApplicationStore { WebDAVClient.proxyURL = c.configuration.httpProxy.flatMap { URL(string: $0) } }
     }
 
     private func applyTrackLanguages(to c: PlaybackCoordinator) {
@@ -460,10 +570,59 @@ final class FlayerPreferencesStore {
     }
 
     private func changed(from old: FlayerPreferences) {
+        let p = value
+        // live:F5: toggling a per-drive frame switch or removing a drive in Settings resets that drive's
+        // slow-drive backoff series even when no drive browser window or session is currently open.
+        if let coordinator = drivePictureCoordinator ?? (isApplicationStore ? .shared : nil) {
+            if p.driveFrameReading != old.driveFrameReading {
+                let changedDriveIDs = Set(p.driveFrameReading.keys).union(old.driveFrameReading.keys).filter { id in
+                    (p.driveFrameReading[id] ?? true) != (old.driveFrameReading[id] ?? true)
+                }
+                for id in changedDriveIDs {
+                    coordinator.resetDriveAndNotify(id)
+                }
+            }
+            if p.webDAVServers != old.webDAVServers {
+                let kept = Set(p.webDAVServers.map(\.driveID))
+                for server in old.webDAVServers where !kept.contains(server.driveID) {
+                    coordinator.resetDriveAndNotify(server.driveID)
+                }
+            }
+        }
         guard let session else { return }
         let c = session.controller
-        let p = value
-        if p.webDAVServers != old.webDAVServers { publishWebDAVServers() }
+        if p.webDAVServers != old.webDAVServers {
+            let kept = Set(p.webDAVServers.map(\.driveID))
+            let removedIDs = old.webDAVServers.filter { !kept.contains($0.driveID) }.map(\.driveID)
+            if !removedIDs.isEmpty {
+                let dirs = c.library.artworkDirectories
+                enqueueDriveFrameCleanup {
+                    for id in removedIDs { DriveFrameCache.removeSource(.remote(driveID: id), in: dirs) }
+                }
+            }
+            publishWebDAVServers()
+        }
+        if p.smbShares != old.smbShares {
+            let kept = Set(p.smbShares.map(\.id))
+            let removedIDs = old.smbShares.filter { !kept.contains($0.id) }.map(\.id)
+            if !removedIDs.isEmpty {
+                let dirs = c.library.artworkDirectories
+                enqueueDriveFrameCleanup {
+                    for id in removedIDs { DriveFrameCache.removeSource(.share(id), in: dirs) }
+                }
+            }
+        }
+        if p.driveFrameReading != old.driveFrameReading {
+            let disabledIDs = p.driveFrameReading.compactMap { driveID, enabled -> String? in
+                (!enabled && (old.driveFrameReading[driveID] ?? true)) ? driveID : nil
+            }
+            if !disabledIDs.isEmpty {
+                let dirs = c.library.artworkDirectories
+                enqueueDriveFrameCleanup {
+                    for id in disabledIDs { DriveFrameCache.removeSource(.remote(driveID: id), in: dirs) }
+                }
+            }
+        }
         if p.engine != old.engine { c.configuration.defaultEngine = p.engine }
         if p.hardwareDecoding != old.hardwareDecoding { c.configuration.hardwareDecoding = p.hardwareDecoding }
         if p.qualityPreset != old.qualityPreset { c.setVideoQuality(p.qualityPreset) }
@@ -472,7 +631,25 @@ final class FlayerPreferencesStore {
         if p.audioEffects.allowSystemSpatial != old.audioEffects.allowSystemSpatial { c.setSystemSpatialAudio(p.audioEffects.allowSystemSpatial) }
         if p.hdrNativeDisplay != old.hdrNativeDisplay { c.configuration.hdrNativeDisplay = p.hdrNativeDisplay; c.refreshHDRPresentation() }
         if p.mpvEDROutput != old.mpvEDROutput { c.configuration.mpvEDROutput = p.mpvEDROutput }
-        if p.persistHistory != old.persistHistory { c.configuration.persistHistory = p.persistHistory }
+        if p.persistHistory != old.persistHistory {
+            c.configuration.persistHistory = p.persistHistory
+            c.remoteCacheHistoryDidChange(p.persistHistory)
+            if !p.persistHistory {
+                let dirs = c.library.artworkDirectories
+                enqueueDriveFrameCleanup { DriveFrameCache.discardPendingFlush(in: dirs) }
+            }
+        }
+        if p.persistHistory != old.persistHistory
+            || p.onlinePosterMatching != old.onlinePosterMatching
+            || p.onlinePosterNoticeVersion != old.onlinePosterNoticeVersion
+            || p.driveFrameReading != old.driveFrameReading {
+            session.syncDrivePicturePolicy(preferences: p)
+        }
+        if p.remoteCacheEnabled != old.remoteCacheEnabled || p.remoteCacheCapacity != old.remoteCacheCapacity {
+            c.configureRemoteCache(enabled: p.remoteCacheEnabled, capacity: p.remoteCacheCapacity)
+        }
+        if p.autoReuseTranscripts != old.autoReuseTranscripts { c.configuration.autoReuseTranscripts = p.autoReuseTranscripts }
+        if p.resumePlayback != old.resumePlayback { c.configuration.automaticallyResumeNetworkPlayback = p.resumePlayback }
         if p.livePreferModernCodec != old.livePreferModernCodec { c.configuration.liveRanking.preferModernCodec = p.livePreferModernCodec }
         if p.googleBrowserLogin != old.googleBrowserLogin { c.configuration.googleBrowserLogin = p.googleBrowserLogin }
         Self.applyWebVideoQuality(p, old: old, to: c)
@@ -519,23 +696,40 @@ final class FlayerPreferencesStore {
             let stack = video.preShadersEnabled ? video.preShaders : []
             value.shaderPresetID = stack.isEmpty ? nil : MPVShaderLibrary.presets.first { $0.shaderIDs == stack }?.id
         }
-        try encoded().write(to: url, options: .atomic)
+        var exported = value
+        exported.rememberedLinkHosts = []
+        exported.appUpdateLastCheck = nil
+        exported.appUpdateLastAnnouncedVersion = nil
+        let data = try encoded(exported)
+        guard var portable = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        for key in FlayerPreferences.localBrowserAccountKeys { portable.removeValue(forKey: key) }
+        try JSONSerialization.data(withJSONObject: portable, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .atomic)
     }
 
     func importFile(_ url: URL) throws {
         let data = try Data(contentsOf: url)
         var imported = try JSONDecoder().decode(FlayerPreferences.self, from: data)
         imported.mediaServers = MediaServerAccount.sanitizedForImport(imported.mediaServers)
-        // A file never confirms the Google option: the notice is confirmed on this Mac, by the user, in 设置 › 账号.
+        // Browser consent, choice and import history belong to this installation.
         imported.googleBrowserLoginEnabled = value.googleBrowserLoginEnabled
         imported.googleBrowserNoticeVersion = value.googleBrowserNoticeVersion
         imported.googleBrowserName = value.googleBrowserName
+        imported.youtubeBrowserReadPaused = value.youtubeBrowserReadPaused
+        imported.browserAccountLastRead = value.browserAccountLastRead
         imported.httpProxy = value.httpProxy
+        // External-link approvals and update-check bookkeeping are local to this installation.
+        imported.rememberedLinkHosts = value.rememberedLinkHosts
+        imported.appUpdateLastCheck = value.appUpdateLastCheck
+        imported.appUpdateLastAnnouncedVersion = value.appUpdateLastAnnouncedVersion
         replace(with: imported)
     }
 
     func reset() {
         var fresh = FlayerPreferences()
+        fresh.appUpdateLastCheck = value.appUpdateLastCheck
+        fresh.appUpdateLastAnnouncedVersion = value.appUpdateLastAnnouncedVersion
         fresh.pictureEffects.migrated = true        // defaults are authoritative: smart selection
         replace(with: fresh)
     }
@@ -631,6 +825,21 @@ final class FlayerPreferencesStore {
     }
 
     func clearApplyError() { lastApplyError = nil }
+
+    private func enqueueDriveFrameCleanup(_ work: @escaping @Sendable () -> Void) {
+        let task = Task.detached(priority: .utility) { work() }
+        driveFrameCleanupTasks.append(task)
+        if driveFrameCleanupTasks.count > 16 {
+            driveFrameCleanupTasks.removeFirst(driveFrameCleanupTasks.count - 16)
+        }
+    }
+
+    // Testing hook: awaits pending off-main `drive-frames` removal tasks deterministically without sleeps.
+    func drainDriveFrameCleanupForTesting() async {
+        let tasks = driveFrameCleanupTasks
+        driveFrameCleanupTasks.removeAll()
+        for task in tasks { await task.value }
+    }
 }
 
 private extension FlayerPreferences {

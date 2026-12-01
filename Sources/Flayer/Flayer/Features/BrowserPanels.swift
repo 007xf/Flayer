@@ -31,6 +31,11 @@ private final class SubtitleBrowserState: ObservableObject {
 }
 
 struct SubtitleBrowserView: View {
+    @MainActor
+    static func seekCue(_ cue: SubtitleCue, on session: FlayerSession) {
+        session.controller.seek(.absolute(cue.start + session.model.subtitleDelay + 0.01))
+    }
+
     let session: FlayerSession
     @StateObject private var state = SubtitleBrowserState()
     @Environment(\.flayerReduceMotion) private var reduceMotion
@@ -53,7 +58,7 @@ struct SubtitleBrowserView: View {
                     LazyVStack(alignment: .leading, spacing: FlayerSpace.xxs) {
                         ForEach(filtered) { cue in
                             Button {
-                                session.controller.seek(.absolute(cue.start + session.model.subtitleDelay + 0.01))
+                                Self.seekCue(cue, on: session)
                             } label: {
                                 HStack(alignment: .top, spacing: FlayerSpace.control) {
                                     Text(FlayerFormat.time(cue.start)).flayerFont(.time)
@@ -144,6 +149,12 @@ private final class SceneBrowserState: ObservableObject {
 }
 
 struct SceneBrowserView: View {
+    @MainActor
+    static func seekScene(at time: Double, on session: FlayerSession) {
+        session.controller.seek(.absolute(time))
+        session.ui.overlay = .none
+    }
+
     let session: FlayerSession
     let source: FlayerSceneSource
     @StateObject private var state = SceneBrowserState()
@@ -200,8 +211,7 @@ struct SceneBrowserView: View {
 
     private func sceneCell(_ item: SceneItem) -> some View {
         Button {
-            session.controller.seek(.absolute(item.time))
-            session.ui.overlay = .none
+            Self.seekScene(at: item.time, on: session)
         } label: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
                 ZStack {

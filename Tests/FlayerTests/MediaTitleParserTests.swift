@@ -101,9 +101,8 @@ struct MediaTitleParserTests {
         Row(54, "Night Shift S01E05-06.mkv", "Night Shift", nil, "1", "5-6", .episode),
         Row(55, "Night Shift (2015)/Season 01/Night Shift - 05.mkv", "Night Shift", "2015", "1", "5", .episode, guess: .series),
         Row(56, "Night Shift/Season 2/E07.mkv", "Night Shift", nil, "2", "7", .episode, guess: .series),
-        // Corrected row (R2): a name made only of digits is text, never an episode number. The folder still gives
-        // the season and the series title; "105" is kept as the episode title.
-        Row(57, "Night Shift/Season 1/105.mkv", "Night Shift", nil, "1", nil, .episode, episodeTitle: "105"),
+        // 1 to 4 ASCII digits inside a recognised season/series folder (excluding plausible years) is an episode number.
+        Row(57, "Night Shift/Season 1/105.mkv", "Night Shift", nil, "1", "105", .episode),
         Row(58, "Night Shift S00E03 Making Of.mkv", "Night Shift", nil, "0", "3", .special, episodeTitle: "Making Of"),
         Row(59, "Night Shift/Specials/Behind the Scenes.mkv", "Night Shift", nil, "0", nil, .special, episodeTitle: "Behind the Scenes"),
         Row(60, "Night Shift Season 2 Episode 4.mkv", "Night Shift", nil, "2", "4", .episode, guess: .series),
@@ -331,5 +330,151 @@ struct MediaTitleParserTests {
         let parsed = MediaTitleParser.parse(name: "\u{3010}\u{6781}\u{5F71}\u{5B57}\u{5E55}\u{793E}\u{3011} \u{2605}4\u{6708}\u{65B0}\u{756A} \u{95F4}\u{8C0D}\u{8FC7}\u{5BB6}\u{5BB6} \u{7B2C}05\u{8BDD}.mp4")
         #expect(parsed.title == "\u{95F4}\u{8C0D}\u{8FC7}\u{5BB6}\u{5BB6}")
         #expect(parsed.episode == 5)
+    }
+
+    @Test func fullyBracketedEpisodeNames() {
+        struct Case {
+            let path: String
+            let title: String
+            let season: Int?
+            let episode: Int?
+            let episodeTitle: String?
+            let kind: MediaTitleKind
+            let year: Int?
+            init(_ path: String, title: String, season: Int?, episode: Int?, episodeTitle: String?, kind: MediaTitleKind, year: Int? = nil) {
+                self.path = path; self.title = title; self.season = season; self.episode = episode
+                self.episodeTitle = episodeTitle; self.kind = kind; self.year = year
+            }
+        }
+        let cases: [Case] = [
+            // 1. CJK brackets, season + episode + CJK title + 4K/HEVC/FLAC tag group (with parent season folder)
+            Case("样例剧集/Season 1/【S01】【01】【晨间集合】【HEVC 3840×2160P FLAC】.mkv",
+                 title: "样例剧集", season: 1, episode: 1, episodeTitle: "晨间集合", kind: .episode),
+            // 2. ASCII brackets, season + episode + English multi-word title + tag group
+            Case("Night Shift/S01/[S01][01][Title Words][1080p HEVC].mkv",
+                 title: "Night Shift", season: 1, episode: 1, episodeTitle: "Title Words", kind: .episode),
+            // 3. CJK brackets with S1 + E01
+            Case("样例剧集 S01/【S1】【E01】【晨间集合】【1080P】.mkv",
+                 title: "样例剧集", season: 1, episode: 1, episodeTitle: "晨间集合", kind: .episode),
+            // 4. CJK brackets with Chinese season + Chinese episode
+            Case("样例剧集/【第1季】【第01集】【晨间集合】【HEVC 10bit】.mkv",
+                 title: "样例剧集", season: 1, episode: 1, episodeTitle: "晨间集合", kind: .episode),
+            // 5. Episode-only bare number inside a recognised bare season folder
+            Case("样例剧集/Season 1/【01】【晨间集合】【1080P】.mkv",
+                 title: "样例剧集", season: 1, episode: 1, episodeTitle: "晨间集合", kind: .episode),
+            // 6. Episode-only bare number inside a named season folder
+            Case("样例剧集 第一季/【02】【海岸巡逻】【1080P FLAC】.mkv",
+                 title: "样例剧集", season: 1, episode: 2, episodeTitle: "海岸巡逻", kind: .episode),
+            // 7. Lone 【01】 without a season folder stays unrecognised
+            Case("【01】.mkv",
+                 title: "", season: nil, episode: nil, episodeTitle: nil, kind: .unknown),
+            // 8. Episode-only 【01】【标题】【1080P】 without a season folder does NOT become an episode
+            Case("Downloads/【01】【标题】【1080P】.mkv",
+                 title: "标题", season: nil, episode: nil, episodeTitle: nil, kind: .movie),
+            // 9. No episode title group (only technical tags and 8-hex checksums follow)
+            Case("Night Shift/Season 2/[S02][07][1080p][HEVC][A1B2C3D4].mkv",
+                 title: "Night Shift", season: 2, episode: 7, episodeTitle: nil, kind: .episode),
+            Case("Night Shift/Season 2/[S02][08][1080p][DEADBEEF].mkv",
+                 title: "Night Shift", season: 2, episode: 8, episodeTitle: nil, kind: .episode),
+            Case("Night Shift/Season 2/[S02][09][1080p][12345678].mkv",
+                 title: "Night Shift", season: 2, episode: 9, episodeTitle: nil, kind: .episode),
+            // 10. Three-digit episode number
+            Case("Long Road/S01/【S01】【105】【漫长归途】【1080P】.mkv",
+                 title: "Long Road", season: 1, episode: 105, episodeTitle: "漫长归途", kind: .episode),
+            // 11. Revision suffix E01v2
+            Case("Night Shift/Season 1/[S01][E01v2][Pilot Revised][WEB-DL 1080p AAC].mkv",
+                 title: "Night Shift", season: 1, episode: 1, episodeTitle: "Pilot Revised", kind: .episode),
+            // 12. Leaf with no parent folders keeps empty title (no episode title or tags leak into title)
+            Case("【S01】【01】【晨间集合】【HEVC 3840×2160P FLAC】.mkv",
+                 title: "", season: 1, episode: 1, episodeTitle: "晨间集合", kind: .episode),
+            // 13. Film / file with only technical tag groups must NOT become an episode (alone or in a season folder)
+            Case("【1080P】【HEVC】【FLAC】.mkv",
+                 title: "", season: nil, episode: nil, episodeTitle: nil, kind: .unknown),
+            Case("Show/Season 1/【1080P】【HEVC】【FLAC】.mkv",
+                 title: "Show", season: 1, episode: nil, episodeTitle: nil, kind: .episode),
+            // 14. Year group 【2006】 must NOT become an episode (even in a season folder or after S01)
+            Case("Films/【2006】【Silent Harbor】【1080P】.mkv",
+                 title: "Silent Harbor", season: nil, episode: nil, episodeTitle: nil, kind: .movie, year: 2006),
+            // 15. Year group 【2006】 after 【S01】 must NOT become episode 2006
+            Case("Show/【S01】【2006】【1080P】.mkv",
+                 title: "", season: nil, episode: nil, episodeTitle: nil, kind: .unknown, year: 2006),
+            // 16. Year group 【2006】 inside a season folder must NOT become episode 2006
+            Case("Show/Season 1/【2006】【1080P】.mkv",
+                 title: "Show", season: 1, episode: nil, episodeTitle: nil, kind: .episode, year: 2006),
+        ]
+
+        for row in cases {
+            let parsed = MediaTitleParser.parse(path: row.path, maxYear: 2027)
+            #expect(parsed.title == row.title, "\(row.path): title got '\(parsed.title)' want '\(row.title)'")
+            #expect(parsed.season == row.season, "\(row.path): season got \(String(describing: parsed.season)) want \(String(describing: row.season))")
+            #expect(parsed.episode == row.episode, "\(row.path): episode got \(String(describing: parsed.episode)) want \(String(describing: row.episode))")
+            #expect(parsed.episodeTitle == row.episodeTitle, "\(row.path): episodeTitle got \(String(describing: parsed.episodeTitle)) want \(String(describing: row.episodeTitle))")
+            #expect(parsed.kind == row.kind, "\(row.path): kind got \(parsed.kind) want \(row.kind)")
+            if let year = row.year {
+                #expect(parsed.year == year, "\(row.path): year got \(String(describing: parsed.year)) want \(year)")
+            }
+        }
+    }
+
+    @Test func numericOnlyNamesBecomeEpisodesOnlyInsideRecognisedSeriesOrSeasonFolders() {
+        let maxYear = 2027
+        // Specials folder inside a recognised series folder: 01..04 become episodes 1..4 of season 0.
+        for (file, expectedEp) in [("01.mkv", 1), ("1.mkv", 1), ("004.mkv", 4), ("0009.mkv", 9), ("105.mkv", 105)] {
+            let special = MediaTitleParser.parse(path: "样例剧集/Specials/\(file)", maxYear: maxYear)
+            #expect(special.title == "样例剧集" && special.season == 0 && special.episode == expectedEp && special.kind == .special, "\(file)")
+            let cjkSpecial = MediaTitleParser.parse(path: "样例剧集/特典/\(file)", maxYear: maxYear)
+            #expect(cjkSpecial.title == "样例剧集" && cjkSpecial.season == 0 && cjkSpecial.episode == expectedEp && cjkSpecial.kind == .special, "特典/\(file)")
+            let season = MediaTitleParser.parse(path: "Night Shift/Season 1/\(file)", maxYear: maxYear)
+            #expect(season.title == "Night Shift" && season.season == 1 && season.episode == expectedEp && season.kind == .episode, "Season 1/\(file)")
+            let seriesFolder = MediaTitleParser.parse(path: "样例剧集 S01/\(file)", maxYear: maxYear)
+            #expect(seriesFolder.title == "样例剧集" && seriesFolder.season == 1 && seriesFolder.episode == expectedEp && seriesFolder.kind == .episode, "S01/\(file)")
+        }
+
+        // Without a recognised series or season parent, numeric-only files stay plain files (not episodes).
+        for (path, expectedTitle) in [("01.mkv", "01"), ("Downloads/01.mkv", "01"), ("Downloads/1.mkv", "1"),
+                                      ("Downloads/004.mkv", "004"), ("Films/Silent Harbor (2014)/01.mkv", "01"),
+                                      ("Soundtrack Album/01.mp3", "01"),
+                                      ("Films/300.mkv", "300"), ("Films/9.mkv", "9"), ("Films/1408.mkv", "1408"),
+                                      ("Downloads/2006.mkv", "2006"), ("2006.mkv", "2006")] {
+            let parsed = MediaTitleParser.parse(path: path, maxYear: maxYear)
+            #expect(parsed.episode == nil && parsed.season == nil && parsed.title == expectedTitle && parsed.kind == .movie, "\(path)")
+        }
+
+        // Non-year numeric films become episodes only when placed directly inside a recognised season folder.
+        for (file, expectedEp) in [("300.mkv", 300), ("9.mkv", 9), ("1408.mkv", 1408)] {
+            let inSeason = MediaTitleParser.parse(path: "Night Shift/Season 1/\(file)", maxYear: maxYear)
+            #expect(inSeason.title == "Night Shift" && inSeason.season == 1 && inSeason.episode == expectedEp && inSeason.kind == .episode, "Season 1/\(file)")
+        }
+
+        // Five digits are never an episode, even inside a season/specials folder.
+        let fiveInSeason = MediaTitleParser.parse(path: "Night Shift/Season 1/12345.mkv", maxYear: maxYear)
+        #expect(fiveInSeason.episode == nil)
+        let fivePlain = MediaTitleParser.parse(path: "Downloads/12345.mkv", maxYear: maxYear)
+        #expect(fivePlain.episode == nil && fivePlain.title == "12345" && fivePlain.kind == .movie)
+
+        // Four digits forming a plausible year (1900...maxYear) are never an episode, even inside a season/specials folder.
+        for yearName in ["1900.mkv", "2006.mkv", "2027.mkv"] {
+            let inSeason = MediaTitleParser.parse(path: "Night Shift/Season 1/\(yearName)", maxYear: maxYear)
+            #expect(inSeason.episode == nil, "\(yearName) must not become an episode in a season folder")
+            let inSpecials = MediaTitleParser.parse(path: "Night Shift/Specials/\(yearName)", maxYear: maxYear)
+            #expect(inSpecials.episode == nil, "\(yearName) must not become an episode in a specials folder")
+        }
+        // A 4-digit number outside 1900...maxYear (e.g. 1001 or 2028 when maxYear=2027) is allowed in a season folder.
+        #expect(MediaTitleParser.parse(path: "Night Shift/Season 1/1001.mkv", maxYear: maxYear).episode == 1001)
+    }
+
+    @Test func resolutionWxHStripsPixelDimensionsWithoutTouchingShortTitleDimensionsOrWideningSpecials() {
+        let wxh = MediaTitleParser.parse(name: "Silent Harbor 1920x1080 HEVC.mkv", maxYear: 2027)
+        #expect(wxh.title == "Silent Harbor" && wxh.kind == .movie)
+        let uhd = MediaTitleParser.parse(name: "Silent Harbor 3840×2160P FLAC.mkv", maxYear: 2027)
+        #expect(uhd.title == "Silent Harbor" && uhd.kind == .movie)
+        // Small WxH like 4x4 is not a 3-4 digit pixel dimension and stays part of the title.
+        let small = MediaTitleParser.parse(name: "Room 4x4 (2020).mkv", maxYear: 2027)
+        #expect(small.title == "Room 4x4" && small.year == 2020 && small.kind == .movie)
+        // Specials folder vocabulary stays narrow (no widening to 特典映像 / 番外篇).
+        #expect(MediaTitleParser.seasonNumber(ofFolderName: "特典") == 0)
+        #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外") == 0)
+        #expect(MediaTitleParser.seasonNumber(ofFolderName: "特典映像") == nil)
+        #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外篇") == nil)
     }
 }

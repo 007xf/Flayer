@@ -23,7 +23,17 @@ private struct FlayerFormSlotKey: LayoutValueKey {
     static let defaultValue: FlayerFormSlot = .full
 }
 
+/// Whether the label of a row sits at the top of the row (beside the first line of a control that wraps) instead of centred on it.
+private struct FlayerFormLabelTopKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
 extension View {
+    /// Opt-in: put this label at the top of its row. Rows with a control of one line look the same either way.
+    func flayerFormLabelTop(_ top: Bool) -> some View {
+        layoutValue(key: FlayerFormLabelTopKey.self, value: top)
+    }
+
     /// Marks this subview as the label or the control of a row of a `FlayerFormLayout`.
     func flayerFormSlot(_ slot: FlayerFormSlot) -> some View {
         layoutValue(key: FlayerFormSlotKey.self, value: slot)
@@ -135,8 +145,13 @@ struct FlayerFormLayout: Layout {
                 let controlSize = subviews[control].sizeThatFits(controlProposal)
                 let content = max(labelSize.height, controlSize.height)
                 let centre = y + rowPadding + content / 2
-                subviews[label].place(at: CGPoint(x: bounds.minX, y: centre), anchor: .leading,
-                                      proposal: ProposedViewSize(width: measured.column, height: labelSize.height))
+                if subviews[label][FlayerFormLabelTopKey.self] {
+                    subviews[label].place(at: CGPoint(x: bounds.minX, y: y + rowPadding), anchor: .topLeading,
+                                          proposal: ProposedViewSize(width: measured.column, height: labelSize.height))
+                } else {
+                    subviews[label].place(at: CGPoint(x: bounds.minX, y: centre), anchor: .leading,
+                                          proposal: ProposedViewSize(width: measured.column, height: labelSize.height))
+                }
                 subviews[control].place(at: CGPoint(x: bounds.minX + measured.column + columnSpacing, y: centre), anchor: .leading,
                                         proposal: ProposedViewSize(width: controlProposal.width, height: controlSize.height))
                 y += content + rowPadding * 2
@@ -166,6 +181,8 @@ struct FlayerFormLabelRow<Content: View>: View {
     var style: FlayerTextStyle = .callout
     /// The gap between the controls of the row.
     var controlSpacing: CGFloat = FlayerSpace.sm
+    /// Put the label at the top of the row, beside the first line of a control that can wrap onto a second one.
+    var labelAtTop = false
     @ViewBuilder let content: Content
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerDialogWidthRequest) private var request
@@ -176,6 +193,7 @@ struct FlayerFormLabelRow<Content: View>: View {
         Text(label).flayerFont(style).foregroundStyle(FlayerPalette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .flayerFormSlot(.label(minWidth: floor))
+            .flayerFormLabelTop(labelAtTop)
         HStack(spacing: controlSpacing) { content }
             .flayerFormSlot(.control)
     }

@@ -348,8 +348,7 @@ public final class PlaybackAdvancedMedia {
         fences[.engine]?.cancel(); revisions[.engine, default: 0] &+= 1
         c.configuration.defaultEngine = preference.engine
         guard reopenCurrent, let source = c.originalSource else { return }
-        let playing: Bool
-        switch c.model.phase { case .playing, .buffering, .loading, .opening: playing = true; default: playing = false }
+        let playing = c.wantsPauseControl
         let position = c.model.live == nil ? c.model.position : nil
         let rate = c.model.rate, volume = c.model.volume, muted = c.model.isMuted
         let openedGeneration = c.generation &+ 1

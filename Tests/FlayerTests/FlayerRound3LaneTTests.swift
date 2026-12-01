@@ -366,13 +366,16 @@ struct FlayerRound3LaneTTests {
         func cancel() {}
     }
 
-    @Test func whisperDialogKeepsOneHeightWhileOptInStatusNoticeBalancesOnlyTargetedWarnings() {
+    @Test func whisperDialogKeepsOneHeightAfterConsentWhileOptInStatusNoticeBalancesOnlyTargetedWarnings() {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-lane-t-models", isDirectory: true)
         let requirement = WhisperDownloadRequirement(
             folder: folder, readyModel: nil, choices: WhisperModelCatalog.entries,
             preselected: WhisperModelCatalog.recommended, needsVAD: true, existingVAD: nil
         )
-        // T2: All states (consent, downloading, network/space/checksum failures) ask for one identical height again.
+        // T2, revised in 0.3.1: the consent page carries the grouped model list and is the tall page, and the dialog is resized when
+        // the page changes (at the consent page's height the progress and failure pages were mostly empty). The pages after the
+        // click (downloading, network/space/checksum failures) still ask for one identical height, so a failed run does not
+        // resize the dialog.
         for language in FlayerL10n.Language.allCases {
             FlayerL10n.$override.withValue(language) {
                 var heights: [CGFloat] = []
@@ -388,7 +391,9 @@ struct FlayerRound3LaneTTests {
                     let hosting = FlayerDialog.hostingView(width: FlayerMetrics.dialogWidth, content: WhisperModelDownloadView(model: model))
                     heights.append(hosting.fittingSize.height)
                 }
-                #expect(Set(heights).count == 1, "\(language.rawValue): expected equal heights across phases, got \(heights)")
+                let afterConsent = Set(heights.dropFirst())
+                #expect(afterConsent.count == 1, "\(language.rawValue): expected equal heights after the consent page, got \(heights)")
+                #expect(heights[0] >= (afterConsent.max() ?? 0), "\(language.rawValue): the consent page is shorter than the pages after it: \(heights)")
             }
         }
 

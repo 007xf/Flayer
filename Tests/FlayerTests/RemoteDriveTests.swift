@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import os
 @testable import Flayer
 
 private let fakePassword = "fake-webdav-password-flayer-tests-0123456789"
@@ -35,7 +36,7 @@ private func tempDirectory() throws -> URL {
 /// Scripted answers for requests that must not reach the network. A response with a Location is delivered
 /// as a redirect, the way a server's 302 reaches URLSession.
 final class DriveStubProtocol: URLProtocol, @unchecked Sendable {
-    struct Answer {
+    struct Answer: Sendable {
         var status: Int = 200
         var location: String?
         var body = Data()
@@ -43,6 +44,9 @@ final class DriveStubProtocol: URLProtocol, @unchecked Sendable {
         var failure: URLError.Code?
         /// After the headers the body never ends (a large file): the caller must cancel.
         var holdBody = false
+        /// The server never answers; the request must finish through cancellation.
+        var holdResponse = false
+        var headers: [String: String] = [:]
     }
     nonisolated(unsafe) static var script: @Sendable (URLRequest) -> Answer = { _ in Answer(status: 500) }
     nonisolated(unsafe) static var seen: [URLRequest] = []
@@ -53,6 +57,10 @@ final class DriveStubProtocol: URLProtocol, @unchecked Sendable {
     /// Replaces the script. `methods` keeps counting across installs, so a HEAD can never slip past a reset.
     static func install(_ script: @escaping @Sendable (URLRequest) -> Answer) {
         lock.lock(); self.script = script; seen = []; lock.unlock()
+    }
+    static func install(answers: [Answer]) {
+        let remaining = OSAllocatedUnfairLock(initialState: ArraySlice(answers))
+        install { _ in remaining.withLock { $0.popFirst() ?? Answer(status: 418) } }
     }
     static var requests: [URLRequest] { lock.lock(); defer { lock.unlock() }; return seen }
     static var allMethods: [String] { lock.lock(); defer { lock.unlock() }; return methods }
@@ -69,9 +77,10 @@ final class DriveStubProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         Self.lock.lock(); Self.seen.append(request); Self.methods.append(request.httpMethod ?? "GET"); let script = Self.script; Self.lock.unlock()
         let answer = script(request)
+        if answer.holdResponse { return }
         let url = request.url!
         if let failure = answer.failure { client?.urlProtocol(self, didFailWithError: URLError(failure)); return }
-        var headers: [String: String] = [:]
+        var headers = answer.headers
         if let location = answer.location { headers["Location"] = location }
         let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: headers)!
         if let location = answer.location, let target = URL(string: location, relativeTo: url) {
@@ -126,6 +135,377 @@ struct WebDAVClientTests {
             let date = try #require(rows[0].modified, "\(text)")
             #expect(abs(date.timeIntervalSince1970 - seconds) < 0.001, "\(text)")
         }
+    }
+
+    @Test func driveVersionReadsFilePropertiesFromDepthZero() async throws {
+        let base = URL(string: "https://dav.example.com/dav")!
+        let file = base.appendingPathComponent("Movies/Ep 2.mkv")
+        let source = MediaSource(url: file, kind: .url)
+        let modified = "1994-11-06T08:49:37Z"
+        let exact = row("/dav/Movies/Ep%202.mkv", size: 20, modified: modified)
+            .replacingOccurrences(of: "</D:prop>", with: "<D:getetag>W/&quot;version-7&quot;</D:getetag></D:prop>")
+        DriveStubProtocol.install { _ in
+            .init(status: 207, body: Data(multistatus([
+                row("https://other.example/dav/Movies/Ep%202.mkv", size: 99),
+                row("/dav/Movies/Ep%203.mkv", size: 30),
+                exact
+            ]).utf8))
+        }
+        let provider = WebDAVDriveProvider(id: "example", displayName: "Example", baseURL: base,
+                                           credentials: { nil }, configuration: { DriveStubProtocol.configuration })
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([provider], for: .webDAV)
+        let version = try await registry.version(of: source)
+        #expect(version == RemoteDriveVersion(size: 20, etag: "W/\"version-7\"", modified: Date(timeIntervalSince1970: 784_111_777)))
+        let requests = DriveStubProtocol.requests
+        #expect(requests.count == 1)
+        #expect(requests.first?.url == file)
+        #expect(requests.first?.httpMethod == "PROPFIND")
+        #expect(requests.first?.value(forHTTPHeaderField: "Depth") == "0")
+    }
+
+    @Test func siblingSubtitlesStayInParentAndListedCompanionFolders() async throws {
+        let base = URL(string: "https://dav.example.com/dav")!
+        let file = base.appendingPathComponent("Movies/Ep 2.mkv")
+        let source = MediaSource(url: file, kind: .url)
+        DriveStubProtocol.install { request in
+            switch request.url?.absoluteString {
+            case "https://dav.example.com/dav/Movies/":
+                return .init(status: 207, body: Data(multistatus([
+                    row("/dav/Movies/", folder: true),
+                    row("/dav/Movies/Ep%202.mkv"),
+                    row("/dav/Movies/Ep%202.srt"),
+                    row("/dav/Movies/Ep%202.srt"),
+                    row("/dav/Movies/Other/", folder: true),
+                    row("/dav/Movies/Other/Ep%202.ru.srt"),
+                    row("/dav/Movies/sUbS/", folder: true),
+                    row("/dav/Movies/Subtitles/", folder: true),
+                    row("/dav/Separate/Ep%202.ja.srt")
+                ]).utf8))
+            case "https://dav.example.com/dav/Movies/sUbS/":
+                return .init(status: 207, body: Data(multistatus([
+                    row("/dav/Movies/sUbS/", folder: true),
+                    row("/dav/Movies/sUbS/Ep%202.en.ass"),
+                    row("/dav/Movies/sUbS/Nested/Ep%202.fr.srt")
+                ]).utf8))
+            default:
+                return .init(status: 404)
+            }
+        }
+        let provider = WebDAVDriveProvider(id: "example", displayName: "Example", baseURL: base,
+                                           credentials: { nil }, configuration: { DriveStubProtocol.configuration })
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([provider], for: .webDAV)
+        let entries = try await registry.siblingSubtitles(of: source)
+        #expect(entries.map(\.name) == ["Ep 2.srt", "Ep 2.en.ass"])
+        #expect(entries.allSatisfy { $0.kind == .subtitle })
+        let requests = DriveStubProtocol.requests
+        #expect(requests.count == 3)
+        #expect(Set(requests.compactMap { $0.url?.absoluteString }) == [
+            "https://dav.example.com/dav/Movies/",
+            "https://dav.example.com/dav/Movies/sUbS/",
+            "https://dav.example.com/dav/Movies/Subtitles/"
+        ])
+        #expect(requests.allSatisfy { $0.httpMethod == "PROPFIND" && $0.value(forHTTPHeaderField: "Depth") == "1" })
+    }
+
+    @Test func doubledSubtitlesAreClassifiedAndRankedBeforeDownloading() async throws {
+        let base = URL(string: "https://dav.example.com/dav")!
+        var source = MediaSource(url: base.appendingPathComponent("Movies/Show 1.mkv"), kind: .url)
+        source.driveID = "example"
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let rows = [
+            row("/dav/Movies/Show%201.mkv"),
+            row("/dav/Movies/Show%201.sc.srt.txt"),
+            row("/dav/Movies/Show%201.tc.SRT.TXT"),
+            row("/dav/Movies/Show%201.en.txt"),
+            row("/dav/Movies/Show%2010.srt.txt")
+        ]
+        DriveStubProtocol.install { request in
+            if request.httpMethod == "PROPFIND" {
+                return .init(status: 207, body: Data(multistatus(rows).utf8))
+            }
+            let status = request.value(forHTTPHeaderField: "Range") == nil ? 200 : 206
+            return .init(status: status, body: Data("fixture".utf8))
+        }
+        let provider = WebDAVDriveProvider(id: "example", displayName: "Example", baseURL: base,
+                                           credentials: { nil }, configuration: { DriveStubProtocol.configuration },
+                                           downloadDirectory: { directory })
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([provider], for: .webDAV)
+        let entries = try await registry.siblingSubtitles(of: source)
+        #expect(Set(entries.map(\.name)) == ["Show 1.sc.srt.txt", "Show 1.tc.SRT.TXT", "Show 10.srt.txt"])
+        #expect(entries.allSatisfy { $0.kind == .subtitle })
+
+        let discovered = await DriveSidecarDiscovery.find(source, using: registry, languages: ["zh", "en"], interfaceLanguage: "zh-Hant")
+        #expect(discovered.map(\.language) == ["zh", "zh"])
+        #expect(discovered.map { $0.originalURL?.lastPathComponent } == ["Show 1.tc.SRT.TXT", "Show 1.sc.srt.txt"])
+        #expect(discovered.map { $0.url.pathExtension.lowercased() } == ["srt", "srt"])
+        let downloads = DriveStubProtocol.requests.filter { $0.httpMethod == "GET" && $0.value(forHTTPHeaderField: "Range") == nil }
+        #expect(downloads.compactMap { $0.url?.lastPathComponent } == ["Show 1.tc.SRT.TXT", "Show 1.sc.srt.txt"])
+    }
+
+    @Test func webDAVSidecarDiscoveryExcludesMoreSpecificSiblingVideosWithOneParentListing() async throws {
+        let base = URL(string: "https://dav.example.com/dav")!
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let parentRows = [
+            row("/dav/Movies/", folder: true),
+            row("/dav/Movies/The%20Office%20S01E01.mkv"),
+            row("/dav/Movies/The%20Office%20S01E01%20%5BUK%5D.mkv"),
+            row("/dav/Movies/The%20Office%20S01E01%20%5B4K%5D.nfo"),
+            row("/dav/Movies/The%20Office%20S01E01%20%5B4K%5D.mp3"),
+            row("/dav/Movies/The%20Office%20S01E01.en.srt"),
+            row("/dav/Movies/The%20Office%20S01E01%20%5BUK%5D.en.srt"),
+            row("/dav/Movies/The%20Office%20S01E01%20%5B4K%5D.en.srt"),
+            row("/dav/Movies/News.mkv"),
+            row("/dav/Movies/News%20%5B20190102%5D.mkv"),
+            row("/dav/Movies/News%20%5B20190102%5D.srt"),
+            row("/dav/Movies/Subs/", folder: true)
+        ]
+        let subsRows = [
+            row("/dav/Movies/Subs/", folder: true),
+            row("/dav/Movies/Subs/The%20Office%20S01E01.fr.srt"),
+            row("/dav/Movies/Subs/The%20Office%20S01E01%20%5BUK%5D.fr.srt")
+        ]
+        func installStub() {
+            DriveStubProtocol.install { request in
+                if request.httpMethod == "PROPFIND" {
+                    switch request.url?.absoluteString {
+                    case "https://dav.example.com/dav/Movies/":
+                        return .init(status: 207, body: Data(multistatus(parentRows).utf8))
+                    case "https://dav.example.com/dav/Movies/Subs/":
+                        return .init(status: 207, body: Data(multistatus(subsRows).utf8))
+                    default:
+                        return .init(status: 404)
+                    }
+                }
+                let status = request.value(forHTTPHeaderField: "Range") == nil ? 200 : 206
+                return .init(status: status, body: Data("fixture".utf8))
+            }
+        }
+        let provider = WebDAVDriveProvider(id: "example", displayName: "Example", baseURL: base,
+                                           credentials: { nil }, configuration: { DriveStubProtocol.configuration },
+                                           downloadDirectory: { directory })
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([provider], for: .webDAV)
+
+        // Base video: drops [UK] subtitles (parent and Subs/), keeps its own and [4K] (since only .nfo/.mp3 exist), with 1 parent PROPFIND.
+        installStub()
+        var officeSource = MediaSource(url: base.appendingPathComponent("Movies/The Office S01E01.mkv"), kind: .url)
+        officeSource.driveID = "example"
+        let officeDiscovered = await DriveSidecarDiscovery.find(officeSource, using: registry, languages: ["en"], interfaceLanguage: "en")
+        #expect(officeDiscovered.map { $0.originalURL?.lastPathComponent } == [
+            "The Office S01E01 [4K].en.srt",
+            "The Office S01E01.en.srt",
+            "The Office S01E01.fr.srt"
+        ])
+        let officeListings = DriveStubProtocol.requests.filter { $0.httpMethod == "PROPFIND" }
+        #expect(officeListings.compactMap { $0.url?.absoluteString } == [
+            "https://dav.example.com/dav/Movies/",
+            "https://dav.example.com/dav/Movies/Subs/"
+        ])
+        let officeDownloads = DriveStubProtocol.requests.filter { $0.httpMethod == "GET" && $0.value(forHTTPHeaderField: "Range") == nil }
+        #expect(officeDownloads.compactMap { $0.url?.lastPathComponent } == [
+            "The Office S01E01 [4K].en.srt",
+            "The Office S01E01.en.srt",
+            "The Office S01E01.fr.srt"
+        ])
+
+        // Longer sibling video gets only its own [UK] subtitles.
+        installStub()
+        var ukSource = MediaSource(url: base.appendingPathComponent("Movies/The Office S01E01 [UK].mkv"), kind: .url)
+        ukSource.driveID = "example"
+        let ukDiscovered = await DriveSidecarDiscovery.find(ukSource, using: registry, languages: ["en"], interfaceLanguage: "en")
+        #expect(ukDiscovered.map { $0.originalURL?.lastPathComponent } == [
+            "The Office S01E01 [UK].en.srt",
+            "The Office S01E01 [UK].fr.srt"
+        ])
+
+        // News.mkv does not load or download News [20190102].srt.
+        installStub()
+        var newsSource = MediaSource(url: base.appendingPathComponent("Movies/News.mkv"), kind: .url)
+        newsSource.driveID = "example"
+        let newsDiscovered = await DriveSidecarDiscovery.find(newsSource, using: registry, languages: ["en"], interfaceLanguage: "en")
+        #expect(newsDiscovered.isEmpty)
+        let newsDownloads = DriveStubProtocol.requests.filter { $0.httpMethod == "GET" && $0.value(forHTTPHeaderField: "Range") == nil }
+        #expect(newsDownloads.isEmpty)
+    }
+
+    @Test func playbackStagingRefusesSymlinksDirectoriesAndOversizedFiles() throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+
+        let regular = root.appendingPathComponent("Regular.srt")
+        try Data("fixture".utf8).write(to: regular)
+        let link = root.appendingPathComponent("Link.srt.txt")
+        try files.createSymbolicLink(at: link, withDestinationURL: regular)
+        let directory = root.appendingPathComponent("Folder.srt.txt", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        let oversized = root.appendingPathComponent("Large.srt.txt")
+        try Data().write(to: oversized)
+        let handle = try FileHandle(forWritingTo: oversized)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 64 * 1024 * 1024 + 1)
+
+        for refused in [link, directory, oversized] {
+            #expect(throws: FlayerError.self, "\(refused.lastPathComponent)") {
+                try WebDAVClient.subtitlePlaybackURL(for: refused, in: cache)
+            }
+        }
+        #expect(!files.fileExists(atPath: cache.path))
+    }
+
+    @Test func playbackStagingRefusesGrowthPastTheCapAfterValidation() throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+        let source = root.appendingPathComponent("Growing.srt.txt")
+        try Data("fixture".utf8).write(to: source)
+        let oversized = FlayerError(category: .unsupportedFormat, message: FL("字幕文件过大"))
+
+        #expect(throws: oversized) {
+            try WebDAVClient.subtitlePlaybackURL(for: source, in: cache) {
+                let handle = try FileHandle(forWritingTo: source)
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: 64 * 1024 * 1024 + 1)
+            }
+        }
+        #expect(try files.contentsOfDirectory(atPath: cache.path).isEmpty)
+    }
+
+    @Test func playbackStagingRefusesASymlinkSwappedInAfterValidation() throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+        let source = root.appendingPathComponent("Episode.srt.txt")
+        let original = root.appendingPathComponent("Original.srt.txt")
+        let replacement = root.appendingPathComponent("OtherEpisode.srt")
+        try Data("original fixture".utf8).write(to: source)
+        try Data("replacement fixture".utf8).write(to: replacement)
+        let invalid = FlayerError(category: .unsupportedFormat, message: FL("字幕必须是有效的本地文件"))
+
+        #expect(throws: invalid) {
+            try WebDAVClient.subtitlePlaybackURL(for: source, in: cache) {
+                try files.moveItem(at: source, to: original)
+                try files.createSymbolicLink(at: source, withDestinationURL: replacement)
+            }
+        }
+        #expect(try files.contentsOfDirectory(atPath: cache.path).isEmpty)
+        #expect(try Data(contentsOf: original) == Data("original fixture".utf8))
+        #expect(try Data(contentsOf: replacement) == Data("replacement fixture".utf8))
+    }
+
+    @Test func playbackStagingRefusesAFIFOWithoutWaitingForAWriter() async throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+        let fifo = root.appendingPathComponent("Pipe.srt.txt")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+
+        let staging = Task.detached { try WebDAVClient.subtitlePlaybackURL(for: fifo, in: cache) }
+        let fallback = Task.detached {
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return false }
+            // Release a blocked open so a regression fails the test without hanging the suite.
+            let reader = fifo.path.withCString { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC) }
+            if reader >= 0 {
+                defer { _ = Darwin.close(reader) }
+                let writer = fifo.path.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK | O_CLOEXEC) }
+                if writer >= 0 {
+                    defer { _ = Darwin.close(writer) }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+            return true
+        }
+        await #expect(throws: FlayerError.self) { try await staging.value }
+        fallback.cancel()
+        #expect(await fallback.value == false)
+        #expect(!files.fileExists(atPath: cache.path))
+    }
+
+    @Test func cancellingPlaybackStagingCancelsTheCopyAndRemovesItsFolder() async throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+        let source = root.appendingPathComponent("Episode.srt.txt")
+        try Data("fixture".utf8).write(to: source)
+
+        let validation = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let workerWasCancelled = OSAllocatedUnfairLock(initialState: false)
+        let staging = Task {
+            defer { validation.continuation.finish() }
+            return try await WebDAVClient.stageSubtitleForPlayback(for: source, in: cache) {
+                validation.continuation.yield()
+                _ = release.wait(timeout: .now() + .seconds(5))
+                workerWasCancelled.withLock { $0 = Task.isCancelled }
+            }
+        }
+        var events = validation.stream.makeAsyncIterator()
+        let validated = await events.next() != nil
+        staging.cancel()
+        release.signal()
+
+        #expect(validated)
+        await #expect(throws: CancellationError.self) { try await staging.value }
+        #expect(workerWasCancelled.withLock { $0 })
+        #expect(try files.contentsOfDirectory(atPath: cache.path).isEmpty)
+        #expect(try Data(contentsOf: source) == Data("fixture".utf8))
+    }
+
+    @Test func concurrentPlaybackCopiesKeepSameNameSubtitlesSeparate() async throws {
+        let root = try tempDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Cache", isDirectory: true)
+        let firstFolder = root.appendingPathComponent("First", isDirectory: true)
+        let secondFolder = root.appendingPathComponent("Second", isDirectory: true)
+        try files.createDirectory(at: firstFolder, withIntermediateDirectories: false)
+        try files.createDirectory(at: secondFolder, withIntermediateDirectories: false)
+
+        let first = firstFolder.appendingPathComponent("Episode.srt.txt")
+        let second = secondFolder.appendingPathComponent("Episode.srt.txt")
+        let firstContents = Data("first fixture".utf8)
+        let secondContents = Data("second fixture".utf8)
+        try firstContents.write(to: first)
+        try secondContents.write(to: second)
+        async let firstCopy = WebDAVClient.subtitlePlaybackURL(for: first, in: cache)
+        async let secondCopy = WebDAVClient.subtitlePlaybackURL(for: second, in: cache)
+        let (firstPlaybackURL, secondPlaybackURL) = try await (firstCopy, secondCopy)
+
+        #expect(firstPlaybackURL != secondPlaybackURL)
+        #expect(firstPlaybackURL.lastPathComponent == "Episode.srt")
+        #expect(secondPlaybackURL.lastPathComponent == "Episode.srt")
+        #expect(try Data(contentsOf: firstPlaybackURL) == firstContents)
+        #expect(try Data(contentsOf: secondPlaybackURL) == secondContents)
+        let permissions = try files.attributesOfItem(atPath: firstPlaybackURL.path)[.posixPermissions] as? NSNumber
+        #expect(permissions?.intValue == 0o600)
+    }
+
+    @Test func cancellingDriveResolutionStopsAnUnansweredRequest() async {
+        let base = URL(string: "https://dav.example.com/dav")!
+        let client = WebDAVClient(baseURL: base, authorization: { _ in nil }, configuration: { DriveStubProtocol.configuration })
+        let events = AsyncStream<Void>.makeStream()
+        DriveStubProtocol.install { _ in
+            events.continuation.yield()
+            return .init(holdResponse: true)
+        }
+        let task = Task { try await client.resolve(base.appendingPathComponent("Ep 2.mkv")) }
+        var started = events.stream.makeAsyncIterator()
+        _ = await started.next()
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        events.continuation.finish()
+        #expect(DriveStubProtocol.requests.count == 1)
     }
 
     @Test func listingResolvesHrefsFiltersAndSorts() async throws {
@@ -286,46 +666,75 @@ struct WebDAVClientTests {
 private final class QuarkWorld: @unchecked Sendable {
     let directory: URL
     private let lock = NSLock()
-    private var _installed = true, _running = true, _pid: Int32 = 4242, _path = "/Applications/QuarkFS.app/Contents/MacOS/QuarkFSEngine"
+    private var _installed = true, _running = true, _pid: Int32 = 4242
+    private var _path: String?
     private var _start: (UInt64, UInt64) = (100, 200), _zombie = false, _alive = true
+    private var _version: String? = nil
+    private var _listeners: [QuarkFSBridge.LoopbackListener] = []
+    private var _settingsData: Data? = nil
+    private var _queriedListenerPorts: [Int] = []
     private var _launches = 0
-    static let bundle = "/Applications/QuarkFS.app"
+    var bundle: URL { directory.appendingPathComponent("QuarkFS.app", isDirectory: true) }
+    var enginePath: String { bundle.appendingPathComponent("Contents/Resources/Engine/rclone").path }
+    var engineListener: QuarkFSBridge.LoopbackListener { .init(pid: 4242, path: enginePath) }
     let password = String(repeating: "qZ9_-", count: 8)
 
-    init() throws { directory = try tempDirectory() }
+    init() throws {
+        directory = try tempDirectory()
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+    }
     deinit { try? FileManager.default.removeItem(at: directory) }
 
-    func set(installed: Bool? = nil, running: Bool? = nil, pid: Int32? = nil, path: String? = nil, start: (UInt64, UInt64)? = nil, zombie: Bool? = nil, alive: Bool? = nil) {
+    func set(installed: Bool? = nil, version: String?? = nil, running: Bool? = nil, pid: Int32? = nil, path: String? = nil,
+             start: (UInt64, UInt64)? = nil, zombie: Bool? = nil, alive: Bool? = nil,
+             listeners: [QuarkFSBridge.LoopbackListener]? = nil, settingsData: Data?? = nil) {
         lock.lock(); defer { lock.unlock() }
-        if let installed { _installed = installed }; if let running { _running = running }; if let pid { _pid = pid }
+        if let installed { _installed = installed }
+        if let version { _version = version }
+        if let running { _running = running }; if let pid { _pid = pid }
         if let path { _path = path }; if let start { _start = start }; if let zombie { _zombie = zombie }; if let alive { _alive = alive }
+        if let listeners { _listeners = listeners }
+        if let settingsData { _settingsData = settingsData }
     }
     var launches: Int { lock.lock(); defer { lock.unlock() }; return _launches }
     func launched() { lock.lock(); _launches += 1; lock.unlock() }
+    var queriedListenerPorts: [Int] { lock.lock(); defer { lock.unlock() }; return _queriedListenerPorts }
 
     var credentialsURL: URL { directory.appendingPathComponent("WebDAV-Credentials.json") }
     var recordURL: URL { directory.appendingPathComponent("Runtime/WebDAV-engine.json") }
 
     func writeCredentials(_ object: [String: Any]? = nil, mode: mode_t = 0o600) throws {
+        try? FileManager.default.removeItem(at: credentialsURL)
         try JSONSerialization.data(withJSONObject: object ?? ["username": "quarkuser", "password": password]).write(to: credentialsURL)
         chmod(credentialsURL.path, mode)
     }
+    func removeCredentials() { try? FileManager.default.removeItem(at: credentialsURL) }
     func writeRecord(mode: mode_t = 0o600, pid: Int32? = nil, start: (UInt64, UInt64) = (100, 200)) throws {
         try FileManager.default.createDirectory(at: recordURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: recordURL)
         try JSONSerialization.data(withJSONObject: ["pid": Int(pid ?? 4242), "startSeconds": start.0, "startMicroseconds": start.1]).write(to: recordURL)
         chmod(recordURL.path, mode)
     }
     func removeRecord() { try? FileManager.default.removeItem(at: recordURL) }
 
-    var bridge: QuarkFSBridge {
+    var bridge: QuarkFSBridge { makeBridge() }
+
+    func makeBridge(listeners: (@Sendable (Int) -> [QuarkFSBridge.LoopbackListener])? = nil) -> QuarkFSBridge {
         QuarkFSBridge(credentialsURL: credentialsURL, settingsDomain: "flayer.tests.quarkfs.unused",
-                      installedApplication: { [self] in lock.lock(); defer { lock.unlock() }; return _installed ? URL(fileURLWithPath: Self.bundle) : nil },
+                      installedApplication: { [self] in lock.lock(); defer { lock.unlock() }; return _installed ? bundle : nil },
+                      installedVersion: { [self] in lock.lock(); defer { lock.unlock() }; return _version },
                       applicationRunning: { [self] in lock.lock(); defer { lock.unlock() }; return _running },
                       processFacts: { [self] pid in
                           lock.lock(); defer { lock.unlock() }
                           guard _alive, pid == _pid else { return nil }
-                          return .init(startSeconds: _start.0, startMicroseconds: _start.1, path: _path, isZombie: _zombie)
-                      })
+                          return .init(startSeconds: _start.0, startMicroseconds: _start.1, path: _path ?? enginePath, isZombie: _zombie)
+                      },
+                      loopbackListeners: listeners ?? { [self] port in
+                          lock.lock(); defer { lock.unlock() }
+                          _queriedListenerPorts.append(port)
+                          return _listeners
+                      },
+                      readSettings: { [self] in lock.lock(); defer { lock.unlock() }; return _settingsData })
     }
 }
 
@@ -379,6 +788,7 @@ struct QuarkFSBridgeTests {
         let world = try QuarkWorld()
         try world.writeCredentials()
         try world.writeRecord()
+        world.set(listeners: [world.engineListener])
         #expect(world.bridge.credentials() != nil && world.bridge.isRunning)
         // The app is not running.
         world.set(running: false); #expect(world.bridge.credentials() == nil && !world.bridge.isRunning); world.set(running: true)
@@ -386,10 +796,13 @@ struct QuarkFSBridgeTests {
         world.set(alive: false); #expect(world.bridge.credentials() == nil); world.set(alive: true)
         world.set(start: (101, 200)); #expect(world.bridge.credentials() == nil); world.set(start: (100, 201)); #expect(world.bridge.credentials() == nil)
         world.set(start: (100, 200), zombie: true); #expect(world.bridge.credentials() == nil); world.set(zombie: false)
-        for path in ["/usr/local/bin/rclone", "/Applications/QuarkFS.app.evil/Contents/MacOS/x", "/Applications/QuarkFSX.app/Contents/MacOS/x", "/Applications/QuarkFS.app"] {
+        for path in ["/usr/local/bin/rclone", world.bundle.path + ".evil/Contents/MacOS/x",
+                     world.directory.appendingPathComponent("QuarkFSX.app/Contents/MacOS/x").path, world.bundle.path] {
             world.set(path: path); #expect(world.bridge.credentials() == nil, "\(path)")
         }
-        world.set(path: "/Applications/QuarkFS.app/Contents/Resources/bin/rclone"); #expect(world.bridge.credentials() != nil)
+        let bundledEngine = world.bundle.appendingPathComponent("Contents/Resources/bin/rclone").path
+        world.set(path: bundledEngine, listeners: [.init(pid: world.engineListener.pid, path: bundledEngine)])
+        #expect(world.bridge.credentials() != nil)
         // Another process at the recorded pid.
         try world.writeRecord(pid: 99); #expect(world.bridge.credentials() == nil)
         // The record itself must be a private regular file.
@@ -410,10 +823,7 @@ struct QuarkFSBridgeTests {
 
     @Test func thePortComesFromTheSettingsAndFallsBackTo8686() throws {
         let world = try QuarkWorld()
-        let domain = "flayer.tests.quarkfs." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: domain))
-        defer { defaults.removePersistentDomain(forName: domain) }
-        let target = QuarkFSBridge(credentialsURL: world.credentialsURL, settingsDomain: domain, installedApplication: { nil })
+        let target = world.bridge
         #expect(target.port == 8686 && target.baseURL.absoluteString == "http://127.0.0.1:8686/")
         let cases: [(Any, Int)] = [(Data(#"{"infusePort": 9001}"#.utf8), 9001), (Data(#"{"infusePort": 1024}"#.utf8), 1024),
                                    (Data(#"{"infusePort": 65535}"#.utf8), 65535), (Data(#"{"infusePort": 1023}"#.utf8), 8686),
@@ -421,19 +831,33 @@ struct QuarkFSBridgeTests {
                                    (Data(#"{"infusePort": 90.5}"#.utf8), 8686), (Data(#"{"infusePort": true}"#.utf8), 8686),
                                    (Data(#"{"other": 1}"#.utf8), 8686), (Data("garbage".utf8), 8686), (#"{"infusePort": 7777}"#, 7777)]
         for (value, expected) in cases {
-            defaults.set(value, forKey: QuarkFSBridge.settingsKey)
+            world.set(settingsData: .some(QuarkFSBridge.settingsData(from: value)))
             target.refresh()
             #expect(target.port == expected, "\(value)")
         }
         #expect(target.baseURL.absoluteString == "http://127.0.0.1:7777/")
     }
 
-    @Test func statusDistinguishesMissingAppOldAppStoppedAndReady() throws {
+    @Test func statusDistinguishesMissingAppLegacyStatesStoppedAndReady() throws {
         let world = try QuarkWorld()
+        let base = URL(string: "http://127.0.0.1:8686/")!
+        let inside = world.engineListener
+        let outside = QuarkFSBridge.LoopbackListener(pid: 5002, path: "/usr/local/bin/other-dav", loopbackOnly: true)
+
         world.set(installed: false); #expect(world.bridge.status() == .notInstalled && world.bridge.provider().availability == .hidden)
-        world.set(installed: true); #expect(world.bridge.status() == .needsUpgrade)
+        world.set(installed: true, version: "1.1.2", running: false, listeners: [])
+        #expect(world.bridge.status() == .notRunning)
+        world.set(running: true, listeners: [])
+        #expect(world.bridge.status() == .webDAVStopped)
+        world.set(listeners: [outside])
+        #expect(world.bridge.status() == .portTaken)
+        world.set(listeners: [inside])
+        #expect(world.bridge.status() == .availableLegacy(base) && world.bridge.credentials() == nil && world.bridge.isRunning)
+        world.set(version: "1.1.3", running: false, listeners: [])
+        #expect(world.bridge.status() == .needsSetup)
         try world.writeCredentials(); try world.writeRecord()
-        #expect(world.bridge.status() == .available(URL(string: "http://127.0.0.1:8686/")!))
+        world.set(running: true, listeners: [inside])
+        #expect(world.bridge.status() == .available(base) && world.bridge.credentials() != nil)
         world.set(running: false); #expect(world.bridge.status() == .notRunning)
         #expect(world.bridge.provider().availability == .ready)
         world.set(installed: false); #expect(world.bridge.status() == .notInstalled)
@@ -441,15 +865,388 @@ struct QuarkFSBridgeTests {
 
     @Test func theProviderMapsFailuresToQuarkStates() throws {
         let world = try QuarkWorld()
-        let provider = world.bridge.provider()
         let open = QuarkFSBridge.bundleID
-        #expect(provider.issue(for: QuarkFSBridge.notRunningError()) == RemoteDriveIssue(message: "QuarkFS 没有运行", openApplicationBundleID: open))
-        #expect(provider.issue(for: FlayerError(category: .network, message: "x"))?.openApplicationBundleID == open)
-        #expect(provider.issue(for: QuarkFSBridge.needsUpgradeError())?.message.contains("1.1.3") == true)
-        #expect(provider.issue(for: QuarkFSBridge.notInstalledError())?.openApplicationBundleID == nil)
-        #expect(provider.issue(for: FlayerError(category: .permissionDenied, message: "x"))?.message.contains("重启") == true)
-        #expect(provider.issue(for: FlayerError(category: .fileNotFound, message: "x")) == nil)
-        #expect(provider.footnote?.contains("23018") == true)
+        let plain = world.bridge.provider()
+        #expect(plain.issue(for: world.bridge.notRunningError()) == RemoteDriveIssue(message: "QuarkFS 没有运行，请打开 QuarkFS 后重试。", openApplicationBundleID: open))
+        #expect(plain.issue(for: FlayerError(category: .network, message: "x"))?.openApplicationBundleID == open)
+        #expect(plain.issue(for: QuarkFSBridge.notInstalledError()) == RemoteDriveIssue(message: "没有安装 QuarkFS"))
+        #expect(plain.issue(for: FlayerError(category: .permissionDenied, message: "x"))?.message.contains("重启") == true)
+        #expect(plain.issue(for: FlayerError(category: .fileNotFound, message: "x")) == nil)
+        #expect(plain.footnote == nil, "footnote is absent in non-available states")
+
+        world.set(version: "1.1.2")
+        let legacyBridge = world.bridge
+        let legacyProvider = legacyBridge.provider()
+        #expect(legacyProvider.issue(for: legacyBridge.notRunningError())?.message == "QuarkFS 1.1.2 没有运行，请打开 QuarkFS 后重试。")
+        #expect(legacyProvider.issue(for: legacyBridge.webDAVStoppedError())?.message.contains("1.1.2") == true)
+        #expect(legacyProvider.issue(for: legacyBridge.webDAVStoppedError())?.openApplicationBundleID == open)
+        #expect(legacyProvider.issue(for: legacyBridge.portTakenError())?.message.contains("8686") == true)
+        #expect(legacyProvider.issue(for: legacyBridge.portTakenError())?.openApplicationBundleID == open)
+        #expect(legacyProvider.footnote == nil)
+
+        world.set(version: "1.1.3")
+        let modernBridge = world.bridge
+        #expect(modernBridge.provider().issue(for: modernBridge.needsSetupError())?.message.contains("1.1.3") == true)
+        #expect(modernBridge.provider().issue(for: modernBridge.needsSetupError())?.openApplicationBundleID == open)
+
+        // Footnote appears only when available AND QuarkFS is below 1.2.0 (or unparsable); 1.2.0+ reads large files again.
+        let expectedFootnote = "说明：夸克拒绝通过此接口读取超大文件（错误码 23018）。更新到 QuarkFS 1.2.0 或更高版本后可读取。"
+        world.set(version: "1.1.2", running: true, listeners: [world.engineListener])
+        #expect(world.bridge.provider().footnote == expectedFootnote)
+        try world.writeCredentials(); try world.writeRecord()
+        world.set(version: "1.1.3", running: true, listeners: [world.engineListener])
+        #expect(world.bridge.provider().footnote == expectedFootnote)
+        world.set(version: "1.1.9", running: true, listeners: [world.engineListener])
+        #expect(world.bridge.provider().footnote == expectedFootnote)
+        for modernVersion in ["1.2.0", "1.2.1", "2.0", "1.2.0-beta"] {
+            world.set(version: modernVersion, running: true, listeners: [world.engineListener])
+            #expect(world.bridge.provider().footnote == nil, "no 23018 footnote for QuarkFS \(modernVersion)")
+        }
+        for unknownVersion: String? in [nil, "", "garbage", "-1.2.0"] {
+            world.set(version: unknownVersion, running: true, listeners: [world.engineListener])
+            #expect(world.bridge.provider().footnote == expectedFootnote, "footnote kept for unparsable version \(unknownVersion ?? "nil")")
+        }
+    }
+
+    @Test func statusTableCoversEveryCombinationOfInstallRunningCredentialsEngineAndListener() throws {
+        enum CredCase: CaseIterable { case valid, missing, malformedJSON, malformedPerms, malformedSymlink }
+        enum EngineCase: CaseIterable { case valid, missing }
+        enum ListenerCase: CaseIterable { case none, inside, insideDifferentPID, insideWildcard, mixed, outside, outsideWildcard }
+
+        let world = try QuarkWorld()
+        let base = URL(string: "http://127.0.0.1:8686/")!
+        let inside = world.engineListener
+        let otherInside = QuarkFSBridge.LoopbackListener(pid: 903, path: world.enginePath)
+        let insideWild = QuarkFSBridge.LoopbackListener(pid: inside.pid, path: world.enginePath, loopbackOnly: false)
+        let outside = QuarkFSBridge.LoopbackListener(pid: 902, path: "/usr/local/bin/stranger", loopbackOnly: true)
+        let outsideWild = QuarkFSBridge.LoopbackListener(pid: 902, path: "/usr/local/bin/stranger", loopbackOnly: false)
+        let versions: [String?] = [nil, "1.1.2", "1.1.3", "1.2.0"]
+
+        let symlinkTarget = world.directory.appendingPathComponent("real-creds.json")
+        try JSONSerialization.data(withJSONObject: ["username": "quarkuser", "password": world.password]).write(to: symlinkTarget)
+        chmod(symlinkTarget.path, 0o600)
+
+        for installed in [false, true] {
+            for version in versions {
+                let isModern = version == "1.1.3" || version == "1.2.0"
+                for running in [false, true] {
+                    for cred in CredCase.allCases {
+                        world.removeCredentials()
+                        switch cred {
+                        case .valid: try world.writeCredentials()
+                        case .missing: break
+                        case .malformedJSON:
+                            try Data("{bad".utf8).write(to: world.credentialsURL); chmod(world.credentialsURL.path, 0o600)
+                        case .malformedPerms:
+                            try world.writeCredentials(mode: 0o644)
+                        case .malformedSymlink:
+                            try FileManager.default.createSymbolicLink(at: world.credentialsURL, withDestinationURL: symlinkTarget)
+                        }
+                        for engine in EngineCase.allCases {
+                            if engine == .valid { try world.writeRecord() } else { world.removeRecord() }
+                            for listener in ListenerCase.allCases {
+                                let list: [QuarkFSBridge.LoopbackListener] = switch listener {
+                                case .none: []
+                                case .inside: [inside]
+                                case .insideDifferentPID: [otherInside]
+                                case .insideWildcard: [insideWild]
+                                case .mixed: [inside, outside]
+                                case .outside: [outside]
+                                case .outsideWildcard: [outsideWild]
+                                }
+                                world.set(installed: installed, version: version, running: running, listeners: list)
+                                let bridge = world.bridge
+                                let actual = bridge.status()
+                                let expected: QuarkFSBridge.Status
+                                if !installed {
+                                    expected = .notInstalled
+                                } else {
+                                    switch cred {
+                                    case .valid:
+                                        if !running {
+                                            expected = .notRunning
+                                        } else {
+                                            switch listener {
+                                            case .inside: expected = engine == .valid ? .available(base) : .notRunning
+                                            case .insideDifferentPID: expected = .notRunning
+                                            case .none: expected = .webDAVStopped
+                                            case .insideWildcard, .mixed, .outside, .outsideWildcard: expected = .portTaken
+                                            }
+                                        }
+                                    case .malformedJSON, .malformedPerms, .malformedSymlink:
+                                        expected = .needsSetup
+                                    case .missing:
+                                        if isModern {
+                                            switch listener {
+                                            case .none, .inside, .insideDifferentPID: expected = .needsSetup
+                                            case .insideWildcard, .mixed, .outside, .outsideWildcard:
+                                                expected = running ? .portTaken : .needsSetup
+                                            }
+                                        } else if !running {
+                                            expected = .notRunning
+                                        } else {
+                                            switch listener {
+                                            case .inside, .insideDifferentPID: expected = .availableLegacy(base)
+                                            case .none: expected = .webDAVStopped
+                                            case .insideWildcard, .mixed, .outside, .outsideWildcard: expected = .portTaken
+                                            }
+                                        }
+                                    }
+                                }
+                                let label = "inst=\(installed) ver=\(version ?? "nil") run=\(running) cred=\(cred) eng=\(engine) lst=\(listener)"
+                                #expect(actual == expected, "\(label)")
+                                // Credentials are handed out ONLY on the verified 1.1.3+ path.
+                                let expectCreds = (expected == .available(base))
+                                #expect((bridge.credentials() != nil) == expectCreds, "creds \(label)")
+                                // Footnote is present ONLY when available AND QuarkFS is below 1.2.0 (or unparsable).
+                                let isAvailable = (expected == .available(base) || expected == .availableLegacy(base))
+                                let note = bridge.provider().footnote
+                                if isAvailable && QuarkFSBridge.hasLargeFileLimitation(version) {
+                                    #expect(note?.hasPrefix("说明：") == true && note?.contains("23018") == true, "footnote \(label)")
+                                } else {
+                                    #expect(note == nil, "no footnote when unavailable or QuarkFS 1.2+: \(label)")
+                                }
+                                // A 1.1.3+ install or malformed credentials must NEVER downgrade to legacy.
+                                if isModern || cred != .missing {
+                                    #expect(actual != .availableLegacy(base), "no downgrade: \(label)")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func legacyRequestsCarryNoAuthorizationAnd113SendsAuthorizationOnlyWhenEnginePasses() async throws {
+        let server = try LoopbackHTTPServer { request in
+            if request.method == "PROPFIND" {
+                return dav(multistatus([row("/", folder: true), row("/Film.mkv", size: 4096), row("/Film.srt", size: 12)]))
+            }
+            if request.path == "/Film.mkv" { return .init(status: 206, body: Data("ok".utf8)) }
+            if request.path == "/Film.srt" { return .init(status: 200, body: Data("1\n00:00:00,000 --> 00:00:01,000\nhi\n".utf8)) }
+            return .notFound
+        }
+        let origin = try await server.start()
+        defer { server.stop() }
+        let port = try #require(origin.port)
+
+        let world = try QuarkWorld()
+        let settings = try JSONSerialization.data(withJSONObject: ["infusePort": port])
+        let inside = world.engineListener
+
+        // 1. Legacy 1.1.2: claim while stopped, then launch and verify the listener before listing.
+        world.set(installed: true, version: "1.1.2", running: false, settingsData: settings)
+        let legacyBridge = world.bridge
+        let legacyStarter = QuarkFSStarter(bridge: legacyBridge, launch: {
+            world.launched()
+            world.set(running: true, listeners: [inside])
+        }, timeout: 0.5, interval: 0.02)
+        let legacyProvider = legacyBridge.provider(starter: legacyStarter)
+        #expect(legacyProvider.ownership(of: origin.appendingPathComponent("Film.mkv")) != nil)
+        #expect(world.queriedListenerPorts.isEmpty, "claiming a URL does not inspect listeners")
+        let listed = try await legacyProvider.list(legacyProvider.rootFolder)
+        #expect(world.queriedListenerPorts.contains(port), "preparing a listing verifies the configured port")
+        #expect(world.launches == 1)
+        #expect(listed.map(\.name) == ["Film.mkv", "Film.srt"])
+        let resolved = try await legacyProvider.resolve(MediaSource(url: origin.appendingPathComponent("Film.mkv"), kind: .url))
+        #expect(resolved.url == origin.appendingPathComponent("Film.mkv") && resolved.headers.isEmpty)
+        let sub = try await legacyProvider.downloadSubtitle(try #require(listed.first { $0.kind == .subtitle }))
+        defer { try? FileManager.default.removeItem(at: sub.deletingLastPathComponent()) }
+        #expect(!server.requests.isEmpty && server.requests.allSatisfy { $0.header("authorization") == nil })
+
+        // 2. 1.1.3+ with valid credentials + valid engine record -> Authorization header IS sent.
+        server.clearRequests()
+        try world.writeCredentials(); try world.writeRecord()
+        world.set(version: "1.1.3", running: true, listeners: [inside])
+        let modernProvider = world.bridge.provider()
+        _ = try await modernProvider.list(modernProvider.rootFolder)
+        let authResolved = try await modernProvider.resolve(MediaSource(url: origin.appendingPathComponent("Film.mkv"), kind: .url))
+        let expectedAuth = basic("quarkuser", world.password)
+        #expect(authResolved.headers["Authorization"] == expectedAuth)
+        #expect(!server.requests.isEmpty && server.requests.allSatisfy { $0.header("authorization") == expectedAuth })
+
+        // 3. 1.1.3+ with valid credentials + missing engine record -> NEVER sends credentials or downgrades to legacy.
+        server.clearRequests()
+        world.removeRecord()
+        world.set(version: "1.1.3", running: true, listeners: [inside])
+        let starter = QuarkFSStarter(bridge: world.bridge, launch: { world.launched() }, timeout: 0.1, interval: 0.02)
+        let brokenModern = world.bridge.provider(starter: starter)
+        #expect(world.bridge.status() == .notRunning)
+        #expect(world.bridge.credentials() == nil)
+        await #expect(throws: FlayerError.self) { _ = try await brokenModern.list(brokenModern.rootFolder) }
+        await #expect(throws: FlayerError.self) { _ = try await brokenModern.resolve(MediaSource(url: origin.appendingPathComponent("Film.mkv"), kind: .url)) }
+        #expect(server.requests.isEmpty, "a 1.1.3+ install whose engine check failed must never contact or send credentials to the port")
+        #expect(world.launches == 1, "only the stopped legacy app needed launching")
+    }
+
+    @Test func changingPortsDoesNotAuthorizeAStrangerWhileTheRecordedEngineIsAlive() async throws {
+        let reply: @Sendable (LoopbackHTTPServer.Request) -> LoopbackHTTPServer.Response = { _ in
+            dav(multistatus([row("/", folder: true), row("/Film.mkv", size: 9)]))
+        }
+        let engine = try LoopbackHTTPServer(route: reply)
+        let oldOrigin = try await engine.start()
+        defer { engine.stop() }
+        let stranger = try LoopbackHTTPServer(route: reply)
+        let newOrigin = try await stranger.start()
+        defer { stranger.stop() }
+        let oldPort = try #require(oldOrigin.port)
+        let newPort = try #require(newOrigin.port)
+        try #require(oldPort != QuarkFSBridge.defaultPort && newPort != QuarkFSBridge.defaultPort)
+
+        let world = try QuarkWorld()
+        try world.writeCredentials()
+        try world.writeRecord()
+        world.set(version: "1.1.3", settingsData: Data("{\"infusePort\":\(oldPort)}".utf8))
+        let recordedListener = world.engineListener
+        let foreignListener = QuarkFSBridge.LoopbackListener(pid: 7101, path: "/usr/local/bin/other-server")
+        let bridge = world.makeBridge { port in
+            if port == oldPort { return [recordedListener] }
+            if port == newPort { return [foreignListener] }
+            return []
+        }
+        let provider = bridge.provider()
+        _ = try await provider.list(provider.rootFolder)
+        #expect(engine.requests.first?.header("authorization") == basic("quarkuser", world.password))
+        engine.clearRequests()
+
+        // The engine and record are untouched. Only the configured port changes.
+        world.set(settingsData: Data("{\"infusePort\":\(newPort)}".utf8))
+        bridge.refresh()
+        let newFile = newOrigin.appendingPathComponent("Film.mkv")
+        #expect(bridge.status() == .portTaken && bridge.credentials() == nil)
+        #expect(provider.ownership(of: newFile) != nil)
+        #expect(provider.authorization(for: newFile) == nil)
+        do {
+            _ = try await provider.list(provider.rootFolder)
+            Issue.record("the listing must refuse the new port")
+        } catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+        do {
+            _ = try await provider.resolve(MediaSource(url: newFile, kind: .url))
+            Issue.record("playback resolution must refuse the new port")
+        } catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+        #expect(stranger.requests.isEmpty && engine.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func aRequestRechecksListenerAfterReadiness(redirect: Bool) async throws {
+        let server = try LoopbackHTTPServer { _ in
+            if redirect { return .redirect("/next/", status: 307) }
+            return dav(multistatus([row("/", folder: true)]))
+        }
+        let origin = try await server.start()
+        defer { server.stop() }
+        let port = try #require(origin.port)
+        try #require(port != QuarkFSBridge.defaultPort)
+
+        let world = try QuarkWorld()
+        try world.writeCredentials()
+        try world.writeRecord()
+        world.set(version: "1.1.3", settingsData: Data("{\"infusePort\":\(port)}".utf8))
+        let scans = Counter()
+        let recorded = world.engineListener
+        let outsider = QuarkFSBridge.LoopbackListener(pid: 7101, path: "/usr/local/bin/other-server")
+        let scansWhileReady = redirect ? 2 : 1
+        let bridge = world.makeBridge { _ in [scans.next() <= scansWhileReady ? recorded : outsider] }
+        let provider = bridge.provider()
+        do {
+            _ = try await provider.list(provider.rootFolder)
+            Issue.record("the request must verify its listener again before sending")
+        } catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+        #expect(scans.count == scansWhileReady + 1)
+        if redirect {
+            #expect(server.requests.map(\.path) == ["/"])
+            #expect(server.requests.first?.header("authorization") == basic("quarkuser", world.password))
+        } else {
+            #expect(server.requests.isEmpty)
+        }
+    }
+
+    @Test func aListenerOutsideTheBundleNeverGetsARequest() async throws {
+        let server = try LoopbackHTTPServer { _ in dav(multistatus([row("/", folder: true), row("/Secret.mkv", size: 9)])) }
+        let origin = try await server.start()
+        defer { server.stop() }
+        let port = try #require(origin.port)
+        let settings = try JSONSerialization.data(withJSONObject: ["infusePort": port])
+
+        let world = try QuarkWorld()
+        let strangers: [[QuarkFSBridge.LoopbackListener]] = [
+            [.init(pid: 701, path: "/usr/local/bin/other-server", loopbackOnly: true)],
+            [.init(pid: 702, path: world.bundle.path + ".evil/Contents/Resources/Engine/rclone", loopbackOnly: true)],
+            [.init(pid: 703, path: nil, loopbackOnly: true)],
+            [.init(pid: 704, path: world.enginePath, loopbackOnly: false)],
+            [.init(pid: 705, path: world.enginePath, loopbackOnly: true),
+             .init(pid: 706, path: "/usr/bin/python3", loopbackOnly: true)],
+        ]
+        for listeners in strangers {
+            world.set(installed: true, version: "1.1.2", running: true, listeners: listeners, settingsData: settings)
+            let starter = QuarkFSStarter(bridge: world.bridge, launch: { world.launched() }, timeout: 0.2, interval: 0.02)
+            let provider = world.bridge.provider(starter: starter)
+            #expect(world.bridge.status() == .portTaken)
+            #expect(provider.ownership(of: origin.appendingPathComponent("Secret.mkv")) != nil)
+            #expect(provider.authorization(for: origin.appendingPathComponent("Secret.mkv")) == nil)
+            do { _ = try await provider.list(provider.rootFolder); Issue.record("must refuse stranger") }
+            catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+            #expect(world.launches == 0)
+            #expect(server.requests.isEmpty, "stranger listener must never receive a request")
+        }
+    }
+
+    @Test func systemLoopbackListenersAndBundleVersionReadRealKernelAndPlist() throws {
+        func openTCPListener(address: UInt32) throws -> (fd: Int32, port: Int) {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            try #require(fd >= 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: address.bigEndian)
+            let bindRC = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            guard bindRC == 0, listen(fd, 1) == 0 else { close(fd); Issue.record("bind/listen failed"); throw CancellationError() }
+            var bound = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let nameRC = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+            }
+            guard nameRC == 0 else { close(fd); Issue.record("getsockname failed"); throw CancellationError() }
+            return (fd, Int(UInt16(bigEndian: bound.sin_port)))
+        }
+
+        // Loopback-specific 127.0.0.1 listener: detected synchronously while open, gone synchronously after close(fd).
+        let loopback = try openTCPListener(address: INADDR_LOOPBACK)
+        let foundLoopback = QuarkFSBridge.systemLoopbackListeners(port: loopback.port).first { $0.pid == getpid() }
+        #expect(foundLoopback != nil && foundLoopback?.loopbackOnly == true && foundLoopback?.path?.isEmpty == false)
+        close(loopback.fd)
+        #expect(!QuarkFSBridge.systemLoopbackListeners(port: loopback.port).contains { $0.pid == getpid() })
+
+        // Wildcard 0.0.0.0 listener: reported with loopbackOnly == false so legacy mode never trusts wildcard binds.
+        let wildcard = try openTCPListener(address: INADDR_ANY)
+        let foundWildcard = QuarkFSBridge.systemLoopbackListeners(port: wildcard.port).first { $0.pid == getpid() }
+        #expect(foundWildcard != nil && foundWildcard?.loopbackOnly == false)
+        close(wildcard.fd)
+        #expect(!QuarkFSBridge.systemLoopbackListeners(port: wildcard.port).contains { $0.pid == getpid() })
+
+        // Read Info.plist from an isolated temporary bundle.
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bundle = dir.appendingPathComponent("FakeQuarkFS.app", isDirectory: true)
+        let contents = bundle.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "1.1.2"], format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        #expect(QuarkFSBridge.bundleShortVersion(at: bundle) == "1.1.2")
+        #expect(QuarkFSBridge.bundleShortVersion(at: dir.appendingPathComponent("Missing.app")) == nil)
+
+        for (v, modern) in [("1.0", false), ("1.1.0", false), ("1.1.2", false), ("1.1.2-beta", false),
+                            ("1.1.3", true), ("1.1.10", true), ("1.2", true), ("2.0.0", true), (nil, false), ("", false), ("dev", false), ("-1.2.0", false)] {
+            #expect(QuarkFSBridge.isAuthenticatedVersion(v) == modern, "\(v ?? "nil")")
+        }
+        for (v, limited) in [("1.1.2", true), ("1.1.9", true), ("1.2.0", false), ("1.2.1", false), ("2.0", false),
+                             ("1.2.0-beta", false), (nil, true), ("", true), ("garbage", true), ("-1.2.0", true)] {
+            #expect(QuarkFSBridge.hasLargeFileLimitation(v) == limited, "hasLargeFileLimitation(\(v ?? "nil"))")
+        }
     }
 }
 
@@ -460,7 +1257,7 @@ struct QuarkFSStarterTests {
         QuarkFSStarter(bridge: world.bridge, launch: {
             world.launched()
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
-            if becomesReady { try? world.writeRecord(); world.set(running: true) }
+            if becomesReady { try? world.writeRecord(); world.set(running: true, listeners: [world.engineListener]) }
         }, timeout: timeout, interval: 0.02)
     }
 
@@ -491,6 +1288,7 @@ struct QuarkFSStarterTests {
     @Test func doesNotLaunchWhenAlreadyRunningOrNotInstalled() async throws {
         let running = try QuarkWorld()
         try running.writeCredentials(); try running.writeRecord()
+        running.set(listeners: [running.engineListener])
         try await starter(running).ensureReady { Issue.record("no probe is needed") }
         #expect(running.launches == 0)
         let missing = try QuarkWorld()
@@ -500,22 +1298,93 @@ struct QuarkFSStarterTests {
         #expect(missing.launches == 0)
     }
 
-    @Test func aMissingCredentialFileLaunchesOnceAndThenShowsTheUpgradeMessage() async throws {
+    @Test func aModernInstallWithoutCredentialsLaunchesOnceAndThenReportsNeedsSetup() async throws {
         let world = try QuarkWorld()
-        world.set(running: false)
+        world.set(version: "1.1.3", running: false)
         let once = starter(world, becomesReady: false, timeout: 0.2)
         for attempt in 1...3 {
-            do { try await once.ensureReady { }; Issue.record("needs an upgrade") }
-            catch let error as FlayerError { #expect(error.detail == "quarkfs.needsUpgrade", "attempt \(attempt)") }
+            do { try await once.ensureReady { }; Issue.record("needs setup") }
+            catch let error as FlayerError { #expect(error.detail == "quarkfs.needsSetup", "attempt \(attempt)") }
         }
         #expect(world.launches == 1)
+    }
+
+    @Test func legacyInstallLaunchesIntoUnauthenticatedModeAndNeverProbesStrangers() async throws {
+        let world = try QuarkWorld()
+        world.set(version: "1.1.2", running: false, listeners: [])
+        let inside = world.engineListener
+        let probes = Counter()
+        let launchStarter = QuarkFSStarter(bridge: world.bridge, launch: {
+            world.launched()
+            world.set(running: true, listeners: [inside])
+        }, timeout: 2, interval: 0.02)
+        try await launchStarter.ensureReady { _ = probes.next() }
+        #expect(world.launches == 1 && probes.count == 1 && world.bridge.status() == .availableLegacy(world.bridge.baseURL))
+
+        // A running legacy app without a listener is polled before reporting WebDAV stopped.
+        let stoppedWebDAV = try QuarkWorld()
+        stoppedWebDAV.set(version: "1.1.2", running: true, listeners: [])
+        let noLaunch = QuarkFSStarter(bridge: stoppedWebDAV.bridge, launch: { stoppedWebDAV.launched() }, timeout: 0.5, interval: 0.02)
+        do { try await noLaunch.ensureReady { Issue.record("must not probe when WebDAV is off") }; Issue.record("expected webDAVStopped") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs.webDAVStopped") }
+        #expect(stoppedWebDAV.queriedListenerPorts.count > 1 && stoppedWebDAV.launches == 0)
+
+        // Running legacy app whose port is held by a stranger fails immediately without launching or probing.
+        let taken = try QuarkWorld()
+        taken.set(version: "1.1.2", running: true, listeners: [.init(pid: 6002, path: "/usr/local/bin/stranger", loopbackOnly: true)])
+        let takenStarter = QuarkFSStarter(bridge: taken.bridge, launch: { taken.launched() }, timeout: 0.5, interval: 0.02)
+        do { try await takenStarter.ensureReady { Issue.record("must not probe a stranger") }; Issue.record("expected portTaken") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+        #expect(taken.queriedListenerPorts.count == 1 && taken.launches == 0)
+
+        // Launch succeeds for app, but WebDAV stays off until timeout -> reports webDAVStopped.
+        let appOnly = try QuarkWorld()
+        appOnly.set(version: "1.1.2", running: false, listeners: [])
+        let appOnlyStarter = QuarkFSStarter(bridge: appOnly.bridge, launch: {
+            appOnly.launched(); appOnly.set(running: true, listeners: [])
+        }, timeout: 0.15, interval: 0.02)
+        do { try await appOnlyStarter.ensureReady { Issue.record("must not probe") }; Issue.record("expected webDAVStopped") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs.webDAVStopped") }
+        #expect(appOnly.launches == 1)
+
+        // A running 1.1.3 app without a listener is polled as well. A foreign listener is refused immediately.
+        let modernOff = try QuarkWorld()
+        try modernOff.writeCredentials()
+        modernOff.set(version: "1.1.3", running: true, listeners: [])
+        let modernOffStarter = QuarkFSStarter(bridge: modernOff.bridge, launch: { modernOff.launched() }, timeout: 0.5, interval: 0.02)
+        let waitingSince = ContinuousClock.now
+        do { try await modernOffStarter.ensureReady { Issue.record("must not probe") }; Issue.record("expected webDAVStopped") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs.webDAVStopped") }
+        #expect(waitingSince.duration(to: .now) >= .milliseconds(500))
+        #expect(modernOff.queriedListenerPorts.count > 1 && modernOff.launches == 0)
+
+        let modernTaken = try QuarkWorld()
+        try modernTaken.writeCredentials()
+        modernTaken.set(version: "1.1.3", running: true, listeners: [.init(pid: 6003, path: "/usr/local/bin/stranger", loopbackOnly: true)])
+        let modernTakenStarter = QuarkFSStarter(bridge: modernTaken.bridge, launch: { modernTaken.launched() }, timeout: 0.5, interval: 0.02)
+        do { try await modernTakenStarter.ensureReady { Issue.record("must not probe stranger") }; Issue.record("expected portTaken") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs.portTaken") }
+        #expect(modernTaken.queriedListenerPorts.count == 1 && modernTaken.launches == 0)
+    }
+
+    @Test func pollingAStartedAppSucceedsWhenItsWebDAVListenerAppears() async throws {
+        let world = try QuarkWorld()
+        try world.writeCredentials(); try world.writeRecord()
+        world.set(version: "1.1.3", running: true)
+        let scans = Counter(), probes = Counter()
+        let listener = world.engineListener
+        let bridge = world.makeBridge { _ in scans.next() > 1 ? [listener] : [] }
+        let starter = QuarkFSStarter(bridge: bridge, launch: { world.launched() }, timeout: 0.5, interval: 0.02)
+        try await starter.ensureReady { _ = probes.next() }
+        #expect(scans.count == 2 && probes.count == 1 && world.launches == 0)
     }
 
     @Test func aFirstRunThatCreatesTheCredentialFileSucceeds() async throws {
         let world = try QuarkWorld()
         world.set(running: false)
         let starter = QuarkFSStarter(bridge: world.bridge, launch: {
-            world.launched(); try? world.writeCredentials(); try? world.writeRecord(); world.set(running: true)
+            world.launched(); try? world.writeCredentials(); try? world.writeRecord()
+            world.set(running: true, listeners: [world.engineListener])
         }, timeout: 2, interval: 0.02)
         try await starter.ensureReady { }
         #expect(world.launches == 1)
@@ -631,6 +1500,7 @@ struct WebDAVServerTests {
     private func world() throws -> World {
         let quark = try QuarkWorld()
         try quark.writeCredentials(); try quark.writeRecord()
+        quark.set(listeners: [quark.engineListener])
         let pikPak = FlayerWebDAVServer(name: "PikPak", baseURL: URL(string: "https://dav.pikpak.ai/")!, userName: "pikuser")
         let alist = FlayerWebDAVServer(name: "AList", baseURL: URL(string: "https://alist.example.com:5244/dav")!, userName: "alice")
         let nested = FlayerWebDAVServer(name: "Nested", baseURL: URL(string: "https://alist.example.com:5244/dav/team")!, userName: "bob")
@@ -828,8 +1698,8 @@ struct WebDAVServerTests {
         let url = URL(string: "http://127.0.0.1:8686/stream.mkv")!
         world.set(installed: false)
         #expect(world.bridge.provider().ownership(of: url) == nil, "not installed: an unrelated local stream is none of its business")
-        world.set(installed: true)
-        #expect(world.bridge.provider().ownership(of: url) == nil, "installed but never set up")
+        world.set(installed: true, version: "1.1.3")
+        #expect(world.bridge.provider().ownership(of: url) == nil, "1.1.3 installed but never set up")
         try world.writeCredentials()
         #expect(world.bridge.provider().ownership(of: url) != nil)
         // Not claimed means not authorized and not resolved either.
@@ -845,7 +1715,8 @@ struct WebDAVServerTests {
         try world.writeCredentials()
         let reads = Counter(), installs = Counter(), clock = ClockBox()
         let bridge = QuarkFSBridge(credentialsURL: world.credentialsURL, settingsDomain: "flayer.tests.quarkfs.unused",
-                                   installedApplication: { _ = installs.next(); return URL(fileURLWithPath: QuarkWorld.bundle) },
+                                   installedApplication: { _ = installs.next(); return world.bundle },
+                                   installedVersion: { nil }, loopbackListeners: { _ in [] },
                                    readSettings: { _ = reads.next(); return Data(#"{"infusePort": 9001}"#.utf8) }, now: { clock.now })
         let provider = bridge.provider()
         let url = URL(string: "http://127.0.0.1:9001/a.mkv")!
@@ -860,6 +1731,52 @@ struct WebDAVServerTests {
         bridge.refresh()
         _ = provider.ownership(of: url)
         #expect(reads.count == 3, "refresh forgets the cache")
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func legacyOwnershipCheckComputesPortOutsideCacheLockWithoutDeadlocking() throws {
+        let world = try QuarkWorld()
+        let reads = Counter(), listenerCalls = Counter(), installs = Counter(), clock = ClockBox()
+        let bridge = QuarkFSBridge(
+            credentialsURL: world.credentialsURL,
+            settingsDomain: "flayer.tests.quarkfs.unused",
+            installedApplication: { _ = installs.next(); return world.bundle },
+            installedVersion: { "1.1.2" },
+            applicationRunning: { false },
+            loopbackListeners: { _ in _ = listenerCalls.next(); return [] },
+            readSettings: { _ = reads.next(); return Data(#"{"infusePort": 9001}"#.utf8) },
+            now: { clock.now }
+        )
+        let provider = bridge.provider()
+        let url = URL(string: "http://127.0.0.1:9001/Movies/a.mkv")!
+        let done = DispatchSemaphore(value: 0)
+        let failures = OSAllocatedUnfairLock(initialState: [String]())
+        Thread.detachNewThread {
+            defer { done.signal() }
+            // Legacy ownership no longer nests lookups. Nest them explicitly to reproduce either lock regression.
+            let cache = QuarkFSBridge.LookupCache(now: { clock.now })
+            let configuredOutsideLock = cache.configured { cache.port { 9001 } == 9001 }
+            cache.reset()
+            let portOutsideLock = cache.port { cache.configured { true } ? 9001 : 0 } == 9001
+            let ownsWhileQuit = (0..<20).allSatisfy { _ in provider.ownership(of: url) != nil }
+            let cachedBoth = reads.count == 1 && installs.count == 1
+            clock.advance(2.5)
+            let ownsAfterExpiry = provider.ownership(of: url) != nil
+            let expiredBoth = reads.count == 2 && installs.count == 2
+            bridge.refresh()
+            let defaultPortUnclaimed = provider.ownership(of: URL(string: "http://127.0.0.1:8686/a.mkv")!) == nil
+            let checks = [(configuredOutsideLock, "configured computes outside the lock"),
+                          (portOutsideLock, "port computes outside the lock"),
+                          (ownsWhileQuit, "legacy ownership survives quitting"),
+                          (cachedBoth, "ownership caches configuration and port"),
+                          (ownsAfterExpiry && expiredBoth, "ownership recomputes both entries after expiry"),
+                          (defaultPortUnclaimed && reads.count == 3, "refresh forgets both entries")]
+            failures.withLock { $0 = checks.filter { !$0.0 }.map { $0.1 } }
+        }
+        // A real deadline is the point of this test: cancelling a test task cannot interrupt a mutex deadlock.
+        try #require(done.wait(timeout: .now() + .seconds(3)) == .success, "cached getters deadlocked")
+        #expect(failures.withLock { $0 }.isEmpty)
+        #expect(listenerCalls.count == 0, "ownership and cache refresh do not inspect listeners")
     }
 }
 }
@@ -883,7 +1800,7 @@ struct DriveResolveTests {
         #expect(resolved.headers == ["Authorization": basic("quarkuser", "q")])
         let request = try #require(DriveStubProtocol.requests.first)
         #expect(DriveStubProtocol.requests.count == 1 && request.httpMethod == "GET")
-        #expect(request.value(forHTTPHeaderField: "Range") == "bytes=0-" && request.value(forHTTPHeaderField: "Authorization") == basic("quarkuser", "q"))
+        #expect(request.value(forHTTPHeaderField: "Range") == "bytes=0-3" && request.value(forHTTPHeaderField: "Authorization") == basic("quarkuser", "q"))
         for status in [200, 416] {
             DriveStubProtocol.install { _ in .init(status: status) }
             #expect(try await drive.resolve(source("http://127.0.0.1:8686/Movies/a.mkv")).headers["Authorization"] != nil, "\(status)")
@@ -993,12 +1910,273 @@ struct DriveResolveTests {
         #expect(cdn.requests.isEmpty)
         let direct = try await provider.resolve(MediaSource(url: origin.appendingPathComponent("direct.mkv"), kind: .url))
         #expect(direct.headers["Authorization"] == basic("u", fakePassword))
-        #expect(drive.requests.allSatisfy { $0.method == "GET" && $0.header("range") == "bytes=0-" })
+        #expect(drive.requests.allSatisfy { $0.method == "GET" && $0.header("range") == "bytes=0-3" })
         // A subtitle download follows the redirect to the CDN and leaves the header at home.
         let saved = try await provider.downloadSubtitle(NetworkShareEntry(url: origin.appendingPathComponent("a.mkv"), name: "a.srt", kind: .subtitle, size: nil, modified: nil))
         let savedBytes = try Data(contentsOf: saved)
         #expect(saved.path.hasPrefix(directory.path) && savedBytes == Data("cdn".utf8))
         #expect(cdn.requests.count == 1 && cdn.requests[0].header("authorization") == nil)
+    }
+}
+}
+
+extension DriveStubSerial {
+@Suite("Interactive WebDAV retry", .serialized)
+struct WebDAVRetryTests {
+    private let folder = URL(string: "https://dav.example.com/dav/")!
+    private var file: URL { folder.appendingPathComponent("film.mkv") }
+
+    private final class RetryClock: Sendable {
+        private let start = ContinuousClock().now
+        private let date = Date(timeIntervalSince1970: 1_735_689_600)
+        private let recorded = OSAllocatedUnfairLock(initialState: [Duration]())
+        var sleeps: [Duration] { recorded.withLock { $0 } }
+        var policy: WebDAVRetryPolicy {
+            .init(now: { self.start + self.sleeps.reduce(.zero, +) },
+                  wallDate: { self.date },
+                  sleep: { delay in self.recorded.withLock { $0.append(delay) } })
+        }
+    }
+
+    private func client(_ policy: WebDAVRetryPolicy) -> WebDAVClient {
+        WebDAVClient(baseURL: folder, authorization: { _ in basic("test", fakePassword) },
+                     configuration: { DriveStubProtocol.configuration }, retryPolicy: policy)
+    }
+
+    @Test func resolveRetriesTransientStatus() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 503), .init(status: 503), .init(status: 206)])
+        let result = try await client(clock.policy).resolveForOpen(file, knownFile: false)
+        #expect(result.url == file)
+        #expect(clock.sleeps == [.milliseconds(300), .milliseconds(900)])
+        let requests = DriveStubProtocol.requests
+        #expect(requests.count == 3)
+        #expect(requests.allSatisfy {
+            $0.url == file && $0.httpMethod == "GET" && $0.value(forHTTPHeaderField: "Range") == "bytes=0-3"
+                && $0.value(forHTTPHeaderField: "Authorization") != nil
+        })
+    }
+
+    @Test func resolveStopsAfterBudget() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 502), .init(status: 502), .init(status: 502), .init(status: 206)])
+        do {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+            Issue.record("expected the final HTTP 502")
+        } catch let error as FlayerError {
+            #expect(error.category == .network)
+            #expect(error.detail == "HTTP 502")
+            #expect(error.recoveries == [.retry])
+        }
+        #expect(DriveStubProtocol.requests.count == 3)
+        #expect(clock.sleeps == [.milliseconds(300), .milliseconds(900)])
+    }
+
+    @Test func aListedFileGetsOne404RetryAfterInteractiveListingRecovers() async throws {
+        let clock = RetryClock()
+        let drive = WebDAVDriveProvider(id: "test", displayName: "Test", baseURL: folder, credentials: { nil },
+                                        configuration: { DriveStubProtocol.configuration }, retryPolicy: clock.policy)
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([drive], for: .webDAV)
+        let listing = Data(multistatus([row("/dav/film.mkv", size: 5)]).utf8)
+        DriveStubProtocol.install(answers: [.init(status: 503), .init(status: 207, body: listing),
+                                             .init(status: 404), .init(status: 206)])
+        let listed = try await drive.list(drive.rootFolder)
+        #expect(listed.map(\.url) == [file])
+        let opened = try await registry.resolveForOpen(MediaSource(url: file), knownFile: false)
+        #expect(opened.url == file)
+        #expect(DriveStubProtocol.requests.map(\.httpMethod) == ["PROPFIND", "PROPFIND", "GET", "GET"])
+        #expect(clock.sleeps == [.milliseconds(300), .milliseconds(400)])
+    }
+
+    @Test(arguments: [true, false]) func missingFileRetriesOnlyWhenKnown(_ knownFile: Bool) async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 404), .init(status: 404), .init(status: 206)])
+        do {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: knownFile)
+            Issue.record("expected the final HTTP 404")
+        } catch let error as FlayerError {
+            #expect(error.category == .fileNotFound)
+            #expect(error.message == FL("服务器暂时找不到这个文件"))
+            #expect(error.detail == "HTTP 404")
+            #expect(error.recoveries == [.retry])
+        }
+        #expect(DriveStubProtocol.requests.count == (knownFile ? 2 : 1))
+        #expect(clock.sleeps == (knownFile ? [.milliseconds(400)] : []))
+    }
+
+    @Test func missingFolderIsNotRetried() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 404)])
+        do {
+            _ = try await client(clock.policy).list(folder, browsing: true)
+            Issue.record("expected HTTP 404")
+        } catch let error as FlayerError {
+            #expect(error.category == .fileNotFound)
+            #expect(error.message == FL("服务器上找不到这个文件夹"))
+            #expect(error.detail == "HTTP 404")
+            #expect(error.recoveries.isEmpty)
+        }
+        #expect(DriveStubProtocol.requests.count == 1)
+        #expect(clock.sleeps.isEmpty)
+    }
+
+    @Test(arguments: [401, 403]) func authorizationFailuresAreNotRetried(_ status: Int) async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: status), .init(status: 206)])
+        do {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+            Issue.record("expected an authorization failure")
+        } catch let error as FlayerError {
+            #expect(error.category == .permissionDenied)
+            #expect(error.recoveries.isEmpty)
+        }
+        #expect(DriveStubProtocol.requests.count == 1)
+        #expect(clock.sleeps.isEmpty)
+    }
+
+    @Test(arguments: ["120", "Wed, 01 Jan 2025 00:02:00 GMT"])
+    func retryAfterIsHonouredAndCapped(_ header: String) async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 429, headers: ["Retry-After": header]), .init(status: 206)])
+        _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+        #expect(DriveStubProtocol.requests.count == 2)
+        #expect(clock.sleeps == [.seconds(3)])
+    }
+
+    @Test func retryAfterCannotExceedTheOverallBudget() async throws {
+        let clock = RetryClock()
+        let response = DriveStubProtocol.Answer(status: 503, headers: ["Retry-After": "3"])
+        DriveStubProtocol.install(answers: [response, response, .init(status: 206)])
+        await #expect(throws: FlayerError.self) {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+        }
+        #expect(DriveStubProtocol.requests.count == 2)
+        #expect(clock.sleeps == [.seconds(3)])
+    }
+
+    @Test func cancellationDuringBackoffStopsBeforeTheNextRequest() async {
+        let pause = AsyncStream<Duration>.makeStream()
+        let gate = AsyncStream<Void>.makeStream()
+        defer { pause.continuation.finish(); gate.continuation.finish() }
+        let start = ContinuousClock().now
+        let policy = WebDAVRetryPolicy(now: { start }, sleep: { delay in
+            pause.continuation.yield(delay)
+            var waiter = gate.stream.makeAsyncIterator()
+            _ = await waiter.next()
+            try Task.checkCancellation()
+        })
+        DriveStubProtocol.install(answers: [.init(status: 503), .init(status: 206)])
+        let dav = client(policy)
+        let file = self.file
+        let task = Task {
+            defer { pause.continuation.finish() }
+            return try await dav.resolveForOpen(file, knownFile: false)
+        }
+        var events = pause.stream.makeAsyncIterator()
+        let delayed = await events.next()
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(delayed == .milliseconds(300))
+        #expect(DriveStubProtocol.requests.count == 1)
+    }
+
+    @Test func everyAttemptKeepsTheClientTimeoutAndTheRetryWindowOpensAtTheFirstFailure() {
+        let elapsed = OSAllocatedUnfairLock(initialState: Duration.zero)
+        let start = ContinuousClock().now
+        let policy = WebDAVRetryPolicy(now: { start + elapsed.withLock { $0 } }, sleep: { _ in })
+        var budget = WebDAVRetryPolicy.Budget(policy: policy, knownFile: false)
+
+        // A slow first attempt must neither shorten its own timeout nor use up the retry window.
+        elapsed.withLock { $0 = .seconds(10) }
+        #expect(budget.attemptTimeout(maximum: 20) == 20)
+        #expect(budget.delay(forStatus: 503, retryAfter: nil) == .milliseconds(300))
+        elapsed.withLock { $0 = .seconds(10) + .milliseconds(300) }
+        #expect(budget.attemptTimeout(maximum: 20) == 20)
+        #expect(budget.delay(forStatus: 503, retryAfter: nil) == .milliseconds(900))
+
+        // The window still bounds how long retrying goes on once failures have started.
+        var late = WebDAVRetryPolicy.Budget(policy: policy, knownFile: false)
+        elapsed.withLock { $0 = .seconds(20) }
+        #expect(late.delay(forStatus: 503, retryAfter: nil) == .milliseconds(300))
+        elapsed.withLock { $0 = .seconds(24) + .milliseconds(500) }
+        #expect(late.delay(forStatus: 503, retryAfter: nil) == nil)
+    }
+
+    @Test func statusMapperUsesRequestContext() {
+        let folder = WebDAVClient.error(forStatus: 404, context: .folder)
+        let file = WebDAVClient.error(forStatus: 404, context: .file)
+        #expect(folder.category == .fileNotFound && file.category == .fileNotFound)
+        #expect(folder.message == FL("服务器上找不到这个文件夹") && folder.recoveries.isEmpty)
+        #expect(file.message == FL("服务器暂时找不到这个文件") && file.recoveries == [.retry])
+        #expect(folder.detail == "HTTP 404" && file.detail == "HTTP 404")
+    }
+
+    @Test func transportRetriesConnectionLossButNotCertificateErrors() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(failure: .networkConnectionLost), .init(status: 206)])
+        _ = try await client(clock.policy).resolveForOpen(file, knownFile: false)
+        #expect(DriveStubProtocol.requests.count == 2)
+        #expect(clock.sleeps == [.milliseconds(300)])
+
+        DriveStubProtocol.install(answers: [.init(failure: .serverCertificateUntrusted), .init(status: 206)])
+        await #expect(throws: FlayerError.self) {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: false)
+        }
+        #expect(DriveStubProtocol.requests.count == 1)
+        #expect(clock.sleeps == [.milliseconds(300)])
+    }
+
+    @Test func retriesShareOneBudgetAcrossRedirectHops() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [
+            .init(status: 503), .init(status: 302, location: "/dav/moved.mkv"),
+            .init(status: 503), .init(status: 503), .init(status: 206),
+        ])
+        await #expect(throws: FlayerError.self) {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+        }
+        #expect(DriveStubProtocol.requests.map { $0.url?.lastPathComponent } == ["film.mkv", "film.mkv", "moved.mkv", "moved.mkv"])
+        #expect(clock.sleeps == [.milliseconds(300), .milliseconds(900)])
+    }
+
+    @Test func aMissingFileGetsOne404RetryAcrossRedirectHops() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [
+            .init(status: 404), .init(status: 302, location: "/dav/moved.mkv"),
+            .init(status: 404), .init(status: 206),
+        ])
+        do {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+            Issue.record("expected the final HTTP 404")
+        } catch let error as FlayerError {
+            #expect(error.category == .fileNotFound)
+            #expect(error.recoveries == [.retry])
+        }
+        #expect(DriveStubProtocol.requests.map { $0.url?.lastPathComponent } == ["film.mkv", "film.mkv", "moved.mkv"])
+        #expect(clock.sleeps == [.milliseconds(400)])
+    }
+
+    @Test func refusedRedirectIsNotRetried() async throws {
+        let clock = RetryClock()
+        DriveStubProtocol.install(answers: [.init(status: 302, location: "/outside/moved.mkv"), .init(status: 206)])
+        await #expect(throws: FlayerError.self) {
+            _ = try await client(clock.policy).resolveForOpen(file, knownFile: true)
+        }
+        #expect(DriveStubProtocol.requests.count == 1)
+        #expect(clock.sleeps.isEmpty)
+    }
+
+    @Test func backgroundProbeListingVersionAndPingDoNotRetry() async throws {
+        let clock = RetryClock()
+        let dav = client(clock.policy)
+        DriveStubProtocol.install { _ in .init(status: 503) }
+        await #expect(throws: FlayerError.self) { _ = try await dav.resolve(file) }
+        await #expect(throws: FlayerError.self) { _ = try await dav.list(folder) }
+        await #expect(throws: FlayerError.self) { _ = try await dav.version(of: file) }
+        await #expect(throws: FlayerError.self) { try await dav.ping() }
+        #expect(DriveStubProtocol.requests.map(\.httpMethod) == ["GET", "PROPFIND", "PROPFIND", "PROPFIND"])
+        #expect(clock.sleeps.isEmpty)
     }
 }
 }
@@ -1239,14 +2417,55 @@ private struct FakeDrive: RemoteDriveProvider {
 
     @Test func aDriveThatNeedsAttentionIsNotListedAndHiddenOnesAreNotShown() async throws {
         let recorder = Recorder()
-        let upgrade = RemoteDriveIssue(message: "需要 QuarkFS 1.1.3 或更高版本，并且至少打开过一次。")
+        let upgrade = RemoteDriveIssue(message: "QuarkFS 1.1.3 尚未初始化本机 WebDAV 连接，请先打开 QuarkFS 并登录夸克账号后重试。")
         let state = try make([FakeDrive(availability: .needsAttention(upgrade)), FakeDrive(id: "gone", displayName: "Gone", availability: .hidden)], recorder)
         state.refreshDrives()
         #expect(state.driveRows.map(\.id) == ["fake"])
         state.selectDrive("fake")
         #expect(state.driveIssue == upgrade && state.path.isEmpty && !state.loading && state.files.isEmpty)
+        #expect(state.footnote == nil && state.visibleFootnote == nil)
         state.retry()
-        #expect(state.driveIssue == upgrade)
+        #expect(state.driveIssue == upgrade && state.visibleFootnote == nil)
+    }
+
+    @Test func footnoteIsAbsentWhileLoadingOrUnderAnyErrorAndVisibleOnlyWithAListing() async throws {
+        let recorder = Recorder()
+        // Loading and success: hidden while loading, shown once the listing arrives.
+        let slow = FakeDrive(footnote: QuarkFSBridge.limitationFootnote, tree: tree(), delay: 0.12)
+        let state = try make([slow], recorder)
+        state.selectDrive("fake")
+        #expect(state.loading && state.visibleFootnote == nil)
+        try await wait { !state.loading && state.files.count == 5 }
+        #expect(state.visibleFootnote == QuarkFSBridge.limitationFootnote)
+
+        // Failure clears footnote and keeps visibleFootnote nil.
+        let failing = FakeDrive(footnote: QuarkFSBridge.limitationFootnote,
+                                failure: FlayerError(category: .network, message: "x", detail: "quarkfs.portTaken"),
+                                mapped: RemoteDriveIssue(message: "本机端口 8686 已被其他程序占用", openApplicationBundleID: QuarkFSBridge.bundleID))
+        let errState = try make([failing], recorder)
+        errState.selectDrive("fake")
+        try await wait { !errState.loading && errState.driveIssue != nil }
+        #expect(errState.footnote == nil && errState.visibleFootnote == nil)
+
+        // Even if seeded with both footnote and driveIssue/error, visibleFootnote stays nil.
+        errState.seedForSnapshot(selection: .drive("fake"), path: [.init(title: "Q", target: .remote(RemoteDriveFolder(url: FakeDrive.root)))],
+                                 footnote: QuarkFSBridge.limitationFootnote,
+                                 driveIssue: RemoteDriveIssue(message: "QuarkFS 没有运行，请打开 QuarkFS 后重试。"))
+        #expect(errState.visibleFootnote == nil)
+    }
+
+    @Test func sidebarWidthFitsQuarkFSRowWithoutTruncationInEveryLanguage() {
+        for language in FlayerL10n.Language.allCases {
+            FlayerL10n.$override.withValue(language) {
+                let quark = FL("夸克网盘（QuarkFS）")
+                let titles = [FL("添加共享…"), FL("添加 WebDAV…"), FL("添加服务器…"), quark]
+                let width = NASBrowserView.sidebarWidth(titles: titles, note: FL("没有已挂载的网络卷"), textScale: 1)
+                let needed = FlayerFit.textWidth(quark, font: FlayerFit.nsFont(.rowLabel, emphasized: true))
+                #expect(width >= FlayerMetrics.driveSidebarWidth && width <= FlayerFit.SidebarMaximum.drives, "\(language.rawValue): \(width)")
+                #expect(width - NASBrowserView.sidebarRowChrome >= needed, "\(language.rawValue): QuarkFS row truncated")
+                if language == .zhHans { #expect(width == FlayerMetrics.driveSidebarWidth, "zh-Hans stays 220") }
+            }
+        }
     }
 
     @Test func whenTheOpenDriveDisappearsTheSelectionAndListAreCleared() async throws {
@@ -1441,7 +2660,7 @@ private let silentWAV: Data = {
         defer { server.stop(); try? FileManager.default.removeItem(at: dir) }
         // The stable name has an extension the live-webpage resolver would claim: a drive URL skips it.
         let stable = origin.appendingPathComponent("stable/Episode.rmvb")
-        let signed = URL(string: origin.absoluteString + "/resolved/a.wav?expire=1&sign=SECRETSIGN")!
+        let signed = URL(string: origin.absoluteString + "/resolved/a.wav?expire=1000000000&sign=SECRETSIGN")!
         let owner = OwnerProvider(origin: origin, signed: signed)
         let registry = RemoteDriveRegistry()
         registry.setProviders([owner], for: RemoteDriveGroup("tests.owner"))
@@ -1462,9 +2681,10 @@ private let silentWAV: Data = {
         }
         c.playlist.flush(); c.library.close()
         #expect(c.library.history.contains { $0.url == stable }, "history records the stable drive file")
-        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        // Every regular file under the folder, including the ones in the folders the library keeps beside its database.
+        let files = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey])?.allObjects as? [URL] ?? []
         var found = false
-        for file in files {
+        for file in files where (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
             let bytes = try Data(contentsOf: file)
             for secret in ["fake-resolved", "SECRETSIGN", "resolved/a.wav", "Authorization"] {
                 #expect(bytes.range(of: Data(secret.utf8)) == nil, "\(file.lastPathComponent) holds \(secret)")
@@ -1523,6 +2743,71 @@ private let silentWAV: Data = {
         }
         #expect(server.requests.isEmpty)
         c.library.close()
+        await c.shutdown()
+    }
+
+    @Test func queuedLegacyQuarkFSSourceSurvivesQuitAndLaunchesForPlayback() async throws {
+        let world = try QuarkWorld()
+        let mediaPath = "/Episode.wav"
+        let server = try LoopbackHTTPServer { request in
+            if request.method == "PROPFIND" {
+                return dav(multistatus([row("/", folder: true), row(mediaPath, size: silentWAV.count)]))
+            }
+            return request.path == mediaPath
+                ? .init(status: 200, headers: ["Content-Type": "audio/wav"], body: silentWAV) : .notFound
+        }
+        let origin = try await server.start()
+        defer { server.stop() }
+        let port = try #require(origin.port)
+        try #require(port != 8686)
+        let settings = try JSONSerialization.data(withJSONObject: ["infusePort": port])
+        world.set(version: "1.1.2", running: false, listeners: [], settingsData: settings)
+        let bridge = world.bridge
+        let starter = QuarkFSStarter(bridge: bridge, launch: {
+            world.launched()
+            world.set(running: true, listeners: [world.engineListener])
+        }, timeout: 2, interval: 0.02)
+        let provider = bridge.provider(starter: starter)
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([provider], for: .quarkFS)
+        let url = origin.appendingPathComponent("Episode.wav")
+        let entry = NetworkShareEntry(url: url, name: "Episode.wav", kind: .media, size: nil, modified: nil)
+        let queueURL = world.directory.appendingPathComponent("01 playlist.json")
+        let savedQueue = PlaylistStore(fileURL: queueURL, preferences: nil, persistHistory: true)
+        savedQueue.load(sources: [try await provider.playbackSource(for: entry)])
+        savedQueue.saveNow()
+
+        let queue = PlaylistStore(fileURL: queueURL, preferences: nil, persistHistory: true)
+        let restored = try #require(queue.items.first)
+        #expect(restored.url == url && restored.driveID == provider.id)
+        #expect(bridge.status() == .notRunning)
+        #expect(MediaPersistence.source(forURL: restored.url, drives: registry)?.driveID == provider.id)
+        #expect(AppState.updatedRecentURLs(adding: restored.url, to: [], drives: registry) == [url])
+        let other = try #require(URL(string: "https://www.youtube.com/watch?v=abcdefghijk"))
+        #expect(AppState.updatedRecentURLs(adding: other, to: [restored.url], drives: registry) == [other, url])
+
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("02 library.sqlite"), drives: registry)
+        defer { library.close() }
+        #expect(library.addBookmark(url: restored.url, time: 0.2)?.url == url)
+        #expect(library.bookmarks(for: url).map(\.time) == [0.2])
+        #expect(world.launches == 0 && server.requests.isEmpty)
+
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, playbackRangeStorageURL: nil),
+                                    playlist: queue, library: library, installsCommandRuntime: false)
+        c.drives = registry
+        do {
+            try await c.open(.init(source: .url(restored.url), autoplay: true, enginePreference: .mpv))
+        } catch {
+            #expect((error as? FlayerError)?.message != FL("这个网盘已不再配置，请重新添加后再试"))
+            await c.shutdown()
+            throw error
+        }
+        #expect(world.launches == 1)
+        #expect(c.item.stage == .ready && c.model.media?.sourceURL == url && c.originalSource?.driveID == provider.id)
+        let requests = server.requests
+        #expect(requests.first?.method == "PROPFIND" && requests.first?.header("depth") == "0")
+        #expect(requests.contains { $0.method == "GET" && $0.path == mediaPath })
+        #expect(requests.allSatisfy { $0.header("authorization") == nil })
         await c.shutdown()
     }
 

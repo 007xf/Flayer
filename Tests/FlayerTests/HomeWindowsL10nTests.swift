@@ -165,16 +165,16 @@ struct HomeWindowsL10nTests {
 
     @Test func theNoticeSheetMayGrowWithTheScreenButNeverPastItsMaximum() {
         // Integration: the settings lane's clampedHeight replaced the home lane's maximumHeight (cap 900 instead of 960).
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: nil) == FlayerMetrics.accountsNoticeMaxHeight)
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: 1000) == FlayerMetrics.accountsNoticeMaxHeight)
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: 2000) == FlayerMetrics.accountsNoticeMaxHeight)
-        #expect(AccountsGoogleNoticeView.clampedHeight(5000, screenHeight: 700) == 700 - FlayerMetrics.accountsNoticeScreenMargin)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: nil) == FlayerMetrics.accountsNoticeMaxHeight)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: 1000) == FlayerMetrics.accountsNoticeMaxHeight)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: 2000) == FlayerMetrics.accountsNoticeMaxHeight)
+        #expect(AccountsBrowserNoticeView.clampedHeight(5000, screenHeight: 700) == 700 - FlayerMetrics.accountsNoticeScreenMargin)
     }
 
     @Test func theNoticeIsAsWideAsItsSheetInEveryLanguage() {
         for language in languages {
             FlayerL10n.$override.withValue(language) {
-                let view = AccountsGoogleNoticeView(defaultInfo: .init(appName: "Example Browser", browser: nil), installed: [], scrolls: false)
+                let view = AccountsBrowserNoticeView(defaultInfo: .init(appName: "Example Browser", browser: nil), installed: [], scrolls: false)
                 let host = hosted(view.frame(width: FlayerMetrics.accountsNoticeWidth), width: FlayerMetrics.accountsNoticeWidth, height: 1400)
                 #expect(host.fittingSize.width == FlayerMetrics.accountsNoticeWidth, "\(language)")
             }

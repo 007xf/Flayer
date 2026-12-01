@@ -69,6 +69,12 @@ public final class CommandCatalogRuntime {
     public func perform(_ command: FlayerCommandID) -> Bool {
         guard let record = catalog.record(for: command) else { return false }
         guard let c = controller else { return true }
+        if let action = record.action, action.name == "seekRelative", let coordinator = c as? PlaybackCoordinator,
+           coordinator.seekRefusalReason != nil {
+            lastError = nil
+            coordinator.seek(.relative(action.number ?? 0))
+            return true
+        }
         guard let action = record.action, state(of: command)?.isEnabled == true else {
             report(.init(category: .unsupportedFormat, message: state(of: command)?.disabledReason ?? FL("该命令尚未实现。")))
             return true
@@ -363,6 +369,13 @@ public final class CommandCatalogRuntime {
         if name == "skipToggle" { return .init(isEnabled: rangeServices != nil && m.capabilities.canSeek && m.live == nil, isChecked: rangeServices?.settings().enabled == true, disabledReason: FL("跳略播放需要可定位的点播媒体")) }
         if name == "engineAutomatic" { return .init(isEnabled: advancedMediaServices != nil, isChecked: advancedMediaServices?.enginePreference == .automatic, disabledReason: FL("高级媒体服务尚未连接")) }
         if name == "close" || name == "stop" { return .init(isEnabled: true) }
+        if let coordinator = c as? PlaybackCoordinator {
+            if name == "togglePlay", coordinator.hasOpenInFlight { return .init(isEnabled: true) }
+            if name == "seekRelative", let reason = coordinator.seekRefusalReason {
+                return .init(isEnabled: false, disabledReason: reason.message)
+            }
+            if name == "seekRelative", coordinator.webQuality.isSwitching { return .init(isEnabled: true) }
+        }
         guard m.media != nil else { return .init(isEnabled: false, disabledReason: FL("请先打开媒体")) }
         let seekActions = ["seekRelative", "beginning", "middle", "beforeEnd", "markA", "markB", "clearA", "clearB", "clearAB", "toggleAB", "moveA", "moveB", "moveAB"]
         if seekActions.contains(name), !m.capabilities.canSeek { return .init(isEnabled: false, disabledReason: FL("当前媒体不可定位")) }

@@ -8,14 +8,18 @@ public struct ArtworkHTTPRequest: Equatable, Sendable {
     public var body: Data?
     /// A picture download (the larger body cap and the image host apply) rather than a JSON call.
     public var isImage: Bool
+    /// Detail metadata uses exact API endpoints. A redirect must not carry its authenticated request elsewhere.
+    public var followsRedirects: Bool
 
-    public init(service: ArtworkService, url: URL, method: String = "GET", headers: [String: String] = [:], body: Data? = nil, isImage: Bool = false) {
+    public init(service: ArtworkService, url: URL, method: String = "GET", headers: [String: String] = [:], body: Data? = nil,
+                isImage: Bool = false, followsRedirects: Bool = true) {
         self.service = service
         self.url = url
         self.method = method
         self.headers = headers
         self.body = body
         self.isImage = isImage
+        self.followsRedirects = followsRedirects
     }
 }
 
@@ -49,8 +53,9 @@ public struct BoundedArtworkTransport: ArtworkTransport {
         for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
         let configuration = BoundedHTTPTransfer.hardenedConfiguration(timeout: ArtworkNetworkPolicy.idleTimeout)
         configuration.timeoutIntervalForResource = ArtworkNetworkPolicy.totalTimeout
-        let transfer = BoundedHTTPTransfer(configuration: configuration, maximumBytes: ArtworkNetworkPolicy.byteLimit(isImage: request.isImage),
-                                           redirects: .httpsHosts(ArtworkNetworkPolicy.hosts(of: request.service), maximum: ArtworkNetworkPolicy.maximumRedirects))
+        let redirects: BoundedHTTPTransfer.RedirectPolicy = request.followsRedirects
+            ? .httpsHosts(ArtworkNetworkPolicy.hosts(of: request.service), maximum: ArtworkNetworkPolicy.maximumRedirects) : .refuse
+        let transfer = BoundedHTTPTransfer(configuration: configuration, maximumBytes: ArtworkNetworkPolicy.byteLimit(isImage: request.isImage), redirects: redirects)
         do {
             let response = try await transfer.run(urlRequest)
             return ArtworkHTTPResponse(status: response.http.statusCode, body: response.data, retryAfter: response.http.value(forHTTPHeaderField: "Retry-After"))
@@ -144,10 +149,11 @@ public actor ArtworkRequestQueue {
     }
 
     /// Sends a request and returns an answer with a 2xx status. Everything else is an error that names no address.
-    public func send(_ request: ArtworkHTTPRequest) async throws -> ArtworkHTTPResponse {
+    public func send(_ request: ArtworkHTTPRequest, maySend: (@Sendable () async -> Bool)? = nil) async throws -> ArtworkHTTPResponse {
         try Task.checkCancellation()
         guard isEnabled() else { throw ArtworkOnlineError.disabled }
         guard ArtworkNetworkPolicy.permits(request.url, service: request.service, isImage: request.isImage) else { throw ArtworkOnlineError.hostNotAllowed }
+        if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
         let service = request.service
         var now = clock.now()
         if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
@@ -159,7 +165,10 @@ public actor ArtworkRequestQueue {
         if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
         await acquire()
         defer { release() }
+        if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
         try Task.checkCancellation()
+        guard isEnabled() else { throw ArtworkOnlineError.disabled }
+        if let until = backoff[service], until > clock.now() { throw ArtworkOnlineError.backedOff }
         requestCounts[service, default: 0] += 1
         ArtworkRequestTally.current?.add(service)
         let response = try await transport.send(request)

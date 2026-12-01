@@ -10,7 +10,7 @@ struct FlayerProgressBar: View {
         let shown = fraction.isFinite ? min(max(fraction, 0), 1) : 0
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                Capsule().fill(FlayerPalette.Surface.track)
+                Capsule().fill(FlayerPalette.trackBackground)
                 Capsule().fill(FlayerPalette.accent).frame(width: proxy.size.width * shown)
             }
         }

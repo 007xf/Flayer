@@ -216,6 +216,9 @@ struct FlayerDialogFrame<Content: View>: View {
     var message: String? = nil
     var confirmTitle = FL("确定")
     var canConfirm = true
+    /// A dialog that deletes something for good: the confirming button is the red one and not the default; the visible 取消 answers
+    /// Return, and Escape cancels too.
+    var isDestructive = false
     let onCancel: () -> Void
     let onConfirm: () -> Void
     @ViewBuilder let content: Content
@@ -226,7 +229,7 @@ struct FlayerDialogFrame<Content: View>: View {
             HStack(alignment: message == nil ? .center : .top, spacing: FlayerSpace.md) {
                 Image(systemName: symbol)
                     .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                    .foregroundStyle(FlayerPalette.accent)
+                    .foregroundStyle(isDestructive ? FlayerPalette.warning : FlayerPalette.accent)
                     .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
                     .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
                     .accessibilityHidden(true)
@@ -245,11 +248,18 @@ struct FlayerDialogFrame<Content: View>: View {
             FlayerForm(minimumColumn: FlayerMetrics.formLabelColumn * max(textScale, 1)) { content }
             HStack(spacing: FlayerSpace.sm) {
                 Spacer()
-                FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true, action: onCancel)
-                FlayerPillButton(title: confirmTitle, style: .prominent, isEnabled: canConfirm, isDefault: true, action: onConfirm)
+                FlayerPillButton(title: FL("取消"), style: .secondary, isDefault: isDestructive, isCancel: !isDestructive, action: onCancel)
+                FlayerPillButton(title: confirmTitle, style: isDestructive ? .destructiveConfirm : .prominent, isEnabled: canConfirm,
+                                 isDefault: !isDestructive, action: onConfirm)
             }
         }
         .padding(FlayerSpace.xl)
+        .background {
+            if isDestructive {
+                // Return answers with the visible 取消 (the safe button); Escape is this one, which is not drawn.
+                Button(FL("取消"), action: onCancel).keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+        }
     }
 }
 
@@ -257,9 +267,12 @@ struct FlayerDialogFrame<Content: View>: View {
 struct FlayerFormMessage: View {
     let text: String
     var body: some View {
-        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
-            .flayerFont(.cardCaption)
-            .foregroundStyle(FlayerPalette.warning)
+        Label {
+            Text(text).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+        }
+        .flayerFont(.cardCaption)
     }
 }
 

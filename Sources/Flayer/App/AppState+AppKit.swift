@@ -49,7 +49,7 @@ extension AppState {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = SubtitleLocator.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = [.plainText] + SubtitleLocator.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         subtitles.load(url: url, for: AVURLAsset(url: playback.currentSource?.url ?? url))
         osd("Subtitle loaded: \(url.lastPathComponent)")

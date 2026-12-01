@@ -34,6 +34,18 @@ struct FlayerOverlaySurfaceTests {
         #expect(!ErrorCard.usesNotice(.onVideo))
     }
 
+    @Test func returnRetriesOnlyFromTheOverVideoCardWithNoOverlayOpen() {
+        // Over video, nothing open: Return is 重试.
+        #expect(ErrorCard.retryIsDefault(overlay: .none, isNotice: false))
+        // Any overlay owns Return (the URL overlay's 打开, the search field's submit).
+        for overlay: FlayerOverlay in [.openURL, .palette, .translate, .favorites, .subtitleBrowser] {
+            #expect(!ErrorCard.retryIsDefault(overlay: overlay, isNotice: false), "\(overlay)")
+        }
+        // The home / detail notice shares its window with those overlays and never takes Return.
+        #expect(!ErrorCard.retryIsDefault(overlay: .none, isNotice: true))
+        #expect(!ErrorCard.retryIsDefault(overlay: .openURL, isNotice: true))
+    }
+
     @Test func listRowsAreSingleLineAt34() {
         #expect(FlayerMetrics.paletteRowHeightSingleLine == FlayerMetrics.rowHeight)
         #expect(FlayerMetrics.rowHeight == 34)

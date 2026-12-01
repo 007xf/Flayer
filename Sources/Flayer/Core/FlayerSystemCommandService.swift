@@ -135,9 +135,9 @@ public final class FlayerSystemCommandService {
     }
 
     private func playbackStateChanged() {
-        guard let model = coordinator?.model else { return }
-        let playing: Bool
-        switch model.phase { case .playing, .buffering: playing = true; default: playing = false }
+        guard let coordinator else { return }
+        let model = coordinator.model
+        let playing = coordinator.wantsPauseControl
         let wantsAssertion = playing && preferences.preventScreensaver && model.media?.isAudioOnly != true
         if wantsAssertion, assertion == 0 {
             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -145,11 +145,12 @@ public final class FlayerSystemCommandService {
         } else if !wantsAssertion, assertion != 0 {
             IOPMAssertionRelease(assertion); assertion = 0
         }
-        if preferences.skipChapters, playing, let index = model.currentChapterIndex, index != lastSkippedChapter,
+        if preferences.skipChapters, playing, !coordinator.hasPlaybackHold,
+           let index = model.currentChapterIndex, index != lastSkippedChapter,
            model.chapters.indices.contains(index), model.chapters[index].title.range(of: Self.skippableChapter, options: .regularExpression) != nil {
             lastSkippedChapter = index
             let target = model.chapters.indices.contains(index + 1) ? model.chapters[index + 1].start : model.duration
-            if let target { coordinator?.seek(.absolute(target)); notify(FL("已跳过章节「\(model.chapters[index].title)」")) }
+            if let target { coordinator.seek(.absolute(target)); notify(FL("已跳过章节「\(model.chapters[index].title)」")) }
         }
     }
 
@@ -410,8 +411,7 @@ public final class FlayerSystemCommandService {
     // MARK: VapourSynth (AviSynth 替代)
 
     public static var vapoursynthFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/VapourSynth", isDirectory: true)
+        FlayerStorageLocations.applicationSupport.appendingPathComponent("VapourSynth", isDirectory: true)
     }
 
     private func applyVapoursynthConfiguration() {

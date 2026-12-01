@@ -55,8 +55,7 @@ extension CommandCatalogRuntime {
                 notify(FL("已重新载入着色器文件"))
                 return true
             case "folder":
-                let folder = shaderFolderOverride ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-                    .appendingPathComponent("Flayer/Shaders", isDirectory: true)
+                let folder = shaderFolderOverride ?? MPVShaderLibrary.userRoot
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 NSWorkspace.shared.open(folder)
                 return true

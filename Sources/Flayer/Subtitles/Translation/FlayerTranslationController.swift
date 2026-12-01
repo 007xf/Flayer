@@ -25,35 +25,73 @@ public struct FlayerTranslationConfiguration: Sendable {
     }
 }
 
+public enum OpenAICompatibleConnectionResult: Equatable, Sendable {
+    case succeeded
+    case failed(FlayerError, availableModelIDs: [String])
+}
+
 /// Implements the unchanged frontend contract. No UI prompt or player dependency
 /// appears in this service; the coordinator supplies embedded-export/load callbacks.
 @MainActor
 public final class FlayerTranslationController: FlayerTranslationServicing {
     public typealias TrackExporter = @MainActor (FlayerTrackID) async throws -> URL
     public typealias OutputLoader = @MainActor (URL) async throws -> Void
+    typealias ResultRecorder = @MainActor (_ output: URL, _ source: URL, _ language: String, _ engine: FlayerTranslationEngine,
+                                         _ ownerGeneration: UInt64, _ stagingFolder: URL?) throws -> Void
     public typealias TranslatorFactory = @MainActor (FlayerTranslationEngine, String, String) async throws -> any SubtitleTextTranslating
     public let model: FlayerPlayerModel
     public var configuration: FlayerTranslationConfiguration
     public var exportTrack: TrackExporter?
     public var loadOutput: OutputLoader?
+    var recordOutput: ResultRecorder?
+    var retainStagedSources: (@MainActor () -> [TranscriptionScratchFiles])?
     public var mediaIdentity: @MainActor () -> String?
     /// Optional deterministic/custom engine injection; production uses Apple/DeepLX.
     public var translatorFactory: TranslatorFactory?
     private let credentials: any TranslationCredentialStoring
     /// Where the address and the model name of the OpenAI-compatible engine are read from (a suite in tests).
     var preferences: UserDefaults = .standard
+    private let playbackItem: PlaybackItemState?
+    private var jobGenerations: [UUID: UInt64] = [:]
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var appleSessions: [String: any SubtitleTextTranslating] = [:]
-    private var reservedOutputs = Set<URL>()
+    private var reservedOutputs: [URL: UUID] = [:]
 
     public init(model: FlayerPlayerModel, configuration: FlayerTranslationConfiguration = .init(),
                 credentials: any TranslationCredentialStoring = TranslationCredentialStore(),
                 exportTrack: TrackExporter? = nil, loadOutput: OutputLoader? = nil,
-                mediaIdentity: @escaping @MainActor () -> String? = { nil }) {
+                mediaIdentity: @escaping @MainActor () -> String? = { nil }, playbackItem: PlaybackItemState? = nil) {
         self.model = model; self.configuration = configuration; self.credentials = credentials
         self.exportTrack = exportTrack; self.loadOutput = loadOutput; self.mediaIdentity = mediaIdentity
+        self.playbackItem = playbackItem
     }
     deinit { for task in tasks.values { task.cancel() } }
+
+    private var currentGeneration: UInt64 { playbackItem?.generation ?? 0 }
+
+    /// Observes both the current playback generation and changes to its jobs.
+    public var currentItemJobs: [FlayerTranslationJob] {
+        let generation = currentGeneration
+        return model.translationJobs.filter { jobGenerations[$0.id] == generation }
+    }
+
+    func discardObsoleteTerminalJobs() {
+        let generation = currentGeneration
+        let obsolete = Set(model.translationJobs.lazy.filter {
+            self.jobGenerations[$0.id] != generation && !Self.isActive($0.state)
+        }.map(\.id))
+        guard !obsolete.isEmpty else { return }
+        for id in obsolete { jobGenerations[id] = nil }
+        model.translationJobs.removeAll { obsolete.contains($0.id) }
+    }
+
+    @discardableResult
+    func registerJob(_ job: FlayerTranslationJob) -> UInt64 {
+        let generation = currentGeneration
+        jobGenerations[job.id] = generation
+        model.translationJobs.append(job)
+        return generation
+    }
 
     public func appleLanguageStatus(source: String, target: String) async -> FlayerAppleLanguageStatus {
         guard Self.validLanguage(source), source.lowercased() != "auto", Self.validLanguage(target), target.lowercased() != "auto" else { return .unsupported }
@@ -89,6 +127,7 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
     }
 
     public func testDeepLX(endpoint: URL, tokenAccount: String?) async throws {
+        DeepLXConfiguration.retryDeferredLegacyMigration(defaults: preferences, credentials: credentials)
         do {
             let provider = try DeepLXSubtitleTranslator(configuration: .init(endpoint: endpoint, tokenAccount: tokenAccount, maximumRetries: 0), credentials: credentials)
             let result = try await provider.translate("Hi", sourceLanguage: "en", targetLanguage: "de")
@@ -104,25 +143,79 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
         return stored
     }
 
-    /// Sends one fixed short sentence (never subtitle text) to the service and reports the outcome as the human message.
-    /// The key is read from the credential store for this request only.
-    /// `session` is for tests; the default session follows no redirect.
-    public func testOpenAICompatible(_ configuration: OpenAICompatibleConfiguration, session: URLSession? = nil) async throws {
+    /// Fetches the models for the current address with its saved key. An unsupported route is a normal result.
+    /// Other failures throw a localized FlayerError. Cancellation throws CancellationError.
+    public func listOpenAICompatibleModels(baseURL: String, session: URLSession? = nil) async throws -> OpenAICompatibleModelListing {
         do {
-            try await OpenAICompatibleSubtitleTranslator(configuration: configuration, credentials: credentials, session: session).testConnection()
-        } catch { throw Self.flayerError(error) }
+            return try await OpenAICompatibleSubtitleTranslator.listModels(baseURL: baseURL, credentials: credentials, session: session)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.openAICompatibleSettingsError(error)
+        }
     }
+
+    /// Sends one fixed short sentence. If the model is missing, tries one list request for recovery.
+    public func checkOpenAICompatibleConnection(_ configuration: OpenAICompatibleConfiguration,
+                                                session: URLSession? = nil) async -> OpenAICompatibleConnectionResult {
+        if Task.isCancelled { return .failed(Self.flayerError(CancellationError()), availableModelIDs: []) }
+        retryOpenAICompatibleKeyAccess(account: configuration.keyAccount)
+        let translator = OpenAICompatibleSubtitleTranslator(configuration: configuration, credentials: credentials, session: session)
+        do {
+            try await translator.testConnection()
+            return .succeeded
+        } catch let error as SubtitleTranslationError {
+            let failure = Self.openAICompatibleSettingsError(error)
+            if case .openAI(.modelNotFound) = error {
+                do {
+                    if case .available(let ids) = try await translator.listModels(), !ids.isEmpty {
+                        let contextual = FlayerError(category: failure.category, message: FL("找不到这个模型，请从可用模型列表中选择。"),
+                                                     detail: failure.detail, recoveries: failure.recoveries)
+                        return .failed(contextual, availableModelIDs: ids)
+                    }
+                } catch is CancellationError {
+                    return .failed(Self.flayerError(CancellationError()), availableModelIDs: [])
+                } catch {
+                    // Keep the chat diagnosis when the optional model lookup fails.
+                }
+            }
+            return .failed(failure, availableModelIDs: [])
+        } catch {
+            return .failed(Self.flayerError(error), availableModelIDs: [])
+        }
+    }
+
+    /// Reports the localized outcome to existing callers that only display a connection notice.
+    public func testOpenAICompatible(_ configuration: OpenAICompatibleConfiguration, session: URLSession? = nil) async throws {
+        if case .failed(let failure, _) = await checkOpenAICompatibleConnection(configuration, session: session) { throw failure }
+    }
+
     /// Saves the key to the Keychain; nil or an empty key removes it. Nothing is written anywhere else.
     public func saveOpenAICompatibleKey(_ key: String?, account: String) throws {
         guard !account.isEmpty, account.count <= 128, !account.contains(where: { $0.isNewline || $0 == "\0" }),
               key.map({ $0.utf8.count <= 8192 && !$0.contains(where: { $0.isNewline || $0 == "\0" }) }) ?? true else {
             throw FlayerError(category: .translationAuth, message: FL("翻译凭证格式无效，请重新输入。"), recoveries: [.openSettings(.translation)])
         }
-        do { try credentials.setToken(key?.trimmingCharacters(in: .whitespacesAndNewlines), for: account) } catch { throw Self.flayerError(error) }
+        do { try credentials.setToken(key?.trimmingCharacters(in: .whitespacesAndNewlines), for: account) }
+        catch { throw Self.openAICompatibleSettingsError(error) }
     }
     /// Whether a key is stored, without handing it out.
     public func hasOpenAICompatibleKey(account: String) -> Bool {
-        ((try? credentials.token(for: account)) ?? nil).map { !$0.isEmpty } ?? false
+        credentials.hasToken(for: account)
+    }
+
+    public static var openAICompatibleKeychainDenialMessage: String { FL("钥匙串访问被拒绝，点保存或测试重试") }
+
+    public func openAICompatibleKeyAccessDenied(account: String) -> Bool { credentials.isAccessDenied(for: account) }
+
+    /// Used only for an explicit user retry or connection test.
+    public func retryOpenAICompatibleKeyAccess(account: String) { credentials.retryAfterDenial(account: account) }
+
+    private static func openAICompatibleSettingsError(_ error: Error) -> FlayerError {
+        if case .keychain(let status)? = error as? SubtitleTranslationError, TranslationCredentialStore.isDenial(status) {
+            return .init(category: .translationAuth, message: openAICompatibleKeychainDenialMessage, recoveries: [.openSettings(.translation)])
+        }
+        return flayerError(error)
     }
 
     public func saveDeepLXToken(_ token: String?, account: String) throws {
@@ -130,25 +223,51 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
               token.map({ $0.utf8.count <= 8192 && !$0.contains(where: { $0.isNewline || $0 == "\0" }) }) ?? true else {
             throw FlayerError(category: .translationAuth, message: FL("翻译凭证格式无效，请重新输入。"), recoveries: [.openSettings(.translation)])
         }
+        if token != nil { DeepLXConfiguration.retryDeferredLegacyMigration(defaults: preferences, credentials: credentials) }
         do { try credentials.setToken(token, for: account) } catch { throw Self.flayerError(error) }
     }
 
     /// Report presence for this origin without putting its stored token into view state.
     func hasDeepLXToken(endpoint: URL) -> Bool {
         guard let account = DeepLXConfiguration.tokenAccount(for: endpoint) else { return false }
-        return ((try? credentials.token(for: account)) ?? nil).map { !$0.isEmpty } ?? false
+        return credentials.hasToken(for: account)
     }
 
     public func startTranslation(source: URL, sourceLanguage: String, targetLanguage: String,
                                  engine: FlayerTranslationEngine, mode: FlayerTranslationMode) throws -> UUID {
+        try startFileTranslation(source: source, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine, mode: mode)
+    }
+
+    /// The staged output is written beside the transcript. The persistent translation cache keeps the user's own setting
+    /// and is switched off only while play history is off, because it would leave translated text behind.
+    func startTranscriptionTranslation(_ request: TranscriptionTranslationRequest, persistHistory: Bool = true,
+                                       recordOutput: (@MainActor (URL) throws -> Void)? = nil,
+                                       loadOutput: @escaping OutputLoader) throws -> UUID {
+        if let reason = TranscriptionPipelineLanguage.sameLanguageFailure(source: request.sourceLanguage, target: request.targetLanguage) {
+            throw FlayerError(category: .unsupportedFormat, message: reason)
+        }
+        var staged = configuration
+        staged.outputDirectory = request.source.deletingLastPathComponent()
+        if !persistHistory { staged.persistentCacheEnabled = false }
+        let recorder: ResultRecorder? = recordOutput.map { record in { output, _, _, _, _, _ in try record(output) } }
+        return try startFileTranslation(source: request.source, sourceLanguage: request.sourceLanguage,
+                                        targetLanguage: request.targetLanguage, engine: request.engine, mode: request.mode,
+                                        configurationOverride: staged, outputLoaderOverride: loadOutput, resultRecorderOverride: recorder)
+    }
+
+    private func startFileTranslation(source: URL, sourceLanguage: String, targetLanguage: String,
+                                      engine: FlayerTranslationEngine, mode: FlayerTranslationMode,
+                                      configurationOverride: FlayerTranslationConfiguration? = nil,
+                                      outputLoaderOverride: OutputLoader? = nil, resultRecorderOverride: ResultRecorder? = nil) throws -> UUID {
         try validate(sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine)
         guard source.isFileURL, FileManager.default.fileExists(atPath: source.path) else {
             throw FlayerError(category: .fileNotFound, message: FL("找不到要翻译的本地字幕文件。"), recoveries: [.retry])
         }
         let id = UUID()
         let job = FlayerTranslationJob(id: id, sourceName: source.lastPathComponent, engine: engine, targetLanguage: targetLanguage, mode: mode)
-        model.translationJobs.append(job)
-        launch(id: id, source: source, track: nil, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine, mode: mode)
+        let generation = registerJob(job)
+        launch(id: id, generation: generation, source: source, track: nil, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine, mode: mode,
+               configurationOverride: configurationOverride, outputLoaderOverride: outputLoaderOverride, resultRecorderOverride: resultRecorderOverride)
         return id
     }
     public func startTranslation(track: FlayerTrackID, sourceLanguage: String, targetLanguage: String,
@@ -158,8 +277,8 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
             throw FlayerError(category: .unsupportedFormat, message: FL("当前字幕轨不能导出；请选择文本字幕轨或本地字幕文件。"))
         }
         let id = UUID()
-        model.translationJobs.append(.init(id: id, sourceName: FL("当前字幕轨"), engine: engine, targetLanguage: targetLanguage, mode: mode))
-        launch(id: id, source: nil, track: track, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine, mode: mode)
+        let generation = registerJob(.init(id: id, sourceName: FL("当前字幕轨"), engine: engine, targetLanguage: targetLanguage, mode: mode))
+        launch(id: id, generation: generation, source: nil, track: track, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, engine: engine, mode: mode)
         return id
     }
     public func cancelTranslation(_ id: UUID) {
@@ -169,32 +288,50 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
     }
     public func cancelAll() { for id in Array(tasks.keys) { cancelTranslation(id) } }
 
-    private func launch(id: UUID, source: URL?, track: FlayerTrackID?, sourceLanguage: String,
-                        targetLanguage: String, engine: FlayerTranslationEngine, mode: FlayerTranslationMode) {
-        let config = configuration
+    func cancelWrites(to urls: Set<URL>) async {
+        let affected = reservedOutputs.compactMap { url, id in urls.contains(url.resolvingSymlinksInPath()) ? id : nil }
+        let running = affected.compactMap { tasks[$0] }
+        for id in affected { cancelTranslation(id) }
+        for task in running { await task.value }
+    }
+
+    private func launch(id: UUID, generation: UInt64, source: URL?, track: FlayerTrackID?, sourceLanguage: String,
+                        targetLanguage: String, engine: FlayerTranslationEngine, mode: FlayerTranslationMode,
+                        configurationOverride: FlayerTranslationConfiguration? = nil, outputLoaderOverride: OutputLoader? = nil,
+                        resultRecorderOverride: ResultRecorder? = nil) {
+        let config = configurationOverride ?? configuration
+        let cacheDirectory = config.cacheDirectory ?? FlayerSubtitleCaches.application.translations
+        let cacheGeneration = config.persistentCacheEnabled ? TranslationCacheStore.generation(directory: cacheDirectory) : nil
         let expectedMedia = mediaIdentity()
         let exporter = exportTrack
+        let stagedSources = retainStagedSources?() ?? []
         tasks[id] = Task { [weak self] in
             guard let self else { return }
             var reservedOutput: URL?
             defer {
+                withExtendedLifetime(stagedSources) {}
                 self.tasks[id] = nil
-                if let reservedOutput { self.reservedOutputs.remove(reservedOutput) }
+                if let reservedOutput { self.reservedOutputs[reservedOutput] = nil }
             }
             do {
                 try Task.checkCancellation()
                 let input: URL
                 if let source { input = source }
-                else if let track, let exporter { input = try await exporter(track) }
+                else if let track, let exporter {
+                    guard currentGeneration == generation, mediaIdentity() == expectedMedia else { throw CancellationError() }
+                    input = try await exporter(track)
+                }
                 else { throw FlayerError(category: .unsupportedFormat, message: FL("字幕轨导出尚未连接到播放内核。")) }
                 try Task.checkCancellation()
-                let translator = try await makeTranslator(engine: engine, source: sourceLanguage, target: targetLanguage, configuration: config)
+                let translator = try await makeTranslator(engine: engine, source: sourceLanguage, target: targetLanguage,
+                                                          configuration: config, cacheDirectory: cacheDirectory, cacheGeneration: cacheGeneration)
                 try Task.checkCancellation()
                 guard FileManager.default.fileExists(atPath: input.path) else {
                     throw FlayerError(category: .fileNotFound, message: FL("找不到要翻译的本地字幕文件。"), recoveries: [.retry])
                 }
                 let output = try outputURL(for: input, target: targetLanguage, mode: mode, configuration: config, embedded: track != nil)
                 reservedOutput = output
+                reservedOutputs[output] = id
                 update(id) { $0.sourceName = input.lastPathComponent; $0.state = .running }
                 let result = try await SubtitleTranslationService.translateFile(source: input, destination: output,
                     sourceLanguage: sourceLanguage, targetLanguage: targetLanguage,
@@ -203,10 +340,16 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
                         Task { @MainActor in self?.recordProgress(id, progress) }
                     })
                 try Task.checkCancellation()
+                let staging = stagedSources.first { $0.folder == input.deletingLastPathComponent() }
+                do { try (resultRecorderOverride ?? recordOutput)?(output, input, targetLanguage, engine, generation, staging?.folder) }
+                catch {
+                    try? FileManager.default.removeItem(at: output)
+                    throw error
+                }
                 var warnings = result.warnings
-                if mediaIdentity() != expectedMedia {
+                if currentGeneration != generation || mediaIdentity() != expectedMedia {
                     warnings.append(FL("播放媒体已切换，译文已保存，未自动替换当前字幕。"))
-                } else if let loader = loadOutput {
+                } else if let loader = outputLoaderOverride ?? loadOutput {
                     do { try await loader(output) }
                     catch { warnings.append(FL("译文已保存，但自动加载失败；请从字幕列表手动打开生成文件。")) }
                 } else { warnings.append(FL("译文已保存，播放器自动加载接口尚未连接。")) }
@@ -224,7 +367,8 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
     }
 
     private func makeTranslator(engine: FlayerTranslationEngine, source: String, target: String,
-                                configuration: FlayerTranslationConfiguration) async throws -> any SubtitleTextTranslating {
+                                configuration: FlayerTranslationConfiguration, cacheDirectory: URL,
+                                cacheGeneration: UInt64?) async throws -> any SubtitleTextTranslating {
         let translator: any SubtitleTextTranslating
         if let factory = translatorFactory { translator = try await factory(engine, source, target) }
         else {
@@ -247,12 +391,9 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
             }
         }
         var cache: TranslationCacheStore?
-        if configuration.persistentCacheEnabled {
-            let base = configuration.cacheDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-                .appendingPathComponent("Flayer/Translations", isDirectory: true)
-            if let key = try? TranslationCacheStore.key(credentials: credentials) {
-                cache = try? TranslationCacheStore(directory: base, encryptionKey: key)
-            }
+        if let cacheGeneration, cacheGeneration == TranslationCacheStore.generation(directory: cacheDirectory),
+           let key = try? TranslationCacheStore.key(credentials: credentials) {
+            cache = try? TranslationCacheStore(directory: cacheDirectory, encryptionKey: key, jobGeneration: cacheGeneration)
         }
         var identity = engine.rawValue + (configuration.deepLXEndpoint?.absoluteString ?? "")
         if engine == .openAICompatible, let service = try? resolvedOpenAICompatible(configuration: configuration) {
@@ -263,9 +404,7 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
     }
     private func outputURL(for source: URL, target: String, mode: FlayerTranslationMode,
                            configuration: FlayerTranslationConfiguration, embedded: Bool) throws -> URL {
-        let folder = configuration.outputDirectory ?? (embedded
-            ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("Flayer/TranslatedSubtitles", isDirectory: true)
-            : source.deletingLastPathComponent())
+        let folder = configuration.outputDirectory ?? (embedded ? FlayerTranscriptCache.defaultTranslationDirectory : source.deletingLastPathComponent())
         guard folder.isFileURL else { throw SubtitleTranslationError.invalidDestination }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let suffix = mode == .bilingual ? "双语" : "译文"  // l10n-ignore
@@ -273,10 +412,7 @@ public final class FlayerTranslationController: FlayerTranslationServicing {
         for number in 1...1000 {
             let name = stem + (number == 1 ? "" : ".\(number)") + "." + source.pathExtension.lowercased()
             let result = folder.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: result.path), !reservedOutputs.contains(result) {
-                reservedOutputs.insert(result)
-                return result
-            }
+            if !FileManager.default.fileExists(atPath: result.path), reservedOutputs[result] == nil { return result }
         }
         throw SubtitleTranslationError.outputExists
     }

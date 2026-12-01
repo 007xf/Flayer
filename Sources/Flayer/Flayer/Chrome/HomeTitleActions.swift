@@ -97,14 +97,20 @@ final class HomeMenuAnchor: ObservableObject {
 
     /// Pops the title's menu up at the tile's centre. Does nothing before the tile has a window.
     func popUp(_ title: HomeTitle, hasUserPoster: Bool, perform: @escaping (HomeTitleAction) -> Void) {
+        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster)
+        popUp(groups: groups.map { group in group.map { action in (title: action.title, run: { perform(action) }) } })
+    }
+
+    /// Pops a menu of grouped entries up at the anchor's centre (a separator between groups): the menu key on a row of the detail page.
+    func popUp(groups: [[(title: String, run: () -> Void)]]) {
         guard let view, view.window != nil else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        for (index, group) in HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster).enumerated() {
+        for (index, group) in groups.enumerated() {
             if index > 0 { menu.addItem(.separator()) }
-            for action in group {
-                let item = NSMenuItem(title: action.title, action: #selector(HomeMenuTarget.fire), keyEquivalent: "")
-                let target = HomeMenuTarget { perform(action) }
+            for entry in group {
+                let item = NSMenuItem(title: entry.title, action: #selector(HomeMenuTarget.fire), keyEquivalent: "")
+                let target = HomeMenuTarget(entry.run)
                 item.target = target
                 item.representedObject = target
                 menu.addItem(item)

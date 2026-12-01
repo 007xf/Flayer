@@ -8,7 +8,7 @@ Packaging one edition (run from a checkout of the matching tree):
 
 --runtime-prefix DIR   the prefix written by scripts/fetch-runtime-libraries.py. Every bundled library and the ffmpeg and ffprobe helper
                        programs are taken from it; /opt/homebrew and /usr/local are not read. This is the only way to package a release.
---minimum-macos X.Y    the macOS version the release claims (15.0 for Flayer 0.3.0). LSMinimumSystemVersion is set to it. After the bundle is
+--minimum-macos X.Y    the macOS version the release claims (15.0 for Flayer 0.3.x and 0.5.x). LSMinimumSystemVersion is set to it. After the bundle is
                        assembled the minimum version and the architecture of EVERY Mach-O file in it (executable, libraries, helper programs and
                        the programs inside the helper applications) are read; the build fails, listing the files, when one needs more than the
                        claim or is not arm64.
@@ -33,7 +33,8 @@ Packaging one edition (run from a checkout of the matching tree):
                        item stops the script with a message that names the service and the account.
 
 Both editions carry the surround data file (third_party/audio-data/, copied to Contents/Resources/AudioData/ with its Apache-2.0 text and attribution); a
-bundle without it, or with a file that differs from third_party/audio-data/index.json, is refused. The FFmpeg libraries and programs come from the
+bundle without it, or with a file that differs from third_party/audio-data/index.json, is refused. Both editions also carry the speech-detection (VAD)
+model (third_party/model-data/, copied to Contents/Resources/ModelData/ with its MIT text and attribution) under the same rule. The FFmpeg libraries and programs come from the
 source-built component of the runtime prefix (scripts/build-ffmpeg.py); libmpv must have been built against that same prefix.
 Both editions carry the yt-dlp and Streamlink helper applications. The script stops with a message when libmpv, its
 provenance, a helper, a licence text or an edition rule is missing; it never packages around a gap.
@@ -187,6 +188,20 @@ root = pathlib.Path(__file__).resolve().parent.parent
 os.chdir(root)
 
 
+def readme_minimum_problems(readme_root, minimum):
+    """The minimum system is stated in each document in its own language: the English phrase in README.md and the Chinese phrase in
+    README.zh-CN.md (the public edition has both files). A tree with only README.md (the full tree) must carry both phrases in it."""
+    english, chinese = 'macOS ' + minimum + ' or later', 'macOS ' + minimum + ' 及以上'
+    required = {'README.md': [english]}
+    if (readme_root / 'README.zh-CN.md').is_file(): required['README.zh-CN.md'] = [chinese]
+    else: required['README.md'].append(chinese)
+    problems = []
+    for name, needles in required.items():
+        text = (readme_root / name).read_text(encoding='utf-8')
+        problems += [name + ' does not state the minimum system of this build ("' + needle + '")' for needle in needles if needle not in text]
+    return problems
+
+
 def load_script(name, filename):
     spec = importlib.util.spec_from_file_location(name, root / 'scripts' / filename)
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -196,7 +211,8 @@ def load_script(name, filename):
 macho_audit = load_script('flayer_macho_audit', 'macho_audit.py')
 runtime_libraries = load_script('flayer_runtime_libraries', 'fetch-runtime-libraries.py')
 CLAIMED_MINIMUM = a.minimum_macos
-RUNTIME_PREFIX = a.runtime_prefix.expanduser().resolve() if a.runtime_prefix else None
+# The path the prefix was created under when that path still reaches this folder (see runtime_prefix_path); else the resolved folder.
+RUNTIME_PREFIX = release_records.runtime_prefix_path(a.runtime_prefix) if a.runtime_prefix else None
 runtime_manifest = None
 if RUNTIME_PREFIX:
     try: runtime_manifest = runtime_libraries.verify(RUNTIME_PREFIX, CLAIMED_MINIMUM)
@@ -368,7 +384,8 @@ def build_machine_prefixes():
     found = {str(root), str(root.resolve()), str(mpv.resolve().parent.parent), str(mpv.absolute().parent.parent), str(mpv_provenance_dir.resolve().parent),
              str(helper_dist.resolve().parent), str(helper_dist.absolute().parent), *HOME_FOLDERS}
     if RUNTIME_PREFIX:
-        found |= {str(RUNTIME_PREFIX), str(a.runtime_prefix.expanduser().absolute()), str(RUNTIME_PREFIX.parent)}
+        found |= {str(RUNTIME_PREFIX), str(a.runtime_prefix.expanduser().absolute()), str(RUNTIME_PREFIX.parent),
+                  str(RUNTIME_PREFIX.resolve()), str(RUNTIME_PREFIX.resolve().parent)}
     if whisper_binary:
         found |= {str(whisper_binary.resolve().parents[2]), str(a.whisper_build.expanduser().absolute()), str(whisper_provenance_dir.resolve().parent)}
     return sorted((x for x in found if len(x) >= 8 and x not in ('/', '/Users')), key=len, reverse=True)
@@ -410,6 +427,9 @@ for entry in license_index['texts'] + license_index['helperTexts'] + license_ind
 audio_data_index = json.loads((root / 'third_party/audio-data/index.json').read_text(encoding='utf-8')) if (root / 'third_party/audio-data/index.json').is_file() else {}
 audio_data_problems = release_records.audio_data_problems(audio_data_index, root / 'third_party/audio-data')
 if audio_data_problems: fail('the surround data is not in order:\n  ' + '\n  '.join(audio_data_problems))
+model_data_index = json.loads((root / 'third_party/model-data/index.json').read_text(encoding='utf-8')) if (root / 'third_party/model-data/index.json').is_file() else {}
+model_data_problems = release_records.model_data_problems(model_data_index, root / 'third_party/model-data')
+if model_data_problems: fail('the model data is not in order:\n  ' + '\n  '.join(model_data_problems))
 
 branding = root / 'Sources/Flayer/Resources/Branding'
 icon_manifest = branding / '00 图标资产清单.json'
@@ -709,6 +729,16 @@ for entry in release_records.audio_data_entries(audio_data_index):
 shutil.copy2(root / 'third_party/audio-data/index.json', audio_licence_dir / '00 Record.json')
 audio_bundle_problems = release_records.audio_data_bundle_problems(audio_data_index, resources)
 if audio_bundle_problems: fail('the surround data is not in the bundle:\n  ' + '\n  '.join(audio_bundle_problems))
+# The bundled VAD model (Contents/Resources/ModelData/, read by ModelDataLocator) and the licence text and attribution that MIT requires with it.
+model_licence_dir = license_dir / release_records.MODEL_LICENCE_FOLDER; model_licence_dir.mkdir()
+(resources / release_records.MODEL_DATA_FOLDER).mkdir()
+for entry in release_records.model_data_entries(model_data_index):
+    shutil.copy2(root / 'third_party/model-data' / entry['file'], resources / release_records.MODEL_DATA_FOLDER / pathlib.Path(entry['dest']).name)
+    shutil.copy2(root / 'third_party/model-data' / entry['licenceFile'], model_licence_dir / entry['licenceFile'])
+(model_licence_dir / release_records.MODEL_NOTICE_FILE).write_text(release_records.notice_text(model_data_index), encoding='utf-8')
+shutil.copy2(root / 'third_party/model-data/index.json', model_licence_dir / '00 Record.json')
+model_bundle_problems = release_records.model_data_bundle_problems(model_data_index, resources)
+if model_bundle_problems: fail('the model data is not in the bundle:\n  ' + '\n  '.join(model_bundle_problems))
 missing = []; problems = []
 for package, info in formulas.items():
     folder = license_dir / (package + '-' + info['version'])
@@ -775,6 +805,7 @@ notes = [
     'The source archives, the configure options, the differences from the Homebrew bottle (among them: no yadif_videotoolbox filter, because the build machine has no Metal compiler) and the licence notices of libmysofa are in ffmpeg-<version>/ (Build/ holds the build manifest, the configure arguments and the build script).',
     'Other libraries: Homebrew bottles (' + (runtime_manifest['bottleTag'] if runtime_manifest else 'installed Homebrew, development build') + ' at the versions pinned in third_party/homebrew-formulae.json), unchanged apart from the rewritten install names and a fresh ad-hoc signature; one folder per component, name-version, with its licence texts and its SPDX inventory.',
     'Surround data: Contents/Resources/AudioData/ holds the HRTF data file of the sofalizer filter, a modified subset of the SADIE II database (University of York), Apache-2.0; its licence text, attribution and record are in AudioData-SADIE-II/. The data is separate from the program and not covered by the GNU General Public License.',
+    'Model data: Contents/Resources/ModelData/ holds the speech-detection (VAD) model that whisper-cli uses to skip parts without speech, Silero VAD v5.1.2 (Silero Team) in the ggml conversion of the whisper.cpp project, unchanged, MIT; its licence text, attribution and record are in ModelData-Silero-VAD/. The model is separate from the program and not covered by the GNU General Public License.',
     'Requirements: Apple Silicon (arm64) and macOS ' + (CLAIMED_MINIMUM or '(development build: the highest minimum of its files)') + ' or later. Every Mach-O file in this bundle was checked for that (see machOInventory in 01 Dependency manifest.json).',
     ('whisper-cli: whisper.cpp ' + whisper_version + ' with ggml (MIT), built by scripts/build-whisper-cli.py as one static program with Metal and Accelerate in Contents/Helpers/whisper-cli; it carries no model. The source archive address, its SHA-256, the build script and the build manifest are in WhisperCLI/.'
      if whisper else 'whisper-cli: not included in this development build.'),
@@ -805,9 +836,8 @@ minimum_system = CLAIMED_MINIMUM or derived_minimum
 inventory_problems = macho_audit.check_inventory(app_inventory, minimum_system)
 if inventory_problems:
     sys.exit(f'The bundle does not meet the claimed minimum, macOS {minimum_system} on Apple Silicon ({len(inventory_problems)} files):\n  ' + '\n  '.join(inventory_problems))
-for needle in ['macOS ' + minimum_system + ' or later', 'macOS ' + minimum_system + ' 及以上']:
-    if needle not in (root / 'README.md').read_text(encoding='utf-8'):
-        sys.exit('README.md does not state the minimum system of this build ("' + needle + '"); correct it in the README and in scripts/public-export-stubs/README.md')
+readme_problems = readme_minimum_problems(root, minimum_system)
+if readme_problems: sys.exit('\n'.join(readme_problems) + '\ncorrect it in scripts/public-export-stubs/README.md and README.zh-CN.md')
 component_minimum = {}
 for entry in app_inventory:
     if entry['path'].startswith('Contents/Frameworks/'): component_minimum[entry['path'].split('/')[-1]] = max((sl['minos'] for sl in entry['slices']), key=macho_audit.parse_version)
@@ -861,7 +891,11 @@ info = {'CFBundleName': 'Flayer', 'CFBundleDisplayName': 'Flayer', 'CFBundleIden
         'NSCameraUsageDescription': '在“打开 › 摄像头/其他设备”中播放摄像头或采集卡画面。',
         'NSAppleEventsUsageDescription': '在“收尾处理”设定的关机操作倒计时结束后，请求系统关机。',
         'NSLocalNetworkUsageDescription': '连接您添加的局域网中的媒体服务器、WebDAV 和 SMB 共享，并播放其中的媒体。',
-        'NSNetworkVolumesUsageDescription': '读取已连接的 SMB 共享中的媒体文件。'}
+        'NSNetworkVolumesUsageDescription': '读取已连接的 SMB 共享中的媒体文件。',
+        # The system engine (AVPlayer) reads remote files through the byte cache's plain-http loopback server
+        # (http://127.0.0.1:<port>/...). NSAllowsLocalNetworking exempts only local addresses from App Transport
+        # Security; every other connection keeps the default rules.
+        'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True}}
 with (app / 'Contents' / 'Info.plist').open('wb') as f: plistlib.dump(info, f)
 # Localizations: Chinese source strings are the keys (Sources/Flayer/Core/FlayerL10n.swift).
 # One <code>.lproj per language, built from Sources/Flayer/Resources/Localization/<code>.json (scripts/flayer_l10n.py);
@@ -933,6 +967,9 @@ manifest = {'bundle': 'Flayer.app', 'version': app_version, 'edition': a.edition
             'surroundData': [{'file': 'Contents/Resources/AudioData/' + pathlib.Path(e['dest']).name, 'bytes': e['bytes'], 'sha256': e['sha256'], 'licence': e['licence'], 'copyright': e['copyright'],
                               'modified': e['modified'], 'modification': e['modification'], 'source': e['source']['recordURL'], 'doi': e['source']['doi'],
                               'licenceFile': 'Contents/Resources/Licenses/' + release_records.AUDIO_LICENCE_FOLDER + '/' + e['licenceFile']} for e in release_records.audio_data_entries(audio_data_index)],
+            'modelData': [{'file': 'Contents/Resources/' + release_records.MODEL_DATA_FOLDER + '/' + pathlib.Path(e['dest']).name, 'bytes': e['bytes'], 'sha256': e['sha256'], 'licence': e['licence'],
+                           'copyright': e['copyright'], 'modified': e['modified'], 'source': e['source']['downloadURL'], 'licenceSource': e['source']['licenceURL'],
+                           'licenceFile': 'Contents/Resources/Licenses/' + release_records.MODEL_LICENCE_FOLDER + '/' + e['licenceFile']} for e in release_records.model_data_entries(model_data_index)],
             'components': components, 'formulas': formulas, 'licenseTextsAdded': added_texts, 'missingLicenseTexts': missing,
             'homebrew': brew_version(),
             'replacement': REPLACEMENT,
@@ -987,6 +1024,8 @@ if embedded_metadata_key is not None:
     if copies: refuse_bundle(f'the metadata key appears in {len(copies)} files besides its resource, for example ' + ', '.join(copies[:5]) + ' (the bundle was removed)')
 audio_final_problems = release_records.audio_data_bundle_problems(audio_data_index, resources)
 if audio_final_problems: refuse_bundle('the finished bundle has no valid surround data: ' + '; '.join(audio_final_problems) + ' (the bundle was removed)')
+model_final_problems = release_records.model_data_bundle_problems(model_data_index, resources)
+if model_final_problems: refuse_bundle('the finished bundle has no valid model data: ' + '; '.join(model_final_problems) + ' (the bundle was removed)')
 leaks = scan_for_build_paths(app)
 if leaks: refuse_bundle(f'{len(leaks)} files of the bundle still carry a folder of the build machine, for example ' + ', '.join(leaks[:5]) + ' (the bundle was removed)')
 if a.edition == 'public' and name_check_available:

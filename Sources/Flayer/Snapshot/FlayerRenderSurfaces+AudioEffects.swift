@@ -38,10 +38,11 @@ final class AudioEffectFixtureSource: AudioEffectInspecting {
 
     // MARK: Fake devices (neutral names)
 
-    static let speakers = Device(name: "MacBook Pro 扬声器", automaticClass: .builtInSpeakers, transport: .builtIn)  // l10n-ignore
+    // Computed, so that the names follow the sample-text mode (`--sample-text latin`) of the run.
+    static var speakers: Device { Device(name: FlayerRenderSampleText.pick("MacBook Pro 扬声器", latin: "Built-in Speakers"), automaticClass: .builtInSpeakers, transport: .builtIn) }  // l10n-ignore
     static let airPods = Device(name: "AirPods Pro", automaticClass: .airPods, transport: .bluetooth)
-    static let usbHeadset = Device(name: "USB 耳机", automaticClass: .unknown, transport: .usb, recognised: false)  // l10n-ignore
-    static let hdmi = Device(name: "HDMI 外接设备", automaticClass: .externalSpeakers, transport: .hdmi)  // l10n-ignore
+    static var usbHeadset: Device { Device(name: FlayerRenderSampleText.pick("USB 耳机", latin: "USB Headset"), automaticClass: .unknown, transport: .usb, recognised: false) }  // l10n-ignore
+    static var hdmi: Device { Device(name: FlayerRenderSampleText.pick("HDMI 外接设备", latin: "HDMI External Device"), automaticClass: .externalSpeakers, transport: .hdmi) }  // l10n-ignore
 
     static let film51 = AudioContentFacts(channelCount: 6, layoutName: "5.1", kind: .film, kindSource: .tmdb)
 

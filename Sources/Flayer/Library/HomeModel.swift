@@ -169,8 +169,7 @@ public struct HomeModelBuilder: Sendable {
     public var fileExists: @Sendable (URL) -> Bool
     public var acceptsRemote: @Sendable (URL) -> Bool
 
-    /// `fileExists` decides which local files are still there; `acceptsRemote` which non-file addresses are files of a remote drive
-    /// (other addresses, such as live rooms and web pages, are not titles).
+    /// `fileExists` decides which local files are still there; `acceptsRemote` which non-file addresses are files of a remote drive.
     public init(fileExists: @escaping @Sendable (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
                 acceptsRemote: @escaping @Sendable (URL) -> Bool = { RemoteDriveRegistry.live.owns($0) }) {
         self.fileExists = fileExists
@@ -199,7 +198,7 @@ public struct HomeModelBuilder: Sendable {
     public func build(rows: [HomeMediaRow]) -> HomeModel {
         var groups: [Group] = []
         var index: [String: Int] = [:]
-        let prepared = rows.filter(isTitleSource).map(Self.prepare)
+        let prepared = rows.compactMap(prepareSource)
         // A film and a series with the same cleaned title (and year) are two titles: the film takes a key of its own.
         let seriesKeys = Set(prepared.filter(\.isSeries).map(\.key))
         for var item in prepared {
@@ -220,10 +219,19 @@ public struct HomeModelBuilder: Sendable {
                          wall: titles.filter { $0.key != hero?.key }, allTitles: titles)
     }
 
-    /// Local files that still exist (video; audio files have no poster to show) and files of a remote drive.
-    private func isTitleSource(_ row: HomeMediaRow) -> Bool {
-        if row.url.isFileURL { return !LibraryItem(url: row.url).isAudio && fileExists(row.url) }
-        return acceptsRemote(row.url)
+    private func prepareSource(_ row: HomeMediaRow) -> Prepared? {
+        if row.url.isFileURL {
+            return !LibraryItem(url: row.url).isAudio && fileExists(row.url) ? Self.prepare(row) : nil
+        }
+        if acceptsRemote(row.url) { return Self.prepare(row) }
+        // A saved position establishes that the network source actually played on demand.
+        // Pages named "watch" on different sites still have distinct rows and tiles.
+        guard HomeRules.isResumable(position: row.resumePosition, duration: row.duration), !LibraryItem(url: row.url).isAudio,
+              MediaPersistence.resumeSource(MediaSource(url: row.url, kind: .url))?.url == row.url ||
+                MediaPersistence.canonicalWebVideoURL(row.url) == row.url else { return nil }
+        let title = row.libraryTitle.isEmpty ? row.url.lastPathComponent : row.libraryTitle
+        return Prepared(row: row, key: "network-\(row.mediaID)", title: title, year: nil, season: nil,
+                        episode: nil, isSeries: false, guess: .unknown)
     }
 
     private static func prepare(_ row: HomeMediaRow) -> Prepared {

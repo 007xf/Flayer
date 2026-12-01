@@ -280,12 +280,12 @@ import Testing
 
 @MainActor final class MainCommandFixture {
     let folder:URL, movie:URL, avMovie:URL, c:PlaybackCoordinator, runtime:CommandCatalogRuntime, core:MPVBackend
-    let library:MediaLibrary, defaults:UserDefaults, suite:String, window:NSWindow, catalog:CommandCatalog
+    let library:MediaLibrary, defaults:UserDefaults, window:NSWindow, catalog:CommandCatalog
     var errors:[String]=[]
     var revealedURLs:[URL]=[]
     private var listener:Task<Void,Never>?
-    private init(folder:URL,movie:URL,avMovie:URL,c:PlaybackCoordinator,runtime:CommandCatalogRuntime,core:MPVBackend,library:MediaLibrary,defaults:UserDefaults,suite:String,window:NSWindow,catalog:CommandCatalog) {
-        self.folder=folder;self.movie=movie;self.avMovie=avMovie;self.c=c;self.runtime=runtime;self.core=core;self.library=library;self.defaults=defaults;self.suite=suite;self.window=window;self.catalog=catalog
+    private init(folder:URL,movie:URL,avMovie:URL,c:PlaybackCoordinator,runtime:CommandCatalogRuntime,core:MPVBackend,library:MediaLibrary,defaults:UserDefaults,window:NSWindow,catalog:CommandCatalog) {
+        self.folder=folder;self.movie=movie;self.avMovie=avMovie;self.c=c;self.runtime=runtime;self.core=core;self.library=library;self.defaults=defaults;self.window=window;self.catalog=catalog
         runtime.errorHandler = { [weak self] in self?.errors.append($0.message) }
         runtime.revealFiles = { [weak self] in self?.revealedURLs = $0 }
         runtime.systemService?.terminate = { [weak self] in
@@ -306,7 +306,7 @@ import Testing
     static func make() async throws -> MainCommandFixture {
         let folder=FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-main-acceptance-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-        let suite="flayer.area.acceptance.main."+UUID().uuidString, defaults=try #require(UserDefaults(suiteName:suite))
+        let defaults=TemporaryDefaults.make()
         var systemPreferences=FlayerSystemCommandService.Preferences()
         systemPreferences.similarFiles = .selected; systemPreferences.preventScreensaver = false
         defaults.set(try JSONEncoder().encode(systemPreferences),forKey:FlayerSystemCommandService.defaultsKey)
@@ -330,12 +330,12 @@ import Testing
         do {
             try await c.open(.init(source:.url(movie),autoplay:false,enginePreference:.mpv))
             let runtime=try #require(c.commandRuntime),core=try #require(c.mpv)
-            let f=MainCommandFixture(folder:folder,movie:movie,avMovie:avMovie,c:c,runtime:runtime,core:core,library:library,defaults:defaults,suite:suite,window:window,catalog:try CommandCatalog())
+            let f=MainCommandFixture(folder:folder,movie:movie,avMovie:avMovie,c:c,runtime:runtime,core:core,library:library,defaults:defaults,window:window,catalog:try CommandCatalog())
             try await f.wait { c.model.tracks.count == 6 && c.model.selectedTracks[.subtitle] != nil }
             // Let the production media-open services settle before changing values.
             try await Task.sleep(nanoseconds:100_000_000)
             return f
-        } catch { await c.shutdown();library.close();window.close();defaults.removePersistentDomain(forName:suite);try? FileManager.default.removeItem(at:folder);throw error }
+        } catch { await c.shutdown();library.close();window.close();try? FileManager.default.removeItem(at:folder);throw error }
     }
     func records(_ action:String)->[CommandCatalog.Record] { catalog.records.filter { $0.action?.name == action } }
     func runFirst(_ action:String) throws { try run(try #require(records(action).first)) }
@@ -359,5 +359,5 @@ import Testing
     func seek(_ seconds:Double) async throws { c.seek(.absolute(seconds));try await waitPosition(seconds) }
     func waitPosition(_ seconds:Double) async throws { try await wait { abs(self.c.model.position-seconds)<0.06 } }
     func finish() async throws { try await Task.sleep(nanoseconds:100_000_000);#expect(errors.isEmpty,"Unexpected native errors: \(errors)");await close() }
-    func close() async { listener?.cancel();runtime.shutdown();await c.shutdown();c.playlist.flush();library.close();window.close();defaults.removePersistentDomain(forName:suite);try? FileManager.default.removeItem(at:folder) }
+    func close() async { listener?.cancel();runtime.shutdown();await c.shutdown();c.playlist.flush();library.close();window.close();try? FileManager.default.removeItem(at:folder) }
 }

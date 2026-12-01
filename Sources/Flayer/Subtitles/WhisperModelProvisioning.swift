@@ -20,9 +20,19 @@ struct WhisperDownloadRequirement: Equatable, Sendable {
     var needsVAD: Bool
     /// An already present VAD model, to hand on in the result when it is not downloaded.
     var existingVAD: URL?
+    /// The add-on accepted with this requirement, if a VAD download is requested.
+    var vadEntry = WhisperModelCatalog.vad
 
     /// A speech model has to be downloaded.
     var needsModel: Bool { readyModel == nil }
+
+    var groupedChoices: [WhisperModelGroupItems] {
+        WhisperModelCatalog.groups(for: choices + (needsVAD ? [vadEntry] : []))
+    }
+
+    func consentEntries(for selectedModel: WhisperModelEntry?) -> [WhisperModelEntry] {
+        [selectedModel, needsVAD ? vadEntry : nil].compactMap { $0 }
+    }
 }
 
 /// What the person's model choice and the folder's contents come to.
@@ -53,11 +63,9 @@ enum WhisperProvisioning {
     ///   - offerVAD: false when the VAD model must not be offered (the person declined it); a missing VAD model then does not
     ///     stop a run.
     static func decide(folder: URL, files: [WhisperFolderFile], chosen: URL?, chosenExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
+                       resolveVAD: (URL?) -> URL?,
                        offerVAD: Bool = true) -> WhisperProvisioningDecision {
         let names = Set(files.map(\.name))
-        let vad = WhisperModelLayout.vadModelNames.first(where: names.contains).map { folder.appendingPathComponent($0) }
-        let needsVAD = offerVAD && vad == nil
-
         var model: URL?
         var preselected = WhisperModelCatalog.recommended
         if let chosen {
@@ -69,20 +77,29 @@ enum WhisperProvisioning {
             model = folder.appendingPathComponent(best)
         }
 
+        let vad = resolveVAD(model)
+        let needsVAD = offerVAD && vad == nil
         if let model {
             if !needsVAD { return .ready(model: model, vad: vad) }
             return .download(WhisperDownloadRequirement(folder: folder, readyModel: model, choices: [], preselected: nil, needsVAD: true, existingVAD: nil))
         }
-        return .download(WhisperDownloadRequirement(folder: folder, readyModel: nil, choices: WhisperModelCatalog.entries, preselected: preselected,
+        var choices = WhisperModelCatalog.firstRunChoices
+        if !choices.contains(preselected) { choices.append(preselected) }
+        return .download(WhisperDownloadRequirement(folder: folder, readyModel: nil, choices: choices, preselected: preselected,
                                                     needsVAD: needsVAD, existingVAD: vad))
     }
 
     /// The requirement behind 设置 › 扩展 › 下载模型…: the catalogue models that are not in the folder yet (the recommended one first
     /// when it is missing), and the VAD model when it is missing. nil when everything of the catalogue is already there.
     static func manualRequirement(folder: URL, files: [WhisperFolderFile]) -> WhisperDownloadRequirement? {
+        let resolver = WhisperVADResolver(managedFolder: folder, discoveredFolders: [], bundledFolder: ModelDataLocator.currentDirectory)
+        return manualRequirement(folder: folder, files: files, existingVAD: resolver.resolve(for: nil))
+    }
+
+    static func manualRequirement(folder: URL, files: [WhisperFolderFile], existingVAD: URL?) -> WhisperDownloadRequirement? {
         let names = Set(files.map(\.name))
         let missing = WhisperModelCatalog.entries.filter { !names.contains($0.fileName) }
-        let vad = WhisperModelLayout.vadModelNames.first(where: names.contains).map { folder.appendingPathComponent($0) }
+        let vad = existingVAD
         let needsVAD = vad == nil
         if missing.isEmpty {
             guard needsVAD, let installed = WhisperModelCatalog.entries.first(where: { names.contains($0.fileName) }) else { return nil }
@@ -112,6 +129,8 @@ enum WhisperProvisioning {
 
     /// `decide` on the real folder.
     static func decideOnDisk(folder: URL = WhisperModelLayout.defaultModelFolder, chosen: URL?, offerVAD: Bool = true) -> WhisperProvisioningDecision {
-        decide(folder: folder, files: files(in: folder), chosen: chosen, offerVAD: offerVAD)
+        let current = WhisperVADResolver.current
+        let resolver = WhisperVADResolver(managedFolder: folder, discoveredFolders: current.discoveredFolders, bundledFolder: current.bundledFolder)
+        return decide(folder: folder, files: files(in: folder), chosen: chosen, resolveVAD: { resolver.resolve(for: $0) }, offerVAD: offerVAD)
     }
 }

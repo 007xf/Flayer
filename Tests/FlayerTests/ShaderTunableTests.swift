@@ -130,15 +130,14 @@ import Testing
 
     // MARK: Preferences and the service
 
-    private func makeService(cache: URL, folder: URL) throws -> (FlayerVideoCommandService, PlaybackCoordinator, UserDefaults, String) {
-        let suite = "flayer.tunables." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
+    private func makeService(cache: URL, folder: URL) throws -> (FlayerVideoCommandService, PlaybackCoordinator, UserDefaults) {
+        let defaults = TemporaryDefaults.make()
         let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: defaults)
         let service = FlayerVideoCommandService(coordinator: c, defaults: defaults, shaderCacheRoot: cache)
         c.commandRuntime?.videoService = service
-        return (service, c, defaults, suite)
+        return (service, c, defaults)
     }
 
     @Test func oldPreferencesStillDecodeAndTheNewFieldRoundTrips() throws {
@@ -154,8 +153,7 @@ import Testing
     @Test func shaderPathsApplyTheStandardLevelThenTheStoredOne() async throws {
         let folder = try scratch(); defer { try? FileManager.default.removeItem(at: folder) }
         let cache = folder.appendingPathComponent("cache")
-        let (service, c, defaults, suite) = try makeService(cache: cache, folder: folder)
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let (service, c, defaults) = try makeService(cache: cache, folder: folder)
         service.update { $0.preShaders = ["sharpenComplex", "invert"]; $0.postShaders = ["sharpenComplexOutput"] }
         let bundledInvert = try MPVShaderLibrary.resolve("invert").path
         let standard = service.shaderPaths
@@ -177,8 +175,7 @@ import Testing
 
     @Test func aShaderThatCannotBeLoadedIsReportedOncePerChangeAndPlaybackContinues() async throws {
         let folder = try scratch(); defer { try? FileManager.default.removeItem(at: folder) }
-        let (service, c, defaults, suite) = try makeService(cache: folder.appendingPathComponent("cache"), folder: folder)
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let (service, c, defaults) = try makeService(cache: folder.appendingPathComponent("cache"), folder: folder)
         var messages: [String] = []
         c.commandRuntime?.messageHandler = { messages.append($0) }
         service.update { $0.preShaders = ["invert", "noSuchShader-xyz", "anime4kClamp"] }

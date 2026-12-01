@@ -50,7 +50,7 @@ struct PlayerChromeView: View {
     private var model: FlayerPlayerModel { session.model }
 
     var body: some View {
-        let showChrome = ui.chromeVisible || !session.isPlaying || ui.overlay != .none
+        let showChrome = ui.overlay != .nasBrowser && (ui.chromeVisible || !session.isPlaybackRunning || ui.overlay != .none)
         // An open overlay keeps keyboard focus and VoiceOver to itself.
         let covered = ui.overlay != .none
         ZStack {
@@ -142,9 +142,21 @@ struct PlayerChromeView: View {
             .padding(.leading, FlayerSpace.chromeInset + FlayerSpace.xs)
             .allowsHitTesting(false)
 
+            // The held-arrow pill stays while the key is down, top centre, unlike the OSD toasts that clear themselves.
+            VStack {
+                if let hold = ui.holdIndicator {
+                    HoldRatePill(indicator: hold)
+                        .transition(FlayerMotion.transition(.scale(0.96, anchor: .top), reduceMotion: reduceMotion))
+                }
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, FlayerMetrics.osdTopInset)
+            .allowsHitTesting(false)
+
             if session.hasMedia && !ui.isMiniMode {
                 VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
-                    if ui.options.briefInfo && !showChrome { BriefInfoView(session: session) }
+                    if ui.options.briefInfo && !showChrome && ui.overlay != .nasBrowser { BriefInfoView(session: session) }
                     if ui.options.playbackInfoOverlay { PlaybackInfoHUD(session: session) }
                     Spacer()
                 }
@@ -196,6 +208,7 @@ struct PlayerChromeView: View {
         .animation(FlayerMotion.adaptive(FlayerMotion.chrome, reduceMotion: reduceMotion), value: showChrome)
         .animation(FlayerMotion.adaptive(FlayerMotion.emphasized, reduceMotion: reduceMotion), value: ui.inspectorVisible)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: ui.osd)
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: ui.holdIndicator)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: session.hasMedia)
         .onContinuousHover { phase in
             if case .active = phase { ui.noteActivity() }
@@ -434,9 +447,18 @@ struct CenterIndicatorView: View {
         Group {
             switch model.phase {
             case .opening(let stage):
-                ProgressCard(title: Self.stageTitle(stage, addressKind: session.controller.openingAddressKind), cancel: session.cancelOpen)
+                // A retry pressed on an error card keeps that card (重试 reads 正在重试…) instead of the progress card.
+                if let retrying = session.ui.retryingError {
+                    ErrorCard(error: retrying, session: session)
+                } else {
+                    ProgressCard(title: Self.stageTitle(stage, addressKind: session.controller.openingAddressKind), cancel: session.cancelOpen)
+                }
             case .loading:
-                ProgressCard(title: FL("正在载入…"), cancel: session.cancelOpen)
+                if let retrying = session.ui.retryingError {
+                    ErrorCard(error: retrying, session: session)
+                } else {
+                    ProgressCard(title: FL("正在载入…"), cancel: session.cancelOpen)
+                }
             case .buffering(let progress):
                 VStack(spacing: FlayerSpace.control) {
                     // Without a known cache target the spinner is indeterminate, not an empty ring.
@@ -546,8 +568,22 @@ struct ErrorCard: View {
     let error: FlayerError
     let session: FlayerSession
     @Environment(\.flayerFamily) private var family
+    @Environment(\.flayerSnapshot) private var snapshot
 
     private var isNotice: Bool { Self.usesNotice(family) }
+    /// The 重试 of this error is running (FlayerSession.retryFromErrorCard).
+    private var isRetrying: Bool { session.ui.retryingError == error }
+
+    /// The detail line: an HTTP status from a drive carries the drive's name in front ("PikPak WebDAV · HTTP 404").
+    static func detailLine(_ detail: String?, driveName: String?) -> String? {
+        guard let detail, !detail.isEmpty else { return nil }
+        guard let driveName, !driveName.isEmpty, detail.hasPrefix("HTTP ") else { return detail }
+        return driveName + " · " + detail
+    }
+
+    /// Return retries only from the card over video, and only while no overlay is open: the home notice shares its window with
+    /// the URL overlay's 打开 and the search field, which own Return then.
+    static func retryIsDefault(overlay: FlayerOverlay, isNotice: Bool) -> Bool { overlay == .none && !isNotice }
 
     /// With nothing playing (the surface family) an error is a notice in the page; over video it is a card.
     static func usesNotice(_ family: FlayerFamily) -> Bool { family == .surface }
@@ -561,7 +597,7 @@ struct ErrorCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            if let detail = error.detail, !detail.isEmpty {
+            if let detail = Self.detailLine(error.detail, driveName: session.failedOpenDriveName) {
                 Text(detail).flayerFont(size: FlayerMetrics.errorDetailSize, design: .monospaced).foregroundStyle(FlayerPalette.textSecondary).lineLimit(4)
                     .textSelection(.enabled)
             }
@@ -583,6 +619,14 @@ struct ErrorCard: View {
         .padding(isNotice ? FlayerMetrics.noticePadding : FlayerMetrics.cardPadding)
         .frame(maxWidth: isNotice ? .infinity : FlayerMetrics.errorCardMaxWidth, alignment: .leading)
         .modifier(ErrorCardPlate(isNotice: isNotice))
+        // VoiceOver hears the message when a card appears and when a new failure replaces it.
+        .onAppear { announce() }
+        .onChange(of: error) { announce() }
+    }
+
+    private func announce() {
+        guard snapshot == nil else { return }
+        AccessibilityNotification.Announcement(error.message).post()
     }
 
     private var buttonSize: FlayerPillButton.Size { isNotice ? .compact : .regular }
@@ -591,7 +635,12 @@ struct ErrorCard: View {
     private func recoveryButton(_ recovery: FlayerRecovery) -> some View {
         switch recovery {
         case .retry:
-            FlayerPillButton(title: FL("重试"), symbol: "arrow.clockwise", style: .prominent, size: buttonSize) { session.retryLastOpen() }
+            // Return retries; while the retry runs the button says so and takes no second press.
+            // The over-video card is as wide for the retrying label as for the idle one (a retry never changes its height), and the
+            // retrying label stays readable. The notice never shows the retrying label: a retry from it moves to the player.
+            FlayerPillButton(title: isRetrying ? FL("正在重试…") : FL("重试"), symbol: "arrow.clockwise", style: .prominent, size: buttonSize,
+                             isEnabled: !isRetrying, isDefault: Self.retryIsDefault(overlay: session.ui.overlay, isNotice: isNotice),
+                             disabledTextRole: .textSecondary, reservedTitles: isNotice ? [] : [FL("重试"), FL("正在重试…")]) { session.retryFromErrorCard(error) }
         case .switchEngine(let engine):
             FlayerPillButton(title: engine == .mpv ? FL("改用 mpv 内核") : FL("改用系统内核"), style: .secondary, size: buttonSize) {
                 Task {
@@ -733,7 +782,14 @@ struct OSDView: View {
     var body: some View {
         HStack(spacing: FlayerSpace.sm) {
             if let symbol = item.symbol {
-                Image(systemName: symbol).font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
+                Group {
+                    if let value = item.symbolValue {
+                        Image(systemName: symbol, variableValue: min(max(value, 0), 1)).symbolRenderingMode(.monochrome)
+                    } else {
+                        Image(systemName: symbol)
+                    }
+                }
+                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
             }
             Text(item.text).flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2)
             if let level = item.level {
@@ -748,5 +804,24 @@ struct OSDView: View {
         .frame(minHeight: FlayerMetrics.osdMinHeight)
         .flayerGlass(.chrome, in: Capsule())
         .flayerShadow(.hud)
+    }
+}
+
+/// The persistent pill of a held arrow: the direction glyph and the speed, in the glass of the OSD pills.
+struct HoldRatePill: View {
+    let indicator: FlayerHoldIndicator
+
+    var body: some View {
+        HStack(spacing: FlayerSpace.sm) {
+            Image(systemName: indicator.symbol)
+                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
+            Text(indicator.text).flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary).monospacedDigit()
+        }
+        .padding(.horizontal, FlayerSpace.pill)
+        .frame(minHeight: FlayerMetrics.osdMinHeight)
+        .flayerGlass(.chrome, in: Capsule())
+        .flayerShadow(.hud)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(indicator.accessibilityLabel)
     }
 }

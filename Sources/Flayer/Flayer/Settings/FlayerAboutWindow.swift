@@ -5,6 +5,9 @@ import SwiftUI
 /// notice with the address of the source code, and capsules that open the acknowledgements, the open-source licences and the
 /// licence text. Everything the GPL notice asks for is visible without scrolling or a click.
 struct FlayerAboutView: View {
+    /// The update row's model: the one the Settings pane and the application menu share.
+    var updates: FlayerUpdateStatusModel = .shared
+
     /// The version line: "版本 0.3.0 (2)" in the bundle's own numbers (the package's constants when run unbundled).
     static func versionLine(info: [String: Any]? = Bundle.main.infoDictionary) -> String {
         let version = info?["CFBundleShortVersionString"] as? String ?? AppInfo.version
@@ -65,6 +68,8 @@ struct FlayerAboutView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.top, FlayerSpace.xl)
+            FlayerUpdateAboutRow(model: updates)
+                .padding(.top, FlayerSpace.lg)
         }
         .padding(.top, FlayerMetrics.aboutTop)
         .padding(.bottom, FlayerMetrics.aboutBottom)

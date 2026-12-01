@@ -77,7 +77,9 @@ public final class SubtitleController: ObservableObject {
 
     public func load(url: URL) {
         do {
-            let parsed = try SubtitleParser.parse(url: url, encodingPreference: settings.encoding)
+            let parsed = SubtitleParser.parse(data: try Data(contentsOf: url),
+                                              url: SubtitleLocator.urlWithSubtitleExtension(url),
+                                              encodingPreference: settings.encoding)
             apply(document: parsed, sourceURL: url)
             Log.subtitles.info("Loaded subtitle \(url.lastPathComponent, privacy: .public) (\(parsed.cues.count) cues)")
         } catch {
@@ -439,9 +441,8 @@ public final class SubtitleController: ObservableObject {
         let service = transcriber ?? AppleSpeechTranscriber()
         activeTranscriber = service
         let requestedLanguage = language ?? settings.aiLanguage
-        let resolvedLanguage = requestedLanguage == "auto" ? "" : requestedLanguage
         do {
-            let generated = try await service.transcribe(mediaURL: mediaURL, language: resolvedLanguage) { [weak self] progress in
+            let generated = try await service.transcribe(mediaURL: mediaURL, language: requestedLanguage) { [weak self] progress in
                 Task { @MainActor in self?.transcriptionProgress = progress }
             }
             transcriptionProgress = 1
@@ -451,7 +452,7 @@ public final class SubtitleController: ObservableObject {
             Log.subtitles.info("AI transcription produced \(generated.count) cues")
         } catch {
             errorMessage = error.localizedDescription
-            Log.subtitles.error("AI transcription failed: \(error.localizedDescription, privacy: .public)")
+            Log.subtitles.error("AI transcription failed")
         }
     }
 

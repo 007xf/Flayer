@@ -24,7 +24,7 @@ public final class LivePrivateToolInput: @unchecked Sendable {
                 invocation = LiveResolver.arguments(for: provider, requestFile: file, twitchCodecs: twitchCodecs)
             case .ytDLP:
                 content = url.absoluteString + "\n"
-                invocation = LiveResolver.arguments(for: provider, requestFile: file, jsRuntime: jsRuntime)
+                invocation = LiveResolver.arguments(for: provider, requestFile: file, jsRuntime: jsRuntime, includeWarnings: browser != nil)
             case .direct: throw LiveResolverError.invalidResponse(.direct)
             }
             if let browser { invocation += GoogleBrowserLogin.arguments(browser: browser) }

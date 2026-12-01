@@ -123,9 +123,7 @@ public struct HelperComponentPaths: Sendable, Equatable {
             let base = FlayerUITestEnvironment.rootURL ?? FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-ui-test", isDirectory: true)
             return .init(root: base.appendingPathComponent("Components", isDirectory: true))
         }
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        return .init(root: support.appendingPathComponent("Flayer/Components", isDirectory: true))
+        return .init(root: FlayerStorageLocations.applicationSupport.appendingPathComponent("Components", isDirectory: true))
     }
 
     public func component(_ name: String) -> URL { root.appendingPathComponent(name, isDirectory: true) }

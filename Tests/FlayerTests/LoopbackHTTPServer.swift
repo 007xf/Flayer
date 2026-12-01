@@ -23,9 +23,15 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         var status: Int
         var headers: [String: String]
         var body: Data
+        var chunked: Bool
+        var truncatedAfter: Int?
+        var advertisesRanges: Bool
 
-        init(status: Int = 200, headers: [String: String] = [:], body: Data = Data()) {
-            self.status = status; self.headers = headers; self.body = body
+        init(status: Int = 200, headers: [String: String] = [:], body: Data = Data(), chunked: Bool = false,
+             truncatedAfter: Int? = nil, advertisesRanges: Bool = true) {
+            self.status = status; self.headers = headers; self.body = body; self.chunked = chunked
+            self.truncatedAfter = truncatedAfter
+            self.advertisesRanges = advertisesRanges
         }
 
         static func json(_ object: Any, status: Int = 200) -> Response {
@@ -45,39 +51,38 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     typealias Route = @Sendable (Request) -> Response
 
     private let queue = DispatchQueue(label: "flayer.tests.loopback-http")
-    private let listener: NWListener
+    private let keepAlive: Bool
+    private var listener: NWListener?
+    private var stopped = false
     private let lock = NSLock()
     private var route: Route
     private var recorded: [Request] = []
+    private var accepted = 0
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var readyPort: UInt16 = 0
+    private var held: [NWConnection] = []
 
-    init(route: @escaping Route) throws {
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        listener = try NWListener(using: parameters)
+    init(keepAlive: Bool = false, route: @escaping Route) throws {
+        self.keepAlive = keepAlive
         self.route = route
     }
 
-    deinit { listener.cancel() }
+    deinit { stop() }
 
     /// Starts listening; returns http://127.0.0.1:<port>.
     func start() async throws -> URL {
-        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let once = Once()
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    let port = self?.listener.port?.rawValue ?? 0
-                    self?.lock.lock(); self?.readyPort = port; self?.lock.unlock()
-                    once.run { continuation.resume(returning: port) }
-                case .failed(let error): once.run { continuation.resume(throwing: error) }
-                case .cancelled: once.run { continuation.resume(throwing: CancellationError()) }
-                default: break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-            listener.start(queue: queue)
+        let (created, port) = try await RemoteCacheWiringTests.startNonEphemeralListener(on: queue) { [weak self] connection in
+            self?.accept(connection)
+        }
+        let shouldCancel = lock.withLock { () -> Bool in
+            if stopped { return true }
+            listener = created
+            readyPort = port
+            return false
+        }
+        if shouldCancel {
+            created.cancel()
+            throw CancellationError()
         }
         return URL(string: "http://127.0.0.1:\(port)")!
     }
@@ -86,20 +91,34 @@ final class LoopbackHTTPServer: @unchecked Sendable {
 
     var requests: [Request] { lock.lock(); defer { lock.unlock() }; return recorded }
 
+    var acceptedConnections: Int { lock.lock(); defer { lock.unlock() }; return accepted }
+
     func setRoute(_ route: @escaping Route) { lock.lock(); self.route = route; lock.unlock() }
 
     func clearRequests() { lock.lock(); recorded.removeAll(); lock.unlock() }
 
+    func clearAcceptedConnections() { lock.lock(); accepted = 0; lock.unlock() }
+
     func stop() {
-        listener.cancel()
-        lock.lock(); let open = Array(connections.values); connections.removeAll(); lock.unlock()
+        let (active, open) = lock.withLock { () -> (NWListener?, [NWConnection]) in
+            stopped = true
+            let active = listener
+            listener = nil
+            let open = Array(connections.values)
+            connections.removeAll()
+            return (active, open)
+        }
+        active?.cancel()
         open.forEach { $0.cancel() }
     }
 
     // MARK: Connection handling
 
     private func accept(_ connection: NWConnection) {
-        lock.lock(); connections[ObjectIdentifier(connection)] = connection; lock.unlock()
+        lock.lock()
+        accepted += 1
+        connections[ObjectIdentifier(connection)] = connection
+        lock.unlock()
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
@@ -113,12 +132,16 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     private func receive(_ connection: NWConnection, buffer: Data) {
+        if let (request, remainder) = Self.parseWithRemainder(buffer) {
+            respond(to: request, on: connection, remainder: remainder)
+            return
+        }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] chunk, _, complete, error in
             guard let self else { connection.cancel(); return }
             var data = buffer
             if let chunk { data.append(chunk) }
-            if let request = Self.parse(data) {
-                self.respond(to: request, on: connection)
+            if let (request, remainder) = Self.parseWithRemainder(data) {
+                self.respond(to: request, on: connection, remainder: remainder)
             } else if error != nil || complete || data.count > 16 * 1024 * 1024 {
                 connection.cancel()
             } else {
@@ -127,7 +150,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func respond(to request: Request, on connection: NWConnection) {
+    private func respond(to request: Request, on connection: NWConnection, remainder: Data) {
         lock.lock(); recorded.append(request); let route = self.route; lock.unlock()
         var response = route(request)
         var status = response.status
@@ -143,21 +166,61 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 body = body.subdata(in: slice)
             }
         }
-        if response.status == 200 || status == 206 { response.headers["Accept-Ranges"] = "bytes" }
+        if response.advertisesRanges && (response.status == 200 || status == 206) {
+            response.headers["Accept-Ranges"] = "bytes"
+        }
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
-        response.headers["Content-Length"] = String(body.count)
-        response.headers["Connection"] = "close"
+        let chunked = response.chunked && status == 200
+        if chunked { response.headers["Transfer-Encoding"] = "chunked" }
+        else { response.headers["Content-Length"] = String(body.count) }
+        let shouldKeepAlive = keepAlive && response.truncatedAfter == nil
+            && request.header("connection")?.lowercased() != "close"
+        response.headers["Connection"] = shouldKeepAlive ? "keep-alive" : "close"
         for (name, value) in response.headers.sorted(by: { $0.key < $1.key }) { head += "\(name): \(value)\r\n" }
         head += "\r\n"
         var payload = Data(head.utf8)
-        if request.method != "HEAD" { payload.append(body) }
+        if request.method != "HEAD" {
+            if chunked && !body.isEmpty {
+                payload.append(Data("\(String(body.count, radix: 16))\r\n".utf8))
+                payload.append(body)
+                payload.append(Data("\r\n".utf8))
+            } else if !chunked {
+                if let truncatedAfter = response.truncatedAfter { payload.append(contentsOf: body.prefix(truncatedAfter)) }
+                else { payload.append(body) }
+            }
+            if chunked { payload.append(Data("0\r\n\r\n".utf8)) }
+        }
+        if response.truncatedAfter != nil {
+            // A deliberate truncation keeps the connection open after the partial body and closes it only when the
+            // test calls releaseTruncated(), so the test decides when the peer sees the early end.
+            lock.lock(); held.append(connection); lock.unlock()
+            connection.send(content: payload, completion: .contentProcessed { _ in })
+            return
+        }
+        if shouldKeepAlive {
+            connection.send(content: payload, contentContext: .defaultMessage, isComplete: false, completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil else { connection.cancel(); return }
+                self.receive(connection, buffer: remainder)
+            })
+            return
+        }
         connection.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
 
+    /// Closes every connection that is holding a deliberately truncated response open.
+    func releaseTruncated() {
+        lock.lock(); let open = held; held.removeAll(); lock.unlock()
+        open.forEach { $0.cancel() }
+    }
+
     /// A complete request (headers plus Content-Length body), or nil when more bytes are needed.
     static func parse(_ data: Data) -> Request? {
+        parseWithRemainder(data)?.0
+    }
+
+    static func parseWithRemainder(_ data: Data) -> (Request, Data)? {
         guard let end = data.range(of: Data("\r\n\r\n".utf8)) else { return nil }
         let head = String(decoding: data[data.startIndex..<end.lowerBound], as: UTF8.self)
         var lines = head.components(separatedBy: "\r\n")
@@ -171,12 +234,15 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         let length = Int(headers["content-length"] ?? "") ?? 0
         let bodyStart = end.upperBound
         guard data.count - bodyStart >= length else { return nil }
+        let bodyEnd = bodyStart + length
         let target = String(start[1])
         let parts = URLComponents(string: target)
         var query: [String: String] = [:]
         for item in parts?.queryItems ?? [] { query[item.name] = item.value ?? "" }
-        return Request(method: String(start[0]).uppercased(), target: target, path: parts?.path ?? target, query: query,
-                       headers: headers, body: data.subdata(in: bodyStart..<(bodyStart + length)))
+        let request = Request(method: String(start[0]).uppercased(), target: target, path: parts?.path ?? target, query: query,
+                              headers: headers, body: data.subdata(in: bodyStart..<bodyEnd))
+        let remainder = bodyEnd < data.endIndex ? data.subdata(in: bodyEnd..<data.endIndex) : Data()
+        return (request, remainder)
     }
 
     /// "bytes=a-b", "bytes=a-" or "bytes=-n"; an empty range means unsatisfiable.

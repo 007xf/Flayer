@@ -89,7 +89,7 @@ public struct MetadataKeyLookup: Sendable {
         return nil
     }
 
-    public var hasSavedKey: Bool { savedKey() != nil }
+    public var hasSavedKey: Bool { !isolated && credentials.hasToken(for: Self.tmdbAccount) }
     public var hasBuiltInKey: Bool { builtInKey() != nil }
 
     /// Saves a key the user typed. False (and nothing saved) when it is not 32 hexadecimal digits.

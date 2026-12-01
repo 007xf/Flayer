@@ -12,20 +12,33 @@ struct WhisperModelCatalogTests {
     @Test func theCatalogueConstantsAreWellFormed() throws {
         let hex = try NSRegularExpression(pattern: "^[0-9a-f]{64}$")
         var names = Set<String>()
+        var ids = Set<String>()
+        var hashes = Set<String>()
+        let allowedRepositories: Set<String> = [
+            "ggerganov/whisper.cpp", "ggml-org/whisper-vad",
+            "kotoba-tech/kotoba-whisper-v2.0-ggml", "kotoba-tech/kotoba-whisper-bilingual-v1.0-ggml",
+            "distil-whisper/distil-large-v3-ggml", "distil-whisper/distil-large-v3.5-ggml",
+        ]
+        #expect(WhisperModelCatalog.allowedRepositoryPrefixes == Set(allowedRepositories.map { "https://huggingface.co/\($0)/resolve/main/" }))
         for entry in WhisperModelCatalog.allFiles {
             #expect(hex.firstMatch(in: entry.sha256, range: NSRange(entry.sha256.startIndex..., in: entry.sha256)) != nil, "\(entry.fileName): sha256")
             #expect(entry.url.scheme == "https", "\(entry.fileName): https")
             #expect(WhisperModelCatalog.isAllowedDownloadHost(entry.url), "\(entry.fileName): host")
-            #expect(entry.url.lastPathComponent == entry.fileName, "\(entry.fileName): the URL ends with the file name")
+            let expectedRemoteName = entry.fileName == "ggml-distil-large-v3.5.bin" ? "ggml-model.bin" : entry.fileName
+            #expect(entry.remoteFileName == expectedRemoteName, "\(entry.fileName): the publisher's path ends with the remote filename")
+            #expect(allowedRepositories.contains(entry.repository))
+            #expect(entry.url.absoluteString == "https://huggingface.co/\(entry.repository)/resolve/main/\(expectedRemoteName)")
             #expect(entry.fileName.hasSuffix(".bin") && !entry.fileName.contains("/"), "\(entry.fileName): a plain file name")
             #expect(entry.bytes > 0)
             #expect(names.insert(entry.fileName).inserted, "\(entry.fileName): unique")
+            #expect(ids.insert(entry.id).inserted, "\(entry.id): unique")
+            #expect(hashes.insert(entry.sha256).inserted, "\(entry.fileName): unique hash")
             #expect(!entry.displayName.isEmpty && !entry.hint.isEmpty)
         }
         for entry in WhisperModelCatalog.entries {
             #expect(entry.url.host == "huggingface.co")
-            #expect(entry.url.path.hasPrefix("/ggerganov/whisper.cpp/resolve/main/"))
             #expect(entry.kind == .speech)
+            #expect(((1 << 20)...(8 << 30) as ClosedRange<Int64>).contains(entry.bytes))
         }
         #expect(WhisperModelCatalog.vad.url.absoluteString == "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin")
         #expect(WhisperModelCatalog.vad.kind == .vad)
@@ -34,12 +47,40 @@ struct WhisperModelCatalogTests {
     @Test func theCatalogueHasTheSpecifiedFilesInTheOwnersOrder() {
         #expect(WhisperModelCatalog.entries.map(\.fileName) == [
             "ggml-small-q5_1.bin", "ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo-q8_0.bin", "ggml-large-v3-turbo.bin",
-            "ggml-medium-q5_0.bin", "ggml-base-q5_1.bin", "ggml-tiny-q5_1.bin"])
-        #expect(WhisperModelCatalog.entries.map(\.bytes) == [190_085_487, 574_041_195, 874_188_075, 1_624_555_275, 539_212_467, 59_707_625, 32_152_673])
+            "ggml-medium-q5_0.bin", "ggml-base-q5_1.bin", "ggml-tiny-q5_1.bin",
+            "ggml-large-v3-q5_0.bin", "ggml-large-v3.bin", "ggml-large-v2-q5_0.bin", "ggml-medium-q8_0.bin", "ggml-medium.bin",
+            "ggml-small-q8_0.bin", "ggml-small.bin", "ggml-base-q8_0.bin", "ggml-tiny-q8_0.bin",
+            "ggml-kotoba-whisper-v2.0-q5_0.bin", "ggml-kotoba-whisper-v2.0.bin", "ggml-kotoba-whisper-bilingual-v1.0-q5_0.bin",
+            "ggml-distil-large-v3.bin", "ggml-distil-large-v3.5.bin"])
+        #expect(WhisperModelCatalog.entries.map(\.bytes) == [
+            190_085_487, 574_041_195, 874_188_075, 1_624_555_275, 539_212_467, 59_707_625, 32_152_673,
+            1_081_140_203, 3_095_033_483, 1_080_732_091, 823_369_779, 1_533_763_059, 264_464_607, 487_601_967, 81_768_585, 43_537_433,
+            537_819_875, 1_519_521_155, 537_819_875, 1_519_521_155, 1_519_521_155])
         #expect(WhisperModelCatalog.vad.bytes == 885_098)
         #expect(WhisperModelCatalog.entries[0].sha256 == "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb")
         #expect(WhisperModelCatalog.entries[1].sha256 == "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")
         #expect(WhisperModelCatalog.vad.sha256 == "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf")
+        #expect(WhisperModelCatalog.vadEntries.map(\.fileName) == ["ggml-silero-v5.1.2.bin", "ggml-silero-v6.2.0.bin"])
+        #expect(WhisperModelCatalog.vadEntries.map(\.bytes) == [885_098, 885_098])
+        #expect(WhisperModelCatalog.vadEntries.last?.sha256 == "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987")
+    }
+
+    @Test func groupsCarryPublisherLicenceLanguagesAndOnlyKnownDTWPresets() throws {
+        let groups = WhisperModelCatalog.groups(for: WhisperModelCatalog.allFiles)
+        #expect(groups.map(\.group) == [.recommended, .general, .japanese, .english, .addOn])
+        #expect(groups.flatMap(\.entries) == WhisperModelCatalog.allFiles)
+        let official = try #require(WhisperModelCatalog.entry(forFileName: "ggml-large-v3-q5_0.bin"))
+        #expect(official.publisher == "ggerganov" && official.licenceIdentifier == "mit" && official.languages == .multilingual)
+        #expect(official.dtwPreset == "large.v3")
+        let japanese = try #require(WhisperModelCatalog.entry(forFileName: "ggml-kotoba-whisper-v2.0.bin"))
+        #expect(japanese.publisher == "Kotoba Technologies" && japanese.licenceIdentifier == "apache-2.0" && japanese.languages == .specific(["ja"]))
+        let bilingual = try #require(WhisperModelCatalog.entry(forFileName: "ggml-kotoba-whisper-bilingual-v1.0-q5_0.bin"))
+        #expect(bilingual.languages == .specific(["ja", "en"]))
+        let english = try #require(WhisperModelCatalog.entry(forFileName: "ggml-distil-large-v3.5.bin"))
+        #expect(english.publisher == "Hugging Face" && english.licenceIdentifier == "mit" && english.languages == .specific(["en"]))
+        let addOns = try #require(groups.last?.entries)
+        #expect(addOns.allSatisfy { $0.kind == .vad && $0.licenceIdentifier == "mit" && $0.languages == .independent })
+        #expect(groups.filter { [.japanese, .english, .addOn].contains($0.group) }.flatMap(\.entries).allSatisfy { $0.dtwPreset == nil })
     }
 
     @Test func onlySmallIsRecommendedAndLargeTurboCarriesNoBadge() {
@@ -88,14 +129,17 @@ struct WhisperModelCatalogTests {
         #expect(!WhisperModelLayout.isSpeechModelFile("silero-vad-16k.bin"))
         #expect(WhisperModelLayout.isSpeechModelFile("ggml-small-q5_1.bin"))
         #expect(!WhisperModelLayout.isSpeechModelFile("ggml-small-q5_1.bin.partial"))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-VADLayout-" + UUID().uuidString, isDirectory: true)
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Flayer-VADLayout-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         #expect(WhisperModelLayout.existingVADModel(in: folder) == nil)
-        try Data("x".utf8).write(to: folder.appendingPathComponent("silero-vad-16k.bin"))
+        let fixture = Data("lmgg".utf8) + Data(count: 100_000)
+        try fixture.write(to: folder.appendingPathComponent("silero-vad-16k.bin"))
         #expect(WhisperModelLayout.existingVADModel(in: folder)?.lastPathComponent == "silero-vad-16k.bin")
-        try Data("x".utf8).write(to: folder.appendingPathComponent("ggml-silero-v5.1.2.bin"))
+        try fixture.write(to: folder.appendingPathComponent("ggml-silero-v5.1.2.bin"))
         #expect(WhisperModelLayout.existingVADModel(in: folder)?.lastPathComponent == "ggml-silero-v5.1.2.bin")
+        try fixture.write(to: folder.appendingPathComponent("ggml-silero-v6.2.0.bin"))
+        #expect(WhisperModelLayout.existingVADModel(in: folder)?.lastPathComponent == "ggml-silero-v6.2.0.bin")
     }
 
     // MARK: Provisioning decision
@@ -105,13 +149,15 @@ struct WhisperModelCatalogTests {
     private static func decide(_ names: [String], chosen: String? = nil, offerVAD: Bool = true, outside: Set<String> = []) -> WhisperProvisioningDecision {
         WhisperProvisioning.decide(folder: folder, files: names.map { file($0) },
                                    chosen: chosen.map { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : folder.appendingPathComponent($0) },
-                                   chosenExists: { outside.contains($0.path) }, offerVAD: offerVAD)
+                                   chosenExists: { outside.contains($0.path) },
+                                   resolveVAD: { _ in WhisperModelLayout.vadModelNames.first(where: names.contains).map { folder.appendingPathComponent($0) } },
+                                   offerVAD: offerVAD)
     }
 
     @Test func anEmptyFolderAsksForTheRecommendedModelAndTheVADModel() {
         guard case .download(let requirement) = Self.decide([]) else { Issue.record("expected a download"); return }
         #expect(requirement.needsModel && requirement.needsVAD)
-        #expect(requirement.choices == WhisperModelCatalog.entries)
+        #expect(requirement.choices == Array(WhisperModelCatalog.entries.prefix(8)))
         #expect(requirement.preselected?.fileName == "ggml-small-q5_1.bin")
         #expect(requirement.readyModel == nil && requirement.existingVAD == nil)
         #expect(requirement.folder == Self.folder)
@@ -172,16 +218,17 @@ struct WhisperModelCatalogTests {
     }
 
     @Test func theManualDownloadOffersWhatTheFolderLacks() {
-        let none = WhisperProvisioning.manualRequirement(folder: Self.folder, files: [])
+        let none = WhisperProvisioning.manualRequirement(folder: Self.folder, files: [], existingVAD: nil)
         #expect(none?.needsModel == true && none?.choices == WhisperModelCatalog.entries && none?.needsVAD == true)
         #expect(none?.preselected?.fileName == "ggml-small-q5_1.bin")
-        let withSmall = WhisperProvisioning.manualRequirement(folder: Self.folder, files: [Self.file("ggml-small-q5_1.bin"), Self.file("silero-vad-16k.bin")])
+        let withSmall = WhisperProvisioning.manualRequirement(folder: Self.folder, files: [Self.file("ggml-small-q5_1.bin"), Self.file("silero-vad-16k.bin")],
+                                                              existingVAD: Self.folder.appendingPathComponent("silero-vad-16k.bin"))
         #expect(withSmall?.choices.map(\.fileName) == WhisperModelCatalog.entries.dropFirst().map(\.fileName))
         #expect(withSmall?.preselected?.fileName == "ggml-large-v3-turbo-q5_0.bin")
         #expect(withSmall?.needsVAD == false)
         let everything = WhisperModelCatalog.entries.map { Self.file($0.fileName) } + [Self.file(WhisperModelLayout.vadModelName)]
-        #expect(WhisperProvisioning.manualRequirement(folder: Self.folder, files: everything) == nil)
-        let vadOnly = WhisperProvisioning.manualRequirement(folder: Self.folder, files: WhisperModelCatalog.entries.map { Self.file($0.fileName) })
+        #expect(WhisperProvisioning.manualRequirement(folder: Self.folder, files: everything, existingVAD: Self.folder.appendingPathComponent(WhisperModelLayout.vadModelName)) == nil)
+        let vadOnly = WhisperProvisioning.manualRequirement(folder: Self.folder, files: WhisperModelCatalog.entries.map { Self.file($0.fileName) }, existingVAD: nil)
         #expect(vadOnly?.needsModel == false && vadOnly?.needsVAD == true)
     }
 

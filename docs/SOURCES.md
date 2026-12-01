@@ -26,6 +26,7 @@ and the table of the tag of that release applies to it.
   - `scripts/build-whisper-cli.py`: builds the static `whisper-cli` helper from whisper.cpp 1.9.5 (section 4.1);
   - `scripts/make-surround-data.py`: makes, or checks against its source, the surround data file of section 11 (a maintainer tool; the release does not run it);
   - `scripts/build-live-helpers.py` and `scripts/live-helper-requirements.txt`: build the two helper applications (section 4);
+  - `scripts/build-helper-python.py`: builds the CPython and the OpenSSL that the helper applications are frozen with (section 4.2);
   - `scripts/verify-portable-bundle.py`: checks that a bundle no longer depends on files outside itself;
   - `scripts/make-dmg.sh`: puts the finished application into `Flayer-<version>.dmg`, verifies the image and checks that
     the application inside is the one that was packaged;
@@ -91,7 +92,7 @@ describes the bottles that are bundled.
 
 <!-- BEGIN GENERATED FORMULA TABLE (scripts/generate-sources-table.py) -->
 
-Versions of Flayer 0.3.0. Every library in this table is the Homebrew bottle for the `arm64_sequoia` tag (macOS 15 on Apple Silicon) at the version in the table, identified by the SHA-256 of the bottle file. The formula links point to the revision of `Homebrew/homebrew-core` whose formula is the one that bottle was built from (the bottle carries a copy of it in `.brew/<formula>.rb`).
+Versions of Flayer 0.5.6. Every library in this table is the Homebrew bottle for the `arm64_sequoia` tag (macOS 15 on Apple Silicon) at the version in the table, identified by the SHA-256 of the bottle file. The formula links point to the revision of `Homebrew/homebrew-core` whose formula is the one that bottle was built from (the bottle carries a copy of it in `.brew/<formula>.rb`).
 
 | Component | Version | Licence class | Homebrew formula (pinned revision) | Bottle SHA-256 (`arm64_sequoia`) | Upstream source | Patches added by the formula |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -203,12 +204,12 @@ used and not shipped.
 | --- | --- | --- |
 | `ffmpeg`, `ffprobe` (`Contents/Helpers`) | FFmpeg 9.0.2: <https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz> | Built by the project with the libraries of section 3.1; the programs are thin launchers over the shared libraries. |
 | `whisper-cli` (`Contents/Helpers`) | whisper.cpp 1.9.5: <https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz> | Built by the project with `scripts/build-whisper-cli.py` (section 4.1). The speech models are not included. |
-| yt-dlp (`FlayerYTDLP.app`) | <https://github.com/yt-dlp/yt-dlp/tree/2026.10.26> | Frozen with PyInstaller by `scripts/build-live-helpers.py`. The version is pinned in `scripts/live-helper-requirements.txt`. |
-| Streamlink (`FlayerStreamlink.app`) | <https://github.com/streamlink/streamlink/tree/8.6.2> | Same. Streamlink publishes no macOS binary; this one is built from the pinned release. |
+| yt-dlp (`FlayerYTDLP.app`) | <https://github.com/yt-dlp/yt-dlp/tree/2026.10.26> | Frozen with PyInstaller by `scripts/build-live-helpers.py` on the CPython of section 4.2. The version is pinned in `scripts/live-helper-requirements.txt`. |
+| Streamlink (`FlayerStreamlink.app`) | <https://github.com/streamlink/streamlink/tree/8.6.3> | Same. Streamlink publishes no macOS binary; this one is built from the pinned release. |
 | Python modules inside the helpers | The source distribution of each module on PyPI, at the version pinned in `scripts/live-helper-requirements.txt` (`https://pypi.org/project/<name>/<version>/`) | Includes mutagen (GPL-2.0-or-later: <https://github.com/quodlibet/mutagen/tree/release-1.48.1>) and PyInstaller (GPL-2.0-or-later with the bootloader exception: <https://github.com/pyinstaller/pyinstaller/tree/v6.22.3>). |
-| CPython runtime | <https://www.python.org/ftp/python/3.13.7/Python-3.13.7.tgz> | The python.org build of 3.13.7. |
-| OpenSSL 3.0 inside the helpers | <https://github.com/openssl/openssl/releases/download/openssl-3.0.16/openssl-3.0.16.tar.gz> | Version from the library's own version string. |
-| ncurses inside the helpers | <https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz> | The library reports 6.5.20240427, patch level 20240427 of the 6.5 release, which is the date of that archive (27 April 2024); the licence text shipped is that of the 6.5 release. |
+| CPython runtime inside the helpers | CPython 3.13.18: <https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tgz> | Built by the project with `scripts/build-helper-python.py` (section 4.2); not the python.org installer build. |
+| OpenSSL 3.5 inside the helpers | OpenSSL 3.5.9: <https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz> | Built by the project with `scripts/build-helper-python.py` (section 4.2). The libraries report `OpenSSL 3.5.9 29 Sep 2026`. |
+| ncurses | not bundled | The helpers carry no ncurses. The `curses` module of the CPython above links the system's `/usr/lib/libncurses.5.4.dylib` (macOS's own, not redistributed by Flayer); `curses` is not used by yt-dlp or Streamlink. |
 
 ### 4.1 whisper-cli (whisper.cpp)
 
@@ -228,6 +229,20 @@ The Metal shaders are embedded as source and compiled by the system the first ti
 machine has no Metal compiler). The program is built with `--deployment-target 15.0`. The build is not bit-for-bit reproducible.
 `scripts/package-flayer.py` refuses a `whisper-cli` whose build manifest does not match the file, names another source archive than the
 one above, or was built for a later macOS than the release claims.
+
+### 4.2 The Python runtime of the helpers (CPython and OpenSSL)
+
+| Field | Value |
+| --- | --- |
+| CPython | 3.13.18, <https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tgz>, SHA-256 `99dbc847fb6a3fb26358370fb4c591215864116ebb584f2b89ab0b74c51dfa2a` (the value the python.org release page lists); the newest 3.13.x on the day of the build, so that the frozen programs change as little as possible |
+| OpenSSL | 3.5.9, <https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz>, SHA-256 `603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a` (the value the project publishes beside the archive). 3.5 is the long-term-support line, supported to 8 April 2030; 3.0, which the earlier helpers carried, left support on 7 September 2026 |
+| Licences | OpenSSL: Apache-2.0 (`LICENSE.txt` of the archive), in `Contents/Resources/Licenses/LiveHelpers/` and, as a pinned text, in `LiveHelpers-native/`. CPython: the PSF licence text of the archive (`Python-PSF-LICENSE.txt`, in `LiveHelpers/` only). The PSF text does not contain the notices of the components that CPython links statically (expat, libmpdec, mimalloc, HACL*); the build collects them from the source archive into `Python-bundled-components-NOTICES.txt` in `LiveHelpers/` (Doc/license.rst for expat, libmpdec and mimalloc, `Modules/expat/COPYING`, and the MIT notice in the header of the HACL* sources) |
+| Patches | none |
+| Build script | `scripts/build-helper-python.py`, called by `scripts/build-live-helpers.py` (every download is checked against the fixed SHA-256 before it is opened; arm64 only; deployment target 15.0; the Command Line Tools compiler; nothing read from Homebrew; every compile and link runs with `-isysroot` of the Command Line Tools SDK, which switches off clang's default search of `/usr/local/include` and `/usr/local/lib`, and the build logs are checked for it; the pip install of the modules uses `--only-binary=:all:`, so no module is compiled; nothing installed globally) |
+| OpenSSL options | `darwin64-arm64-cc shared no-legacy no-engine no-tests no-docs`, `--openssldir=/private/etc/ssl` (so the frozen OpenSSL reads macOS's `/private/etc/ssl/openssl.cnf` and, for a program that does not use certifi, `/private/etc/ssl/cert.pem`: files of the running system, not of Flayer; yt-dlp and Streamlink use certifi); installed into a staging folder under the virtual prefix `/opt/flayer-helper-openssl`, so no folder of the build machine is recorded in the libraries |
+| CPython options | `--enable-shared --with-openssl=<staging> --with-openssl-rpath=auto`, then the run path of `_ssl` and `_hashlib` is changed to `@loader_path/../..` and the build folder is removed from the sysconfig data |
+| Modules left out | `_lzma` (the Command Line Tools SDK has no `lzma.h`; the `lzma` module and `.xz` support of `shutil` and `tarfile` are missing), `_gdbm` and `_tkinter` (no libraries). `ssl`, `hashlib`, `sqlite3`, `zlib`, `bz2`, `ctypes`, `curses` and `readline` import; yt-dlp, Streamlink and PyInstaller do not need the others |
+| Records in the application | The build manifest of the helpers (`LiveHelpers-build.json`) names both source archives with address and SHA-256, the deployment target, the missing modules and the OpenSSL version that each frozen helper reports |
 
 The helpers are separate programs. To change a Python module in one, rebuild the helper from the pinned requirements
 with `scripts/build-live-helpers.py`. A newer yt-dlp or Deno that your copy of Flayer downloads from GitHub at your request
@@ -268,11 +283,12 @@ will provide the source, or the exact upstream archive with its checksum and our
 the medium. This offer is valid for three years from the date of each release and for as long as that release is offered
 for download, and applies to anyone who received the application.
 
-For release v0.3.0 you do not need to ask for the components that the project builds itself: the exact source archives the build
-used are attached to the v0.3.0 release on the project's Releases page, next to the disk image. They are FFmpeg 9.0.2, libmysofa
-1.3.5, mpv 0.41.0 and whisper.cpp 1.9.5 (compare each with the SHA-256 in sections 2, 3.1 and 4.1). FFmpeg and mpv are the
-LGPL/GPL components among them; libmysofa (BSD-3-Clause) and whisper.cpp (MIT) are attached for convenience. The patches that
-Flayer applies to mpv are in this repository under `scripts/mpv-patches/` at the `v0.3.0` tag. The libraries taken from Homebrew
+For release v0.5.6 you do not need to ask for the components that the project builds itself: the exact source archives the build
+used are attached to the v0.5.6 release on the project's Releases page, next to the disk image. They are FFmpeg 9.0.2, libmysofa
+1.3.5, mpv 0.41.0, whisper.cpp 1.9.5 and, for the helper applications, CPython 3.13.18 and OpenSSL 3.5.9 (compare each with the
+SHA-256 in sections 2, 3.1, 4.1 and 4.2). FFmpeg and mpv are the LGPL/GPL components among them; libmysofa (BSD-3-Clause),
+whisper.cpp (MIT), CPython (PSF-2.0) and OpenSSL (Apache-2.0) are attached for convenience. The patches that
+Flayer applies to mpv are in this repository under `scripts/mpv-patches/` at the `v0.5.6` tag. The libraries taken from Homebrew
 bottles (section 3) are not attached; their source remains available on request as described above.
 
 ## 8. System requirements and what was checked
@@ -285,9 +301,14 @@ built on (macOS 15); that was not checked on a real system.
 ## 9. Online poster services and the TMDB logo
 
 Flayer can ask three services for a poster (Settings, General, Privacy; on by default, one switch turns it off). It sends
-them the cleaned title (and a second title when the name has two), together with the IP address as any web request does, over
-HTTPS to the hosts below. The title is derived from the file or folder name or from an NFO file next to the video, so a personal
-name in it is sent; the path, the unprocessed file name, file hashes, the year and provider ids are not. The kind only decides
+them the cleaned title of a played video, of a folder browsed in NAS & Media Library (cloud drives, SMB shares and mounted
+volumes), and of a video whose detail page is opened there (and a second title when the name has two), together with the IP
+address as any web request does, over HTTPS to the hosts below (media servers such as Jellyfin and Emby use their own server
+metadata instead). The title is derived from the file or folder name or from an NFO file next to the video, so a personal
+name in it is sent; the path, the unprocessed file name, file hashes and the year are not sent, and search requests do not send
+provider ids. Opening a detail page also asks TMDB for the overview, cast and episode list (sending the TMDB id, season number and
+interface language) and downloads pictures from `image.tmdb.org`; overview and cast are cached locally for up to 7 days
+(cleared with downloaded posters). The kind only decides
 which endpoint or type filter is used. The services are asked in an order that depends on the kind (anime: Bangumi, then TMDB;
 film: TMDB, then Bangumi; series: TMDB, TVmaze, then Bangumi) and the search stops at the first poster found, so not every
 service receives every title; TMDB is asked only when a key exists, and TVmaze has no films. Names that look like camera files,
@@ -348,3 +369,23 @@ licence text, in `third_party/audio-data/`.
 
 The packaging script copies the file only when its size and SHA-256 equal the record `third_party/audio-data/index.json`, and refuses to
 package without it.
+
+## 12. Speech-detection model
+
+AI subtitles pass one voice activity detection (VAD) model to `whisper-cli` so that transcription skips the parts without speech. The file is
+data, not a program: it is read from `Contents/Resources/ModelData/`, it is not linked into any program, and it is **not covered by the GNU
+General Public License** of the program; it is under the MIT License of its authors. It is in this repository, with its record and its licence
+text, in `third_party/model-data/`.
+
+| Field | Value |
+| --- | --- |
+| File | `ggml-silero-v5.1.2.bin` (885098 bytes, SHA-256 `29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf`), the same file and digest as the download catalogue of the application (`WhisperModelCatalog.vad`) |
+| Source | <https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin>, the ggml conversion of the Silero VAD v5.1.2 weights published by the whisper.cpp project; the model card of that repository gives the licence as `mit` |
+| Upstream | Silero VAD, <https://github.com/snakers4/silero-vad>, tag `v5.1.2` |
+| Licence | MIT License, Copyright (c) 2020-present Silero Team; `third_party/model-data/LICENSE-Silero-VAD.txt` is the `LICENSE` of the upstream repository at tag `v5.1.2` (<https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/LICENSE>, 1075 bytes, SHA-256 `2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b`), byte for byte |
+| Modified | No |
+| In the application | `Contents/Resources/ModelData/`; licence text, attribution (`NOTICE-Silero-VAD.txt`) and record in `Contents/Resources/Licenses/ModelData-Silero-VAD/` |
+
+The packaging script copies the file only when its size and SHA-256 equal the record `third_party/model-data/index.json`, and refuses to
+package without it. The application uses the bundled copy only when its size and SHA-256 equal the same values, and only when no VAD model is
+found in the models folder or the known Whisper folders.

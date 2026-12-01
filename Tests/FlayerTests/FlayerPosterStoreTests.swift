@@ -39,11 +39,14 @@ struct FlayerPosterStoreTests {
     }
 
     private func rig(providers: [any ArtworkProvider] = [], online: Bool = false, byteLimit: Int = FlayerPosterStore.defaultByteLimit,
-                     concurrent: Int = FlayerPosterStore.defaultConcurrentPipelines, passive: Bool = false) throws -> Rig {
+                     concurrent: Int = FlayerPosterStore.defaultConcurrentPipelines, passive: Bool = false,
+                     frameSampler: (@Sendable (URL, EmbeddedCoverTools) async -> PosterFrameOutcome)? = nil) throws -> Rig {
         let root = try ArtworkTestSupport.scratchFolder("posterstore")
         let library = MediaLibrary(databaseURL: root.appendingPathComponent("library.sqlite"))
         let artwork = try #require(library.artworkStore)
-        let resolver = ArtworkResolver(store: artwork, producer: ArtworkProducer(providers: providers, onlineEnabled: online, sampleFrames: false))
+        var producer = ArtworkProducer(providers: providers, onlineEnabled: online, sampleFrames: frameSampler != nil)
+        if let frameSampler { producer.localFrameSampler = frameSampler; producer.embeddedCover = { _, _ in nil } }
+        let resolver = ArtworkResolver(store: artwork, producer: producer)
         let store = FlayerPosterStore(artworkStore: artwork, resolver: resolver, byteLimit: byteLimit, maximumConcurrentPipelines: concurrent, isPassive: passive)
         store.onlineActive = online
         return Rig(root: root, library: library, artwork: artwork, resolver: resolver, store: store)
@@ -239,4 +242,63 @@ struct FlayerPosterStoreTests {
         #expect(collector.updates[1].source == .user)
         await collector.finish()
     }
+
+    @Test func aPlaybackFrameUpdatesTheSamePosterStreamAndHistoryClearFinishesIt() async throws {
+        let r = try rig()
+        defer { finish(r) }
+        let film = title("Quiet Salt (2020).mkv", in: r)
+        var updates = r.store.updates(for: film, pixelWidth: 150).makeAsyncIterator()
+        let placeholderUpdate = await updates.next()
+        let placeholder = try #require(placeholderUpdate)
+        let before = try #require(r.artwork.record(forKey: film.key))
+        #expect(placeholder.source == .generated && ArtworkFrameAttempt.isTitleOnly(before))
+
+        let width = 96, height = 54
+        let pixels = (0..<(width * height)).flatMap { index -> [UInt8] in
+            (index % width < width / 2) ? [210, 155, 55] : [45, 100, 180]
+        }
+        let frame = try #require(RGBFrame(width: width, height: height, pixels: pixels))
+        let accepted = await r.resolver.offerPlaybackFrame(frame, for: film.resumeItem.url, generation: r.artwork.currentGeneration)
+        try #require(accepted)
+        r.store.playbackFrameAvailable(for: film.resumeItem.url)
+        let frameUpdate = await updates.next()
+        let update = try #require(frameUpdate)
+        let after = try #require(r.artwork.record(forKey: film.key))
+        #expect(update.source == .generated && update.revision > placeholder.revision)
+        #expect(after.fileName != before.fileName && !ArtworkFrameAttempt.isTitleOnly(after))
+
+        r.library.clearHistory()
+        r.store.discardHistory()
+        let end = await updates.next()
+        #expect(end == nil)
+        #expect(r.artwork.record(forKey: film.key) == nil && r.store.cache.count == 0)
+    }
+
+    @Test func theAbstractPlaceholderComesFirstAndTheSampledFrameReplacesItWithoutAPlaybackWake() async throws {
+        let calls = SampleCounter()
+        let picture = RGBFrame(width: 96, height: 54, pixels: (0..<(96 * 54)).flatMap { index -> [UInt8] in
+            index % 96 < 48 ? [45, 100, 180] : [210, 155, 55]
+        })!
+        let r = try rig(frameSampler: { _, _ in
+            calls.increment()
+            return .chosen(PosterFrameChoice(frame: picture, position: 2, score: PosterFrameScorer.score(picture), handling: .sdr, candidates: []))
+        })
+        defer { finish(r) }
+        let film = title("Quiet Salt (2020).mkv", in: r)
+        let collector = UpdateCollector(r.store, film)
+        try #require(await wait { collector.updates.count == 2 })
+        #expect(collector.updates[0].source == .generated && collector.updates[1].source == .generated)
+        #expect(collector.updates[1].revision > collector.updates[0].revision)
+        let record = try #require(r.artwork.record(forKey: film.key))
+        #expect(record.sourceStamp.last == "f" && !ArtworkFrameAttempt.isTitleOnly(record))
+        #expect(calls.value == 1, "the first pass only draws the placeholder; one later pass samples")
+        await collector.finish()
+    }
+}
+
+private final class SampleCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }

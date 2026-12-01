@@ -332,7 +332,8 @@ struct ArtworkStoreTests {
         #expect(library.recent(limit: 50).isEmpty, "the home list reads recent()")
         #expect(library.recentItems.isEmpty && library.items.isEmpty && library.history.isEmpty)
         #expect(library.resumePosition(for: videos[0]) == nil)
-        for url in videos { #expect(library.item(for: url)?.lastPlayed == nil && library.item(for: url)?.watched == false && library.item(for: url)?.playCount == 0) }
+        for url in videos.prefix(2) { #expect(library.item(for: url)?.lastPlayed == nil && library.item(for: url)?.watched == false && library.item(for: url)?.playCount == 0) }
+        #expect(library.item(for: videos[2]) == nil)
         #expect(library.statistics.totalPlayCount == 0)
         #expect(f.store.identityCount == 0)
         #expect(f.store.record(forKey: "filmone|2001") == nil && f.store.record(forKey: "third") == nil && files(in: f.cache).isEmpty)

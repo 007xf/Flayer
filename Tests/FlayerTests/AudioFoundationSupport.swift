@@ -176,22 +176,20 @@ enum AudioTestSupport {
     }
 }
 
-/// A software-rendered coordinator on a throw-away library, playlist and defaults suite.
+/// A software-rendered coordinator on a throw-away library, playlist and in-memory defaults.
 @MainActor
 final class AudioCoordinatorHarness {
     let coordinator: PlaybackCoordinator
     private let library: MediaLibrary
-    private let suite: String
     private let defaults: UserDefaults
 
     init(folder: URL) throws {
-        suite = "flayer.audio.tests." + UUID().uuidString
-        defaults = try #require(UserDefaults(suiteName: suite))
+        defaults = TemporaryDefaults.make()
         library = MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite"))
         coordinator = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json"), defaults: defaults),
             library: library, commandDefaults: defaults)
     }
 
-    func close() { library.close(); defaults.removePersistentDomain(forName: suite) }
+    func close() { library.close() }
 }

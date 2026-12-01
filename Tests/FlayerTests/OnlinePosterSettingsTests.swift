@@ -42,23 +42,33 @@ struct OnlinePosterSettingsTests {
 
     @Test func theSwitchIsOnByDefaultAndTheNoticeActionsWork() throws {
         let fresh = FlayerPreferences()
-        #expect(fresh.onlinePosterMatching && !fresh.onlinePosterNoticeDismissed)
+        #expect(fresh.onlinePosterMatching && !fresh.onlinePosterNoticeDismissed && !fresh.onlinePosterNoticeAcknowledged)
         // A preferences file from before this setting decodes with the defaults.
         let old = try JSONDecoder().decode(FlayerPreferences.self, from: Data(#"{"version":1,"persistHistory":false}"#.utf8))
-        #expect(old.onlinePosterMatching && !old.onlinePosterNoticeDismissed && !old.persistHistory)
+        #expect(old.onlinePosterMatching && !old.onlinePosterNoticeDismissed && !old.onlinePosterNoticeAcknowledged && !old.persistHistory)
+        // A v1 profile that dismissed the earlier played-videos-only notice does NOT count as acknowledging v2.
+        let legacyDismissed = try JSONDecoder().decode(FlayerPreferences.self, from: Data(#"{"version":1,"onlinePosterNoticeDismissed":true}"#.utf8))
+        #expect(legacyDismissed.onlinePosterNoticeDismissed && legacyDismissed.onlinePosterNoticeVersion == 0 && !legacyDismissed.onlinePosterNoticeAcknowledged)
+        let legacyFile = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-prefs-legacy-" + UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: legacyFile) }
+        try Data(#"{"version":1,"onlinePosterNoticeDismissed":true}"#.utf8).write(to: legacyFile)
+        let legacyStore = FlayerPreferencesStore(fileURL: legacyFile)
+        #expect(legacyStore.showsOnlinePosterNotice, "legacy v1 dismissal must still show the v2 notice")
+
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-prefs-" + UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: file) }
         let store = FlayerPreferencesStore(fileURL: file)
         #expect(store.showsOnlinePosterNotice)
         store.keepOnlinePosterMatching()
-        #expect(store.value.onlinePosterMatching && store.value.onlinePosterNoticeDismissed && !store.showsOnlinePosterNotice)
+        #expect(store.value.onlinePosterMatching && store.value.onlinePosterNoticeDismissed && store.value.onlinePosterNoticeAcknowledged && !store.showsOnlinePosterNotice)
         let other = FlayerPreferencesStore(fileURL: file)
-        #expect(other.value.onlinePosterNoticeDismissed && other.value.onlinePosterMatching, "stored")
+        #expect(other.value.onlinePosterNoticeDismissed && other.value.onlinePosterNoticeAcknowledged && other.value.onlinePosterMatching, "stored")
+        other.value.onlinePosterNoticeVersion = 0
         other.value.onlinePosterNoticeDismissed = false
         other.turnOffOnlinePosterMatching()
-        #expect(!other.value.onlinePosterMatching && other.value.onlinePosterNoticeDismissed && !other.showsOnlinePosterNotice)
+        #expect(!other.value.onlinePosterMatching && other.value.onlinePosterNoticeDismissed && other.value.onlinePosterNoticeAcknowledged && !other.showsOnlinePosterNotice)
         let reloaded = FlayerPreferencesStore(fileURL: file)
-        #expect(!reloaded.value.onlinePosterMatching && reloaded.value.onlinePosterNoticeDismissed)
+        #expect(!reloaded.value.onlinePosterMatching && reloaded.value.onlinePosterNoticeDismissed && reloaded.value.onlinePosterNoticeAcknowledged)
         // Only the app's own store drives the process-wide switch; a store on a temporary file leaves it alone.
         #expect(OnlineArtworkSwitch.shared.isOn)
     }

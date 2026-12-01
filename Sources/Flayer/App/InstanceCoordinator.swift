@@ -6,22 +6,19 @@ import Foundation
 /// (distributed notification) and this process exits — mirroring the classic behavior.
 @MainActor
 public final class InstanceCoordinator {
-    public static let shared = InstanceCoordinator()
+    public static let shared = InstanceCoordinator(base: FlayerStorageLocations.applicationSupport)
 
     public static let openRequestNotification = Notification.Name("app.flayer.openRequest")
 
     /// The PID file of the instance that receives forwarded launches.
-    var lockURL: URL
+    let lockURL: URL
     /// Private hand-over files for forwarded command lines that carry request headers.
-    var forwardDirectory: URL
+    let forwardDirectory: URL
     private var observer: NSObjectProtocol?
     private var forwardedURLs: [URL] = []
     private var acquired = false
 
-    private init() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    init(base: URL) {
         lockURL = base.appendingPathComponent("instance.lock")
         forwardDirectory = base.appendingPathComponent("forward", isDirectory: true)
     }
@@ -37,6 +34,7 @@ public final class InstanceCoordinator {
         // Hand-over files only the previous lock owner could have read; removed before the lock
         // names this process, so a launch forwarded to it from now on is not deleted unread.
         removeForwardPayloads()
+        try? FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? "\(getpid())".data(using: .utf8)?.write(to: lockURL, options: .atomic)
         acquired = true
         return true
@@ -82,10 +80,10 @@ public final class InstanceCoordinator {
             forName: Self.openRequestNotification,
             object: nil,
             queue: .main
-        ) { [weak app] notification in
+        ) { [weak self, weak app] notification in
             let userInfo = notification.userInfo
             Task { @MainActor in
-                InstanceCoordinator.shared.receive(userInfo) { app?.handleLaunchOptions($0) }
+                self?.receive(userInfo) { app?.handleLaunchOptions($0) }
             }
         }
     }

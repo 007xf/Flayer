@@ -135,14 +135,14 @@ import Testing
     }
 
     @MainActor private final class Fixture {
-        let dir:URL, files:[URL], c:PlaybackCoordinator, defaults:UserDefaults, suite:String
+        let dir:URL, files:[URL], c:PlaybackCoordinator, defaults:UserDefaults
         var listener:Task<Void,Never>?, errors:[FlayerError.Category] = [], window:NSWindow?
         let gpu = ProcessInfo.processInfo.environment["FLAYER_FAST_OPERATIONS_GPU"] == "1"
         init() async throws {
             _ = NSApplication.shared
             dir = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-fast-operations-"+UUID().uuidString)
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-            suite = "flayer.fast.tests."+UUID().uuidString;defaults = try #require(UserDefaults(suiteName:suite))
+            defaults = TemporaryDefaults.make()
             files = [dir.appendingPathComponent("01 first.mp4"),dir.appendingPathComponent("02 last.mp4")]
             let ffmpeg = try #require(BackendToolLocator.executable("ffmpeg"))
             for (index,file) in files.enumerated() {
@@ -160,7 +160,7 @@ import Testing
             }
             listener = Task { [weak self] in guard let self else { return };for await event in c.events { if case .error(let error) = event { errors.append(error.category) } } }
         }
-        func finish() { listener?.cancel();window?.orderOut(nil);c.commandRuntime?.shutdown();c.close();c.library.close();defaults.removePersistentDomain(forName:suite);try? FileManager.default.removeItem(at:dir) }
+        func finish() { listener?.cancel();window?.orderOut(nil);c.commandRuntime?.shutdown();c.close();c.library.close();try? FileManager.default.removeItem(at:dir) }
         func field<T>(_ name:String,as type:T.Type) throws -> T {
             let value = try #require(Mirror(reflecting:c).children.first { $0.label == name }?.value,"Missing actual coordinator queue/token field \(name)")
             return try #require(value as? T,"Unexpected actual queue/token type \(name)")

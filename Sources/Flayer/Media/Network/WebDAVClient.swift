@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// WebDAV listing and subtitle download. Requests go through BoundedHTTPTransfer: no cookies, cache
@@ -45,41 +46,51 @@ public struct WebDAVClient: Sendable {
     }
 
     public let baseURL: URL
-    private let authorization: @Sendable (URL) -> String?
+    private let authorization: @Sendable (URL) throws -> String?
+    private let recheckRedirectAuthorization: Bool
     private let makeConfiguration: @Sendable () -> URLSessionConfiguration
     private let timeout: TimeInterval
     private let downloadDirectory: @Sendable () -> URL
+    private let retryPolicy: WebDAVRetryPolicy
+    private let makeFileBodyFailure: @Sendable () -> DriveFileBodyFailure
+    private let firstByteTimeout: TimeInterval
 
     public init(baseURL: URL, authorization: @escaping @Sendable (URL) -> String?,
                 configuration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral },
                 timeout: TimeInterval = 20,
-                downloadDirectory: @escaping @Sendable () -> URL = { WebDAVClient.runDirectory }) {
-        self.baseURL = baseURL; self.authorization = authorization; self.makeConfiguration = configuration
+                downloadDirectory: @escaping @Sendable () -> URL = { WebDAVClient.runDirectory },
+                retryPolicy: WebDAVRetryPolicy = .init()) {
+        self.init(baseURL: baseURL, requestAuthorization: authorization, recheckRedirectAuthorization: false,
+                  configuration: configuration,
+                  timeout: timeout, downloadDirectory: downloadDirectory, retryPolicy: retryPolicy)
+    }
+
+    init(baseURL: URL, requestAuthorization: @escaping @Sendable (URL) throws -> String?,
+         recheckRedirectAuthorization: Bool,
+         configuration: @escaping @Sendable () -> URLSessionConfiguration,
+         timeout: TimeInterval = 20, downloadDirectory: @escaping @Sendable () -> URL,
+         retryPolicy: WebDAVRetryPolicy, isQuarkFS: Bool = false,
+         quarkFSVersion: (@Sendable () -> String?)? = nil,
+         firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout) {
+        self.baseURL = baseURL; self.authorization = requestAuthorization; self.makeConfiguration = configuration
+        self.recheckRedirectAuthorization = recheckRedirectAuthorization
         self.timeout = timeout; self.downloadDirectory = downloadDirectory
+        self.retryPolicy = retryPolicy
+        self.makeFileBodyFailure = { DriveFileBodyFailure(isQuarkFS: isQuarkFS, quarkFSVersion: quarkFSVersion?()) }
+        self.firstByteTimeout = firstByteTimeout
     }
 
     // MARK: Listing
 
     /// PROPFIND Depth 1: the folder's children, filtered and sorted like an SMB folder.
     public func list(_ folder: URL) async throws -> [NetworkShareEntry] {
+        try await list(folder, browsing: false, hostScheduler: nil)
+    }
+
+    func list(_ folder: URL, browsing: Bool = false, hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [NetworkShareEntry] {
         guard Self.isInside(folder, base: baseURL) else { throw Self.outside() }
         let folder = Self.directoryURL(folder)
-        var request = URLRequest(url: folder)
-        request.httpMethod = "PROPFIND"
-        request.setValue("1", forHTTPHeaderField: "Depth")
-        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/xml, text/xml", forHTTPHeaderField: "Accept")
-        request.httpBody = Data(Self.propfindBody.utf8)
-        let response = try await run(request, limit: Self.listingLimit)
-        let status = response.http.statusCode
-        guard status == 207 else { throw Self.error(forStatus: status) }
-        let parsed = WebDAVMultistatus.parse(response.data)
-        guard let rows = parsed else {
-            throw FlayerError(category: .network, message: FL("服务器返回了无法识别的 WebDAV 数据"), recoveries: [.retry])
-        }
-        guard rows.count <= Self.entryLimit else {
-            throw FlayerError(category: .network, message: FL("这个文件夹的条目太多，无法列出"))
-        }
+        let rows = try await properties(at: folder, depth: "1", context: .folder, browsing: browsing, hostScheduler: hostScheduler)
         var entries: [NetworkShareEntry] = []
         var outside = 0, inside = 0
         for row in rows {
@@ -93,13 +104,54 @@ public struct WebDAVClient: Sendable {
                   let kind = NetworkShareBrowser.kind(of: url, isFolder: row.isCollection) else { continue }
             let entryURL = row.isCollection ? Self.directoryURL(url) : url
             entries.append(NetworkShareEntry(url: entryURL, name: name, kind: kind, size: row.isCollection ? nil : row.size,
-                                             modified: row.modified))
+                                             modified: row.modified, etag: row.isCollection ? nil : row.etag))
         }
         // Every row pointing outside the server's folder is a broken or hostile answer, not an empty folder.
         if outside > 0, inside == 0 {
             throw FlayerError(category: .network, message: FL("服务器返回的条目不在这个文件夹内"), recoveries: [.retry])
         }
         return NetworkShareBrowser.sorted(entries)
+    }
+
+    /// Fetches just the file's properties. Never resolves its signed download URL.
+    public func version(of file: URL) async throws -> RemoteDriveVersion? {
+        guard Self.isInside(file, base: baseURL) else { throw Self.outside() }
+        let rows = try await properties(at: file, depth: "0", context: .file)
+        let filePath = Self.pathComponents(file)
+        guard let row = rows.first(where: { row in
+            guard !row.isCollection, let url = Self.resolve(row.href, relativeTo: file),
+                  Self.isInside(url, base: baseURL) else { return false }
+            return Self.pathComponents(url) == filePath
+        }), row.size != nil || row.etag != nil || row.modified != nil else { return nil }
+        return RemoteDriveVersion(size: row.size, etag: row.etag, modified: row.modified)
+    }
+
+    private func properties(at url: URL, depth: String, context: StatusContext,
+                            browsing: Bool = false,
+                            hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [WebDAVMultistatusRow] {
+        var request = URLRequest(url: url)
+        request.httpMethod = "PROPFIND"
+        request.setValue(depth, forHTTPHeaderField: "Depth")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/xml, text/xml", forHTTPHeaderField: "Accept")
+        request.httpBody = Data(Self.propfindBody.utf8)
+        var budget = browsing ? WebDAVRetryPolicy.Budget(policy: retryPolicy, knownFile: false) : nil
+        let response = try await requestWithRetry(&budget, response: {
+            ($0.http.statusCode, $0.http.value(forHTTPHeaderField: "Retry-After"))
+        }) { attemptTimeout in
+            try await withHostPermit(for: url, scheduler: hostScheduler) {
+                try await run(request, limit: Self.listingLimit, attemptTimeout: attemptTimeout)
+            }
+        }
+        let status = response.http.statusCode
+        guard status == 207 else { throw Self.error(forStatus: status, context: context) }
+        guard let rows = WebDAVMultistatus.parse(response.data) else {
+            throw FlayerError(category: .network, message: FL("服务器返回了无法识别的 WebDAV 数据"), recoveries: [.retry])
+        }
+        guard rows.count <= Self.entryLimit else {
+            throw FlayerError(category: .network, message: FL("这个文件夹的条目太多，无法列出"))
+        }
+        return rows
     }
 
     /// One authenticated PROPFIND (Depth 0) on the root: the server is up and accepts the credentials.
@@ -109,35 +161,47 @@ public struct WebDAVClient: Sendable {
         request.setValue("0", forHTTPHeaderField: "Depth")
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(Self.propfindBody.utf8)
-        let status = try await run(request, limit: Self.listingLimit).http.statusCode
-        guard status == 207 else { throw Self.error(forStatus: status) }
+        do {
+            let status = try await run(request, limit: Self.listingLimit).http.statusCode
+            guard status == 207 else { throw Self.error(forStatus: status, context: .folder) }
+        } catch { throw Self.map(error) }
     }
 
     private static let propfindBody = """
         <?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop>\
-        <D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>
+        <D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/></D:prop></D:propfind>
         """
 
     // MARK: Subtitle download
 
     /// A subtitle file, saved into this run's temporary folder under the app's caches.
     public func download(_ file: URL, maxBytes: Int = WebDAVClient.subtitleLimit) async throws -> URL {
+        try await download(file, maxBytes: maxBytes, hostScheduler: nil)
+    }
+
+    func download(_ file: URL, maxBytes: Int = WebDAVClient.subtitleLimit,
+                  hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {
         guard Self.isInside(file, base: baseURL) else { throw Self.outside() }
         let folder = downloadDirectory().appendingPathComponent(UUID().uuidString, isDirectory: true)
         do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
         catch { throw FlayerError(category: .internalError, message: FL("无法写入临时字幕文件")) }
-        let destination = folder.appendingPathComponent(Self.safeFileName(file.lastPathComponent))
+        let destination = folder.appendingPathComponent(Self.safeFileName(SubtitleLocator.urlWithSubtitleExtension(file).lastPathComponent))
         do {
             // The same resolve step as playback: a redirect to a CDN is followed to its signed URL, and the
             // header goes only to URLs of this server (the authorization closure answers nil for others).
-            var request = URLRequest(url: try await resolve(file).url)
+            let resolvedURL = try await resolve(file, retryBudget: nil, bodyFailure: nil, hostScheduler: hostScheduler).url
+            var request = URLRequest(url: resolvedURL)
             request.httpMethod = "GET"
-            let response = try await run(request, limit: min(max(1, maxBytes), Self.subtitleLimit), destination: destination)
-            guard (200...299).contains(response.http.statusCode) else { throw Self.error(forStatus: response.http.statusCode) }
+            let response = try await withHostPermit(for: resolvedURL, scheduler: hostScheduler) {
+                try await run(request, limit: min(max(1, maxBytes), Self.subtitleLimit), destination: destination)
+            }
+            guard (200...299).contains(response.http.statusCode) else {
+                throw Self.error(forStatus: response.http.statusCode, context: .file)
+            }
             return destination
         } catch {
             try? FileManager.default.removeItem(at: folder)
-            throw error
+            throw Self.map(error)
         }
     }
 
@@ -149,23 +213,32 @@ public struct WebDAVClient: Sendable {
         public let sendsAuthorization: Bool
     }
 
-    /// GET with `Range: bytes=0-` (as a player asks) and the body cancelled as soon as the headers arrive, redirects not followed. 200, 206 and 416 (an empty file) mean the stable
-    /// URL works as it is; a redirect on the same origin is followed by hand (three hops at most) with the
+    /// GET with `Range: bytes=0-3`. When `bodyFailure` is set, read only the initial prefix to
+    /// distinguish an interrupted transfer from a slow one. A redirect on the same origin is followed by hand (three hops at most) with the
     /// header; a redirect to another origin must be https (http only when this server is on loopback) and
     /// ends the probe: that URL is used without the header. Errors never contain a URL.
     public func resolve(_ url: URL) async throws -> Resolution {
+        try await resolve(url, retryBudget: nil, bodyFailure: makeFileBodyFailure)
+    }
+
+    func resolveForOpen(_ url: URL, knownFile: Bool, waitForBody: Bool = true) async throws -> Resolution {
+        try await resolve(url, retryBudget: .init(policy: retryPolicy, knownFile: knownFile),
+                          bodyFailure: waitForBody ? makeFileBodyFailure : nil)
+    }
+
+    private func resolve(_ url: URL, retryBudget: WebDAVRetryPolicy.Budget?,
+                         bodyFailure: (@Sendable () -> DriveFileBodyFailure)?,
+                         hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> Resolution {
         guard Self.isInside(url, base: baseURL) else { throw Self.outside() }
+        var budget = retryBudget
         var current = url
         for _ in 0...3 {
-            var request = URLRequest(url: current)
-            request.httpMethod = "GET"
-            request.setValue("bytes=0-", forHTTPHeaderField: "Range")
-            if let value = authorization(current) { request.setValue(value, forHTTPHeaderField: "Authorization") }
-            let result: WebDAVProbe.Result
-            let configuration = BoundedHTTPTransfer.hardenedConfiguration(makeConfiguration(), timeout: timeout)
-            Self.applyProxy(Self.proxyURL, to: configuration, for: request)
-            do { result = try await WebDAVProbe().run(request, configuration: configuration) }
-            catch { throw Self.map(error) }
+            let hopURL = current
+            let result = try await requestWithRetry(&budget, response: { ($0.status, $0.retryAfter) }) { attemptTimeout in
+                try await withHostPermit(for: hopURL, scheduler: hostScheduler) {
+                    try await probe(hopURL, attemptTimeout: attemptTimeout, bodyFailure: bodyFailure)
+                }
+            }
             switch result.status {
             case 200, 206, 416: return Resolution(url: current, sendsAuthorization: Self.sameOrigin(current, baseURL))
             case 301, 302, 303, 307, 308:
@@ -183,10 +256,20 @@ public struct WebDAVClient: Sendable {
                     throw FlayerError(category: .network, message: FL("服务器把文件转到了不安全的地址，已拒绝"), detail: "HTTP \(result.status)")
                 }
                 return Resolution(url: next, sendsAuthorization: false)
-            default: throw Self.error(forStatus: result.status)
+            default: throw Self.error(forStatus: result.status, context: .file)
             }
         }
         throw FlayerError(category: .network, message: FL("服务器的跳转次数过多"), recoveries: [.retry])
+    }
+
+    private func probe(_ url: URL, attemptTimeout: TimeInterval?, bodyFailure: (@Sendable () -> DriveFileBodyFailure)?) async throws -> WebDAVProbe.Result {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("bytes=0-3", forHTTPHeaderField: "Range")
+        request = try authorized(request)
+        let configuration = self.configuration(for: request, attemptTimeout: attemptTimeout)
+        return try await WebDAVProbe(makeBodyFailure: bodyFailure, firstByteTimeout: firstByteTimeout)
+            .run(request, configuration: configuration)
     }
 
     static func isLoopback(_ host: String?) -> Bool {
@@ -197,8 +280,7 @@ public struct WebDAVClient: Sendable {
     /// One folder per app run, removed when the app terminates. At creation only run folders older than
     /// 24 hours (left by a crash) are removed. Tests pass their own directory instead.
     public static let runDirectory: URL = {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
-        let parent = caches.appendingPathComponent("Flayer/WebDAV", isDirectory: true)
+        let parent = FlayerStorageLocations.caches.appendingPathComponent("WebDAV", isDirectory: true)
         let fm = FileManager.default
         if let old = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.contentModificationDateKey]) {
             for item in old where item.lastPathComponent.hasPrefix("run-")
@@ -213,6 +295,111 @@ public struct WebDAVClient: Sendable {
         }
         return run
     }()
+
+    private static let maximumSubtitleStagingBytes = 64 * 1024 * 1024
+
+    static func stageSubtitleForPlayback(for file: URL, in directory: URL? = nil,
+                                        afterValidation: (@Sendable () throws -> Void)? = nil) async throws -> URL {
+        try Task.checkCancellation()
+        guard SubtitleLocator.urlWithSubtitleExtension(file) != file else { return file }
+        let worker = Task.detached(priority: .userInitiated) {
+            try subtitlePlaybackURL(for: file, in: directory, afterValidation: afterValidation)
+        }
+        return try await withTaskCancellationHandler {
+            let staged = try await worker.value
+            if Task.isCancelled {
+                removeStagedSubtitle(at: staged)
+                throw CancellationError()
+            }
+            return staged
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    /// Keep local subtitle copies in the same per-run directory as downloaded subtitles.
+    static func subtitlePlaybackURL(for file: URL, in directory: URL? = nil,
+                                    afterValidation: (() throws -> Void)? = nil) throws -> URL {
+        let normalized = SubtitleLocator.urlWithSubtitleExtension(file)
+        guard normalized != file else { return file }
+        try Task.checkCancellation()
+        let sourcePath = file.path
+        guard file.isFileURL, !sourcePath.contains("\0") else { throw invalidSubtitleSource() }
+        let inputDescriptor = sourcePath.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard inputDescriptor >= 0 else { throw invalidSubtitleSource() }
+        let input = FileHandle(fileDescriptor: inputDescriptor, closeOnDealloc: true)
+        defer { try? input.close() }
+
+        var opened = stat()
+        guard fstat(inputDescriptor, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG, opened.st_size >= 0 else {
+            throw invalidSubtitleSource()
+        }
+        guard opened.st_size <= maximumSubtitleStagingBytes else { throw oversizedSubtitleSource() }
+        try Task.checkCancellation()
+
+        let fm = FileManager.default
+        let parent = directory ?? runDirectory
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let folder = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard folder.path.withCString({ Darwin.mkdir($0, mode_t(0o700)) }) == 0 else {
+            throw FlayerError(category: .internalError, message: FL("无法写入临时字幕文件"))
+        }
+        let destination = folder.appendingPathComponent(safeFileName(normalized.lastPathComponent))
+        do {
+            let outputDescriptor = destination.path.withCString {
+                Darwin.open($0, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+            }
+            guard outputDescriptor >= 0 else {
+                throw FlayerError(category: .internalError, message: FL("无法写入临时字幕文件"))
+            }
+            let output = FileHandle(fileDescriptor: outputDescriptor, closeOnDealloc: true)
+            try afterValidation?()
+            try copySubtitle(input, to: output)
+            try output.close()
+
+            // The descriptor pins the bytes. Refuse a persistent path replacement during the copy.
+            var current = stat()
+            guard sourcePath.withCString({ Darwin.lstat($0, &current) }) == 0,
+                  current.st_mode & S_IFMT == S_IFREG, current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
+                throw invalidSubtitleSource()
+            }
+            try Task.checkCancellation()
+            return destination
+        } catch {
+            removeStagedSubtitle(at: destination)
+            throw error
+        }
+    }
+
+    /// Removes the private folder of a URL returned by a successful staging copy.
+    static func removeStagedSubtitle(at url: URL) {
+        let folder = url.deletingLastPathComponent()
+        guard url.isFileURL, UUID(uuidString: folder.lastPathComponent) != nil else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private static func copySubtitle(_ source: FileHandle, to destination: FileHandle) throws {
+        var remaining = maximumSubtitleStagingBytes
+        while true {
+            try Task.checkCancellation()
+            let bytes: Data?
+            do { bytes = try source.read(upToCount: min(64 * 1024, remaining + 1)) }
+            catch { throw invalidSubtitleSource() }
+            try Task.checkCancellation()
+            guard let bytes, !bytes.isEmpty else { return }
+            guard bytes.count <= remaining else { throw oversizedSubtitleSource() }
+            try destination.write(contentsOf: bytes)
+            remaining -= bytes.count
+        }
+    }
+
+    private static func invalidSubtitleSource() -> FlayerError {
+        FlayerError(category: .unsupportedFormat, message: FL("字幕必须是有效的本地文件"))
+    }
+
+    private static func oversizedSubtitleSource() -> FlayerError {
+        FlayerError(category: .unsupportedFormat, message: FL("字幕文件过大"))
+    }
 
     /// A file name safe to create: no separators or control characters, at most 200 UTF-8 bytes
     /// (the extension is kept).
@@ -229,19 +416,76 @@ public struct WebDAVClient: Sendable {
 
     // MARK: Transport
 
-    private func run(_ request: URLRequest, limit: Int, destination: URL? = nil) async throws -> BoundedHTTPTransfer.Response {
-        var request = request
-        if let url = request.url, let value = authorization(url) { request.setValue(value, forHTTPHeaderField: "Authorization") }
+    private func withHostPermit<T>(for url: URL, scheduler: RemoteCacheHostScheduler?,
+                                   _ body: () async throws -> T) async throws -> T {
+        guard let scheduler, let host = RemoteCacheHostScheduler.originKey(for: url) else {
+            return try await body()
+        }
+        let permit = try await scheduler.acquire(host: host, priority: .background)
+        defer { permit.release() }
+        return try await body()
+    }
+
+    private func requestWithRetry<Response: Sendable>(
+        _ budget: inout WebDAVRetryPolicy.Budget?,
+        response: (Response) -> (Int, String?),
+        perform: (TimeInterval?) async throws -> Response
+    ) async throws -> Response {
+        while true {
+            try Task.checkCancellation()
+            let result: Response
+            do {
+                let maximum = timeout.isFinite ? max(0.1, timeout) : 30
+                result = try await perform(budget?.attemptTimeout(maximum: maximum))
+            } catch {
+                try Task.checkCancellation()
+                guard let delay = budget?.delay(for: error) else { throw Self.map(error) }
+                try await retryPolicy.sleep(delay)
+                continue
+            }
+            try Task.checkCancellation()
+            let (status, retryAfter) = response(result)
+            guard let delay = budget?.delay(forStatus: status, retryAfter: retryAfter) else { return result }
+            try await retryPolicy.sleep(delay)
+        }
+    }
+
+    private func configuration(for request: URLRequest, attemptTimeout: TimeInterval?) -> URLSessionConfiguration {
         let configuration = BoundedHTTPTransfer.hardenedConfiguration(makeConfiguration(), timeout: timeout)
+        if let attemptTimeout {
+            configuration.timeoutIntervalForRequest = attemptTimeout
+            configuration.timeoutIntervalForResource = attemptTimeout
+        }
         Self.applyProxy(Self.proxyURL, to: configuration, for: request)
+        return configuration
+    }
+
+    private func run(_ request: URLRequest, limit: Int, destination: URL? = nil,
+                     attemptTimeout: TimeInterval? = nil) async throws -> BoundedHTTPTransfer.Response {
+        let request = try authorized(request)
+        let configuration = self.configuration(for: request, attemptTimeout: attemptTimeout)
         let transfer = BoundedHTTPTransfer(configuration: configuration, maximumBytes: limit,
-                                           redirects: .sameOrigin(maximum: 3), destination: destination)
-        do { return try await transfer.run(request) }
-        catch { throw Self.map(error) }
+                                           redirects: .sameOrigin(maximum: 3), destination: destination,
+                                           preserveURLErrorCode: attemptTimeout != nil,
+                                           prepareRedirect: { request in
+                                               guard recheckRedirectAuthorization else { return request }
+                                               return try authorized(request)
+                                           })
+        return try await transfer.run(request)
+    }
+
+    private func authorized(_ original: URLRequest) throws -> URLRequest {
+        var request = original
+        if let url = request.url {
+            request.setValue(try authorization(url), forHTTPHeaderField: "Authorization")
+        }
+        return request
     }
 
     static func map(_ error: Error) -> Error {
+        if let error = error as? DriveFileBodyFailure { return error.flayerError }
         if error is CancellationError || error is FlayerError { return error }
+        if (error as? URLError)?.code == .timedOut { return map(BoundedHTTPTransfer.TransferError.timeout) }
         switch error as? BoundedHTTPTransfer.TransferError {
         case .timeout: return FlayerError(category: .timeout, message: FL("连接服务器超时"), recoveries: [.retry])
         case .redirectRefused: return FlayerError(category: .network, message: FL("服务器把请求转到了其他地址，已拒绝"))
@@ -252,15 +496,19 @@ public struct WebDAVClient: Sendable {
         }
     }
 
-    static func error(forStatus status: Int) -> FlayerError {
+    enum StatusContext: Equatable, Sendable { case file, folder }
+
+    static func error(forStatus status: Int, context: StatusContext) -> FlayerError {
         switch status {
         case 401, 403: return FlayerError(category: .permissionDenied, message: FL("服务器拒绝了访问，请检查用户名和密码"), detail: "HTTP \(status)")
+        case 404 where context == .file:
+            return FlayerError(category: .fileNotFound, message: FL("服务器暂时找不到这个文件"), detail: "HTTP 404", recoveries: [.retry])
         case 404: return FlayerError(category: .fileNotFound, message: FL("服务器上找不到这个文件夹"), detail: "HTTP 404")
         default: return FlayerError(category: .network, message: FL("服务器没有按 WebDAV 应答"), detail: "HTTP \(status)", recoveries: [.retry])
         }
     }
 
-    private static func outside() -> FlayerError {
+    static func outside() -> FlayerError {
         FlayerError(category: .permissionDenied, message: FL("这个地址不在已保存的服务器范围内"))
     }
 
@@ -341,6 +589,7 @@ struct WebDAVMultistatusRow: Equatable {
     var isCollection = false
     var size: Int64?
     var modified: Date?
+    var etag: String?
 }
 
 /// Namespace-aware parser: `D:`, `d:`, other prefixes and a default namespace all read the same.
@@ -391,6 +640,7 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         case "href": if row != nil, propstat == nil, row?.href.isEmpty == true { row?.href = value }
         case "getcontentlength": propstat?.size = Int64(value)
         case "getlastmodified": propstat?.modified = Self.date(value)
+        case "getetag": if !value.isEmpty { propstat?.etag = value }
         case "resourcetype": inResourceType = false
         case "status":
             // "HTTP/1.1 200 OK" inside a propstat; a failed propstat carries no usable properties.
@@ -400,6 +650,7 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
                 if found.isCollection { row?.isCollection = true }
                 if let size = found.size { row?.size = size }
                 if let date = found.modified { row?.modified = date }
+                if let etag = found.etag { row?.etag = etag }
             }
             propstat = nil
         case "response":
@@ -424,31 +675,82 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
     }
 }
 
-/// One request whose redirects are not followed: the first response (a redirect included) is the answer,
-/// and no body is read.
+/// One request whose redirects are not followed: the first response (a redirect included) is the answer.
+/// When `bodyFailure` is set and a 2xx response announces a non-zero length, keeps the request open
+/// until the initial prefix arrives (bounded by `firstByteTimeout`), then cancels it.
 final class WebDAVProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    struct Result { let status: Int; let location: String? }
+    struct Result: Sendable { let status: Int; let location: String?; let retryAfter: String? }
 
+    /// Test seam, default false and set by no app code: when true the probe ignores `didReceive data`, so the
+    /// library has the body bytes (task metrics) but none are delivered. Read once when a probe is created.
+    @TaskLocal static var dropDataCallbacksForTesting = false
+    private let dropData = WebDAVProbe.dropDataCallbacksForTesting
+
+    private let makeBodyFailure: (@Sendable () -> DriveFileBodyFailure)?
+    private let firstByteTimeout: TimeInterval
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Result, Error>?
     private var session: URLSession?
+    private var cancelled = false
+    private var pendingResult: Result?
+    private var requiredBytes = 0
+    private var receivedBytes = 0
+    /// Body bytes the library received for the final transaction (task metrics, as `RemotePosterChunkTransfer`
+    /// counts them). Used only to tell lost bytes from a body the server never sent.
+    private var wireBytes = 0
+    private var firstByteTimer: DispatchWorkItem?
+    private let failOnFirstByteTimeout: Bool
+
+    init(bodyFailure: DriveFileBodyFailure? = nil,
+         firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout,
+         failOnFirstByteTimeout: Bool = false) {
+        self.makeBodyFailure = bodyFailure.map { failure in { failure } }
+        self.firstByteTimeout = firstByteTimeout
+        self.failOnFirstByteTimeout = failOnFirstByteTimeout
+    }
+
+    init(makeBodyFailure: (@Sendable () -> DriveFileBodyFailure)?,
+         firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout,
+         failOnFirstByteTimeout: Bool = false) {
+        self.makeBodyFailure = makeBodyFailure
+        self.firstByteTimeout = firstByteTimeout
+        self.failOnFirstByteTimeout = failOnFirstByteTimeout
+    }
 
     func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> Result {
         try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
+                guard !cancelled else {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 self.continuation = continuation
                 let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                let task = session.dataTask(with: request)
                 self.session = session
                 lock.unlock()
-                session.dataTask(with: request).resume()
+                task.resume()
             }
-        }, onCancel: { self.finish(.failure(CancellationError())) })
+        }, onCancel: {
+            self.lock.withLock { self.cancelled = true }
+            self.finish(.failure(CancellationError()))
+        })
     }
 
     private func finish(_ result: Swift.Result<Result, Error>) {
-        lock.lock(); let continuation = self.continuation, session = self.session; self.continuation = nil; self.session = nil; lock.unlock()
+        lock.lock()
+        let continuation = self.continuation
+        let session = self.session
+        let timer = self.firstByteTimer
+        self.continuation = nil
+        self.session = nil
+        self.firstByteTimer = nil
+        self.pendingResult = nil
+        lock.unlock()
+        timer?.cancel()
         session?.invalidateAndCancel()
         continuation?.resume(with: result)
     }
@@ -460,14 +762,97 @@ final class WebDAVProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        completionHandler(.cancel)
-        guard let http = response as? HTTPURLResponse else { finish(.failure(BoundedHTTPTransfer.TransferError.invalidResponse)); return }
-        finish(.success(Result(status: http.statusCode, location: http.value(forHTTPHeaderField: "Location"))))
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(.failure(BoundedHTTPTransfer.TransferError.invalidResponse))
+            return
+        }
+        let result = Result(status: http.statusCode, location: http.value(forHTTPHeaderField: "Location"),
+                            retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+        let required = makeBodyFailure != nil ? DriveFileBodyFailure.minimumPrefix(in: http) : 0
+        guard required > 0 else {
+            completionHandler(.cancel)
+            finish(.success(result))
+            return
+        }
+        var timer: DispatchWorkItem?
+        let shouldAllow: Bool = lock.withLock {
+            guard continuation != nil, !cancelled else { return false }
+            pendingResult = result
+            requiredBytes = required
+            receivedBytes = 0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if self.failOnFirstByteTimeout, let makeBodyFailure = self.makeBodyFailure {
+                    self.finish(.failure(makeBodyFailure()))
+                } else {
+                    self.finish(.success(result))
+                }
+            }
+            firstByteTimer = work
+            timer = work
+            return true
+        }
+        guard shouldAllow else {
+            completionHandler(.cancel)
+            return
+        }
+        if let timer {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, firstByteTimeout), execute: timer)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let wire = metrics.transactionMetrics.last?.countOfResponseBodyBytesReceived, wire > 0 else { return }
+        lock.withLock { wireBytes = max(wireBytes, Int(clamping: wire)) }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !dropData, !data.isEmpty else { return }
+        let completed: Result? = lock.withLock {
+            guard let pending = pendingResult else { return nil }
+            receivedBytes += data.count
+            return receivedBytes >= requiredBytes ? pending : nil
+        }
+        if let completed { finish(.success(completed)) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let state = lock.withLock { (pending: pendingResult, received: receivedBytes, required: requiredBytes, wire: wireBytes) }
+        let urlCode: URLError.Code? = (error as? URLError)?.code ?? {
+            guard let ns = error as NSError?, ns.domain == NSURLErrorDomain else { return nil }
+            return URLError.Code(rawValue: ns.code)
+        }()
+        if let pending = state.pending {
+            // Bytes that reached the library but were not handed over are a lost connection, not "no data".
+            let seen = max(state.received, state.wire)
+            if let makeBodyFailure, DriveFileBodyFailure.endedEarly(received: seen, required: state.required, error: error) {
+                finish(.failure(makeBodyFailure()))
+                return
+            }
+            if urlCode == .timedOut {
+                if failOnFirstByteTimeout, let makeBodyFailure {
+                    finish(.failure(makeBodyFailure()))
+                    return
+                }
+                finish(.success(pending))
+                return
+            }
+            if error == nil {
+                finish(.success(pending))
+                return
+            }
+            // The body started (the library received the prefix) and the connection was lost before it was
+            // handed over: not proven empty, the same answer as a slow sample.
+            if state.wire >= state.required, urlCode != .cancelled {
+                finish(.success(pending))
+                return
+            }
+        }
         guard let error else { return }
-        let code = (error as? URLError)?.code
-        finish(.failure(code == .cancelled ? CancellationError() : (code == .timedOut ? BoundedHTTPTransfer.TransferError.timeout : BoundedHTTPTransfer.TransferError.network)))
+        if urlCode == .cancelled { finish(.failure(CancellationError())) }
+        else if let urlCode { finish(.failure(URLError(urlCode))) }
+        else { finish(.failure(BoundedHTTPTransfer.TransferError.network)) }
     }
 }

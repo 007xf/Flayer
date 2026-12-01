@@ -12,10 +12,14 @@ struct FlayerRenderOptions: Equatable {
     Usage: Flayer --render-ui --out <dir> [--surface <name>]... [--appearance light|dark|both] [--size WxH]
                    [--reduce-motion] [--reduce-transparency] [--increase-contrast] [--text-size small|standard|large|larger|largest]
                    [--legacy-materials] [--launch-progress 0...1] [--language <code>]
+                   [--sample-text default|latin]
            Flayer --render-ui --list
     A surface name may end in * to select a group (for example inspector-*).
     --language sets the interface language of the whole run, formatting locale included (\(FlayerL10n.Language.allCases.map(\.rawValue).joined(separator: ", "))); the code
     is appended to each file name (home-many--dark--de) and recorded in the picture's JSON. Without it the run is in the source language and the names do not change.
+    --sample-text chooses the language of the invented sample data (file names, titles, overviews, cast, chapters, folders); the interface language is
+    separate. default keeps the Chinese texts; latin shows invented English ones, so pictures for an English page hold no Chinese file names. latin is recorded in
+    each picture's JSON ("sampleText"); the file names do not change, and a run without the option or with default writes exactly what it always wrote.
     The accessibility flags and --text-size (a step of the interface text size setting, by its name above or by its Chinese title)
     apply to the whole run; each is recorded in the picture's JSON and adds a suffix to the file name (home-many--light--reduce-transparency).
     """
@@ -38,6 +42,8 @@ struct FlayerRenderOptions: Equatable {
     var launchProgress = 0.5
     /// The interface language of the run; nil leaves the source language (Simplified Chinese) and adds nothing to the file names.
     var language: FlayerL10n.Language?
+    /// The language of the invented sample data for the run (`--sample-text`); `.default` keeps the Chinese texts.
+    var sampleText: FlayerRenderSampleText.Mode = .default
 
     /// `arguments` may start with `--render-ui`; the flag itself is skipped. `knownSurfaces` validates `--surface`.
     static func parse(_ arguments: [String], knownSurfaces: [String]) throws -> FlayerRenderOptions {
@@ -98,6 +104,12 @@ struct FlayerRenderOptions: Equatable {
                     throw ParseError(description: "--language must be one of \(FlayerL10n.Language.allCases.map(\.rawValue).joined(separator: ", ")), not \"\(text)\"")
                 }
                 options.language = language
+            case "--sample-text":
+                let text = try value(for: argument)
+                guard let mode = FlayerRenderSampleText.Mode(rawValue: text) else {
+                    throw ParseError(description: "--sample-text must be one of \(FlayerRenderSampleText.Mode.allCases.map(\.rawValue).joined(separator: ", ")), not \"\(text)\"")
+                }
+                options.sampleText = mode
             case "--launch-progress":
                 let text = try value(for: argument)
                 guard let progress = Double(text), (0...1).contains(progress) else {
@@ -118,6 +130,14 @@ struct FlayerRenderOptions: Equatable {
     static func languageArgument(in arguments: [String]) -> FlayerL10n.Language? {
         guard let index = arguments.firstIndex(of: "--language"), index + 1 < arguments.count else { return nil }
         return FlayerL10n.Language.allCases.first { $0.rawValue.lowercased() == arguments[index + 1].lowercased() }
+    }
+
+    /// The sample-text mode `--sample-text` names, found without parsing the rest: the surface list is made before the options are parsed and
+    /// some surfaces read their texts at that moment, so the mode has to be known first. `.default` when the flag is absent or its value is
+    /// not a mode; `parse` reports the latter.
+    static func sampleTextArgument(in arguments: [String]) -> FlayerRenderSampleText.Mode {
+        guard let index = arguments.firstIndex(of: "--sample-text"), index + 1 < arguments.count else { return .default }
+        return FlayerRenderSampleText.Mode(rawValue: arguments[index + 1]) ?? .default
     }
 
     /// The variants this run asks for, in file-name order: `reduce-motion`, `reduce-transparency`, `increase-contrast`, `text-size-<step>`.

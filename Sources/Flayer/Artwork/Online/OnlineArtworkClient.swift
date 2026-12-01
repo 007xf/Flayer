@@ -30,11 +30,9 @@ public extension OnlineArtworkClient {
     /// The match, then its picture. A picture the service no longer has (404) means "no poster from this service".
     func poster(for query: ArtworkQuery) async throws -> ProviderPoster? {
         guard let match = try await match(for: query) else { return nil }
-        let request = ArtworkHTTPRequest(service: service, url: match.imageURL, headers: ["User-Agent": userAgent, "Accept": "image/jpeg,image/png,image/*;q=0.8"], isImage: true)
-        let response: ArtworkHTTPResponse
-        do { response = try await queue.send(request) } catch ArtworkOnlineError.http(404) { return nil }
-        guard !response.body.isEmpty else { throw ArtworkOnlineError.badResponse }
-        return ProviderPoster(data: response.body, provider: identifier, providerID: match.providerID,
+        let data: Data
+        do { data = try await fetchImage(at: match.imageURL) } catch ArtworkOnlineError.http(404) { return nil }
+        return ProviderPoster(data: data, provider: identifier, providerID: match.providerID,
                               expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb), contentFacts: match.contentFacts)
     }
 
@@ -42,21 +40,32 @@ public extension OnlineArtworkClient {
     /// requested, and only when it is on the image host of this service.
     func poster(for candidate: ArtworkSearchCandidate) async throws -> ProviderPoster? {
         guard candidate.service == service else { return nil }
-        let request = ArtworkHTTPRequest(service: service, url: candidate.posterURL, headers: ["User-Agent": userAgent, "Accept": "image/jpeg,image/png,image/*;q=0.8"], isImage: true)
-        let response: ArtworkHTTPResponse
-        do { response = try await queue.send(request) } catch ArtworkOnlineError.http(404) { return nil }
-        guard !response.body.isEmpty else { throw ArtworkOnlineError.badResponse }
-        return ProviderPoster(data: response.body, provider: identifier, providerID: candidate.providerID,
+        let data: Data
+        do { data = try await fetchImage(at: candidate.posterURL) } catch ArtworkOnlineError.http(404) { return nil }
+        return ProviderPoster(data: data, provider: identifier, providerID: candidate.providerID,
                               expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb), contentFacts: candidate.contentFacts)
     }
 }
 
+/// Internal extension protocol for online clients that accept a per-request live policy gate (`maySend`)
+/// re-checked by `ArtworkRequestQueue` after rate-limit sleeps and slot waits.
+protocol OnlineArtworkMatchGating: OnlineArtworkClient {
+    func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch?
+}
+
 extension OnlineArtworkClient {
+    func fetchImage(at url: URL, maySend: (@Sendable () async -> Bool)? = nil) async throws -> Data {
+        let request = ArtworkHTTPRequest(service: service, url: url, headers: ["User-Agent": userAgent, "Accept": "image/jpeg,image/png,image/*;q=0.8"], isImage: true)
+        let response = try await queue.send(request, maySend: maySend)
+        guard !response.body.isEmpty else { throw ArtworkOnlineError.badResponse }
+        return response.body
+    }
+
     /// A JSON call. `body` is already encoded. Returns the parsed document, or throws `badResponse`.
-    func fetchJSON(_ url: URL, method: String = "GET", body: Data? = nil) async throws -> Any {
+    func fetchJSON(_ url: URL, method: String = "GET", body: Data? = nil, maySend: (@Sendable () async -> Bool)? = nil) async throws -> Any {
         var headers = ["User-Agent": userAgent, "Accept": "application/json"]
         if body != nil { headers["Content-Type"] = "application/json" }
-        let response = try await queue.send(ArtworkHTTPRequest(service: service, url: url, method: method, headers: headers, body: body))
+        let response = try await queue.send(ArtworkHTTPRequest(service: service, url: url, method: method, headers: headers, body: body), maySend: maySend)
         guard let root = ArtworkJSON.root(response.body) else { throw ArtworkOnlineError.badResponse }
         return root
     }

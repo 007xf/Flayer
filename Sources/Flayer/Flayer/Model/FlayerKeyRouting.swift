@@ -23,10 +23,22 @@ struct FlayerKeyContext: Equatable {
     var markedText = false
     var controlFocused = false
     var fullKeyboardAccess = false
+    /// The drive browser is on screen (its page, or its panel): it has key focus and answers its own chords first.
+    var driveBrowserOnScreen = false
 }
 
 enum FlayerKeyRouting {
     static let escape: UInt16 = 53
+    static let backspace: UInt16 = 51
+    /// Key codes of 1, 2 and R.
+    static let driveBrowserKeyCodes: Set<UInt16> = [18, 19, 15]
+    /// Bare keys owned by the drive browser in the page host (Return, keypad Enter, Backspace and arrows).
+    static let driveBrowserNavigationKeys: Set<UInt16> = [36, 76, 51, 123, 124, 125, 126]
+
+    /// ⌘1, ⌘2 and ⌘R: the chords of the drive browser's menu items that the classic layout also maps.
+    static func isDriveBrowserChord(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        driveBrowserKeyCodes.contains(keyCode) && chordModifiers(flags) == .command
+    }
     static let tab: UInt16 = 48
     /// Space, Return, keypad Enter and the arrows operate a focused control.
     static let controlKeys: Set<UInt16> = [49, 36, 76, 123, 124, 125, 126]
@@ -41,12 +53,19 @@ enum FlayerKeyRouting {
         if keyCode == escape {
             if context.overlayActive && !context.markedText { return .closeOverlay }
             if context.textEditing { return .passThrough }
+            if context.driveBrowserOnScreen { return .passThrough }
             if context.controlFocused { return .resignControlFocus }
             return .player
         }
         if context.textEditing || context.overlayActive { return .passThrough }
+        // The classic layout maps Ctrl+1 / Ctrl+2 / Ctrl+R to ⌘1 / ⌘2 / ⌘R (playlist sort, sharpen); with the drive browser's page on screen the
+        // window's key monitor must not run them, so that the menu items 以网格显示 / 以列表显示 / 刷新 receive the keys.
+        if context.driveBrowserOnScreen, isDriveBrowserChord(keyCode: keyCode, flags: flags) { return .passThrough }
         let modifiers = chordModifiers(flags)
         let bare = modifiers.isEmpty || modifiers == .shift
+        // Page host of the drive browser: bare arrows, Return, keypad Enter and Backspace go to the browser, not to the player,
+        // even when Tab did not move focus first (after a mouse click or after returning from the detail page).
+        if context.driveBrowserOnScreen, bare, driveBrowserNavigationKeys.contains(keyCode) { return .passThrough }
         // Ahead of custom bindings, so keyboard-navigation users keep Tab even with the classic layout.
         if bare, keyCode == tab, context.controlFocused || context.fullKeyboardAccess { return .passThrough }
         if bare, context.controlFocused, controlKeys.contains(keyCode) { return .passThrough }
@@ -71,6 +90,25 @@ final class FlayerKeyboardFocus {
     @ObservationIgnored private var claimedRanks = 0
 
     var isActive: Bool { !owners.isEmpty }
+
+    @ObservationIgnored private var movedByKeyboard = false
+
+    /// The user moved focus with Tab since the last click in the window. A focus the mouse put on a control (a click on a
+    /// button or a slider) is not this: it leaves Space and the arrows to the player.
+    var focusMovedByKeyboard: Bool { parent?.focusMovedByKeyboard ?? movedByKeyboard }
+
+    func setFocusMovedByKeyboard(_ value: Bool) {
+        if let parent { parent.setFocusMovedByKeyboard(value) } else { movedByKeyboard = value }
+    }
+
+    /// A control holds focus the user reached with the keyboard: it keeps Space, Return and the arrows, and the chrome
+    /// stays up for it.
+    /// With VoiceOver on, focus follows the VoiceOver cursor without a Tab press, so it counts as keyboard-moved: a control
+    /// VoiceOver focused keeps Space, Return and the arrows (VO-Space also works as a chord). The trade-off: with VoiceOver
+    /// running, a control the mouse focused keeps the keys until Escape. Tests replace the probe.
+    nonisolated(unsafe) static var voiceOverEnabled: @Sendable () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
+
+    var holdsKeys: Bool { isActive && (focusMovedByKeyboard || Self.voiceOverEnabled()) }
 
     /// True from the first Tab, Shift-Tab or arrow key until the next pointer click in the window.
     var isKeyboardNavigating: Bool { parent?.isKeyboardNavigating ?? navigatingOwn }
@@ -103,6 +141,15 @@ final class FlayerKeyboardFocus {
         let wasActive = isActive
         owners.removeAll()
         if wasActive { onChange?(false) }
+    }
+
+    /// Resets transient focus and snapshot rank state between offscreen renders.
+    func resetForSnapshot() {
+        clear()
+        setKeyboardNavigating(false)
+        simulateFocus(rank: nil)
+        setFocusMovedByKeyboard(false)
+        claimedRanks = 0
     }
 }
 

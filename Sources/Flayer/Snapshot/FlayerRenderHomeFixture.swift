@@ -22,25 +22,30 @@ final class FlayerRenderHomeFixture {
         case few
         /// Nothing played.
         case first
+        /// A single full row of mixed cards on Recently Played: poster + episode caption, frame picture + one line, placeholder + one line.
+        case mixedRecents
     }
 
     // Invented names. Chinese ones carry the marker the localisation check expects on a literal that is data, not text.
-    static let many: [Spec] = [
-        Spec(file: "夜班医生 S02E05.mkv", duration: 2700, resume: 1980, watched: false, hoursAgo: 1),  // l10n-ignore
-        Spec(file: "春日列车 S01E03.mkv", duration: 2700, resume: 1500, watched: false, hoursAgo: 5),  // l10n-ignore
-        Spec(file: "第七号站台 (2020).mkv", duration: 7200, resume: 3480, watched: false, hoursAgo: 9),  // l10n-ignore
-        Spec(file: "白塔档案 S01E09.mkv", duration: 2700, resume: 2340, watched: false, hoursAgo: 13),  // l10n-ignore
-        Spec(file: "雾港 (2019).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 20),  // l10n-ignore
-        Spec(file: "群星之下 S01E01.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 26),  // l10n-ignore
-        Spec(file: "群星之下 S01E02.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 27),  // l10n-ignore
-        Spec(file: "群星之下 S01E03.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 28),  // l10n-ignore
-        Spec(file: "群星之下 S01E04.mkv", duration: 2700, resume: 0, watched: true, hoursAgo: 29),  // l10n-ignore
-        Spec(file: "纸鸢 (2016).mkv", duration: 5400, resume: 2376, watched: false, hoursAgo: 34),  // l10n-ignore
-        Spec(file: "长夏 S02E04.mkv", duration: 2700, resume: 1620, watched: false, hoursAgo: 40),  // l10n-ignore
+    // The latin mode (`--sample-text latin`) names every title in English; one title has the same latin name in every list and on every page.
+    private typealias SampleText = FlayerRenderSampleText
+
+    static var many: [Spec] { [
+        Spec(file: SampleText.pick("夜班医生 S02E05.mkv", latin: "Night Ward S02E05.mkv"), duration: 2700, resume: 1980, watched: false, hoursAgo: 1),  // l10n-ignore
+        Spec(file: SampleText.pick("春日列车 S01E03.mkv", latin: "Spring Express S01E03.mkv"), duration: 2700, resume: 1500, watched: false, hoursAgo: 5),  // l10n-ignore
+        Spec(file: SampleText.pick("第七号站台 (2020).mkv", latin: "Platform Seven (2020).mkv"), duration: 7200, resume: 3480, watched: false, hoursAgo: 9),  // l10n-ignore
+        Spec(file: SampleText.pick("白塔档案 S01E09.mkv", latin: "White Tower Files S01E09.mkv"), duration: 2700, resume: 2340, watched: false, hoursAgo: 13),  // l10n-ignore
+        Spec(file: SampleText.pick("雾港 (2019).mkv", latin: "Foggy Harbor (2019).mkv"), duration: 6000, resume: 0, watched: true, hoursAgo: 20),  // l10n-ignore
+        Spec(file: SampleText.pick("群星之下 S01E01.mkv", latin: "Under the Stars S01E01.mkv"), duration: 2700, resume: 0, watched: true, hoursAgo: 26),  // l10n-ignore
+        Spec(file: SampleText.pick("群星之下 S01E02.mkv", latin: "Under the Stars S01E02.mkv"), duration: 2700, resume: 0, watched: true, hoursAgo: 27),  // l10n-ignore
+        Spec(file: SampleText.pick("群星之下 S01E03.mkv", latin: "Under the Stars S01E03.mkv"), duration: 2700, resume: 0, watched: true, hoursAgo: 28),  // l10n-ignore
+        Spec(file: SampleText.pick("群星之下 S01E04.mkv", latin: "Under the Stars S01E04.mkv"), duration: 2700, resume: 0, watched: true, hoursAgo: 29),  // l10n-ignore
+        Spec(file: SampleText.pick("纸鸢 (2016).mkv", latin: "Paper Kite (2016).mkv"), duration: 5400, resume: 2376, watched: false, hoursAgo: 34),  // l10n-ignore
+        Spec(file: SampleText.pick("长夏 S02E04.mkv", latin: "Long Summer S02E04.mkv"), duration: 2700, resume: 1620, watched: false, hoursAgo: 40),  // l10n-ignore
         Spec(file: "Night Harbor (2022).mkv", duration: 6600, resume: 0, watched: true, hoursAgo: 46),
-        Spec(file: "灰烬与盐 (2018).mkv", duration: 5400, resume: 648, watched: false, hoursAgo: 52),  // l10n-ignore
-        Spec(file: "北纬线 S01E06.mkv", duration: 2700, resume: 1971, watched: false, hoursAgo: 60),  // l10n-ignore
-        Spec(file: "小镇来信 (2020).mkv", duration: 5100, resume: 0, watched: true, hoursAgo: 70),  // l10n-ignore
+        Spec(file: SampleText.pick("灰烬与盐 (2018).mkv", latin: "Ash and Salt (2018).mkv"), duration: 5400, resume: 648, watched: false, hoursAgo: 52),  // l10n-ignore
+        Spec(file: SampleText.pick("北纬线 S01E06.mkv", latin: "Northern Line S01E06.mkv"), duration: 2700, resume: 1971, watched: false, hoursAgo: 60),  // l10n-ignore
+        Spec(file: SampleText.pick("小镇来信 (2020).mkv", latin: "Small Town Letters (2020).mkv"), duration: 5100, resume: 0, watched: true, hoursAgo: 70),  // l10n-ignore
         Spec(file: "The Quiet Tide (2017).mkv", duration: 5700, resume: 0, watched: true, hoursAgo: 80),
         Spec(file: "Glass Orchard (2015).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 90),
         Spec(file: "Winter Signal (2023).mkv", duration: 6300, resume: 2000, watched: false, hoursAgo: 100),
@@ -52,15 +57,25 @@ final class FlayerRenderHomeFixture {
         Spec(file: "Blue Hour (2009).mkv", duration: 4800, resume: 0, watched: true, hoursAgo: 160),
         Spec(file: "Iron Garden (2008).mkv", duration: 5600, resume: 0, watched: true, hoursAgo: 170),
         Spec(file: "Salt Lines (2007).mkv", duration: 5900, resume: 0, watched: true, hoursAgo: 180),
-        Spec(file: "落日大道 (2006).mkv", duration: 5400, resume: 0, watched: true, hoursAgo: 190),  // l10n-ignore
-    ]
+        Spec(file: SampleText.pick("落日大道 (2006).mkv", latin: "Sunset Avenue (2006).mkv"), duration: 5400, resume: 0, watched: true, hoursAgo: 190),  // l10n-ignore
+    ] }
 
-    static let few: [Spec] = [
-        Spec(file: "深海灯塔 (2021).mkv", duration: 5400, resume: 2520, watched: false, hoursAgo: 2),  // l10n-ignore
-        Spec(file: "纸鸢 (2016).mkv", duration: 5400, resume: 0, watched: true, hoursAgo: 30),  // l10n-ignore
-        Spec(file: "雾港 (2019).mkv", duration: 6000, resume: 0, watched: true, hoursAgo: 50),  // l10n-ignore
+    static var few: [Spec] { [
+        Spec(file: SampleText.pick("深海灯塔 (2021).mkv", latin: "Lantern Reef (2021).mkv"), duration: 5400, resume: 2520, watched: false, hoursAgo: 2),  // l10n-ignore
+        Spec(file: SampleText.pick("纸鸢 (2016).mkv", latin: "Paper Kite (2016).mkv"), duration: 5400, resume: 0, watched: true, hoursAgo: 30),  // l10n-ignore
+        Spec(file: SampleText.pick("雾港 (2019).mkv", latin: "Foggy Harbor (2019).mkv"), duration: 6000, resume: 0, watched: true, hoursAgo: 50),  // l10n-ignore
         Spec(file: "Night Harbor (2022).mkv", duration: 6600, resume: 0, watched: true, hoursAgo: 70),
-    ]
+    ] }
+
+    /// Six titles in one full row on Recently Played: poster + episode caption ("第 1 集"), frame picture + one line, placeholder + one line.
+    static var mixedRecents: [Spec] { [
+        Spec(file: SampleText.pick("夜班医生 第01集.mkv", latin: "Night Ward S01E01.mkv"), duration: 2700, resume: 1200, watched: false, hoursAgo: 1),  // l10n-ignore
+        Spec(file: SampleText.pick("山间航拍记录.mkv", latin: "Mountain Aerial Footage.mkv"), duration: 1820, resume: 640, watched: false, hoursAgo: 2),  // l10n-ignore
+        Spec(file: SampleText.pick("未命名录像.mkv", latin: "Untitled Recording.mkv"), duration: 1560, resume: 0, watched: false, hoursAgo: 3),  // l10n-ignore
+        Spec(file: SampleText.pick("第七号站台 (2020).mkv", latin: "Platform Seven (2020).mkv"), duration: 7200, resume: 3480, watched: false, hoursAgo: 4),  // l10n-ignore
+        Spec(file: SampleText.pick("海边日落片段.mkv", latin: "Seaside Sunset Clip.mkv"), duration: 1240, resume: 0, watched: true, hoursAgo: 5),  // l10n-ignore
+        Spec(file: SampleText.pick("会议录屏.mkv", latin: "Meeting Screen Capture.mkv"), duration: 960, resume: 0, watched: false, hoursAgo: 6),  // l10n-ignore
+    ] }
 
     let library: MediaLibrary
     let playlist: PlaylistStore
@@ -79,7 +94,7 @@ final class FlayerRenderHomeFixture {
                                           playlist: playlist, library: library, commandDefaults: defaults)
         session = FlayerSession(controller: coordinator)
         var urls: [String: URL] = [:]
-        for spec in Self.many + Self.few where urls[spec.file] == nil {
+        for spec in Self.many + Self.few + Self.mixedRecents where urls[spec.file] == nil {
             let url = media.appendingPathComponent(spec.file)
             if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: Data()) }
             urls[spec.file] = url
@@ -92,16 +107,10 @@ final class FlayerRenderHomeFixture {
 
     // MARK: Scenes
 
-    /// Back to a clean session: no overlay, no error, default preferences (the first-time notice is shown or not by the scene).
+    /// Back to a clean session: no overlay, no error, no notices, default preferences (the first-time notice is shown or not by the scene).
     func reset() {
-        session.ui.overlay = .none
-        session.ui.lastError = nil
-        session.ui.osd = nil
-        session.ui.chromeVisible = true
-        session.model.phase = .idle
-        session.model.media = nil
-        FlayerPreferencesStore.shared.value = FlayerPreferences()
-        FlayerPreferencesStore.shared.value.interfaceTextSize = .standard
+        FlayerRenderFixture.resetSession(session)
+        FlayerRenderFixture.resetSharedSnapshotState()
     }
 
     /// Writes the rows of a scene: the files of the scene are played at the given times, every other file is not played at all.
@@ -111,9 +120,11 @@ final class FlayerRenderHomeFixture {
         case .many: specs = Self.many
         case .few: specs = Self.few
         case .first: specs = []
+        case .mixedRecents: specs = Self.mixedRecents
         }
-        // The notice about online matching is part of the few-titles picture only.
+        // The notice about online matching is part of the few-titles picture only (and dedicated online-notice surfaces).
         FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = scene != .few
+        FlayerPreferencesStore.shared.value.onlinePosterNoticeVersion = scene == .few ? 0 : FlayerPreferences.currentOnlinePosterNoticeVersion
         let now = Date().timeIntervalSince1970
         let chosen = Dictionary(specs.map { ($0.file, $0) }, uniquingKeysWith: { first, _ in first })
         for (file, url) in files {
@@ -137,8 +148,9 @@ enum FlayerRenderHome {
     private final class Flag: @unchecked Sendable { var done = false }
 
     /// Waits (spinning the run loop) until the model reflects the library, then seeds the posters. `whiteHero` gives the hero's title a
-    /// plain white poster (the contrast check).
-    static func prepare(_ session: FlayerSession, whiteHero: Bool = false, keyArt: Bool = false) {
+    /// plain white poster (the contrast check). `mixedRecents` seeds a row with a portrait poster, a landscape frame picture, and
+    /// unseeded placeholder tiles.
+    static func prepare(_ session: FlayerSession, whiteHero: Bool = false, keyArt: Bool = false, mixedRecents: Bool = false) {
         let store = session.home.model
         let flag = Flag()
         Task { @MainActor in
@@ -151,6 +163,22 @@ enum FlayerRenderHome {
             spins += 1
         }
         let model = store.model
+        if mixedRecents {
+            session.home.posters.clearSeeded()
+            for (index, title) in model.allTitles.enumerated() {
+                let image: NSImage?
+                switch index % 6 {
+                case 0: image = KeyArt.sunset.image(title: title.displayTitle)
+                case 1: image = FlayerRenderImages.poster(seed: 5, size: NSSize(width: 480, height: 270), playMark: false)
+                case 2: image = nil
+                case 3: image = poster(for: title)
+                case 4: image = FlayerRenderImages.poster(seed: 9, size: NSSize(width: 480, height: 270), playMark: false)
+                default: image = nil
+                }
+                if let image { session.home.posters.seed(image, forKey: title.key) }
+            }
+            return
+        }
         var special: [String: Int] = [:]
         if keyArt {
             if let hero = model.hero { special[hero.key] = 0 }

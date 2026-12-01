@@ -12,6 +12,8 @@ struct NASBrowserEnvironment {
     var makeClient: (MediaServerAccount) -> MediaServerClient
     var probe: (URL) async throws -> MediaServerClient.ServerInfo
     var dismiss: () -> Void
+    /// Mounted network & user FUSE volumes; tests pass fakes.
+    var mountedVolumes: () -> [URL] = { NetworkShareBrowser.mountedNetworkVolumes() }
     /// The remote drives (QuarkFS, PikPak); tests pass fakes.
     var drives: () -> [any RemoteDriveProvider] = { [] }
     var openApplication: (String) -> Void = { _ in }
@@ -19,6 +21,8 @@ struct NASBrowserEnvironment {
     var verifyWebDAV: (URL, String, String) async throws -> Void = { _, _, _ in }
     var storeWebDAVPassword: (FlayerWebDAVServer, String) throws -> Void = { _, _ in }
     var savedWebDAVServers: () -> [FlayerWebDAVServer] = { [] }
+    /// The browser's timers (listing phases, the finished-reading figure). Tests pass an immediate or a manual one.
+    var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     static func live(session: FlayerSession) -> NASBrowserEnvironment {
         NASBrowserEnvironment(
@@ -50,18 +54,18 @@ struct NASBrowserEnvironment {
 final class NASBrowserState: ObservableObject {
     enum Place: Hashable { case volume(URL), share(UUID), server(UUID), drive(String) }
     enum Target: Hashable { case folder(URL), library(String?), remote(RemoteDriveFolder) }
-    struct DriveRow: Identifiable, Equatable { let id: String; let title: String; let availability: RemoteDriveAvailability }
+    struct DriveRow: Identifiable, Equatable { let id: String; let title: String; let availability: RemoteDriveAvailability; var isStarting = false }
     struct Crumb: Hashable { let title: String; let target: Target }
     enum Form { case server, share, webdav }
     struct WebDAVDraft: Hashable { var name: String; var address: String; var isPikPak: Bool }
 
     @Published var selection: Place?
     @Published var path: [Crumb] = []
-    @Published private(set) var files: [NetworkShareEntry] = []
+    @Published private(set) var files: [NetworkShareEntry] = [] { didSet { if files != oldValue { filesChanged() } } }
     @Published private(set) var items: [MediaServerItem] = []
     @Published private(set) var resume: [MediaServerItem] = []
     @Published private(set) var totalItems = 0
-    @Published private(set) var loading = false
+    @Published private(set) var loading = false { didSet { if loading != oldValue { loadingChanged() } } }
     @Published var error: String?
     @Published private(set) var volumes: [URL] = []
     @Published private(set) var driveRows: [DriveRow] = []
@@ -73,8 +77,125 @@ final class NASBrowserState: ObservableObject {
     /// Leaving the add-server form (取消, the other form, any sidebar place) cancels its sign-in.
     @Published var form: Form? { didSet { if form != oldValue { cancelSignIn() } } }
     @Published private(set) var webDAVDraft = WebDAVDraft(name: "", address: "", isPikPak: false)
+    /// The filter field of the page header (a case- and width-insensitive substring of the file name).
+    @Published var filter = "" { didSet { if filter != oldValue, !seeding { pruneSelectionForCurrentFilter() } } }
+    /// Whether the compact-width filter field is expanded; owned here so Esc via the window monitor also closes it.
+    @Published var isFilterFieldOpen = false
+    /// What the folder area shows while a listing runs (spec 2.6).
+    @Published private(set) var phase: DriveListingPhase = .idle
+    /// A reload failed with a connection error: the last listing stays, dimmed, with a notice.
+    @Published private(set) var disconnected = false
+    /// Library watch states of the listed files, by library path (summary line).
+    @Published private(set) var watchStates: [String: DriveWatchState] = [:]
+    /// The session figures of the picture service (footnote, metered notice).
+    @Published private(set) var pictureStatus = DrivePictureSessionStatus()
+    /// The finished-reading figure of the footnote is showing (it goes after 6 s).
+    @Published private(set) var showsReadingDone = false
+    /// The history-off notice was answered (设置 opened, or the page left) for each host.
+    @Published private(set) var historyNoticeAnswered: Set<Int> = []
+    /// The selected videos of the folder (⌘-click, ⇧-click, ⌘A).
+    @Published private(set) var itemSelection = DriveSelection()
+    /// The video clicked or keyboard-focused last: the target of 标记为已看 / 未看 (⌘⇧U) while nothing is selected.
+    @Published private(set) var focusedID: URL?
+    /// True while a tile or row in the active grid/list holds SwiftUI keyboard focus.
+    var hasKeyboardItemFocus = false
+    /// Bumped when an arrow key starts navigation while no tile/row holds focus yet (after a mouse click or on entering a folder).
+    @Published private(set) var focusStartRequest = 0
+    /// Armed when a mouse click on a video opened its detail page: a second left mouse-down within the double-click interval closes detail and plays.
+    struct ArmedDriveDoubleClick: Equatable {
+        var entry: NetworkShareEntry
+        var ordered: [NetworkShareEntry]
+        var armedAt: Date
+    }
+    private(set) var armedDoubleClick: ArmedDriveDoubleClick?
+    /// Injected clock and interval for armed double-clicks; tests replace them.
+    var doubleClickClock: () -> Date = { Date() }
+    var doubleClickInterval: () -> TimeInterval = { NSEvent.doubleClickInterval }
+    /// How many tiles have a picture that could not be read (the drive sent no data, or the read failed): 重新读取画面 shows while there are some.
+    @Published private(set) var failedPictures = 0
+    /// Counts the arrangements of a large folder that landed (the page redraws with the new list).
+    @Published private(set) var arrangedRevision = 0
+    /// Bumped when a drive file plays successfully after a no-data picture state so an open detail page drops its notice and re-reads (tog:S2).
+    @Published private(set) var clearedNoDataRevision = 0
+    private(set) var clearedNoDataEntryID: URL?
+    /// Bumped when online lookup becomes allowed while the browser is mounted so open detail episode rows refresh stills in place (consent:N4).
+    @Published private(set) var onlineLookupAllowedRevision = 0
+    /// True while a DriveBrowserView is mounted on screen; prevents closed-browser policy updates from firing folder lookups (behaviour:F5).
+    private(set) var isBrowserMounted = false
+    /// Set when online lookup became allowed while the browser was closed so lookups start as soon as it reappears (behaviour:F5).
+    private var needsOnlineRefreshOnAppear = false
+    /// Set when `endBrowserSession()` cancelled an in-flight folder lookup so returning with an allowed policy restarts it once.
+    private var cancelledLookupNeedsRestart = false
+    private var lookupRunID: UInt64 = 0
+    /// Recently played drive items mapped from played/entry/stable URL -> (entryID, identity) for clearing no-data on playback start (tog:S2).
+    private var recentPlayedIdentities: [URL: (entryID: URL, identity: DriveFileIdentity)] = [:]
+    /// What is known of the folders listed in this session, by folder URL (video count, all watched).
+    @Published private(set) var folderFacts: [URL: DriveFolderFacts] = [:]
+    /// Episode titles of the current folder's series by episode number, when the online lookup gave them.
+    @Published private(set) var episodeTitles: [Int: String] = [:]
+    /// Opens the detail page of a video (`showDetail`; the session wires it). While it is nil a plain click on a video plays it.
+    var openDetail: ((NetworkShareEntry) -> Void)?
+    /// The detail page of a video of the folder: a level above its listing (root > folder > ... > detail). Set through `showDetail`.
+    @Published var detail: DriveDetailLevel?
+    /// Offscreen snapshots only: the settled reading the detail page photographs, instead of the lookups and pictures it would start.
+    var snapshotDetailFixture: TitleDetailFixture?
+    /// The title of the folder's recognised series, nil when it is not recognised.
+    var folderSeriesTitle: String? { folderQuery?.title }
+    /// Whether the library records history; marking is disabled while it does not (spec 4).
+    var recordsHistory: () -> Bool = { FlayerPreferencesStore.shared.value.persistHistory }
+    /// Current picture/lookup policy used by folder and detail online lookups; tests may override to stay isolated from shared preferences.
+    var lookupPolicy: () -> DrivePicturePolicy = { DrivePicturePolicy(preferences: FlayerPreferencesStore.shared.value, networkMediaOpen: false) }
+    private var lastAppliedPicturePolicy: DrivePicturePolicy?
+    /// Called when a watch-marking call is refused by the store (not due to history being off).
+    var onMarkRefused: (() -> Void)?
+    /// Offscreen snapshots only: the row drawn as hovered.
+    private(set) var snapshotHovered: URL?
+    /// Offscreen snapshots only: the item the folder is scrolled to (a folder of thousands photographed in the middle).
+    var snapshotScrollTarget: URL?
+    /// The services of the picture, watch and lookup seam; nil in tests that do not need them.
+    let services: DriveBrowserServices?
 
     private let environment: NASBrowserEnvironment
+    var sleepFunction: (Duration) async throws -> Void { environment.sleep }
+    private var phaseTask: Task<Void, Never>?
+    private var doneTask: Task<Void, Never>?
+    private var watchTask: Task<Void, Never>?
+    var currentWatchTask: Task<Void, Never>? { watchTask }
+    private var preparingDriveTokens: [String: UUID] = [:]
+    private var hasFullWatchBatch = false
+    private var needsWatchRefreshAfterFullBatch = false
+    var detailRefreshTask: Task<Void, Never>?
+    var detailRefreshSequence = 0
+    private var lookupTask: Task<Void, Never>?
+    var currentLookupTask: Task<Void, Never>? { lookupTask }
+    private var pictureModels: [URL: DriveTilePicture] = [:]
+    private var folderPictureModels: [URL: DriveFolderPicture] = [:]
+    private var snapshotPictures: [URL: (state: DrivePictureState, image: NSImage?)] = [:]
+    private var snapshotFolderBackdrops: [URL: NSImage] = [:]
+    private var parsedNames: [URL: ParsedMediaTitle] = [:]
+    private var entryLibraryPaths: [URL: String] = [:]
+    var entryStableURLs: [URL: URL] = [:]
+    private var failedPictureIDs = Set<URL>()
+    private(set) var visibleEntryIDs = Set<URL>()
+    private var entryOrders: [URL: Int] = [:]
+    private var entryOrdersRevision = 0
+    private var watchStatesRevision = 0
+    private var episodeTitlesRevision = 0
+    private var cachedSummary: (filesRevision: Int, arrangedRevision: Int, filter: String, watchRevision: Int, count: Int, value: DriveFolderSummary)?
+    private var cachedTitleWidths: (filesRevision: Int, arrangedRevision: Int, entryOrdersRevision: Int, filter: String, episodeTitlesRevision: Int, count: Int, firstID: URL?, lastID: URL?, scaleBucket: Int, language: FlayerL10n.Language, widths: [CGFloat])?
+    private var cachedRowTitleReserves: (filesRevision: Int, arrangedRevision: Int, entryOrdersRevision: Int, filter: String, episodeTitlesRevision: Int, count: Int, firstID: URL?, lastID: URL?, widthBucket: Int, columns: Int, scaleBucket: Int, language: FlayerL10n.Language, rows: [Bool])?
+    private(set) var titleWidthMeasureCountForTesting = 0
+    /// Incremented whenever navigation leaves the current folder so stale async results from an earlier folder are dropped.
+    private(set) var navigationGeneration = 0
+    /// The folder's recognised series, sent with every picture request of the folder (nil when it is not recognised).
+    private var folderQuery: DriveLookupQuery?
+    private var lastListing: (key: String, entries: [NetworkShareEntry])?
+    private var arranged: (input: DriveArrangeInput, entries: [NetworkShareEntry])?
+    private var awaitingFolderBatchReset = false
+    private(set) var filesRevision = 0
+    /// At most 60 picture requests of this browser are in the picture service's queue at a time (spec 3.2).
+    let requestGate = DriveRequestGate()
+    private var seeding = false
     private(set) var client: MediaServerClient?
     private var task: Task<Void, Never>?
     private var signIn: Task<Void, Never>?
@@ -87,19 +208,68 @@ final class NASBrowserState: ObservableObject {
     nonisolated static let posterPixelWidth = 264
     private(set) var mountedShares: [UUID: URL] = [:]
 
-    init(environment: NASBrowserEnvironment) { self.environment = environment }
+    init(environment: NASBrowserEnvironment, services: DriveBrowserServices? = nil) {
+        self.environment = environment
+        self.services = services
+    }
 
-    deinit { task?.cancel(); signIn?.cancel() }
+    deinit { task?.cancel(); signIn?.cancel(); phaseTask?.cancel(); doneTask?.cancel(); watchTask?.cancel(); detailRefreshTask?.cancel(); lookupTask?.cancel() }
 
-    func refreshVolumes() { volumes = NetworkShareBrowser.mountedNetworkVolumes() }
+    func refreshVolumes() { volumes = environment.mountedVolumes() }
+
+    /// The footnote shown below the file list: only while a listing is actually displayed, never while
+    /// loading or under any error/unavailable state.
+    var visibleFootnote: String? {
+        guard let note = footnote, !path.isEmpty, !loading, error == nil, driveIssue == nil else { return nil }
+        return note
+    }
 
     /// Offscreen snapshots only: puts the browser into a state without a network, a mounted volume or a server.
     func seedForSnapshot(selection: Place?, path: [Crumb] = [], files: [NetworkShareEntry] = [], items: [MediaServerItem] = [],
                          resume: [MediaServerItem] = [], totalItems: Int = 0, posters: [String: NSImage] = [:],
-                         driveRows: [DriveRow] = [], volumes: [URL] = [], footnote: String? = nil, error: String? = nil, form: Form? = nil) {
+                         driveRows: [DriveRow] = [], startingDrives: Set<String> = [], volumes: [URL] = [], footnote: String? = nil, error: String? = nil,
+                         driveIssue: RemoteDriveIssue? = nil, form: Form? = nil, phase: DriveListingPhase = .idle, loading: Bool = false,
+                         disconnected: Bool = false, watchStates: [String: DriveWatchState] = [:], pictureStatus: DrivePictureSessionStatus = DrivePictureSessionStatus(),
+                         showsReadingDone: Bool? = nil,
+                         filter: String = "", driveNote: String? = nil, pictures: [URL: DrivePictureState] = [:], selected: Set<URL> = [],
+                         hovered: URL? = nil, folderFacts: [URL: DriveFolderFacts] = [:], episodeTitles: [Int: String] = [:], failedPictures: Int = 0,
+                         folderBackdrops: [URL: NSImage] = [:]) {
+        seeding = true; defer { seeding = false }
+        self.snapshotHovered = hovered
+        self.folderFacts = folderFacts; self.episodeTitles = episodeTitles; self.episodeTitlesRevision &+= 1; self.invalidateTitleWidthCaches(); self.failedPictures = failedPictures
+        self.snapshotFolderBackdrops = folderBackdrops
+        folderPictureModels.values.forEach { $0.disappear() }; folderPictureModels = [:]
+        snapshotPictures = pictures.mapValues { state in
+            if case .picture(let picture) = state { return (state, DriveFrameDecoder.snapshotImage(picture)) }
+            return (state, nil)
+        }
+        self.filter = filter; self.isFilterFieldOpen = false; self.disconnected = disconnected; self.watchStates = watchStates; self.pictureStatus = pictureStatus
+        self.doneTask?.cancel(); self.doneTask = nil
+        self.awaitingFolderBatchReset = false
+        (services?.pictures as? FakeDrivePictureService)?.setStatus(pictureStatus)
+        watchStatesRevision &+= 1; cachedSummary = nil; entryLibraryPaths = [:]; entryStableURLs = [:]
+        hasFullWatchBatch = !files.isEmpty && !loading; needsWatchRefreshAfterFullBatch = false
+        detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+        self.driveNote = driveNote
+        self.loading = loading; self.phase = phase
         self.selection = selection; self.path = path; self.files = files; self.items = items; self.resume = resume
-        self.totalItems = totalItems; self.driveRows = driveRows; self.volumes = volumes
-        self.footnote = footnote; self.error = error; self.form = form
+        // merge:F2: compute slow-pause / showsReadingDone after selection & path are assigned so currentFolderRef matches this seed.
+        let slowPausedHere = pictureStatus.isPausedForSlowDrive(currentFolderRef?.source.driveID)
+        self.showsReadingDone = showsReadingDone ?? (!pictureStatus.isReading && !slowPausedHere && !pictureStatus.readFailures.isEmpty)
+        self.totalItems = totalItems
+        preparingDriveTokens = [:]
+        for id in startingDrives { preparingDriveTokens[id] = UUID() }
+        self.driveRows = driveRows.map { row in
+            var row = row
+            if startingDrives.contains(row.id) { row.isStarting = true }
+            else if row.isStarting { preparingDriveTokens[row.id] = UUID() }
+            return row
+        }
+        self.volumes = volumes
+        self.footnote = footnote; self.error = error; self.driveIssue = driveIssue; self.form = form
+        var selection = DriveSelection()
+        for id in selected { selection.toggle(id) }
+        self.itemSelection = selection
         for (id, image) in posters {
             posterCache.insert(image, cost: Int(image.size.width * image.size.height * 4), for: Self.posterKey(id))
         }
@@ -112,10 +282,19 @@ final class NASBrowserState: ObservableObject {
     // MARK: Remote drives
 
     func refreshDrives() {
-        driveRows = environment.drives().map { DriveRow(id: $0.id, title: $0.displayName, availability: $0.availability) }
-            .filter { $0.availability != .hidden }
+        driveRows = environment.drives().map {
+            DriveRow(id: $0.id, title: $0.displayName, availability: $0.availability, isStarting: preparingDriveTokens[$0.id] != nil)
+        }
+        .filter { $0.availability != .hidden }
         // The drive that is open was removed (a server removed in settings while the sheet is open).
         if case .drive(let id)? = selection, !driveRows.contains(where: { $0.id == id }) { begin(nil) }
+    }
+
+    private func syncStartingDriveRows() {
+        for index in driveRows.indices {
+            let starting = preparingDriveTokens[driveRows[index].id] != nil
+            if driveRows[index].isStarting != starting { driveRows[index].isStarting = starting }
+        }
     }
 
     private func drive(_ id: String) -> (any RemoteDriveProvider)? { environment.drives().first { $0.id == id } }
@@ -123,11 +302,11 @@ final class NASBrowserState: ObservableObject {
     func selectDrive(_ id: String) {
         guard let provider = drive(id) else { return }
         begin(.drive(id))
-        footnote = provider.footnote
         switch provider.availability {
         case .hidden: break
         case .needsAttention(let issue): driveIssue = issue
         case .ready:
+            footnote = provider.footnote
             path = [Crumb(title: provider.displayName, target: .remote(provider.rootFolder))]
             loadRemote(provider, provider.rootFolder)
         }
@@ -210,26 +389,61 @@ final class NASBrowserState: ObservableObject {
 
     private func loadRemote(_ provider: any RemoteDriveProvider, _ folder: RemoteDriveFolder) {
         task?.cancel()
-        loading = true; error = nil; driveIssue = nil; files = []
-        driveNote = provider.preparingNote
+        let key = folder.url.absoluteString
+        let keeps = lastListing?.key == key
+        loading = true; error = nil; driveIssue = nil
+        if !keeps {
+            navigationGeneration &+= 1
+            resetPictureBatchForNavigation()
+            lastListing = nil; arranged = nil; entryOrders = [:]; disconnected = false
+            watchTask?.cancel(); watchTask = nil; hasFullWatchBatch = false; needsWatchRefreshAfterFullBatch = false
+            detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+            cancelLookup()
+            files = []
+            if !watchStates.isEmpty { watchStates = [:]; watchStatesRevision &+= 1; cachedSummary = nil }
+        }
+        let generation = navigationGeneration
+        let preparingToken: UUID?
+        if let note = provider.preparingNote {
+            let token = UUID()
+            preparingToken = token
+            preparingDriveTokens[provider.id] = token
+            syncStartingDriveRows()
+            driveNote = note
+        } else {
+            preparingToken = nil
+            if preparingDriveTokens.removeValue(forKey: provider.id) != nil { syncStartingDriveRows() }
+            driveNote = nil
+        }
         task = Task { [weak self] in
+            defer {
+                if let self, let token = preparingToken, self.preparingDriveTokens[provider.id] == token {
+                    self.preparingDriveTokens.removeValue(forKey: provider.id)
+                    self.syncStartingDriveRows()
+                }
+            }
             do {
                 let entries = try await provider.list(folder)
-                guard let self, !Task.isCancelled else { return }
-                self.files = entries; self.loading = false; self.driveNote = nil
+                guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+                self.files = entries; self.loading = false; self.driveNote = nil; self.disconnected = false
+                self.lastListing = (key, entries)
+                self.footnote = provider.footnote
+                self.folderListed()
             } catch is CancellationError {
             } catch {
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
                 self.loading = false; self.driveNote = nil
+                if keeps, DriveFolderNotices.isConnectionLoss(error) { self.disconnected = true; return }
+                self.footnote = nil
                 self.driveIssue = (error as? FlayerError).flatMap { provider.issue(for: $0) }
                 self.error = self.driveIssue?.message ?? Self.message(error)
             }
         }
     }
 
-    /// The listed siblings become the queue (each through the provider) and the chosen file opens.
-    private func playRemote(_ entry: NetworkShareEntry, provider: any RemoteDriveProvider) {
-        let siblings = files.filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }
+    /// The listed siblings (or the given queue) become the queue (each through the provider) and the chosen file opens.
+    private func playRemote(_ entry: NetworkShareEntry, provider: any RemoteDriveProvider, queue given: [NetworkShareEntry]? = nil, fromStart: Bool = false) {
+        let siblings = (given ?? files).filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }
         guard PlaylistStore.isPlaylistFile(entry.url) == false else { return }
         task?.cancel()
         loading = true; error = nil
@@ -245,7 +459,10 @@ final class NASBrowserState: ObservableObject {
                     if let index = queue.firstIndex(where: { $0.url == chosen.url }) { self.environment.playlist.setCurrent(queue[index]) }
                 }
                 self.loading = false
-                self.environment.open(.init(source: .url(chosen.url)))
+                self.rememberPlaybackIdentity(for: entry, playedURL: chosen.url)
+                // Pause running drive picture reads before playback opens so they stop competing with playback start.
+                self.services?.pictures.apply(DrivePicturePolicy(preferences: FlayerPreferencesStore.shared.value, networkMediaOpen: true))
+                self.environment.open(.init(source: .url(chosen.url), startTime: fromStart ? 0 : nil))
                 self.environment.dismiss()
             } catch is CancellationError {
             } catch {
@@ -319,6 +536,7 @@ final class NASBrowserState: ObservableObject {
             guard let provider = drive(id) else { begin(nil); return }
             switch entry.kind {
             case .folder:
+                filter = ""; isFilterFieldOpen = false
                 let folder = RemoteDriveFolder(url: entry.url, itemID: entry.itemID)
                 path.append(Crumb(title: entry.name, target: .remote(folder)))
                 loadRemote(provider, folder)
@@ -331,6 +549,7 @@ final class NASBrowserState: ObservableObject {
         guard entry.url.isFileURL else { return }
         switch entry.kind {
         case .folder:
+            filter = ""; isFilterFieldOpen = false
             path.append(Crumb(title: entry.name, target: .folder(entry.url)))
             loadFolder(entry.url)
         case .media: play(entry)
@@ -341,28 +560,57 @@ final class NASBrowserState: ObservableObject {
     /// The listed siblings become the queue and the chosen file opens as itself, so
     /// the coordinator does not rescan the share folder on the main actor. A playlist
     /// file opens as it does from Finder: parsed into the queue (a .cue sheet stays media).
-    func play(_ entry: NetworkShareEntry) {
+    func play(_ entry: NetworkShareEntry, queue given: [NetworkShareEntry]? = nil, fromStart: Bool = false) {
         if PlaylistStore.isPlaylistFile(entry.url) {
             environment.open(FlayerExternalOpenService.request(forLocal: [entry.url]))
         } else {
-            let siblings = files.filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }.map { MediaSource(url: $0.url) }
+            rememberPlaybackIdentity(for: entry, playedURL: entry.url)
+            let siblings = (given ?? files).filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }.map { MediaSource(url: $0.url) }
             if !siblings.isEmpty { environment.playlist.load(sources: siblings) }
-            environment.open(.init(source: .url(entry.url)))
+            environment.open(.init(source: .url(entry.url), startTime: fromStart ? 0 : nil))
         }
         environment.dismiss()
     }
 
+    /// Plays `entry` with `queue` (default: the listed siblings) as the queue, from the saved position or from the start.
+    func playQueue(_ entry: NetworkShareEntry, queue: [NetworkShareEntry]?, fromStart: Bool) {
+        if case .drive(let id)? = selection {
+            guard let provider = drive(id) else { begin(nil); return }
+            playRemote(entry, provider: provider, queue: queue, fromStart: fromStart)
+        } else {
+            guard entry.url.isFileURL else { return }
+            play(entry, queue: queue, fromStart: fromStart)
+        }
+    }
+
     private func loadFolder(_ folder: URL) {
         task?.cancel()
-        loading = true; error = nil; files = []
+        let key = folder.absoluteString
+        let keeps = lastListing?.key == key
+        loading = true; error = nil
+        if !keeps {
+            navigationGeneration &+= 1
+            resetPictureBatchForNavigation()
+            lastListing = nil; arranged = nil; entryOrders = [:]; disconnected = false
+            watchTask?.cancel(); watchTask = nil; hasFullWatchBatch = false; needsWatchRefreshAfterFullBatch = false
+            detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+            cancelLookup()
+            files = []
+            if !watchStates.isEmpty { watchStates = [:]; watchStatesRevision &+= 1; cachedSummary = nil }
+        }
+        let generation = navigationGeneration
         task = Task { [weak self] in
             do {
                 let entries = try await NetworkShareBrowser.list(folder)
-                guard let self, !Task.isCancelled else { return }
-                self.files = entries; self.loading = false
+                guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+                self.files = entries; self.loading = false; self.disconnected = false
+                self.lastListing = (key, entries)
+                self.folderListed()
             } catch {
-                guard let self, !Task.isCancelled else { return }
-                self.loading = false; self.error = Self.message(error)
+                guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+                self.loading = false
+                if keeps, DriveFolderNotices.isConnectionLoss(error) { self.disconnected = true; return }
+                self.error = Self.message(error)
             }
         }
     }
@@ -512,11 +760,973 @@ final class NASBrowserState: ObservableObject {
         }
     }
 
+    // MARK: Levels of the page (spec 1.1: root -> source -> folder ...)
+
+    /// The root level: the sources, no form open.
+    var isRoot: Bool { selection == nil && form == nil }
+
+    /// The title of the level shown: the open folder, else the source (a source that cannot list has no folder), else the form.
+    var levelTitle: String {
+        if let form { return Self.formTitle(form, draft: webDAVDraft) }
+        if let last = path.last { return last.title }
+        switch selection {
+        case .drive(let id)?: return driveRows.first { $0.id == id }?.title ?? ""
+        default: return ""
+        }
+    }
+
+    /// Titles of the levels below the root, as the breadcrumb lists them (a source that cannot list still names itself).
+    var levelTitles: [String] {
+        if form != nil { return [] }
+        if !path.isEmpty { return path.map(\.title) }
+        if case .drive(let id)? = selection, let row = driveRows.first(where: { $0.id == id }) { return [row.title] }
+        return []
+    }
+
+    static func formTitle(_ form: Form, draft: WebDAVDraft) -> String {
+        switch form {
+        case .server: return FL("添加 Jellyfin / Emby 服务器")
+        case .share: return FL("添加 SMB 共享")
+        case .webdav: return draft.isPikPak ? "PikPak" : FL("添加 WebDAV 服务器")
+        }
+    }
+
+    /// The title of the level one step up (the back button's label): the parent folder, else the root.
+    var parentTitle: String {
+        let titles = levelTitles
+        if form == nil, titles.count >= 2 { return titles[titles.count - 2] }
+        return FL("NAS 与媒体库")
+    }
+
+    /// Escape closes an open drive detail page, else clears the filter (and compact filter bar), else clears the selection,
+    /// else lets the host close the overlay or forward to the window.
+    @discardableResult
+    func handleEscape(host: DriveBrowserHost = .overlay) -> Bool {
+        if detail != nil {
+            closeDetail()
+            return true
+        }
+        switch DriveKeyboard.effect(of: .escape, focused: nil, filter: filter, hasSelection: !itemSelection.isEmpty, host: host) {
+        case .clearFilter:
+            filter = ""
+            isFilterFieldOpen = false
+            return true
+        case .clearSelection:
+            clearSelection()
+            return true
+        case .closeOverlay, .nothing, .openFocused, .playFocused, .goUp, .focusFilter:
+            if isFilterFieldOpen {
+                isFilterFieldOpen = false
+                return true
+            }
+            return false
+        }
+    }
+
+    func setFocusedID(_ id: URL?) {
+        if focusedID != id { focusedID = id }
+    }
+
+    func requestInitialItemFocus() {
+        focusStartRequest &+= 1
+    }
+
+    func disarmDoubleClick() { armedDoubleClick = nil }
+
+    /// Consumes the second left mouse-down of a double-click that opened the detail level: closes detail and returns the entry to play.
+    func takeDoubleClickPlay(clickCount: Int) -> (entry: NetworkShareEntry, ordered: [NetworkShareEntry])? {
+        guard let armed = armedDoubleClick else { return nil }
+        armedDoubleClick = nil
+        guard clickCount >= 2,
+              detail?.entry == armed.entry,
+              doubleClickClock().timeIntervalSince(armed.armedAt) <= doubleClickInterval() else { return nil }
+        closeDetail()
+        return (armed.entry, armed.ordered)
+    }
+
+    /// Back to the sources.
+    func goRoot() { begin(nil) }
+
+    /// One level up: the parent folder, or the root from a source's first level and from a form. Cancels a running listing.
+    func goUp() {
+        armedDoubleClick = nil
+        if detail != nil { detail = nil; return }
+        if form != nil || path.count <= 1 { goRoot() } else { navigate(to: path.count - 2) }
+    }
+
+    /// The folder being listed, as the seam names it (nil for Jellyfin / Emby and for the root).
+    var currentFolderRef: DriveFolderRef? {
+        guard let target = path.last?.target else { return nil }
+        switch (target, selection) {
+        case (.remote(let folder), .drive(let id)?): return DriveFolderRef(source: .remote(driveID: id), url: folder.url, itemID: folder.itemID)
+        case (.folder(let url), .share(let id)?): return DriveFolderRef(source: .share(id), url: url)
+        case (.folder(let url), .volume(let mount)?): return DriveFolderRef(source: .volume(mount), url: url)
+        default: return nil
+        }
+    }
+
+    /// The stable URL of a listed media entry, cached per folder listing revision.
+    func stableURL(of entry: NetworkShareEntry) -> URL? {
+        guard entry.kind == .media else { return nil }
+        if let cached = entryStableURLs[entry.id] { return cached }
+        guard let services, let folder = currentFolderRef,
+              let stable = services.listing.stableSource(for: entry, in: folder) else { return nil }
+        entryStableURLs[entry.id] = stable.url
+        if entryLibraryPaths[entry.id] == nil {
+            entryLibraryPaths[entry.id] = DriveFileIdentity.libraryPath(for: stable)
+        }
+        return stable.url
+    }
+
+    /// The library path of a listed file, cached per folder listing revision.
+    func libraryPath(of entry: NetworkShareEntry) -> String? {
+        guard entry.kind == .media else { return nil }
+        if let cached = entryLibraryPaths[entry.id] { return cached }
+        guard let services, let folder = currentFolderRef,
+              let stable = services.listing.stableSource(for: entry, in: folder) else { return nil }
+        entryStableURLs[entry.id] = stable.url
+        let path = DriveFileIdentity.libraryPath(for: stable)
+        entryLibraryPaths[entry.id] = path
+        return path
+    }
+
+    /// What the arranged list of the page is made from now (the folder's listing, the sort, the filter, the subtitle switch).
+    func arrangementInput(sort: DriveBrowserSort, showsSubtitles: Bool) -> DriveArrangeInput {
+        DriveArrangeInput(filesRevision: filesRevision, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+    }
+
+    /// The listed entries as the page shows them: ordered, filtered, subtitles only when asked for. Up to 500 entries this is computed here; a
+    /// larger folder is arranged on a background task (`arrange`) and this returns the last arrangement of the same folder until it lands, never
+    /// showing entries from an earlier folder or sorting 5000 names on the main actor. Offscreen pictures are photographed settled, so they arrange in place.
+    func visibleEntries(sort: DriveBrowserSort, showsSubtitles: Bool) -> [NetworkShareEntry] {
+        let input = arrangementInput(sort: sort, showsSubtitles: showsSubtitles)
+        if let arranged, arranged.input == input { return arranged.entries }
+        if !DriveEntryArranger.isLarge(files.count) || FlayerSnapshotMode.isActive || seeding {
+            let entries = DriveBrowserOrdering.visible(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+            arranged = (input, entries)
+            rebuildEntryOrders(entries)
+            return entries
+        }
+        if let arranged, arranged.input.filesRevision == filesRevision { return arranged.entries }
+        return []
+    }
+
+    /// The display order index of `entry` in the current arranged list (O(1), avoiding per-body `enumerated()` allocations).
+    func order(of entry: NetworkShareEntry) -> Int { entryOrders[entry.id] ?? 0 }
+
+    private func rebuildEntryOrders(_ entries: [NetworkShareEntry]) {
+        var orders: [URL: Int] = Dictionary(minimumCapacity: entries.count)
+        for (index, entry) in entries.enumerated() { orders[entry.id] = index }
+        entryOrders = orders
+        entryOrdersRevision &+= 1
+    }
+
+    /// A large folder whose arrangement for these inputs has not landed yet: the page shows a spinner, not an empty folder.
+    func isArranging(sort: DriveBrowserSort, showsSubtitles: Bool) -> Bool {
+        DriveEntryArranger.isLarge(files.count) && arranged?.input != arrangementInput(sort: sort, showsSubtitles: showsSubtitles)
+    }
+
+    /// Arranges the folder off the main actor (the page runs it whenever the listing, the sort, the filter or the subtitle switch changes). A
+    /// newer request replaces an older one; the result is dropped when the inputs moved on meanwhile.
+    func arrange(sort: DriveBrowserSort, showsSubtitles: Bool) async {
+        let input = arrangementInput(sort: sort, showsSubtitles: showsSubtitles)
+        if arranged?.input == input { return }
+        let entries = await DriveEntryArranger.arrange(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+        guard !Task.isCancelled, arrangementInput(sort: sort, showsSubtitles: showsSubtitles) == input else { return }
+        arranged = (input, entries)
+        rebuildEntryOrders(entries)
+        arrangedRevision &+= 1
+        cachedSummary = nil
+    }
+
+    /// The entries as the page shows them with the saved sort and subtitle switch (what the menu items act on).
+    func preferredVisibleEntries() -> [NetworkShareEntry] {
+        let preferences = FlayerPreferencesStore.shared.value
+        return visibleEntries(sort: preferences.driveBrowserSort, showsSubtitles: preferences.driveBrowserShowsSubtitles)
+    }
+
+    func summary(of entries: [NetworkShareEntry]) -> DriveFolderSummary {
+        if let cached = cachedSummary,
+           cached.filesRevision == filesRevision,
+           cached.arrangedRevision == arrangedRevision,
+           cached.filter == filter,
+           cached.watchRevision == watchStatesRevision,
+           cached.count == entries.count {
+            return cached.value
+        }
+        let value = DriveFolderSummary.make(entries: entries) { [self] entry in
+            libraryPath(of: entry).flatMap { watchStates[$0] }?.phase
+        }
+        cachedSummary = (filesRevision, arrangedRevision, filter, watchStatesRevision, entries.count, value)
+        return value
+    }
+
+    private func invalidateTitleWidthCaches() {
+        cachedTitleWidths = nil
+        cachedRowTitleReserves = nil
+    }
+
+    /// Decides per grid row (chunked by `columns`) whether any tile title in that row needs two lines at the real
+    /// `tileTitleWidth`, caching single-line title widths separately from `(widthBucket, columns)` so live window
+    /// resizing never re-measures text per frame (look:F1, t25-fix2:S2).
+    func rowReservesSecondTitleLine(for entries: [NetworkShareEntry], columns: Int, tileTitleWidth: CGFloat, textScale: CGFloat) -> [Bool] {
+        guard !entries.isEmpty else { return [] }
+        let cols = max(1, columns)
+        let rowCount = (entries.count + cols - 1) / cols
+        guard tileTitleWidth > 0 else { return Array(repeating: false, count: rowCount) }
+        let widthBucket = Int(tileTitleWidth.rounded(.down))
+        let scaleBucket = Int((textScale * 100).rounded())
+        let language = FlayerL10n.current
+        let firstID = entries.first?.id
+        let lastID = entries.last?.id
+        if let cached = cachedRowTitleReserves,
+           cached.filesRevision == filesRevision,
+           cached.arrangedRevision == arrangedRevision,
+           cached.entryOrdersRevision == entryOrdersRevision,
+           cached.filter == filter,
+           cached.episodeTitlesRevision == episodeTitlesRevision,
+           cached.count == entries.count,
+           cached.firstID == firstID,
+           cached.lastID == lastID,
+           cached.widthBucket == widthBucket,
+           cached.columns == cols,
+           cached.scaleBucket == scaleBucket,
+           cached.language == language {
+            return cached.rows
+        }
+        let widths: [CGFloat]
+        if let cached = cachedTitleWidths,
+           cached.filesRevision == filesRevision,
+           cached.arrangedRevision == arrangedRevision,
+           cached.entryOrdersRevision == entryOrdersRevision,
+           cached.filter == filter,
+           cached.episodeTitlesRevision == episodeTitlesRevision,
+           cached.count == entries.count,
+           cached.firstID == firstID,
+           cached.lastID == lastID,
+           cached.scaleBucket == scaleBucket,
+           cached.language == language {
+            widths = cached.widths
+        } else {
+            let titles = entries.map { itemData(for: $0).title }
+            widths = DriveGridMetrics.titleWidths(titles: titles, textScale: textScale)
+            titleWidthMeasureCountForTesting &+= 1
+            cachedTitleWidths = (filesRevision, arrangedRevision, entryOrdersRevision, filter, episodeTitlesRevision, entries.count, firstID, lastID, scaleBucket, language, widths)
+        }
+        let rows = DriveGridMetrics.rowReservesSecondTitleLine(titleWidths: widths, columns: cols, titleWidth: tileTitleWidth)
+        cachedRowTitleReserves = (filesRevision, arrangedRevision, entryOrdersRevision, filter, episodeTitlesRevision, entries.count, firstID, lastID, widthBucket, cols, scaleBucket, language, rows)
+        return rows
+    }
+
+    func entryAppeared(_ id: URL) { visibleEntryIDs.insert(id) }
+    func entryDisappeared(_ id: URL) { visibleEntryIDs.remove(id) }
+
+    // MARK: Watch state, picture status, timers
+
+    /// Reads the library state of the listed files (initial folder batch; stale results from an earlier folder are dropped).
+    func refreshWatchStates() {
+        guard let services, let folder = currentFolderRef else { return }
+        if loading && lastListing?.key != folder.url.absoluteString { return }
+        let paths = files.filter { $0.kind == .media }.compactMap { libraryPath(of: $0) }
+        watchTask?.cancel()
+        watchTask = nil
+        needsWatchRefreshAfterFullBatch = false
+        guard !paths.isEmpty else {
+            if lastListing?.key == folder.url.absoluteString { hasFullWatchBatch = true }
+            if !watchStates.isEmpty { watchStates = [:]; watchStatesRevision &+= 1; cachedSummary = nil }
+            recordFolderFacts()
+            return
+        }
+        let generation = navigationGeneration
+        watchTask = Task { [weak self] in
+            let states = await services.watch.watchStates(for: paths)
+            guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+            self.watchTask = nil
+            self.hasFullWatchBatch = true
+            if self.watchStates != states {
+                self.watchStates = states
+                self.watchStatesRevision &+= 1
+                self.cachedSummary = nil
+            }
+            self.recordFolderFacts()
+            self.refreshDetail()
+            if self.needsWatchRefreshAfterFullBatch {
+                self.needsWatchRefreshAfterFullBatch = false
+                self.refreshVisibleWatchStates()
+            }
+        }
+    }
+
+    /// After the first folder batch, library change notifications refresh watch states for visible paths only (spec 8),
+    /// falling back to the full folder when no view is tracking visible entries. Never cancels an in-flight first full batch.
+    func refreshVisibleWatchStates() {
+        guard let services, let folder = currentFolderRef else { return }
+        if loading && lastListing?.key != folder.url.absoluteString { return }
+        if !hasFullWatchBatch {
+            if watchTask != nil {
+                needsWatchRefreshAfterFullBatch = true
+                return
+            }
+            refreshWatchStates()
+            return
+        }
+        guard !visibleEntryIDs.isEmpty else { refreshWatchStates(); return }
+        var ids = visibleEntryIDs
+        if let detailID = detail?.entry.id { ids.insert(detailID) }
+        let paths = files.filter { $0.kind == .media && ids.contains($0.id) }.compactMap { libraryPath(of: $0) }
+        guard !paths.isEmpty else { return }
+        watchTask?.cancel()
+        let generation = navigationGeneration
+        watchTask = Task { [weak self] in
+            let updated = await services.watch.watchStates(for: paths)
+            guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+            self.watchTask = nil
+            var merged = self.watchStates
+            for path in paths {
+                if let state = updated[path] { merged[path] = state } else { merged.removeValue(forKey: path) }
+            }
+            if self.watchStates != merged {
+                self.watchStates = merged
+                self.watchStatesRevision &+= 1
+                self.cachedSummary = nil
+            }
+            self.recordFolderFacts()
+            self.refreshDetail()
+        }
+    }
+
+    /// Follows the picture service's figures while the page is on screen (the caller's task; cancelling it stops the stream).
+    func followPictureStatus() async {
+        guard let services else { return }
+        for await status in services.pictures.statusUpdates() { pictureStatusChanged(status) }
+    }
+
+    /// Follows library changes (a mark, playback saving a position) while the page is on screen.
+    func followWatchChanges() async {
+        guard let services else { return }
+        for await _ in await services.watch.changes() { refreshVisibleWatchStates() }
+    }
+
+    private func resetPictureBatchForNavigation() {
+        doneTask?.cancel(); doneTask = nil; showsReadingDone = false
+        let serviceStatus = services?.pictures.status
+        let serviceWillBroadcastReset = (serviceStatus?.driveReadsTotal ?? 0) > 0
+            || !(serviceStatus?.readFailures.isEmpty ?? true)
+        services?.pictures.resetFolderBatch()
+        pictureStatus.driveReadsFinished = 0
+        pictureStatus.driveReadsTotal = 0
+        pictureStatus.readFailures = DrivePictureFailureCounts()
+        awaitingFolderBatchReset = serviceWillBroadcastReset
+    }
+
+    func pictureStatusChanged(_ status: DrivePictureSessionStatus) {
+        if awaitingFolderBatchReset {
+            if status.driveReadsTotal == 0 && status.readFailures.isEmpty {
+                awaitingFolderBatchReset = false
+            } else {
+                // Drop stale buffered events from the previous folder until the reset status arrives (code:N4).
+                return
+            }
+        }
+        let slowPausedHere = status.isPausedForSlowDrive(currentFolderRef?.source.driveID)
+        let finished = pictureStatus.isReading && !status.isReading && status.driveReadsTotal > 0 && !slowPausedHere
+        let hasRememberedFailures = !status.isReading && !slowPausedHere && !status.readFailures.isEmpty && !isRoot && !path.isEmpty && detail == nil
+        pictureStatus = status
+        if status.isReading || slowPausedHere {
+            doneTask?.cancel(); doneTask = nil; showsReadingDone = false
+            return
+        }
+        if finished {
+            showsReadingDone = true
+            doneTask?.cancel()
+            doneTask = nil
+            // Keep the finished summary visible while the folder stays open whenever any read ended without a frame.
+            guard status.readFailures.isEmpty else { return }
+            let sleep = environment.sleep
+            doneTask = Task { [weak self] in
+                do { try await sleep(DriveFootnote.doneDuration) } catch { return }
+                self?.showsReadingDone = false
+            }
+        } else if hasRememberedFailures {
+            doneTask?.cancel()
+            doneTask = nil
+            showsReadingDone = true
+        } else if status.readFailures.isEmpty && status.driveReadsTotal == 0 {
+            doneTask?.cancel()
+            doneTask = nil
+            showsReadingDone = false
+        }
+    }
+
+    /// Re-evaluates whether the persistent failure footnote should be visible after returning from a detail page (code:N1).
+    func syncRememberedFailureFootnote() {
+        let slowPausedHere = pictureStatus.isPausedForSlowDrive(currentFolderRef?.source.driveID)
+        if !pictureStatus.isReading && !slowPausedHere && !pictureStatus.readFailures.isEmpty && !isRoot && !path.isEmpty && detail == nil {
+            doneTask?.cancel(); doneTask = nil
+            showsReadingDone = true
+        }
+    }
+
+    func allowMeteredReads() { services?.pictures.allowMeteredReadsForSession() }
+
+    func answerHistoryNotice(host: DriveBrowserHost) { historyNoticeAnswered.insert(host == .page ? 0 : 1) }
+    func historyNoticeIsAnswered(host: DriveBrowserHost) -> Bool { historyNoticeAnswered.contains(host == .page ? 0 : 1) }
+
+    /// 将本文件夹全部标记为已看 / 未看: the direct videos of the folder, not the subfolders. Nothing happens with history off.
+    func markFolder(watched: Bool) {
+        guard recordsHistory(), let services, let folder = currentFolderRef else { return }
+        let sources = files.filter { $0.kind == .media }.compactMap { services.listing.stableSource(for: $0, in: folder) }
+        guard !sources.isEmpty else { return }
+        let generation = navigationGeneration
+        Task { [weak self] in
+            let result = await services.watch.setWatched(sources, watched: watched)
+            guard let self, !result.historyOff else { return }
+            if result.marked.isEmpty {
+                if !result.notMarked.isEmpty { self.onMarkRefused?() }
+                return
+            }
+            guard self.navigationGeneration == generation else { return }
+            self.refreshWatchStates()
+        }
+    }
+
+    // MARK: Grid and list: items, selection, pictures, marking (spec 2.3 - 2.5, 3.2, 4)
+
+    /// A listing arrived: remember the folder's facts, read the watch states, count remembered failures, and identify the series.
+    private func folderListed() {
+        recordFolderFacts()
+        refreshWatchStates()
+        recountRememberedFailuresForCurrentFolder()
+        identifyFolder()
+    }
+
+    /// Counts already-remembered failures for the current folder's videos (and kept failed tile models on remount)
+    /// outside view-body evaluation so the failure footnote stays accurate without mutating during layout (code:S1, code:N2).
+    private func recountRememberedFailuresForCurrentFolder() {
+        guard !FlayerSnapshotMode.isActive, snapshotPictures.isEmpty,
+              let services, let folder = currentFolderRef, folder.source.isRemote else { return }
+        var identities: [DriveFileIdentity] = []
+        var seen = Set<String>()
+        var known: [DriveFileIdentity: DrivePictureFailure] = [:]
+        for model in pictureModels.values {
+            guard let failure = DriveTilePicture.countableFailure(in: model.state) else { continue }
+            let id = model.request.identity
+            known[id] = failure
+            if seen.insert(id.cacheKey).inserted { identities.append(id) }
+        }
+        for entry in files where DriveItemKind(entry) == .video {
+            guard let stable = services.listing.stableSource(for: entry, in: folder) else { continue }
+            let id = DriveFileIdentity(entry: entry, stable: stable, source: folder.source)
+            if seen.insert(id.cacheKey).inserted { identities.append(id) }
+        }
+        guard !identities.isEmpty else { return }
+        services.pictures.recordRememberedFailures(identities, known: known)
+    }
+
+    /// The entries changed: drop what is no longer listed (selection, pictures, parsed names).
+    private func filesChanged() {
+        filesRevision &+= 1
+        cachedSummary = nil
+        entryLibraryPaths = [:]
+        entryStableURLs = [:]
+        detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+        let valid = Set(files.map(\.id))
+        visibleEntryIDs.formIntersection(valid)
+        if let detail, !valid.contains(detail.entry.id) { self.detail = nil; self.armedDoubleClick = nil }
+        pruneSelectionForCurrentFilter()
+        if let focusedID, !valid.contains(focusedID) { self.focusedID = nil }
+        for id in pictureModels.keys where !valid.contains(id) { pictureModels[id]?.disappear(); pictureModels[id] = nil }
+        for id in folderPictureModels.keys where !valid.contains(id) { folderPictureModels[id]?.disappear(); folderPictureModels[id] = nil }
+        for id in parsedNames.keys where !valid.contains(id) { parsedNames[id] = nil }
+        failedPictureIDs.formIntersection(valid)
+        if failedPictures != failedPictureIDs.count { failedPictures = failedPictureIDs.count }
+    }
+
+    func pruneSelection(showsSubtitles: Bool = false) {
+        _ = showsSubtitles // subtitle entries are never selectable
+        pruneSelectionForCurrentFilter()
+    }
+
+    private func pruneSelectionForCurrentFilter() {
+        guard !itemSelection.isEmpty else { return }
+        let visibleMedia = Set(files.filter { DriveItemKind($0).isMedia && DriveBrowserOrdering.matches($0.name, filter: filter) }.map(\.id))
+        itemSelection.prune(keeping: visibleMedia)
+    }
+
+    /// The names of the folders above the current one, the farthest first (the parser's context).
+    private var parentNames: [String] { Array(path.dropFirst().map(\.title)) }
+
+    private func parsed(_ entry: NetworkShareEntry) -> ParsedMediaTitle {
+        if let known = parsedNames[entry.id] { return known }
+        let result = MediaTitleParser.parse(name: entry.name, isFolder: false, parents: parentNames)
+        parsedNames[entry.id] = result
+        return result
+    }
+
+    /// The episode number a video's name stands for, nil for a film or an unrecognised name.
+    func episode(of entry: NetworkShareEntry) -> Int? {
+        guard DriveItemKind(entry) == .video else { return nil }
+        return parsed(entry).episode
+    }
+
+    func watchState(of entry: NetworkShareEntry) -> DriveWatchState? { libraryPath(of: entry).flatMap { watchStates[$0] } }
+
+    /// Everything a tile or row of `entry` shows.
+    func itemData(for entry: NetworkShareEntry) -> DriveItemData {
+        let info = DriveItemKind(entry) == .video ? parsed(entry) : nil
+        let episode = info?.episode
+        return DriveItemData.make(entry: entry, episode: episode, episodeTitle: episode.flatMap { episodeTitles[$0] },
+                                  parsedEpisodeTitle: info?.episodeTitle,
+                                  watch: watchState(of: entry), folder: folderFacts[entry.url])
+    }
+
+    private func recordFolderFacts() {
+        guard let folder = currentFolderRef, lastListing?.key == folder.url.absoluteString else { return }
+        let videos = files.filter { $0.kind == .media }
+        let allWatched = !videos.isEmpty && videos.allSatisfy { watchState(of: $0)?.phase == .watched }
+        let facts = DriveFolderFacts(videoCount: videos.count, allWatched: allWatched)
+        if folderFacts[folder.url] != facts { folderFacts[folder.url] = facts }
+    }
+
+    private func cancelLookup(recordForRestart: Bool = false) {
+        let hadInFlight = (lookupTask != nil)
+        lookupTask?.cancel()
+        lookupTask = nil
+        lookupRunID &+= 1
+        if recordForRestart {
+            cancelledLookupNeedsRestart = cancelledLookupNeedsRestart || hadInFlight
+        } else {
+            cancelledLookupNeedsRestart = false
+        }
+    }
+
+    /// The online lookup of the folder's series (spec 3.1): one query from the cleaned title, one season request for the episode titles. Only
+    /// when history, matching and the current notice acknowledgement allow it; the seam makes no request otherwise.
+    private func identifyFolder() {
+        cancelLookup()
+        folderQuery = nil
+        if !episodeTitles.isEmpty { episodeTitles = [:]; episodeTitlesRevision &+= 1; invalidateTitleWidthCaches() }
+        guard let services, currentFolderRef != nil, let name = path.last?.title else { return }
+        let videos = files.filter { DriveItemKind($0) == .video }
+        guard let sample = videos.first(where: { parsed($0).episode != nil }) else { return }
+        let parents = parentNames
+        let folder = MediaTitleParser.parse(name: name, isFolder: true, parents: Array(parents.dropLast()))
+        let title = folder.title.isEmpty ? parsed(sample) : folder
+        guard let query = DriveLookupQuery(parsed: title, kind: .series) else { return }
+        folderQuery = query
+        let season = folder.season ?? parsed(sample).season ?? 1
+        let policy = lookupPolicy()
+        guard policy.allowsOnlineLookup else { return }
+        let generation = navigationGeneration
+        let runID = lookupRunID &+ 1
+        lookupRunID = runID
+        lookupTask = Task { [weak self] in
+            defer {
+                if let self, self.lookupRunID == runID { self.lookupTask = nil }
+            }
+            guard case .matched(let match) = await services.lookup.lookup(query, policy: policy), match.hasEpisodeStills else { return }
+            let episodes = await services.lookup.seasonEpisodes(of: match, season: season, policy: policy)
+            guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
+            var titles: [Int: String] = [:]
+            for episode in episodes { if let title = episode.title, !title.isEmpty { titles[episode.episode] = title } }
+            self.episodeTitles = titles
+            self.episodeTitlesRevision &+= 1
+            self.invalidateTitleWidthCaches()
+        }
+    }
+
+    // Pictures
+
+    /// Marks the browser view as mounted on screen (called by DriveBrowserView.onAppear; behaviour:F5, code:S1).
+    func browserDidAppear() {
+        isBrowserMounted = true
+        guard !FlayerSnapshotMode.isActive, snapshotPictures.isEmpty else { return }
+        recountRememberedFailuresForCurrentFolder()
+        if let latest = services?.pictures.status, !latest.isReading, !latest.readFailures.isEmpty {
+            pictureStatusChanged(latest)
+        }
+    }
+
+    /// Pushes a new picture policy to the picture service and refreshes or clears folder backdrops, series titles and tiles accordingly.
+    func applyPicturePolicy(_ policy: DrivePicturePolicy) {
+        let becameAllowed = !(lastAppliedPicturePolicy?.allowsOnlineLookup ?? false) && policy.allowsOnlineLookup
+        lastAppliedPicturePolicy = policy
+        services?.pictures.apply(policy)
+        if policy.allowsOnlineLookup {
+            guard isBrowserMounted else {
+                // behaviour:F5: do not trigger folder/tile lookups for a stale folder while the browser is closed.
+                if becameAllowed { needsOnlineRefreshOnAppear = true }
+                return
+            }
+            let shouldRefresh = becameAllowed || needsOnlineRefreshOnAppear
+            let restartCancelled = cancelledLookupNeedsRestart
+            needsOnlineRefreshOnAppear = false
+            cancelledLookupNeedsRestart = false
+            for model in folderPictureModels.values where model.isVisible { model.appear() }
+            if shouldRefresh {
+                if !isRoot, !files.isEmpty, episodeTitles.isEmpty { identifyFolder() }
+                for model in pictureModels.values {
+                    if case .picture(let pic) = model.state, pic.kind == .onlineStill || pic.kind == .onlineBackdrop { continue }
+                    model.reset()
+                }
+                onlineLookupAllowedRevision &+= 1
+            } else if restartCancelled {
+                if !isRoot, !files.isEmpty, episodeTitles.isEmpty { identifyFolder() }
+            }
+        } else {
+            needsOnlineRefreshOnAppear = false
+            cancelLookup()
+            for model in folderPictureModels.values { model.clearForPolicyChange() }
+        }
+    }
+
+    /// The series backdrop model of a visible folder tile (spec 2.3): obeys policy, 250 ms stay-visible delay, shared
+    /// 60-request gate, cancel on disappear, bounded 48 MB cache, and sends only the parser's cleaned folder title.
+    func folderPictureModel(for entry: NetworkShareEntry) -> DriveFolderPicture? {
+        guard entry.kind == .folder else { return nil }
+        if let known = folderPictureModels[entry.id] { return known }
+        let model: DriveFolderPicture
+        if let fixed = snapshotFolderBackdrops[entry.id] {
+            model = DriveFolderPicture(query: nil, lookup: NoDriveOnlineLookup(), policy: { DrivePicturePolicy() },
+                                       sleep: { _ in }, decode: { _, _ in nil }, fixed: fixed)
+        } else {
+            guard let services else { return nil }
+            guard let query = DriveFolderLookupRule.query(forFolderName: entry.name, parents: parentNames) else { return nil }
+            let cache = posterCache
+            model = DriveFolderPicture(
+                query: query, lookup: services.lookup,
+                policy: { [weak self] in self?.lookupPolicy() ?? DrivePicturePolicy(preferences: FlayerPreferencesStore.shared.value, networkMediaOpen: false) },
+                sleep: environment.sleep,
+                decode: { cacheKey, data in
+                    let key = PosterImageKey(path: cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
+                    if let hit = cache.image(for: key) { return hit }
+                    guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+                    let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
+                    cache.insert(image, cost: decoded.cost, for: key)
+                    return image
+                },
+                cachedImage: { cacheKey in
+                    cache.image(for: PosterImageKey(path: cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth))
+                },
+                gate: requestGate)
+        }
+        folderPictureModels[entry.id] = model
+        return model
+    }
+
+    /// The picture model of a video's tile or row, created when the tile first asks. Nil for anything that is not a video or audio file, or when
+    /// the entry has no stable source. `order` is the position in the listing (the service starts visible requests in ascending order).
+    func pictureModel(for entry: NetworkShareEntry, order: Int) -> DriveTilePicture? {
+        if let known = pictureModels[entry.id] { return known }
+        let kind = DriveItemKind(entry)
+        guard kind.isMedia else { return nil }
+        let model: DriveTilePicture
+        if let fixed = snapshotPictures[entry.id] {
+            let request = DrivePictureRequest(identity: DriveFileIdentity(source: .remote(driveID: "fixture"), libraryPath: entry.url.absoluteString, size: entry.size, modified: entry.modified),
+                                              source: MediaSource(url: entry.url), order: order)
+            model = DriveTilePicture(request: request, service: GeneratedOnlyDrivePictureService(), sleep: { _ in }, decode: { _ in nil }, fixed: fixed)
+        } else {
+            guard let services, let folder = currentFolderRef, let stable = services.listing.stableSource(for: entry, in: folder) else { return nil }
+            let info = parsed(entry)
+            let request = DrivePictureRequest(identity: DriveFileIdentity(entry: entry, stable: stable, source: folder.source), source: stable,
+                                              isAudio: kind == .audio, title: folderQuery, season: info.season, episode: info.episode, order: order)
+            let cache = posterCache
+            let entryID = entry.id
+            model = DriveTilePicture(request: request, service: services.pictures, sleep: environment.sleep, decode: { picture in
+                let key = PosterImageKey(path: picture.cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
+                if let hit = cache.image(for: key) { return hit }
+                let data = picture.imageData
+                guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+                let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
+                cache.insert(image, cost: decoded.cost, for: key)
+                return image
+            }, changed: { [weak self] next in
+                let failed: Bool
+                switch next {
+                case .noData, .generated(.failed): failed = true
+                default: failed = false
+                }
+                self?.updateFailedPicture(id: entryID, failed: failed)
+            }, gate: requestGate)
+        }
+        pictureModels[entry.id] = model
+        if model.hasFailed { updateFailedPicture(id: entry.id, failed: true) }
+        return model
+    }
+
+    private func updateFailedPicture(id: URL, failed: Bool) {
+        if failed { failedPictureIDs.insert(id) } else { failedPictureIDs.remove(id) }
+        if failedPictures != failedPictureIDs.count { failedPictures = failedPictureIDs.count }
+    }
+
+    /// True when the folder has either a failed visible tile model or any failure counted in the folder footnote
+    /// (including off-screen videos without tile models, t25-fix2:S3).
+    var hasFailedPicturesToRetry: Bool {
+        failedPictures > 0 || !pictureStatus.readFailures.isEmpty
+    }
+
+    /// Resets the list tile model and clears its failed-tile tracking when a single file is re-read from the detail
+    /// page so returning to the list does not re-count the stale failure or leave a stale chip (t25-fix2:S1).
+    func resetTilePictureAfterReadAgain(for entryID: URL) {
+        pictureModels[entryID]?.reset()
+        updateFailedPicture(id: entryID, failed: false)
+    }
+
+    /// 重新读取画面: forgets EVERY counted failure of the shown folder (both tiles with models and off-screen
+    /// videos whose failure is counted in the footnote) and restarts visible failed tiles (t25-fix2:S3).
+    func readFailedPicturesAgain() {
+        var failedModels: [DriveTilePicture] = []
+        var identities: [DriveFileIdentity] = []
+        var seenKeys = Set<String>()
+        for model in pictureModels.values where model.hasFailed {
+            failedModels.append(model)
+            if seenKeys.insert(model.request.identity.cacheKey).inserted {
+                identities.append(model.request.identity)
+            }
+        }
+        if let services, let folder = currentFolderRef {
+            let countedKeys = services.pictures.countedFailureCacheKeys
+            if !countedKeys.isEmpty {
+                for entry in files where DriveItemKind(entry) == .video {
+                    guard let identity = services.listing.identity(for: entry, in: folder) else { continue }
+                    if countedKeys.contains(identity.cacheKey), seenKeys.insert(identity.cacheKey).inserted {
+                        identities.append(identity)
+                    }
+                }
+            }
+        }
+        guard !identities.isEmpty else { return }
+        services?.pictures.readAgain(identities)
+        for model in failedModels { model.reset() }
+        failedPictureIDs.removeAll()
+        if failedPictures != 0 { failedPictures = 0 }
+    }
+
+    /// Remembers a drive entry's identity across its played, entry and stable URLs so successful playback can clear no-data memory (tog:S2).
+    private func rememberPlaybackIdentity(for entry: NetworkShareEntry, playedURL: URL) {
+        guard let services, let folder = currentFolderRef,
+              let identity = services.listing.identity(for: entry, in: folder) else { return }
+        if recentPlayedIdentities.count > 64 { recentPlayedIdentities.removeAll(keepingCapacity: true) }
+        let record = (entryID: entry.id, identity: identity)
+        recentPlayedIdentities[playedURL] = record
+        recentPlayedIdentities[entry.url] = record
+        if let stable = entryStableURLs[entry.id] ?? services.listing.stableSource(for: entry, in: folder)?.url {
+            recentPlayedIdentities[stable] = record
+        }
+    }
+
+    /// Clears a file's 24 h no-data/failure memory when playback succeeds (from detail "仍然播放", double-click, Return, etc.) and re-reads its tile (tog:S2).
+    func playbackSucceeded(url: URL) {
+        guard let services else { return }
+        let match: (entryID: URL, identity: DriveFileIdentity)? = {
+            if let remembered = recentPlayedIdentities[url] { return remembered }
+            guard let folder = currentFolderRef else { return nil }
+            let candidates = files.isEmpty ? (lastListing?.entries ?? []) : files
+            if let entry = candidates.first(where: { $0.url == url || entryStableURLs[$0.id] == url }),
+               let identity = services.listing.identity(for: entry, in: folder) {
+                return (entry.id, identity)
+            }
+            if let detailEntry = detail?.entry,
+               detailEntry.url == url || entryStableURLs[detailEntry.id] == url,
+               let identity = services.listing.identity(for: detailEntry, in: folder) {
+                return (detailEntry.id, identity)
+            }
+            return nil
+        }()
+        guard let match else { return }
+        let tile = pictureModels[match.entryID]
+        let cached = services.pictures.cachedState(for: match.identity)
+        let tileHasPicture: Bool = {
+            if case .picture = tile?.state { return true }
+            return false
+        }()
+        let cachedIsPicture: Bool = {
+            if case .picture = cached { return true }
+            return false
+        }()
+        let hadFailure = tile?.hasFailed == true || failedPictureIDs.contains(match.entryID)
+            || cached == .noData || (cached.map { if case .generated(.failed) = $0 { return true }; return false } ?? false)
+        // Clear any persisted 24 h failure for this played file without disturbing a valid cached picture.
+        if hadFailure || (!tileHasPicture && !cachedIsPicture) {
+            services.pictures.readAgain([match.identity])
+        }
+        if hadFailure || detail?.entry.id == match.entryID {
+            if let tile, tile.hasFailed { tile.reset() }
+            updateFailedPicture(id: match.entryID, failed: false)
+            if detail?.entry.id == match.entryID {
+                clearedNoDataEntryID = match.entryID
+                clearedNoDataRevision &+= 1
+            }
+        }
+    }
+
+    /// Tears down transient browser session resources when the browser view leaves screen (tog:S4, behaviour:F5).
+    func endBrowserSession() {
+        isBrowserMounted = false
+        hasKeyboardItemFocus = false
+        doneTask?.cancel(); doneTask = nil; showsReadingDone = false
+        awaitingFolderBatchReset = false
+        disarmDoubleClick()
+        cancelSignIn()
+        cancelLookup(recordForRestart: true)
+        posterRequests.values.forEach { $0.cancel() }
+        posterRequests.removeAll()
+        posterCache.removeAll()
+        services?.pictures.endSession()
+        pictureStatus = services?.pictures.status ?? DrivePictureSessionStatus()
+    }
+
+    // Clicks and selection
+
+    /// The media entries of the shown (ordered, filtered) list: what a range selection runs over.
+    private func selectableIDs(in ordered: [NetworkShareEntry]) -> [URL] { ordered.filter { DriveItemKind($0).isMedia }.map(\.id) }
+
+    /// A click on an item: the rule of spec 2.5 decides, this does it.
+    func click(_ entry: NetworkShareEntry, command: Bool, shift: Bool, clickCount: Int, in ordered: [NetworkShareEntry], mediaIsOpen: Bool, fromMouse: Bool = false) {
+        let kind = DriveItemKind(entry)
+        let action = DriveClickRule.action(kind: kind, command: command, shift: shift, clickCount: clickCount,
+                                           hasDetailPage: openDetail != nil, mediaIsOpen: mediaIsOpen)
+        armedDoubleClick = nil
+        if kind.isMedia { focusedID = entry.id }
+        switch action {
+        case .toggleSelection: itemSelection.toggle(entry.id)
+        case .extendSelection: itemSelection.extend(to: entry.id, in: selectableIDs(in: ordered))
+        case .openDetail:
+            itemSelection.clear()
+            openDetail?(entry)
+            if fromMouse, clickCount == 1, detail?.entry == entry {
+                armedDoubleClick = ArmedDriveDoubleClick(entry: entry, ordered: ordered, armedAt: doubleClickClock())
+            }
+        case .openFolder, .loadSubtitle: itemSelection.clear(); activate(entry)
+        case .play: itemSelection.clear(); playQueue(entry, queue: ordered, fromStart: false)
+        case .nothing: break
+        }
+    }
+
+    func selectAll(in ordered: [NetworkShareEntry]) { itemSelection.selectAll(selectableIDs(in: ordered)) }
+    func clearSelection() { itemSelection.clear() }
+
+    /// The selected entries in the order shown.
+    func selectedEntries(in ordered: [NetworkShareEntry]) -> [NetworkShareEntry] {
+        let ids = Set(itemSelection.ordered(in: ordered.map(\.id)))
+        return ordered.filter { ids.contains($0.id) }
+    }
+
+    // Playing
+
+    /// 播放所选: the selection becomes the queue in listing order and the first video opens.
+    func playSelection(in ordered: [NetworkShareEntry]) {
+        let chosen = selectedEntries(in: ordered).filter { $0.kind == .media }
+        guard let first = chosen.first else { return }
+        itemSelection.clear()
+        playQueue(first, queue: chosen, fromStart: false)
+    }
+
+    /// 从头播放.
+    func playFromStart(_ entry: NetworkShareEntry, queue: [NetworkShareEntry]? = nil) {
+        itemSelection.clear()
+        playQueue(entry, queue: queue, fromStart: true)
+    }
+
+    // Marking
+
+    /// 标记为已看 / 未看 for videos: one call through the seam. Nothing happens with history off (the controls are disabled and the store refuses).
+    func mark(_ entries: [NetworkShareEntry], watched: Bool) {
+        guard recordsHistory(), let services, let folder = currentFolderRef else { return }
+        let sources = DriveMarkRules.markable(entries).compactMap { services.listing.stableSource(for: $0, in: folder) }
+        guard !sources.isEmpty else { return }
+        let generation = navigationGeneration
+        Task { [weak self] in
+            let result = await services.watch.setWatched(sources, watched: watched)
+            guard let self, !result.historyOff else { return }
+            if result.marked.isEmpty {
+                if !result.notMarked.isEmpty { self.onMarkRefused?() }
+                return
+            }
+            guard self.navigationGeneration == generation else { return }
+            self.refreshWatchStates()
+        }
+    }
+
+    func markSelection(in ordered: [NetworkShareEntry], watched: Bool) {
+        mark(selectedEntries(in: ordered), watched: watched)
+        itemSelection.clear()
+    }
+
+    /// 将文件夹内全部标记为已看 / 未看 for a folder of the list: its direct videos (not its subfolders), listed through the seam.
+    func markVideos(inFolder entry: NetworkShareEntry, watched: Bool) {
+        guard recordsHistory(), let services, let folder = currentFolderRef, entry.kind == .folder else { return }
+        let child = folder.child(entry)
+        let generation = navigationGeneration
+        Task { [weak self] in
+            guard let listed = try? await services.listing.list(child) else { return }
+            let sources = DriveMarkRules.markable(listed).compactMap { services.listing.stableSource(for: $0, in: child) }
+            guard !sources.isEmpty else { return }
+            let result = await services.watch.setWatched(sources, watched: watched)
+            guard let self, !result.historyOff else { return }
+            if result.marked.isEmpty && !result.notMarked.isEmpty {
+                self.onMarkRefused?()
+                return
+            }
+            if !result.marked.isEmpty, self.navigationGeneration == generation {
+                self.refreshWatchStates()
+            }
+            if !result.marked.isEmpty || result.notMarked.isEmpty {
+                let allWatched = watched && result.notMarked.isEmpty && result.marked.count == sources.count
+                self.folderFacts[entry.url] = DriveFolderFacts(videoCount: sources.count, allWatched: allWatched)
+            }
+        }
+    }
+
+    /// What 显示 › 标记为已看 / 标记为未看 (⌘⇧U) does now: it acts on the selection, else on the video clicked last, and says which way it marks.
+    func markMenu(in ordered: [NetworkShareEntry]) -> (markWatched: Bool, isEnabled: Bool) {
+        let targets = markTargets(in: ordered)
+        let target = DriveMarkRules.menuTarget(states: targets.map { watchState(of: $0)?.phase ?? .unwatched })
+        return (target.markWatched, target.isEnabled && recordsHistory())
+    }
+
+    private func markTargets(in ordered: [NetworkShareEntry]) -> [NetworkShareEntry] {
+        if let detail { return [detail.entry] }
+        if !itemSelection.isEmpty { return selectedEntries(in: ordered) }
+        return ordered.filter { $0.id == focusedID && DriveItemKind($0).isMedia }
+    }
+
+    func markFromMenu(in ordered: [NetworkShareEntry]) {
+        let target = markMenu(in: ordered)
+        guard target.isEnabled else { return }
+        mark(markTargets(in: ordered), watched: target.markWatched)
+    }
+
+    private func loadingChanged() {
+        phaseTask?.cancel()
+        guard !seeding else { return }
+        guard loading else { phase = .idle; return }
+        phase = .quiet
+        let sleep = environment.sleep
+        phaseTask = Task { [weak self] in
+            do { try await sleep(DriveListingPhase.skeletonDelay) } catch { return }
+            guard let self, self.loading else { return }
+            self.phase = .skeleton
+            do { try await sleep(DriveListingPhase.slowDelay) } catch { return }
+            guard self.loading else { return }
+            self.phase = .slow
+        }
+    }
+
     // MARK: Navigation
 
     func navigate(to index: Int) {
         guard path.indices.contains(index), index < path.count - 1 else { return }
+        armedDoubleClick = nil
+        detail = nil
+        navigationGeneration &+= 1
+        resetPictureBatchForNavigation()
+        lastListing = nil; arranged = nil; entryOrders = [:]; cachedSummary = nil
+        watchTask?.cancel(); watchTask = nil; hasFullWatchBatch = false; needsWatchRefreshAfterFullBatch = false
+        detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+        cancelLookup()
         path = Array(path.prefix(index + 1))
+        filter = ""; isFilterFieldOpen = false
         reload()
     }
 
@@ -532,10 +1742,28 @@ final class NASBrowserState: ObservableObject {
 
     private func begin(_ place: Place?) {
         task?.cancel(); task = nil
+        armedDoubleClick = nil
+        detail = nil
+        navigationGeneration &+= 1
+        resetPictureBatchForNavigation()
+        filter = ""; isFilterFieldOpen = false; disconnected = false; watchStates = [:]; watchStatesRevision &+= 1
+        lastListing = nil; arranged = nil; entryOrders = [:]; entryLibraryPaths = [:]; entryStableURLs = [:]; cachedSummary = nil
+        visibleEntryIDs.removeAll()
+        watchTask?.cancel(); watchTask = nil; hasFullWatchBatch = false; needsWatchRefreshAfterFullBatch = false
+        detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
+        cancelLookup()
+        itemSelection.clear(); focusedID = nil; episodeTitles = [:]; episodeTitlesRevision &+= 1; invalidateTitleWidthCaches(); folderQuery = nil
+        pictureModels.values.forEach { $0.disappear() }; pictureModels = [:]
+        folderPictureModels.values.forEach { $0.disappear() }; folderPictureModels = [:]
+        snapshotFolderBackdrops = [:]; parsedNames = [:]; failedPictureIDs.removeAll(); failedPictures = 0
         selection = place; form = nil; error = nil; loading = false
         files = []; items = []; resume = []; totalItems = 0; path = []
         client = nil; posterCache.removeAll(); posterRequests.values.forEach { $0.cancel() }; posterRequests = [:]
         driveIssue = nil; footnote = nil; driveNote = nil
+        if !preparingDriveTokens.isEmpty {
+            preparingDriveTokens.removeAll()
+            syncStartingDriveRows()
+        }
     }
 
     static func message(_ error: Error) -> String {
@@ -543,78 +1771,20 @@ final class NASBrowserState: ObservableObject {
     }
 }
 
-// MARK: - View
+// MARK: - Sizing helpers
 
-struct NASBrowserView: View {
-    let session: FlayerSession
-    @StateObject private var state: NASBrowserState
-    @Bindable private var store = FlayerPreferencesStore.shared
-    @Environment(\.flayerTextScale) private var textScale
-
-    init(session: FlayerSession, environment: NASBrowserEnvironment? = nil, state: NASBrowserState? = nil) {
-        self.session = session
-        let browsing = state ?? NASBrowserState(environment: environment ?? .live(session: session))
-        _state = StateObject(wrappedValue: browsing)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: FlayerSpace.sm) {
-                Image(systemName: "server.rack").font(.flayerGlyph(FlayerMetrics.driveHeaderGlyph, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
-                    .accessibilityHidden(true)
-                Text(FL("NAS 与媒体库")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                FlayerIconButton(symbol: "xmark", label: FL("关闭", context: "close"), size: FlayerMetrics.rowButton) { session.ui.overlay = .none }
-            }
-            .padding(.horizontal, FlayerSpace.lg)
-            .frame(height: FlayerMetrics.topBarHeight)
-            Divider().overlay(FlayerPalette.hairline)
-            if FlayerUITestEnvironment.requested && !FlayerSnapshotMode.isActive {
-                FlayerEmptyState(symbol: "server.rack", title: FL("GUI 隔离验收不连接网络共享或媒体服务器"),
-                                 message: FL("此环境不访问局域网、钥匙串或已挂载的网络卷。"))
-                    .frame(maxHeight: .infinity)
-            } else {
-                HStack(spacing: 0) {
-                    sidebar.frame(width: sidebarWidth)
-                    Divider().overlay(FlayerPalette.hairline)
-                    content.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-        .frame(width: FlayerMetrics.driveBrowserWidth, height: FlayerMetrics.driveBrowserHeight)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.panel)
-        .onAppear { if !FlayerUITestEnvironment.requested { state.refreshVolumes(); state.refreshDrives() } }
-        .onChange(of: store.value.webDAVServers) { _, _ in state.refreshDrives() }
-        // Closing the sheet abandons a sign-in that is still running.
-        .onDisappear { state.cancelSignIn() }
-    }
-
-    // MARK: Sidebar
-
-    /// The entries the interface itself puts in the sidebar (the user's own names are cut at the end by their rows).
-    private var sidebarTitles: [String] { [FL("添加共享…"), FL("添加 WebDAV…"), FL("添加服务器…")] }
-
-    /// As wide as its widest entry in the language in use, between today's 220 and 280 (G6). The note of an empty group is counted too: it
-    /// is one line where the width allows, so that a CJK note is not broken in the middle of a word.
-    var sidebarWidth: CGFloat {
-        Self.sidebarWidth(titles: sidebarTitles, note: FL("没有已挂载的网络卷"), textScale: textScale)
-    }
+/// The measurements the browser's forms and the tests that guard them use. The view itself is `DriveBrowserView`.
+enum NASBrowserView {
+    /// What a `FlayerSidebarRow` adds around its title: sidebar padding, row padding, symbol, icon/spacer gaps, and slack.
+    static let sidebarRowChrome: CGFloat = FlayerSpace.sm * 2 + FlayerSpace.control * 2 + FlayerMetrics.sidebarRowGlyph + FlayerSpace.control * 2 + 4
 
     static func sidebarWidth(titles: [String], note: String, textScale: CGFloat) -> CGFloat {
-        let rows = FlayerSidebarSizing.width(titles: titles, minimum: FlayerMetrics.driveSidebarWidth, maximum: FlayerFit.SidebarMaximum.drives,
-                                             outerPadding: FlayerSpace.sm, textScale: textScale)
+        let chrome = max(FlayerSidebarSizing.chrome(outerPadding: FlayerSpace.sm), sidebarRowChrome)
+        let rows = FlayerFit.sidebarWidth(labels: titles, font: FlayerFit.nsFont(.rowLabel, scale: textScale, emphasized: true),
+                                          minimum: FlayerMetrics.driveSidebarWidth, maximum: FlayerFit.SidebarMaximum.drives,
+                                          chrome: chrome)
         let noteWidth = FlayerFit.textWidth(note, font: FlayerFit.nsFont(.cardCaption, scale: textScale)) + FlayerSpace.sm * 2 + FlayerSpace.control * 2 + 2
         return min(max(rows, ceil(noteWidth)), FlayerFit.SidebarMaximum.drives)
-    }
-
-    /// The add forms' column: today's 420, wider when a placeholder of the language in use needs it, at most 520 and never wider than the
-    /// pane (G5: a placeholder that still does not fit is cut at its end).
-    private var formColumnWidth: CGFloat {
-        let placeholders = [FL("服务器地址，例如 https://dav.example.com/dav"), FL("用户名（匿名服务器留空）"), FL("服务器地址，例如 http://nas.local:8096"),
-                            FL("共享地址，例如 smb://nas.local/影片"), FL("WebDAV 用户名")]
-        return Self.formColumnWidth(placeholders: placeholders, sidebarWidth: sidebarWidth, textScale: textScale)
     }
 
     static func formColumnWidth(placeholders: [String], sidebarWidth: CGFloat, textScale: CGFloat) -> CGFloat {
@@ -627,199 +1797,10 @@ struct NASBrowserView: View {
     static let formColumnMaximum: CGFloat = 520
     /// What a field adds around its placeholder: padding, the leading symbol and the gap.
     static let fieldChrome: CGFloat = 76
-
-    /// A sidebar group label: one line, then the type at 0.85, then two lines (G6). Looks like `FlayerSectionHeader`'s group label.
-    private func sidebarHeader(_ title: String) -> some View {
-        FlayerFitLabel(text: title, style: .groupLabel)
-            .foregroundStyle(FlayerPalette.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityAddTraits(.isHeader)
-            .padding(.top, FlayerMetrics.groupLabelTop)
-            .padding(.bottom, FlayerMetrics.groupLabelBottom)
-    }
-
-    private var sidebar: some View {
-        FlayerScrollView {
-            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                sidebarHeader(FL("已挂载网络卷"))
-                if state.volumes.isEmpty {
-                    Text(FL("没有已挂载的网络卷")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, FlayerSpace.control).padding(.bottom, FlayerSpace.xs)
-                }
-                ForEach(state.volumes, id: \.self) { volume in
-                    FlayerSidebarRow(symbol: "externaldrive.connected.to.line.below", title: volume.lastPathComponent,
-                                     isSelected: state.selection == .volume(volume)) { state.selectVolume(volume) }
-                }
-                sidebarHeader(FL("SMB 共享"))
-                ForEach(store.value.smbShares) { share in
-                    FlayerRow(title: share.name, subtitle: share.url.host, symbol: "server.rack",
-                              isSelected: state.selection == .share(share.id)) { state.connect(share) } accessory: {
-                        if state.mountedShares[share.id] != nil {
-                            Button { state.disconnect(share) } label: {
-                                Image(systemName: "eject").foregroundStyle(FlayerPalette.textTertiary)
-                            }
-                            .buttonStyle(FlayerPlainButtonStyle()).focusEffectDisabled().help(FL("断开")).accessibilityLabel(FL("断开"))
-                        }
-                    }
-                }
-                FlayerWrapRow(title: FL("添加共享…"), symbol: "plus.circle", isSelected: state.form == .share) { state.form = .share }
-                sidebarHeader(FL("网盘"))
-                ForEach(state.driveRows) { row in
-                    FlayerSidebarRow(symbol: "externaldrive.badge.icloud", title: row.title,
-                                     isSelected: state.selection == .drive(row.id)) { state.selectDrive(row.id) }
-                }
-                if !store.value.webDAVServers.contains(where: \.isPikPak) {
-                    FlayerSidebarRow(symbol: "externaldrive.badge.icloud", title: "PikPak", isSelected: state.form == .webdav && state.webDAVDraft.isPikPak) {
-                        state.openWebDAVForm(pikPak: true)
-                    }
-                }
-                FlayerWrapRow(title: FL("添加 WebDAV…"), symbol: "plus.circle", isSelected: state.form == .webdav && !state.webDAVDraft.isPikPak) {
-                    state.openWebDAVForm()
-                }
-                sidebarHeader("Jellyfin · Emby")
-                ForEach(store.value.mediaServers) { account in
-                    FlayerRow(title: account.name, subtitle: "\(account.kind.displayName) · \(account.userName)", symbol: "play.tv",
-                              isSelected: state.selection == .server(account.id)) { state.selectServer(account) }
-                }
-                FlayerWrapRow(title: FL("添加服务器…"), symbol: "plus.circle", isSelected: state.form == .server) { state.form = .server }
-            }
-            .padding(.horizontal, FlayerSpace.sm).padding(.bottom, FlayerSpace.sm)
-        }
-    }
-
-    // MARK: Content
-
-    @ViewBuilder private var content: some View {
-        if let form = state.form {
-            FlayerCenteredColumn(maxWidth: formColumnWidth) {
-                switch form {
-                case .server: NASAddServerForm(state: state, store: store)
-                case .share: NASAddShareForm(state: state, store: store)
-                case .webdav: NASAddWebDAVForm(state: state, store: store, draft: state.webDAVDraft).id(state.webDAVDraft)
-                }
-            }
-        } else if state.selection == nil {
-            NASEmptyChoice(addServer: { state.form = .server }, addShare: { state.form = .share })
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                breadcrumb
-                Divider().overlay(FlayerPalette.hairline)
-                if let error = state.driveIssue?.message ?? state.error {
-                    HStack(spacing: FlayerSpace.gap) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
-                        Text(error).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                        if let action = state.driveIssue?.action {
-                            FlayerPillButton(title: action.title, style: .secondary, size: .compact) { state.runDriveIssueAction() }
-                        }
-                        if state.driveIssue?.openApplicationBundleID != nil {
-                            FlayerPillButton(title: FL("打开应用"), style: .secondary, size: .compact) { state.openDriveApplication() }
-                        }
-                        FlayerPillButton(title: FL("重试"), style: .secondary, size: .compact) { state.retry() }
-                    }
-                    .padding(.vertical, FlayerMetrics.noticePaddingVertical).padding(.horizontal, FlayerMetrics.noticePaddingHorizontal)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
-                    .padding(.horizontal, FlayerSpace.md).padding(.top, FlayerSpace.sm)
-                }
-                if let note = state.driveNote {
-                    HStack(spacing: FlayerSpace.gap) { ProgressView().controlSize(.small); Text(note).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary) }
-                        .padding(.horizontal, FlayerSpace.md).padding(.vertical, FlayerSpace.sm)
-                }
-                if case .library = state.path.last?.target { libraryGrid } else { fileList }
-                if let note = state.footnote, !state.path.isEmpty {
-                    Text(note).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                        .padding(.horizontal, FlayerSpace.md).padding(.vertical, FlayerSpace.gap)
-                }
-            }
-        }
-    }
-
-    private var breadcrumb: some View {
-        HStack(spacing: FlayerSpace.xs) {
-            FlayerScrollView(.horizontal) {
-                HStack(spacing: FlayerSpace.xs) {
-                    ForEach(Array(state.path.enumerated()), id: \.offset) { index, crumb in
-                        if index > 0 { Image(systemName: "chevron.right").font(.flayerGlyph(FlayerMetrics.minimumTextSize, weight: .semibold)).foregroundStyle(FlayerPalette.textTertiary) }
-                        Button { state.navigate(to: index) } label: {
-                            Text(crumb.title).flayerFont(.cardTitle)
-                                .foregroundStyle(index == state.path.count - 1 ? FlayerPalette.textPrimary : FlayerPalette.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(FlayerPlainButtonStyle()).focusEffectDisabled()
-                    }
-                }
-            }
-            if state.loading { ProgressView().controlSize(.small) }
-            FlayerIconButton(symbol: "arrow.clockwise", label: FL("刷新"), size: FlayerMetrics.rowButton) { state.reload() }
-        }
-        .padding(.horizontal, FlayerSpace.md)
-        .frame(height: FlayerMetrics.browserBarHeight)
-    }
-
-    private var fileList: some View {
-        FlayerScrollView {
-            LazyVStack(spacing: FlayerSpace.xxs) {
-                ForEach(state.files) { entry in
-                    FlayerRow(title: entry.name, subtitle: subtitle(for: entry), symbol: symbol(for: entry),
-                              isDimmed: entry.kind == .subtitle) { state.activate(entry) }
-                        .secondarySubtitle()
-                }
-                if state.files.isEmpty, !state.loading, state.error == nil {
-                    FlayerEmptyState(symbol: "folder", title: FL("这个文件夹里没有媒体文件"))
-                }
-            }
-            .padding(FlayerSpace.sm)
-        }
-    }
-
-    private var posterColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: FlayerMetrics.posterWidth, maximum: FlayerMetrics.posterWidth), spacing: FlayerSpace.md, alignment: .top)]
-    }
-
-    private var libraryGrid: some View {
-        FlayerScrollView {
-            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                if !state.resume.isEmpty {
-                    FlayerSectionHeader(title: FL("继续观看"))
-                    // 继续观看 wraps into the same grid as the library: a plain wheel scrolls the page, there is no horizontal row.
-                    LazyVGrid(columns: posterColumns, alignment: .leading, spacing: FlayerSpace.lg) {
-                        ForEach(state.resume) { item in NASPosterCard(item: item, state: state) }
-                    }
-                    FlayerSectionHeader(title: FL("媒体库"))
-                }
-                LazyVGrid(columns: posterColumns,
-                          alignment: .leading, spacing: FlayerSpace.lg) {
-                    ForEach(state.items) { item in NASPosterCard(item: item, state: state) }
-                }
-                if state.items.count < state.totalItems {
-                    HStack { Spacer(); FlayerPillButton(title: FL("加载更多"), style: .secondary, isEnabled: !state.loading) { state.loadMore() }; Spacer() }
-                }
-                if state.items.isEmpty, !state.loading, state.error == nil {
-                    FlayerEmptyState(symbol: "film.stack", title: FL("这里没有内容"))
-                }
-            }
-            .padding(.horizontal, FlayerSpace.md).padding(.bottom, FlayerSpace.md)
-        }
-    }
-
-    private func symbol(for entry: NetworkShareEntry) -> String {
-        switch entry.kind {
-        case .folder: return "folder"
-        case .media: return PlaylistStore.isAudioFile(entry.url) ? "music.note" : "film"
-        case .subtitle: return "captions.bubble"
-        }
-    }
-
-    private func subtitle(for entry: NetworkShareEntry) -> String? {
-        guard entry.kind != .folder else { return nil }
-        return entry.size.map { FlayerFileFacts.size($0) }
-    }
 }
 
 /// A library item as a poster tile: 2:3 for the library and for 继续观看 alike, with its watched progress on the bottom edge.
-private struct NASPosterCard: View {
+struct NASPosterCard: View {
     let item: MediaServerItem
     let state: NASBrowserState
     /// The one observable state of this tile: its poster.
@@ -838,6 +1819,57 @@ private struct NASPosterCard: View {
     }
 }
 
+/// The panel host's frame: the glass panel of the overlay family (radius 18, the stronger underlay for text over the picture, the panel shadow).
+struct DriveBrowserPanelFrame: ViewModifier {
+    let size: CGSize
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: size.width, height: size.height)
+            .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
+            .flayerShadow(.panel)
+    }
+}
+
+/// The poster grid of a Jellyfin / Emby library level (继续观看 wraps into the same grid as the library: a plain wheel scrolls the page).
+struct NASLibraryGrid: View {
+    @ObservedObject var state: NASBrowserState
+
+    private var posterColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: FlayerMetrics.posterWidth, maximum: FlayerMetrics.posterWidth), spacing: FlayerSpace.md, alignment: .top)]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+            if !state.resume.isEmpty {
+                FlayerSectionHeader(title: FL("继续观看"))
+                // 继续观看 wraps into the same grid as the library: a plain wheel scrolls the page, there is no horizontal row.
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: FlayerSpace.lg) {
+                    ForEach(state.resume) { item in NASPosterCard(item: item, state: state) }
+                }
+                FlayerSectionHeader(title: FL("媒体库"))
+            }
+            LazyVGrid(columns: posterColumns,
+                      alignment: .leading, spacing: FlayerSpace.lg) {
+                ForEach(state.items) { item in NASPosterCard(item: item, state: state) }
+            }
+            if state.items.count < state.totalItems {
+                HStack { Spacer(); FlayerPillButton(title: FL("加载更多"), style: .secondary, isEnabled: !state.loading) { state.loadMore() }; Spacer() }
+            }
+            if state.items.isEmpty, !state.loading {
+                FlayerEmptyState(symbol: "film.stack", title: FL("这里没有内容"))
+            }
+        }
+    }
+}
+
+/// The root page's block when nothing is added yet.
+struct NASRootEmpty: View {
+    let addServer: () -> Void
+    let addShare: () -> Void
+    var body: some View { NASEmptyChoice(addServer: addServer, addShare: addShare) }
+}
+
 /// The right pane before anything is chosen: the composed empty block with the two ways to add a source.
 private struct NASEmptyChoice: View {
     let addServer: () -> Void
@@ -852,16 +1884,17 @@ private struct NASEmptyChoice: View {
     }
 }
 
-private struct NASAddServerForm: View {
+struct NASAddServerForm: View {
     @ObservedObject var state: NASBrowserState
     let store: FlayerPreferencesStore
+    var showsTitle = true
     @StateObject private var address = FlayerLocal("")
     @StateObject private var userName = FlayerLocal("")
     @StateObject private var password = FlayerLocal("")
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
-            Text(FL("添加 Jellyfin / Emby 服务器")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+            if showsTitle { Text(FL("添加 Jellyfin / Emby 服务器")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary) }
             FlayerTextField(placeholder: FL("服务器地址，例如 http://nas.local:8096"), text: $address.value, symbol: "network")
             FlayerTextField(placeholder: FL("用户名"), text: $userName.value, symbol: "person")
             FlayerTextField(placeholder: FL("密码"), text: $password.value, symbol: "key", secure: true, onSubmit: submit)
@@ -894,24 +1927,25 @@ private struct NASAddServerForm: View {
     }
 }
 
-private struct NASAddWebDAVForm: View {
+struct NASAddWebDAVForm: View {
     @ObservedObject var state: NASBrowserState
     let store: FlayerPreferencesStore
     let draft: NASBrowserState.WebDAVDraft
+    var showsTitle = true
     @StateObject private var name: FlayerLocal<String>
     @StateObject private var address: FlayerLocal<String>
     @StateObject private var userName = FlayerLocal("")
     @StateObject private var password = FlayerLocal("")
 
-    init(state: NASBrowserState, store: FlayerPreferencesStore, draft: NASBrowserState.WebDAVDraft) {
-        self.state = state; self.store = store; self.draft = draft
+    init(state: NASBrowserState, store: FlayerPreferencesStore, draft: NASBrowserState.WebDAVDraft, showsTitle: Bool = true) {
+        self.state = state; self.store = store; self.draft = draft; self.showsTitle = showsTitle
         _name = StateObject(wrappedValue: FlayerLocal(draft.name))
         _address = StateObject(wrappedValue: FlayerLocal(draft.address))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
-            Text(draft.isPikPak ? "PikPak" : FL("添加 WebDAV 服务器")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+            if showsTitle { Text(draft.isPikPak ? "PikPak" : FL("添加 WebDAV 服务器")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary) }
             if !draft.isPikPak { FlayerTextField(placeholder: FL("显示名称（可选）"), text: $name.value, symbol: "tag") }
             FlayerTextField(placeholder: FL("服务器地址，例如 https://dav.example.com/dav"), text: $address.value, symbol: "network")
             FlayerTextField(placeholder: draft.isPikPak ? FL("WebDAV 用户名") : FL("用户名（匿名服务器留空）"), text: $userName.value, symbol: "person")
@@ -939,16 +1973,17 @@ private struct NASAddWebDAVForm: View {
     }
 }
 
-private struct NASAddShareForm: View {
+struct NASAddShareForm: View {
     @ObservedObject var state: NASBrowserState
     let store: FlayerPreferencesStore
+    var showsTitle = true
     @StateObject private var address = FlayerLocal("")
     @StateObject private var name = FlayerLocal("")
     @StateObject private var guest = FlayerLocal(false)
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
-            Text(FL("添加 SMB 共享")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+            if showsTitle { Text(FL("添加 SMB 共享")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary) }
             FlayerTextField(placeholder: FL("共享地址，例如 smb://nas.local/影片"), text: $address.value, symbol: "network", onSubmit: submit)
             FlayerTextField(placeholder: FL("显示名称（可选）"), text: $name.value, symbol: "tag")
             FlayerToggleRow(title: FL("以访客身份连接"), isOn: $guest.value)
@@ -977,6 +2012,14 @@ private struct NASAddShareForm: View {
 struct NASSettingsSection: View {
     @Bindable private var store = FlayerPreferencesStore.shared
     @StateObject private var status = FlayerLocal<String?>(nil)
+    /// The drives the app has registered, as (id, name); tests and snapshots pass their own.
+    var registeredDrives: () -> [(id: String, title: String)] = {
+        RemoteDriveRegistry.live.providers.filter { $0.availability != .hidden }.map { (id: $0.id, title: $0.displayName) }
+    }
+
+    private var frameRows: [DriveFrameReadingRows.Row] {
+        DriveFrameReadingRows.make(providers: registeredDrives(), servers: store.value.webDAVServers)
+    }
 
     var body: some View {
         Section(FL("NAS 与媒体服务器")) {
@@ -1012,6 +2055,13 @@ struct NASSettingsSection: View {
                     Spacer()
                     Button(FL("移除")) { removeWebDAV(server) }
                 }
+            }
+            ForEach(frameRows) { row in
+                Toggle(FL("读取 \(verbatim: row.title) 的视频画面"),
+                       isOn: Binding(get: { store.value.readsDriveFrames(driveID: row.id) }, set: { store.value.setReadsDriveFrames($0, driveID: row.id) }))
+            }
+            if !frameRows.isEmpty {
+                SettingsNote(text: FL("仅用于「NAS 与媒体库」中的网盘文件夹：为每个视频读取一帧画面，每个视频最多读取 12 MB，按流量计费的网络上不读取。浏览时读取的画面保存在应用缓存中，最多保留 30 天（上限 200 MB）；关闭播放历史时不保存；清除播放历史或已下载的海报时会一并删除。"))
             }
             Toggle(FL("向媒体服务器同步播放进度"), isOn: $store.value.mediaServerReportProgress)
             if let text = status.value { SettingsNote(text: text) }

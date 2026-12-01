@@ -15,9 +15,7 @@ struct CommandCatalogAreaNativeTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-area-acceptance-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let suite = "flayer.area.acceptance." + UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TemporaryDefaults.make()
         let subtitle = directory.appendingPathComponent("cue.srt")
         try "1\n00:00:00,000 --> 00:00:09,000\n验收字幕 Acceptance\n".write(to: subtitle, atomically: true, encoding: .utf8)
         let movie = directory.appendingPathComponent("area native.mkv")

@@ -620,7 +620,9 @@ class SmokeHarnessTests(unittest.TestCase):
     @unittest.skipUnless(SWIFT_SUPPORT.is_file(), "the Swift sources are not part of this tree")
     def test_the_swift_derivation_is_the_one_pinned_here(self) -> None:
         text = SWIFT_SUPPORT.read_text(encoding="utf-8")
-        self.assertIn('SHA256.hash(data: Data(rootURL.path.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()', text)
+        # The derivation is a function of the root now (suiteName(for:)), so the variable is `root`; the hash input is unchanged.
+        self.assertIn('static var suiteName: String? { rootURL.map(suiteName(for:)) }', text)
+        self.assertIn('SHA256.hash(data: Data(root.path.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()', text)
         self.assertIn('"flayer.system.tests.ui." + key', text)
         self.assertIn('appendingPathComponent("01 UI隔离数据"', text)
 

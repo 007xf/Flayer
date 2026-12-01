@@ -13,10 +13,12 @@ final class FlayerSettingsWindowController: NSWindowController, NSWindowDelegate
         show(page: pane.map(FlayerSettingsPage.pane), session: session)
     }
 
-    static func show(page: FlayerSettingsPage?, session: FlayerSession) {
+    /// `focus` names one control on the page that is scrolled into view and briefly marked.
+    static func show(page: FlayerSettingsPage?, focus: FlayerSettingsFocus? = nil, session: FlayerSession) {
         let controller = shared ?? FlayerSettingsWindowController(session: session)
         shared = controller
         if let page { controller.state.selection = page }
+        controller.state.focus = focus
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -47,11 +49,21 @@ final class FlayerSettingsState {
     let session: FlayerSession
     var selection: FlayerSettingsPage = .pane(.general) { didSet { FlayerUITestSupport.recordSettings(selection.rawValue) } }
     var search = ""
+    /// A control the pane should bring into view and mark once (it is cleared by the pane that handled it).
+    var focus: FlayerSettingsFocus?
     /// Snapshots only: stand-ins for the accounts pane's stores and for the system's browser registry.
     @ObservationIgnored var accountsFixture: AccountsPaneFixture?
     /// Snapshots only: stand-ins for the audio pane's surround state and remembered devices (no real output device is read).
     @ObservationIgnored var audioFixture: AudioSettingsEnvironment?
+    /// Snapshots only: stand-in for the network cache section's usage provider (no real cache folder is read).
+    @ObservationIgnored var networkCacheFixture: RemoteCacheSettingsEnvironment?
     init(session: FlayerSession) { self.session = session }
+}
+
+/// A single control inside a settings page that another window can point to.
+enum FlayerSettingsFocus: Hashable {
+    /// Scroll Settings › Accounts to its 从浏览器登录 section.
+    case browserSignIn
 }
 
 extension FlayerSettingsPane {
@@ -99,7 +111,7 @@ extension FlayerSettingsPane {
     /// the terms people search for (keep in step when adding a section).
     var keywords: String {
         switch self {
-        case .general: return FL("启动 退出 记忆 位置 上次 恢复 默认播放器 文件关联 历史 隐私 语言 界面语言 中文 英文 english language")
+        case .general: return FL("启动 退出 记忆 位置 上次 恢复 默认播放器 文件关联 历史 隐私 语言 界面语言 中文 英文 english language 更新 检查更新 新版本 发行页面 外部链接 链接来源 记住 flayer://") + " " + FL("菜单栏 状态栏 menu bar")
         case .playback: return FL("自动播放 打开媒体 跳转 步长 音量 快进 快退 播放结束 收尾 关机 睡眠 播放行为 屏保 相似文件 片头 片尾 关键帧 无缝 预读 下一个 倒计时 自动连播 播放列表 循环")
         case .engine: return FL("mpv avfoundation 内核 解码 硬件解码 videotoolbox 着色器 shader 着色器链 glsl 我的着色器 预设 锐化 放大 anime4k artcnn ravu fsrcnnx cfl nlmeans denoise ssim 画质 画质预设 画质优先 均衡 性能优先 ewa lanczos 画面效果 智能 轻量 动画 锐利 电池 降档")
         case .video: return FL("反交错 插帧 显示重采样 色调映射 色彩 hdr icc 显示器 视频输出 宽高比 比例 分辨率 图像缩放 屏幕边距 3d 立体 红蓝 左右 上下 图像处理 去色带 edr 原生显示 杜比视界")
@@ -109,7 +121,7 @@ extension FlayerSettingsPane {
         case .live: return FL("画质 清晰度 网页视频 youtube 线路 弹幕 字号 密度 屏蔽 屏蔽词 正则 弹幕文件 xml ass 不透明度 登录 浏览器 直播间 cookie 解析 组件 ffmpeg yt-dlp streamlink 版本 deno 检查更新 回退")
         case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索")
         case .capture: return FL("截图 录制 格式 文件夹 剪贴板")
-        case .network: return FL("代理 http user-agent 连接")
+        case .network: return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache")
         case .input: return FL("快捷键 键位 经典 手势 触控板")
         case .appearance: return FL("osd 自动隐藏 进度条 缩略图 透明度 置顶 光标 窗口 信息 文字大小 字号 界面字体 键盘导航 焦点 tab 辅助功能")
         case .extensions: return FL("在线字幕 opensubtitles whisper ai 字幕识别 语音识别 弹弹play 弹幕 识别")
@@ -173,7 +185,7 @@ enum FlayerSettingsPage: Hashable {
     var keywords: String {
         switch self {
         case .pane(let pane): return pane.keywords
-        case .accounts: return FL("登录 退出登录 账号 帐号 哔哩哔哩 抖音 youtube google 谷歌 浏览器 cookie 登录状态")
+        case .accounts: return FL("登录 退出登录 账号 帐号 哔哩哔哩 抖音 youtube google 谷歌 浏览器 cookie 登录状态 读取 从浏览器登录")
         }
     }
 
@@ -251,9 +263,9 @@ private struct FlayerSettingsDetail: View {
         switch state.selection {
         case .accounts:
             if let fixture = state.accountsFixture {
-                AccountsSettingsPane(session: session, model: fixture.model, defaultBrowser: fixture.defaultBrowser, installed: fixture.installed)
+                AccountsSettingsPane(session: session, fixture: fixture.display, focus: Bindable(state).focus)
             } else {
-                AccountsSettingsPane(session: session)
+                AccountsSettingsPane(session: session, focus: Bindable(state).focus)
             }
         case .pane(.general): GeneralSettingsPane(session: session)
         case .pane(.playback): PlaybackSettingsPane(session: session)
@@ -265,7 +277,7 @@ private struct FlayerSettingsDetail: View {
         case .pane(.live): LiveSettingsPane(session: session)
         case .pane(.library): LibrarySettingsPane(session: session)
         case .pane(.capture): CaptureSettingsPane(session: session)
-        case .pane(.network): NetworkSettingsPane(session: session)
+        case .pane(.network): NetworkSettingsPane(session: session, cacheEnvironment: state.networkCacheFixture)
         case .pane(.input): InputSettingsPane(session: session)
         case .pane(.appearance): AppearanceSettingsPane(session: session)
         case .pane(.extensions): ExtensionsSettingsPane(session: session)
@@ -293,17 +305,26 @@ struct SettingsUnsupportedRow: View {
 
 struct SettingsNote: View {
     let text: String
+    @Environment(\.isEnabled) private var isEnabled
     var body: some View {
         FlayerShortText(text: text, style: .cardCaption)
-            .foregroundStyle(FlayerPalette.textSecondary)
+            .foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
+private struct SettingsCaptionStyle: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.flayerFont(.cardCaption).foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
+    }
+}
+
 extension View {
-    /// The one caption style of the settings window and the utility windows: small, in the secondary text token.
+    /// The one caption style of the settings window and the utility windows: small, in the secondary text token (tertiary when disabled).
     func settingsCaption() -> some View {
-        flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+        modifier(SettingsCaptionStyle())
     }
 }
 
@@ -314,14 +335,19 @@ struct SettingsSlider: View {
     let range: ClosedRange<Double>
     var step: Double? = nil
     var format: (Double) -> String = { FlayerL10n.decimal("%.2f", $0) }
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        LabeledContent(title) {
+        LabeledContent {
             HStack {
                 if let step { Slider(value: $value, in: range, step: step) } else { Slider(value: $value, in: range) }
-                Text(format(value)).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary).frame(width: FlayerMetrics.settingsValueWidth, alignment: .trailing)
+                Text(format(value)).monospacedDigit()
+                    .foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
+                    .frame(width: FlayerMetrics.settingsValueWidth, alignment: .trailing)
             }
             .frame(maxWidth: FlayerMetrics.settingsSliderMaxWidth)
+        } label: {
+            Text(title).flayerDisabledLabel()
         }
     }
 }

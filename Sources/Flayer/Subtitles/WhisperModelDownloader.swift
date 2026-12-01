@@ -358,6 +358,11 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
     static func sha256Hex(of url: URL, shouldContinue: () -> Bool = { true }) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        return try sha256Hex(reading: handle, shouldContinue: shouldContinue)
+    }
+
+    /// Shared with discovery, which hashes the same open file descriptor it checked the header on.
+    static func sha256Hex(reading handle: FileHandle, shouldContinue: () -> Bool) throws -> String {
         var hasher = SHA256()
         while true {
             guard shouldContinue() else { throw WhisperDownloadError.cancelled }

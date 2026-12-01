@@ -57,7 +57,8 @@ struct CoreTests {
         for name in ["movie.en.srt", "movie.srt", "other.srt"] {
             FileManager.default.createFile(atPath: dir.appendingPathComponent(name).path, contents: Data())
         }
-        let matches = SubtitleLocator.candidates(for: media, settings: SubtitleSettings())
+        let matches = SubtitleLocator.candidates(for: media, settings: SubtitleSettings(), interfaceLanguage: "zh-Hans",
+                                                  preferredLanguage: "")
         #expect(matches.first?.lastPathComponent == "movie.srt")
         #expect(matches.contains { $0.lastPathComponent == "movie.en.srt" })
         #expect(!matches.contains { $0.lastPathComponent == "other.srt" })

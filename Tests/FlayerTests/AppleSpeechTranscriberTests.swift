@@ -7,6 +7,29 @@ import Testing
     private let audioURL = URL(fileURLWithPath: "/nonexistent/FlayerSpeechTest.m4a")
     private let language = "ja-JP"
 
+    @Test(arguments: ["auto", " AUTO\n", ""])
+    func missingLanguageIsRejectedBeforeAppleRecognition(language: String) async throws {
+        let transcriber = AppleSpeechTranscriber { _ in
+            Issue.record("Apple recognition must not resolve a recognizer without a spoken language")
+            return nil
+        }
+        do {
+            _ = try await transcriber.transcribe(mediaURL: audioURL, language: language, progress: nil)
+            Issue.record("Expected an explicit spoken language")
+        } catch AITranscriberError.spokenLanguageRequired { }
+        do {
+            _ = try await transcriber.transcribe(audioURL: audioURL, language: language, progress: nil)
+            Issue.record("Expected an explicit spoken language")
+        } catch AITranscriberError.spokenLanguageRequired { }
+        do {
+            _ = try await transcriber.transcribeWithLegacyFallback(audioURL: audioURL, language: language, progress: nil) {
+                Issue.record("The modern recognizer must not be invoked")
+                return []
+            }
+            Issue.record("Expected an explicit spoken language")
+        } catch AITranscriberError.spokenLanguageRequired { }
+    }
+
     @Test(arguments: [false, true])
     func unsupportedRequestedLocaleNeverStartsRecognition(recognizerExists: Bool) async {
         var requestedLocales: [Locale] = []
@@ -109,5 +132,55 @@ import Testing
         }
         #expect(request?.requiresOnDeviceRecognition == true)
         #expect(request?.url == audioURL)
+    }
+
+    @Test(arguments: [false, true])
+    func cancellationStopsLegacyRecognitionWithoutAResultCallback(cancelParentTask: Bool) async {
+        let started = AsyncStream<Void>.makeStream()
+        let stopped = AsyncStream<Void>.makeStream()
+        let transcriber = AppleSpeechTranscriber { _ in
+            AppleSpeechTranscriber.LegacyRecognizer(isAvailable: true, supportsOnDeviceRecognition: true) { _, _ in
+                started.continuation.yield(())
+                return { stopped.continuation.yield(()) }
+            }
+        }
+        let operation = Task {
+            try await transcriber.transcribeLegacy(audioURL: audioURL, language: language, progress: nil)
+        }
+        var starts = started.stream.makeAsyncIterator()
+        _ = await starts.next()
+        started.continuation.finish()
+
+        if cancelParentTask { operation.cancel() } else { transcriber.cancel() }
+        do {
+            _ = try await operation.value
+            Issue.record("Expected a cancelled speech operation")
+        } catch AITranscriberError.cancelled {
+        } catch {
+            Issue.record("Expected cancellation, got \(error)")
+        }
+        stopped.continuation.finish()
+        var stops = stopped.stream.makeAsyncIterator()
+        #expect(await stops.next() != nil)
+        #expect(await stops.next() == nil)
+    }
+
+    @Test func modernCancellationDoesNotStartLegacyRecognition() async {
+        var triedLegacy = false
+        let transcriber = AppleSpeechTranscriber { _ in
+            triedLegacy = true
+            return nil
+        }
+
+        do {
+            _ = try await transcriber.transcribeWithLegacyFallback(audioURL: audioURL, language: language, progress: nil) {
+                throw CancellationError()
+            }
+            Issue.record("Expected cancellation from the modern engine")
+        } catch AITranscriberError.cancelled {
+        } catch {
+            Issue.record("Expected cancellation, got \(error)")
+        }
+        #expect(!triedLegacy)
     }
 }

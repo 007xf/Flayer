@@ -1,0 +1,2371 @@
+import Foundation
+
+enum RemoteCachePriority: Int, Sendable {
+    case background, player
+}
+
+/// One scheduler and keep-alive transport per representation. Sequential player demand is served
+/// by streaming runs backed by per-run memory, committing complete 1 MiB blocks asynchronously to
+/// `RemoteByteStore`. Origins that ignore `Range` (200) or non-cacheable sources use the raw path.
+actor RemoteRangeFetcher {
+    typealias Refresh = @Sendable () async throws -> RemoteCacheUpstream
+    typealias Clock = @Sendable () -> TimeInterval
+    typealias Sleeper = @Sendable (Duration) async throws -> Void
+
+    static let defaultSuspensionLimit: Duration = .seconds(20)
+    static let defaultGraceDuration: Duration = .seconds(2)
+    static let preemptionCloseGrace: Duration = .milliseconds(100)
+    static let defaultRetryDelays: [Duration] = [.milliseconds(500), .seconds(2)]
+    static let defaultPreHeaderRetryWindow: TimeInterval = 50
+    /// How long a player must have waited for the first upstream body byte before an engine failure counts
+    /// as a silent-server stall (half of mpv's 60 s network-timeout): a quicker engine failure is some other
+    /// problem and still falls back to the direct route.
+    static let defaultPlayerStallAge: TimeInterval = 30
+    static let defaultRetryRecoveryBytes: Int64 = 4 * 1024 * 1024
+    static let speedWindowDuration: TimeInterval = 4
+    static let pacingHighWater: Int64 = 16 * 1024 * 1024
+    static let pacingLowWater: Int64 = 8 * 1024 * 1024
+    static let defaultMaxQueuedWriteBytes: Int64 = 8 * 1024 * 1024
+    static let alignLeadLimit: Int64 = 256 * 1024
+    static let tailAlignWindow: Int64 = 4 * 1024 * 1024
+    static let minTakeoverDistance: Int64 = 256 * 1024
+    static let maxTakeoverDistance: Int64 = 4 * 1024 * 1024
+    static let backgroundMaxSpan: Int64 = 4 * 1024 * 1024
+
+    private enum AttemptFailure: Error {
+        case prematureEOF
+    }
+
+    struct Response: Sendable {
+        let status: Int
+        let contentType: String?
+        let contentLength: Int64?
+        let contentRange: String?
+        let acceptsRanges: Bool
+    }
+
+    /// Scheduler events used to synchronize scripted readers.
+    enum BlockWait: Sendable {
+        case headers(at: Int64)
+        case bytes(at: Int64)
+    }
+
+    private struct Reader {
+        let upstream: RemoteCacheUpstream
+        let refresh: Refresh?
+        let priority: RemoteCachePriority
+        let cacheOnly: Bool
+        let lease: RemoteByteStore.Lease?
+        let contentTypeHint: String?
+        let acknowledgeDelivery: Bool
+        let registrationID: UUID?
+        var range: Range<Int64>?
+        var cursor: Int64 = 0
+        var handed: Int64 = 0
+        var ranged = false
+        var headCommitted = false
+        var awaitingFirstByte = false
+        var waitingForBytes = false
+        var run: UUID?
+        var raw: RawBody?
+        var stretchEnd: Int64?
+    }
+
+    private struct RawBody {
+        let exchange: RemoteCacheHTTPExchange
+        let output: Range<Int64>?
+        let stageLength: Int64?
+        var remaining: Int64?
+        var offset: Int64 = 0
+        var staged = Data()
+    }
+
+    private struct PlayerGrace {
+        let registrationID: UUID?
+        let timer: Task<Void, Never>
+    }
+
+    private final class Run {
+        let id = UUID()
+        let priority: RemoteCachePriority
+        let persistent: Bool
+        let start: Int64
+        let total: Int64
+        let requestedAt: TimeInterval
+        var limit: Int64
+        let openEnded: Bool
+        var registrationID: UUID?
+        var upstream: RemoteCacheUpstream
+        var refresh: Refresh?
+        var lease: RemoteByteStore.Lease?
+        var owners: Set<UUID>
+        var primaryOwner: UUID
+        var position: Int64
+        var firstHeld: Int64
+        var buffers: [Int64: Data] = [:]
+        var headers: Response?
+        var exchange: RemoteCacheHTTPExchange?
+        var requestHandle: RemoteCacheRequestHandle?
+        var task: Task<Void, Never>?
+        var suspensionTimer: Task<Void, Never>?
+        var suspensionTimerToken: UUID?
+        var graceTimer: Task<Void, Never>?
+        var graceTimerToken: UUID?
+        var resumeParkedTimer: Task<Void, Never>?
+        var resumeParkedTimerToken: UUID?
+        var pacingSuspended = false
+        var writeQueuePaused = false
+        var suspendedByGrace = false
+        var preemptedBy: Set<UUID> = []
+        var wasSuspended = false
+        var awaitingPostResumeByte = false
+        var suspendedTimedOut = false
+        var awaitingFirstByte = false
+        var finished = false
+        var canStore = false
+        var wholeBlockStorable = true
+        var hasSeenResponse = false
+        var seenETag: String?
+        var seenLastModified: Int64?
+        var failure: RemoteCacheFetchError?
+        var fallback: RemoteCacheHTTPExchange?
+        var fallbackOwner: UUID?
+        var claimedBlock: Int64?
+        var rateBytes: Int64 = 0
+        var activeDuration: TimeInterval = 0
+        var activeSegmentStart: TimeInterval?
+
+        var isSuspended: Bool { pacingSuspended || writeQueuePaused || suspendedByGrace || !preemptedBy.isEmpty }
+
+        var currentPreemptionKind: RemoteCacheHostScheduler.PreemptionKind {
+            if priority == .background { return .background }
+            if owners.isEmpty { return .suspendedOrphanRun }
+            if isSuspended { return .suspendedOwnedRun }
+            return .activePlayer
+        }
+
+        init(owner: UUID, reader: Reader, start: Int64, total: Int64, limit: Int64, openEnded: Bool, requestedAt: TimeInterval) {
+            self.primaryOwner = owner
+            self.owners = [owner]
+            self.priority = reader.priority
+            self.persistent = reader.lease != nil
+            self.registrationID = reader.registrationID
+            self.upstream = reader.upstream
+            self.refresh = reader.refresh
+            self.start = start
+            self.position = start
+            self.firstHeld = start
+            self.total = total
+            self.requestedAt = requestedAt
+            self.limit = limit
+            self.openEnded = openEnded
+        }
+    }
+
+    private struct WriteJob {
+        let id: UUID
+        let seq: UInt64
+        let offset: Int64
+        let data: Data
+        let contentType: String?
+        let lease: RemoteByteStore.Lease
+        let registrationID: UUID?
+        let task: Task<Void, Never>
+    }
+
+    private struct SpeedWindow {
+        let window: TimeInterval
+        private var activeSince: TimeInterval?
+        private var samples: [(time: TimeInterval, bytes: Int64)] = []
+
+        init(window: TimeInterval = RemoteRangeFetcher.speedWindowDuration) {
+            self.window = window
+        }
+
+        mutating func reset() {
+            activeSince = nil
+            samples.removeAll()
+        }
+
+        mutating func markStart(at now: TimeInterval) {
+            prune(now: now)
+            if samples.isEmpty {
+                activeSince = now
+            }
+        }
+
+        mutating func record(_ count: Int, at now: TimeInterval) {
+            guard count > 0 else { return }
+            prune(now: now)
+            if activeSince == nil || (samples.last.map { now - $0.time > window } ?? false) {
+                samples.removeAll()
+                activeSince = now
+            }
+            let delta = Int64(count)
+            if let last = samples.last, last.time == now {
+                samples[samples.count - 1].bytes += delta
+            } else {
+                samples.append((now, delta))
+            }
+        }
+
+        mutating func bytesPerSecond(at now: TimeInterval) -> Double {
+            prune(now: now)
+            guard !samples.isEmpty, let start = activeSince else { return 0 }
+            let elapsed = now - start
+            guard elapsed > 0 else { return 0 }
+            let span = min(window, elapsed)
+            let total = samples.reduce(Int64(0)) { $0 + $1.bytes }
+            return Double(total) / span
+        }
+
+        private mutating func prune(now: TimeInterval) {
+            let cutoff = now - window
+            while let first = samples.first, first.time <= cutoff {
+                samples.removeFirst()
+            }
+            if samples.isEmpty, let start = activeSince, now - start > window {
+                activeSince = nil
+            }
+        }
+    }
+
+    private struct Renewal {
+        let id = UUID()
+        let original: RemoteCacheUpstream
+        let attempted: RemoteCacheUpstream
+        let task: Task<RemoteCacheUpstream, Error>
+        var result: RemoteCacheUpstream?
+    }
+
+    private let identity: RemoteCacheIdentity
+    private let store: RemoteByteStore
+    private let transport: RemoteCacheHTTPTransport
+    private let clock: Clock
+    private let onBlockWait: (@Sendable (BlockWait) -> Void)?
+    private let onPacing: (@Sendable (Int64, Int64) -> Void)?
+    private let onBeforeStoreWrite: (@Sendable (Int64) async -> Void)?
+    private let suspensionLimit: Duration
+    private let graceDuration: Duration
+    private let retryDelays: [Duration]
+    private let preHeaderRetryWindow: TimeInterval
+    private let playerStallAge: TimeInterval
+    private let retryRecoveryBytes: Int64
+    private let sleep: Sleeper
+    private let timerSleep: Sleeper
+    private let pacingHighWater: Int64
+    private let pacingLowWater: Int64
+    private let maxQueuedWriteBytes: Int64
+    private var readers: [UUID: Reader] = [:]
+    private var runs: [UUID: Run] = [:]
+    private var playerGraceTokens: [UUID: PlayerGrace] = [:]
+    private var retiredRegistrations: Set<UUID> = []
+    private var invalidated = false
+    private var renewals: [Renewal] = []
+    private var writes: [Int64: WriteJob] = [:]
+    private var queuedWriteBytes: Int64 = 0
+    private var knownContentType: String?
+    private var writeTail: (id: UUID, task: Task<Void, Never>)?
+    private var writeSeq: UInt64 = 0
+    private var endingReaders: [UUID: (registrationID: UUID?, task: Task<Void, Never>)] = [:]
+    private var pendingLeaseReleases: [UUID: (registrationID: UUID?, task: Task<Void, Never>)] = [:]
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var revision: UInt64 = 0
+    private var speedWindow = SpeedWindow()
+    private var deliveredBytes: Int64 = 0
+    private var deliveredPrefix = false
+    private var fallbackEarlyBodyEnd = false
+    private var earlyBodyEnds: Set<UUID> = []
+    private var playerUpstreamNetworkFailure: RemoteCacheFetchError?
+    private var upstreamNetworkFailures: [UUID: RemoteCacheFetchError] = [:]
+    /// Since when (fetcher clock) a player has been waiting for the first upstream body byte, per registration.
+    private var playerAwaitingFirstByteSince: [UUID: TimeInterval] = [:]
+    private var fallbackPlayerAwaitingFirstByteSince: TimeInterval?
+
+    init(identity: RemoteCacheIdentity, store: RemoteByteStore,
+         clock: @escaping Clock = { ProcessInfo.processInfo.systemUptime },
+         transport: RemoteCacheHTTPTransport = .live(),
+         onBlockWait: (@Sendable (BlockWait) -> Void)? = nil,
+         onPacing: (@Sendable (Int64, Int64) -> Void)? = nil,
+         onBeforeStoreWrite: (@Sendable (Int64) async -> Void)? = nil,
+         suspensionLimit: Duration = RemoteRangeFetcher.defaultSuspensionLimit,
+         graceDuration: Duration = RemoteRangeFetcher.defaultGraceDuration,
+         retryDelays: [Duration] = RemoteRangeFetcher.defaultRetryDelays,
+         preHeaderRetryWindow: TimeInterval = RemoteRangeFetcher.defaultPreHeaderRetryWindow,
+         playerStallAge: TimeInterval = RemoteRangeFetcher.defaultPlayerStallAge,
+         retryRecoveryBytes: Int64 = RemoteRangeFetcher.defaultRetryRecoveryBytes,
+         sleep: @escaping Sleeper = { try await Task.sleep(for: $0) },
+         timerSleep: @escaping Sleeper = { try await Task.sleep(for: $0) },
+         pacingHighWater: Int64 = RemoteRangeFetcher.pacingHighWater,
+         pacingLowWater: Int64 = RemoteRangeFetcher.pacingLowWater,
+         maxQueuedWriteBytes: Int64 = RemoteRangeFetcher.defaultMaxQueuedWriteBytes) {
+        self.identity = identity
+        self.store = store
+        self.clock = clock
+        self.transport = transport
+        self.onBlockWait = onBlockWait
+        self.onPacing = onPacing
+        self.onBeforeStoreWrite = onBeforeStoreWrite
+        self.suspensionLimit = suspensionLimit
+        self.graceDuration = graceDuration
+        self.retryDelays = retryDelays
+        self.preHeaderRetryWindow = preHeaderRetryWindow
+        self.playerStallAge = max(0, playerStallAge)
+        self.retryRecoveryBytes = max(1, retryRecoveryBytes)
+        self.sleep = sleep
+        self.timerSleep = timerSleep
+        self.pacingHighWater = max(1, pacingHighWater)
+        self.pacingLowWater = max(0, min(pacingLowWater, max(1, pacingHighWater)))
+        self.maxQueuedWriteBytes = max(1, maxQueuedWriteBytes)
+    }
+
+    deinit {
+        for (id, entry) in playerGraceTokens {
+            entry.timer.cancel()
+            transport.unregisterPlayer(id)
+        }
+        for (id, reader) in readers where reader.priority == .player && !reader.cacheOnly {
+            transport.unregisterPlayer(id)
+        }
+        for run in runs.values {
+            run.graceTimer?.cancel()
+            run.suspensionTimer?.cancel()
+            run.resumeParkedTimer?.cancel()
+            run.task?.cancel()
+            run.requestHandle?.cancel()
+            run.exchange?.cancel()
+            run.fallback?.cancel()
+            if run.awaitingFirstByte { transport.endPlayerFirstByteWait(run.id) }
+        }
+    }
+
+    func beginReader(upstream: RemoteCacheUpstream, refresh: Refresh? = nil,
+                     priority: RemoteCachePriority = .player, persistent: Bool = true,
+                     cacheOnly: Bool = false, contentTypeHint: String? = nil,
+                     acknowledgeDelivery: Bool = false, registrationID: UUID? = nil) async -> UUID {
+        let id = UUID()
+        let lease = identity.isCacheable && persistent && !invalidated ? await store.pin(identity) : nil
+        readers[id] = Reader(upstream: upstream, refresh: refresh, priority: priority, cacheOnly: cacheOnly,
+                             lease: lease, contentTypeHint: contentTypeHint,
+                             acknowledgeDelivery: acknowledgeDelivery, registrationID: registrationID)
+        if priority == .player && !cacheOnly { transport.registerPlayer(id, at: upstream.url) }
+        return id
+    }
+
+    func endReader(_ id: UUID) async {
+        guard let reader = readers.removeValue(forKey: id) else {
+            if let pending = endingReaders[id] { await pending.task.value }
+            return
+        }
+        let retired = reader.registrationID.map { retiredRegistrations.contains($0) } ?? false
+        reader.raw?.exchange.cancel()
+        clearPreemption(by: id)
+        if let runID = reader.run, let run = runs[runID] {
+            detach(id, from: run, preserveGrace: !retired)
+        }
+        if let regID = reader.registrationID, retired,
+           !readers.values.contains(where: { $0.registrationID == regID }) {
+            retiredRegistrations.remove(regID)
+        }
+        if reader.priority == .player && !reader.cacheOnly {
+            if !retired && graceDuration > .zero {
+                schedulePlayerGrace(for: id, registrationID: reader.registrationID)
+            } else {
+                transport.unregisterPlayer(id)
+            }
+        }
+        cleanupIdleRenewals()
+        syncAllTimers()
+        signal()
+        if let lease = reader.lease {
+            let regID = reader.registrationID
+            let cleanup = Task {
+                await self.flushEnqueuedWrites(for: regID, lease: lease)
+                await self.store.unpin(lease)
+                self.endingReaders[id] = nil
+            }
+            endingReaders[id] = (regID, cleanup)
+            await cleanup.value
+        }
+    }
+
+    /// Cancels grace runs and player-priority grace tokens for `registrationID` (or all when nil).
+    /// Note (core:N2): cancelled orphan pumps are not awaited here because a transport may unwind
+    /// asynchronously; an orphan already inside `store.pin` unpins immediately on return and cannot
+    /// write, deliver, hold a permit, or record failure state for the retired registration.
+    func unregister(_ registrationID: UUID? = nil) async {
+        if let registrationID, readers.values.contains(where: { $0.registrationID == registrationID }) {
+            retiredRegistrations.insert(registrationID)
+        }
+        let orphanRuns = runs.values.filter { run in
+            run.owners.isEmpty && (registrationID == nil || run.registrationID == registrationID)
+        }
+        var leasesToUnpin: [RemoteByteStore.Lease] = []
+        for run in orphanRuns {
+            if let lease = remove(run, releaseLeaseImmediately: false) {
+                leasesToUnpin.append(lease)
+            }
+        }
+        let tokens = playerGraceTokens.compactMap { id, entry -> UUID? in
+            (registrationID == nil || entry.registrationID == registrationID) ? id : nil
+        }
+        for token in tokens {
+            if let entry = playerGraceTokens.removeValue(forKey: token) {
+                entry.timer.cancel()
+                transport.unregisterPlayer(token)
+            }
+        }
+        if let registrationID {
+            earlyBodyEnds.remove(registrationID)
+            upstreamNetworkFailures.removeValue(forKey: registrationID)
+            playerAwaitingFirstByteSince.removeValue(forKey: registrationID)
+        } else {
+            earlyBodyEnds.removeAll()
+            fallbackEarlyBodyEnd = false
+            upstreamNetworkFailures.removeAll()
+            playerUpstreamNetworkFailure = nil
+            playerAwaitingFirstByteSince.removeAll()
+            fallbackPlayerAwaitingFirstByteSince = nil
+        }
+        cleanupIdleRenewals()
+        signal()
+        await flushEnqueuedWrites(for: registrationID)
+        for lease in leasesToUnpin {
+            await store.unpin(lease)
+        }
+        while true {
+            let readerTasks = endingReaders.values.compactMap { entry -> Task<Void, Never>? in
+                (registrationID == nil || entry.registrationID == registrationID) ? entry.task : nil
+            }
+            let leaseTasks = pendingLeaseReleases.values.compactMap { entry -> Task<Void, Never>? in
+                (registrationID == nil || entry.registrationID == registrationID) ? entry.task : nil
+            }
+            let pending = readerTasks + leaseTasks
+            if pending.isEmpty { break }
+            for task in pending { await task.value }
+        }
+    }
+
+    private func schedulePlayerGrace(for id: UUID, registrationID: UUID?) {
+        let limit = graceDuration
+        let sleepFn = timerSleep
+        let timer = Task { [weak self] in
+            do { try await sleepFn(limit) } catch { return }
+            await self?.expirePlayerGrace(id)
+        }
+        playerGraceTokens[id] = PlayerGrace(registrationID: registrationID, timer: timer)
+    }
+
+    private func expirePlayerGrace(_ id: UUID) {
+        guard playerGraceTokens.removeValue(forKey: id) != nil else { return }
+        transport.unregisterPlayer(id)
+    }
+
+    private func cleanupIdleRenewals() {
+        if readers.values.allSatisfy(\.cacheOnly) && runs.isEmpty {
+            for renewal in renewals where renewal.result == nil { renewal.task.cancel() }
+            renewals.removeAll { $0.result == nil }
+            speedWindow.reset()
+        }
+    }
+
+    func speed() -> Double { speedWindow.bytesPerSecond(at: clock()) }
+
+    func didEndBodyEarly(for registrationID: UUID? = nil) -> Bool {
+        guard !deliveredPrefix else { return false }
+        if let registrationID { return earlyBodyEnds.contains(registrationID) }
+        return fallbackEarlyBodyEnd || !earlyBodyEnds.isEmpty
+    }
+
+    func didFailUpstreamNetwork(for registrationID: UUID? = nil) -> RemoteCacheFetchError? {
+        guard !deliveredPrefix else { return nil }
+        if let registrationID { return upstreamNetworkFailures[registrationID] }
+        return playerUpstreamNetworkFailure
+    }
+
+    /// True when a player of this registration has waited at least `playerStallAge` for the first upstream
+    /// body byte and none has arrived (no HTTP error, no network failure, no HEAD/probe answer either).
+    /// The flag is fetcher-wide in one respect: a body byte that any registration of this origin
+    /// receives ends the wait of every registration.
+    /// `age` overrides `playerStallAge` for one query (the coordinator asks sooner for an engine whose own
+    /// open gives up before the default age).
+    func didStallAwaitingFirstByte(for registrationID: UUID? = nil, age: TimeInterval? = nil) -> Bool {
+        guard !deliveredPrefix else { return false }
+        let since: TimeInterval?
+        if let registrationID {
+            since = playerAwaitingFirstByteSince[registrationID]
+        } else {
+            since = ([fallbackPlayerAwaitingFirstByteSince].compactMap { $0 } + Array(playerAwaitingFirstByteSince.values)).min()
+        }
+        guard let since else { return false }
+        return clock() - since >= max(0, age ?? playerStallAge)
+    }
+
+    private func notePlayerAwaitingFirstByte(priority: RemoteCachePriority, registrationID: UUID?) {
+        guard priority == .player, !deliveredPrefix, deliveredBytes == 0 else { return }
+        if let registrationID, retiredRegistrations.contains(registrationID) { return }
+        if let registrationID {
+            if playerAwaitingFirstByteSince[registrationID] == nil { playerAwaitingFirstByteSince[registrationID] = clock() }
+        } else if fallbackPlayerAwaitingFirstByteSince == nil {
+            fallbackPlayerAwaitingFirstByteSince = clock()
+        }
+    }
+
+    private func clearPlayerAwaitingFirstByte(registrationID: UUID?) {
+        if let registrationID { playerAwaitingFirstByteSince.removeValue(forKey: registrationID) }
+        else { fallbackPlayerAwaitingFirstByteSince = nil }
+    }
+
+    private func noteDeliveredBytes(_ count: Int, complete: Bool = false) {
+        guard count > 0 || complete else { return }
+        deliveredBytes = deliveredBytes > Int64.max - Int64(count) ? Int64.max : deliveredBytes + Int64(count)
+        if deliveredBytes > 0 {
+            playerAwaitingFirstByteSince.removeAll()
+            fallbackPlayerAwaitingFirstByteSince = nil
+        }
+        if deliveredBytes >= 4 || (complete && deliveredBytes > 0) {
+            deliveredPrefix = true
+            fallbackEarlyBodyEnd = false
+            earlyBodyEnds.removeAll()
+            playerUpstreamNetworkFailure = nil
+            upstreamNetworkFailures.removeAll()
+        }
+    }
+
+    private func noteEarlyBodyEnd(registrationID: UUID?) {
+        guard !Task.isCancelled, !deliveredPrefix else { return }
+        if let registrationID, retiredRegistrations.contains(registrationID) { return }
+        if let registrationID { earlyBodyEnds.insert(registrationID) }
+        else { fallbackEarlyBodyEnd = true }
+    }
+
+    /// failures:F8: only `.player` priority requests may record an upstream network failure for
+    /// playback; `.background` readers never suppress the player's direct fallback.
+    private func noteUpstreamNetworkFailure(_ failure: RemoteCacheFetchError,
+                                            priority: RemoteCachePriority,
+                                            registrationID: UUID?) {
+        guard !Task.isCancelled, priority == .player, !deliveredPrefix,
+              failure == .timedOut || failure == .upstream else { return }
+        if let registrationID, retiredRegistrations.contains(registrationID) { return }
+        playerUpstreamNetworkFailure = failure
+        if let registrationID { upstreamNetworkFailures[registrationID] = failure }
+    }
+
+    /// Active runs still awaiting upstream headers (for synchronized test inspection).
+    func waitingBlockCount() -> Int { runs.values.filter { !$0.finished && $0.headers == nil }.count }
+
+    /// Current bytes held in the in-memory store write queue (for test verification of M3 pacing).
+    func pendingWriteBytesCount() -> Int64 { queuedWriteBytes }
+
+    /// Synchronized timer inspection helpers for deterministic virtual-clock tests (tests:T4).
+    func hasPendingGraceTimer() -> Bool { runs.values.contains { !$0.finished && $0.graceTimer != nil } }
+    func hasPendingSuspensionTimer() -> Bool { runs.values.contains { !$0.finished && $0.suspensionTimer != nil } }
+
+    /// core:S2: read content-type / block / stretch state from the store's lock-protected snapshot
+    /// without queuing behind store writes on the `RemoteByteStore` actor.
+    private func fastContentType() async -> String? {
+        if let loaded = store.contentTypeIfLoaded(for: identity) { return loaded }
+        return await store.contentType(for: identity)
+    }
+
+    private func fastHasBlock(at offset: Int64, lease: RemoteByteStore.Lease) async -> Bool {
+        if let present = store.hasBlockIfLoaded(at: offset, for: identity, lease: lease) { return present }
+        return await store.hasBlock(at: offset, for: identity, lease: lease)
+    }
+
+    private func fastPresentStretch(atOrAfter offset: Int64, lease: RemoteByteStore.Lease) async -> Range<Int64>? {
+        switch store.presentStretchIfLoaded(atOrAfter: offset, for: identity, lease: lease) {
+        case .present(let range): return range
+        case .absent: return nil
+        case .notLoaded: return await store.presentStretch(atOrAfter: offset, for: identity, lease: lease)
+        }
+    }
+
+    private func pendingWriteStretch(at offset: Int64, total: Int64) -> Range<Int64>? {
+        guard !invalidated, offset >= 0, offset < total else { return nil }
+        let first = alignedBlock(offset, total: total)
+        guard writes[first.lowerBound] != nil else { return nil }
+        var end = first.upperBound
+        while end < total {
+            let next = alignedBlock(end, total: total)
+            guard writes[next.lowerBound] != nil else { break }
+            end = next.upperBound
+        }
+        return first.lowerBound..<end
+    }
+
+    private func pendingWriteData(at offset: Int64, upperBound: Int64, total: Int64) -> Data? {
+        guard !invalidated, offset >= 0, offset < upperBound, offset < total else { return nil }
+        let block = alignedBlock(offset, total: total)
+        guard let job = writes[block.lowerBound] else { return nil }
+        let startIndex = Int(offset - block.lowerBound)
+        guard startIndex >= 0, startIndex < job.data.count else { return nil }
+        let count = min(job.data.count - startIndex, Int(upperBound - offset))
+        guard count > 0 else { return nil }
+        return job.data.subdata(in: startIndex..<(startIndex + count))
+    }
+
+    private func canAdoptInitialFallback(for run: Run) -> Bool {
+        guard run.position == run.start,
+              let reader = readers[run.primaryOwner],
+              !reader.headCommitted,
+              reader.handed == reader.range?.lowerBound,
+              reader.cursor == reader.handed else { return false }
+        return true
+    }
+
+    func open(_ id: UUID, method: String, rangeHeader: String?, range: Range<Int64>?) async throws -> Response {
+        try Task.checkCancellation()
+        guard let reader = readers[id] else { throw CancellationError() }
+        if reader.cacheOnly {
+            let contentType = reader.lease == nil ? nil : await fastContentType()
+            guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
+            if let contentType { knownContentType = contentType }
+            let requested = range ?? 0..<0
+            readers[id]?.range = requested
+            readers[id]?.cursor = requested.lowerBound
+            readers[id]?.handed = requested.lowerBound
+            readers[id]?.ranged = method == "GET"
+            readers[id]?.headCommitted = true
+            return Self.rangedResponse(requested, total: identity.totalLength ?? 0, partial: rangeHeader != nil,
+                                       contentType: contentType ?? knownContentType ?? reader.contentTypeHint)
+        }
+        guard identity.isCacheable, !invalidated, let total = identity.totalLength, let range else {
+            return try await openRaw(id, method: method, rangeHeader: rangeHeader)
+        }
+        if method == "HEAD" {
+            let contentType = reader.lease == nil ? nil : await fastContentType()
+            guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
+            if let contentType { knownContentType = contentType }
+            let present = reader.lease == nil ? 0 : await store.bytesPresent(for: identity)
+            if present > 0 || total == 0 {
+                return Self.rangedResponse(range, total: total, partial: rangeHeader != nil,
+                                           contentType: contentType ?? knownContentType ?? reader.contentTypeHint)
+            }
+            return try await probeHead(id, range: range, total: total, rangeHeader: rangeHeader)
+        }
+        readers[id]?.range = range
+        readers[id]?.cursor = range.lowerBound
+        readers[id]?.handed = range.lowerBound
+        readers[id]?.ranged = true
+        readers[id]?.headCommitted = false
+
+        var type = knownContentType ?? reader.contentTypeHint
+        if !range.isEmpty {
+            let firstBlockStart = alignedBlock(range.lowerBound, total: total).lowerBound
+            // M3: serve completed-but-unwritten blocks directly from memory without ever awaiting store.write.
+            if reader.lease != nil, let memStretch = pendingWriteStretch(at: range.lowerBound, total: total) {
+                let blockType = writes[firstBlockStart]?.contentType ?? type
+                if let blockType { knownContentType = blockType }
+                noteDeliveredBytes(1, complete: true)
+                readers[id]?.headCommitted = true
+                readers[id]?.stretchEnd = memStretch.upperBound
+                startAfterStretch(memStretch.upperBound, for: id)
+                return Self.rangedResponse(range, total: total, partial: rangeHeader != nil, contentType: blockType)
+            }
+            // M3: if an existing run already holds range.lowerBound in memory with headers ready,
+            // attach immediately without waiting on the store actor.
+            if let readyRun = bestMemoryRun(at: range.lowerBound, for: reader.priority) {
+                if reader.priority == .player {
+                    preemptCompetingPlayerRuns(for: id, at: range.lowerBound, excluding: readyRun.id)
+                }
+                _ = attachToExistingRun(readyRun, readerID: id)
+                type = readyRun.headers?.contentType ?? type
+                if let ct = readyRun.headers?.contentType { knownContentType = ct }
+                readers[id]?.headCommitted = true
+                return Self.rangedResponse(range, total: total, partial: rangeHeader != nil, contentType: type)
+            }
+            if knownContentType == nil, reader.lease != nil {
+                let storedType = await fastContentType()
+                guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
+                if let storedType {
+                    knownContentType = storedType
+                    type = storedType
+                }
+            }
+            let stretch: Range<Int64>?
+            if let lease = reader.lease {
+                stretch = await fastPresentStretch(atOrAfter: range.lowerBound, lease: lease)
+            } else {
+                stretch = nil
+            }
+            guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
+            if invalidated { return try await openRaw(id, method: method, rangeHeader: rangeHeader) }
+            if let stretch, stretch.contains(range.lowerBound) {
+                // handoff:N6: a reader opening inside a cached stretch that needs no upstream request
+                // does not suspend any existing run (startAfterStretch preempts only if it starts a run).
+                noteDeliveredBytes(1, complete: true)
+                readers[id]?.headCommitted = true
+                readers[id]?.stretchEnd = stretch.upperBound
+                startAfterStretch(stretch.upperBound, for: id)
+            } else if reader.lease != nil, let memStretch = pendingWriteStretch(at: range.lowerBound, total: total) {
+                let blockType = writes[firstBlockStart]?.contentType ?? type
+                if let blockType { knownContentType = blockType }
+                noteDeliveredBytes(1, complete: true)
+                readers[id]?.headCommitted = true
+                readers[id]?.stretchEnd = memStretch.upperBound
+                startAfterStretch(memStretch.upperBound, for: id)
+                return Self.rangedResponse(range, total: total, partial: rangeHeader != nil, contentType: blockType)
+            } else {
+                while true {
+                    let run = attachOrStartRun(for: id, at: range.lowerBound, total: total)
+                    while run.headers == nil && !run.finished && run.fallback == nil {
+                        guard readers[id] != nil else {
+                            clearPreemption(by: id)
+                            syncAllTimers()
+                            throw CancellationError()
+                        }
+                        onBlockWait?(.headers(at: run.start))
+                        do {
+                            try await wait(after: revision)
+                        } catch {
+                            readers[id]?.awaitingFirstByte = false
+                            clearPreemption(by: id)
+                            syncAllTimers()
+                            throw error
+                        }
+                    }
+                    guard readers[id] != nil, !Task.isCancelled else {
+                        readers[id]?.awaitingFirstByte = false
+                        clearPreemption(by: id)
+                        syncAllTimers()
+                        throw CancellationError()
+                    }
+                    if let fallback = run.fallback, run.fallbackOwner == id {
+                        run.fallback = nil
+                        detach(id, from: run, preserveGrace: false)
+                        readers[id]?.awaitingFirstByte = false
+                        let adopted = try adoptFallback(fallback, reader: id, range: range, total: total, partial: rangeHeader != nil)
+                        if (200...299).contains(adopted.status) {
+                            readers[id]?.headCommitted = true
+                        } else {
+                            clearPreemption(by: id)
+                        }
+                        syncAllTimers()
+                        return adopted
+                    }
+                    if let headers = run.headers {
+                        type = headers.contentType ?? type
+                        if let ct = headers.contentType { knownContentType = ct }
+                        readers[id]?.headCommitted = true
+                        if run.position > range.lowerBound {
+                            readers[id]?.awaitingFirstByte = false
+                            syncAllTimers()
+                        }
+                        break
+                    }
+                    if let error = run.failure {
+                        detach(id, from: run, preserveGrace: false)
+                        readers[id]?.awaitingFirstByte = false
+                        clearPreemption(by: id)
+                        syncAllTimers()
+                        throw error
+                    }
+                    let wasSuspendedTimeout = run.suspendedTimedOut
+                    detach(id, from: run, preserveGrace: false)
+                    // The block may have completed into the in-memory write queue or store while starting.
+                    if !invalidated, readers[id]?.lease != nil,
+                       let memStretch = pendingWriteStretch(at: range.lowerBound, total: total) {
+                        readers[id]?.awaitingFirstByte = false
+                        noteDeliveredBytes(1, complete: true)
+                        readers[id]?.headCommitted = true
+                        readers[id]?.stretchEnd = memStretch.upperBound
+                        startAfterStretch(memStretch.upperBound, for: id)
+                        syncAllTimers()
+                        return Self.rangedResponse(range, total: total, partial: rangeHeader != nil,
+                                                   contentType: writes[firstBlockStart]?.contentType ?? type)
+                    }
+                    if !invalidated, let lease = readers[id]?.lease,
+                       let updated = await fastPresentStretch(atOrAfter: range.lowerBound, lease: lease),
+                       updated.contains(range.lowerBound) {
+                        readers[id]?.awaitingFirstByte = false
+                        noteDeliveredBytes(1, complete: true)
+                        readers[id]?.headCommitted = true
+                        readers[id]?.stretchEnd = updated.upperBound
+                        startAfterStretch(updated.upperBound, for: id)
+                        syncAllTimers()
+                        return Self.rangedResponse(range, total: total, partial: rangeHeader != nil, contentType: type)
+                    }
+                    if wasSuspendedTimeout && !invalidated && readers[id] != nil && !Task.isCancelled {
+                        // core:F7: run expired or was permit-preempted while suspended before headers; retry with a new run.
+                        continue
+                    }
+                    readers[id]?.awaitingFirstByte = false
+                    clearPreemption(by: id)
+                    syncAllTimers()
+                    throw invalidated ? RemoteCacheFetchError.changed : RemoteCacheFetchError.invalidResponse
+                }
+            }
+        } else {
+            readers[id]?.headCommitted = true
+        }
+        return Self.rangedResponse(range, total: total, partial: rangeHeader != nil, contentType: type)
+    }
+
+    func didHandOff(_ id: UUID, count: Int) {
+        guard let reader = readers[id], count > 0, reader.ranged else { return }
+        let handed = reader.handed + Int64(count)
+        readers[id]?.handed = handed
+        guard let runID = reader.run, let run = runs[runID] else { return }
+        evictConsumedBlocks(of: run)
+        resumeIfBelowLowWater(run)
+    }
+
+    func read(_ id: UUID) async throws -> Data? {
+        while let reader = readers[id] {
+            try Task.checkCancellation()
+            if let raw = reader.raw { return try await readRaw(id, raw: raw, lease: reader.lease) }
+            guard reader.ranged, let range = reader.range, let total = identity.totalLength else { return nil }
+            let offset = reader.cursor
+            // M3: delivery never waits for store.write or the write queue (even at EOF).
+            guard offset < range.upperBound else { return nil }
+            if invalidated {
+                if reader.cacheOnly { return nil }
+                throw RemoteCacheFetchError.changed
+            }
+            let block = alignedBlock(offset, total: total)
+            if let runID = reader.run, let run = runs[runID] {
+                if offset >= run.firstHeld {
+                    if offset < run.position, let data = run.buffers[block.lowerBound] {
+                        let bufferStart = max(block.lowerBound, run.start)
+                        let startIndex = Int(offset - bufferStart)
+                        if startIndex >= 0, startIndex < data.count {
+                            let count = min(data.count - startIndex, Int(range.upperBound - offset))
+                            return deliver(data.subdata(in: startIndex..<(startIndex + count)), to: id)
+                        }
+                    }
+                    if let fallback = run.fallback, run.fallbackOwner == id {
+                        run.fallback = nil
+                        detach(id, from: run, preserveGrace: false)
+                        let raw = Self.rawResponse(fallback.response)
+                        // core:F1: mid-stream read may adopt only a 200 whose length equals total; never stream error bodies.
+                        guard fallback.response.statusCode == 200,
+                              raw.contentLength == total,
+                              Self.identityEncoded(fallback.response) else {
+                            fallback.cancel()
+                            if [401, 403, 410].contains(fallback.response.statusCode) {
+                                throw RemoteCacheFetchError.unauthorized
+                            }
+                            throw RemoteCacheFetchError.invalidResponse
+                        }
+                        _ = try adoptFallback(fallback, reader: id, range: offset..<range.upperBound, total: total, partial: true)
+                        continue
+                    }
+                    if let failure = run.failure {
+                        detach(id, from: run, preserveGrace: false)
+                        throw failure
+                    }
+                    if !run.finished, offset < run.limit {
+                        readers[id]?.waitingForBytes = true
+                        syncAllTimers()
+                        onBlockWait?(.bytes(at: block.lowerBound))
+                        do {
+                            try await wait(after: revision)
+                        } catch {
+                            readers[id]?.waitingForBytes = false
+                            syncAllTimers()
+                            throw error
+                        }
+                        readers[id]?.waitingForBytes = false
+                        continue
+                    }
+                    // Run reached its limit, stopped at a cached/competing block, or was quietly
+                    // replaced after suspension timeout. Detach and fall through to memory/disk or a new run.
+                    detach(id, from: run, preserveGrace: false)
+                }
+            }
+
+            // M3: serve completed-but-unwritten blocks straight from memory without awaiting store.write.
+            if !reader.cacheOnly, reader.lease != nil,
+               let mem = pendingWriteData(at: offset, upperBound: range.upperBound, total: total) {
+                var stretchEnd = readers[id]?.stretchEnd
+                if stretchEnd.map({ $0 <= offset }) ?? true {
+                    stretchEnd = pendingWriteStretch(at: offset, total: total)?.upperBound
+                    readers[id]?.stretchEnd = stretchEnd
+                }
+                if let stretchEnd { startAfterStretch(stretchEnd, for: id) }
+                noteDeliveredBytes(mem.count, complete: true)
+                return deliver(mem, to: id)
+            }
+
+            // M3: prefer another run's already-buffered memory before touching the store actor.
+            if !reader.cacheOnly, let memoryRun = bestMemoryRun(at: offset, for: reader.priority) {
+                if let existingID = readers[id]?.run, existingID != memoryRun.id, let existing = runs[existingID] {
+                    detach(id, from: existing, preserveGrace: false)
+                }
+                _ = attachToExistingRun(memoryRun, readerID: id)
+                continue
+            }
+
+            if let lease = reader.lease {
+                let observed = revision
+                let cached = await store.read(offset..<min(block.upperBound, range.upperBound), for: identity, lease: lease)
+                guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
+                if invalidated { continue }
+                if !cached.isEmpty {
+                    var stretchEnd = readers[id]?.stretchEnd
+                    if stretchEnd.map({ $0 <= offset }) ?? true {
+                        stretchEnd = await fastPresentStretch(atOrAfter: offset, lease: lease)?.upperBound
+                        readers[id]?.stretchEnd = stretchEnd
+                    }
+                    if let stretchEnd, !reader.cacheOnly { startAfterStretch(stretchEnd, for: id) }
+                    noteDeliveredBytes(cached.count, complete: true)
+                    return deliver(cached, to: id)
+                }
+                if !reader.cacheOnly {
+                    if writes[block.lowerBound] != nil { continue }
+                    if runs.values.contains(where: { canTakeOver($0, at: offset, for: reader.priority) }) {
+                        if let existingID = readers[id]?.run, let existing = runs[existingID] {
+                            detach(id, from: existing, preserveGrace: false)
+                        }
+                        _ = attachOrStartRun(for: id, at: offset, total: total)
+                        continue
+                    }
+                    if competingRun(for: block, excludingRun: nil, priority: reader.priority) {
+                        try await wait(after: observed)
+                        continue
+                    }
+                }
+            }
+            if reader.cacheOnly { return nil }
+            guard readers[id] != nil else { throw CancellationError() }
+            if let existingID = readers[id]?.run, let existing = runs[existingID] {
+                detach(id, from: existing, preserveGrace: false)
+            }
+            _ = attachOrStartRun(for: id, at: offset, total: total)
+        }
+        throw CancellationError()
+    }
+
+    private func deliver(_ data: Data, to id: UUID) -> Data {
+        if let reader = readers[id] {
+            readers[id]?.cursor = reader.cursor + Int64(data.count)
+            if reader.awaitingFirstByte && !data.isEmpty {
+                readers[id]?.awaitingFirstByte = false
+                syncAllTimers()
+            }
+            if !reader.acknowledgeDelivery { didHandOff(id, count: data.count) }
+        }
+        return data
+    }
+
+    private func startAfterStretch(_ end: Int64, for id: UUID) {
+        guard let reader = readers[id], let range = reader.range, let total = identity.totalLength,
+              !invalidated, !reader.cacheOnly, end < range.upperBound,
+              end - reader.cursor <= pacingLowWater, reader.run == nil else { return }
+        let block = alignedBlock(end, total: total)
+        if writes[block.lowerBound] != nil || competingRun(for: block, excludingRun: nil, priority: reader.priority) {
+            return
+        }
+        // Look-ahead run behind an already-delivering cached stretch: does not represent a cold
+        // first-byte wait for this reader.
+        _ = attachOrStartRun(for: id, at: end, total: total, markAwaitingFirstByte: false)
+    }
+
+    private func pauseRateClock(of run: Run) {
+        guard let started = run.activeSegmentStart else { return }
+        run.activeDuration += max(0, clock() - started)
+        run.activeSegmentStart = nil
+    }
+
+    private func resumeRateClock(of run: Run) {
+        if run.activeSegmentStart == nil { run.activeSegmentStart = clock() }
+    }
+
+    private func measuredRate(of run: Run) -> Double {
+        let elapsed = run.activeDuration + (run.activeSegmentStart.map { max(0, clock() - $0) } ?? 0)
+        guard elapsed >= 0.05, run.rateBytes > 0 else { return 0 }
+        return Double(run.rateBytes) / elapsed
+    }
+
+    /// S14 (Item 3a): max(256 KiB, min(4 MiB, 2 s at the run's measured rate)).
+    private func takeoverLimit(for run: Run) -> Int64 {
+        let rate = measuredRate(of: run)
+        let twoSeconds = rate > 0 ? Int64(min(Double(Self.maxTakeoverDistance), rate * 2.0)) : 0
+        return max(Self.minTakeoverDistance, min(Self.maxTakeoverDistance, twoSeconds))
+    }
+
+    private func canTakeOver(_ run: Run, at offset: Int64, for priority: RemoteCachePriority) -> Bool {
+        guard run.priority == priority,
+              run.fallback == nil,
+              run.failure == nil,
+              (!run.finished || offset < run.position),
+              offset >= run.firstHeld,
+              offset < run.limit else { return false }
+        let ahead = offset - run.position
+        return ahead <= takeoverLimit(for: run)
+    }
+
+    private func bestMemoryRun(at offset: Int64, for priority: RemoteCachePriority) -> Run? {
+        runs.values.filter { run in
+            run.headers != nil && offset < run.position && canTakeOver(run, at: offset, for: priority)
+        }.min(by: { lhs, rhs in
+            if lhs.finished != rhs.finished { return !lhs.finished }
+            return abs(lhs.position - offset) < abs(rhs.position - offset)
+        })
+    }
+
+    /// M1: when a player reader opens farther than the takeover distance from an existing player run
+    /// of this file, suspend that existing run immediately so it stops reading upstream bytes and
+    /// stops competing for blocks or host slots.
+    private func preemptCompetingPlayerRuns(for readerID: UUID, at offset: Int64, excluding excludedRunID: UUID? = nil) {
+        for run in runs.values {
+            guard run.id != excludedRunID,
+                  run.priority == .player,
+                  !run.finished,
+                  !run.owners.contains(readerID),
+                  !run.owners.isEmpty,
+                  !canTakeOver(run, at: offset, for: .player) else { continue }
+            run.preemptedBy.insert(readerID)
+            syncSuspensionState(run)
+        }
+    }
+
+    private func clearPreemption(by readerID: UUID) {
+        for run in runs.values where run.preemptedBy.remove(readerID) != nil {
+            syncSuspensionState(run)
+        }
+    }
+
+    private func beginFirstByteWait(for run: Run) {
+        guard run.priority == .player, !run.awaitingFirstByte else { return }
+        run.awaitingFirstByte = true
+        transport.beginPlayerFirstByteWait(run.id, at: run.upstream.url)
+    }
+
+    private func endFirstByteWait(for run: Run) {
+        guard run.awaitingFirstByte else { return }
+        run.awaitingFirstByte = false
+        transport.endPlayerFirstByteWait(run.id)
+    }
+
+    private var hasAnyPlayerReaderWaitingForFirstByte: Bool {
+        readers.values.contains { $0.priority == .player && !$0.cacheOnly && $0.awaitingFirstByte }
+    }
+
+    private func hasPreemptorWaitingForFirstByte(_ run: Run) -> Bool {
+        run.preemptedBy.contains { readers[$0]?.awaitingFirstByte == true }
+    }
+
+    private func cancelGraceTimer(for run: Run) {
+        run.graceTimer?.cancel()
+        run.graceTimer = nil
+        run.graceTimerToken = nil
+    }
+
+    private func cancelSuspensionTimer(for run: Run) {
+        run.suspensionTimer?.cancel()
+        run.suspensionTimer = nil
+        run.suspensionTimerToken = nil
+    }
+
+    private func cancelResumeParkedTimer(for run: Run) {
+        run.resumeParkedTimer?.cancel()
+        run.resumeParkedTimer = nil
+        run.resumeParkedTimerToken = nil
+    }
+
+    private func startResumeParkedTimerIfNeeded(for run: Run) {
+        guard run.resumeParkedTimer == nil, !run.finished else { return }
+        let runID = run.id
+        let token = UUID()
+        let sleepFn = timerSleep
+        let delay = Self.preemptionCloseGrace
+        run.resumeParkedTimerToken = token
+        run.resumeParkedTimer = Task { [weak self] in
+            do { try await sleepFn(delay) } catch { return }
+            await self?.resumeParkedPreemptedRun(runID, token: token)
+        }
+    }
+
+    private func resumeParkedPreemptedRun(_ runID: UUID, token: UUID) {
+        guard let run = runs[runID],
+              !run.finished,
+              run.resumeParkedTimerToken == token else { return }
+        cancelResumeParkedTimer(for: run)
+        guard !run.owners.isEmpty,
+              !run.preemptedBy.isEmpty,
+              run.owners.contains(where: { readers[$0]?.waitingForBytes == true }) else { return }
+        // handoff:F5: remove only preemptors that are gone or already got their first byte;
+        // if another preemptor is still waiting for its first byte, keep this run suspended.
+        run.preemptedBy = run.preemptedBy.filter { readers[$0]?.awaitingFirstByte == true }
+        syncSuspensionState(run)
+    }
+
+    private func startGraceTimerIfNeeded(for run: Run) {
+        guard run.graceTimer == nil, !run.finished, graceDuration > .zero else { return }
+        let limit = graceDuration
+        let runID = run.id
+        let token = UUID()
+        let sleepFn = timerSleep
+        run.graceTimerToken = token
+        run.graceTimer = Task { [weak self] in
+            do { try await sleepFn(limit) } catch { return }
+            await self?.expireGraceRun(runID, token: token)
+        }
+    }
+
+    /// Synchronizes 2 s grace timers (Rule 2b), 20 s suspension timers (Rule 2a), and parked-reader
+    /// resume timers (Rule 2c) across all live runs whenever reader/suspension state changes.
+    private func syncAllTimers() {
+        let anyWaiting = hasAnyPlayerReaderWaitingForFirstByte
+        for run in runs.values where !run.finished {
+            if run.suspendedByGrace && run.owners.isEmpty {
+                // Rule 2b: orphan grace run does not count down its 2 s grace (or a 20 s suspension
+                // timer) while any reader of this file is still waiting for its first byte.
+                cancelSuspensionTimer(for: run)
+                cancelResumeParkedTimer(for: run)
+                if anyWaiting {
+                    cancelGraceTimer(for: run)
+                } else {
+                    startGraceTimerIfNeeded(for: run)
+                }
+                continue
+            }
+            cancelGraceTimer(for: run)
+            if run.isSuspended {
+                // Rule 2a: an M1-preempted run does not count its 20 s while its preempting reader
+                // is still waiting for its first byte.
+                if !run.preemptedBy.isEmpty && hasPreemptorWaitingForFirstByte(run) {
+                    cancelSuspensionTimer(for: run)
+                    cancelResumeParkedTimer(for: run)
+                } else {
+                    startSuspensionTimerIfNeeded(for: run)
+                    // Rule 2c: if an owner is still alive and parked waiting for bytes after the
+                    // preempting reader got its first byte (e.g., two live windows on one file),
+                    // resume after a brief close-handshake grace so FFmpeg open-before-close seeks
+                    // still close cleanly without waking the old run.
+                    if !run.preemptedBy.isEmpty && run.owners.contains(where: { readers[$0]?.waitingForBytes == true }) {
+                        startResumeParkedTimerIfNeeded(for: run)
+                    } else {
+                        cancelResumeParkedTimer(for: run)
+                    }
+                }
+            } else {
+                cancelSuspensionTimer(for: run)
+                cancelResumeParkedTimer(for: run)
+            }
+        }
+    }
+
+    private func syncSuspensionState(_ run: Run) {
+        guard !run.finished else { return }
+        if run.isSuspended {
+            run.wasSuspended = true
+            run.claimedBlock = nil
+            pauseRateClock(of: run)
+            endFirstByteWait(for: run)
+            run.exchange?.setSuspended(true)
+            run.requestHandle?.setPreemptionKind(run.currentPreemptionKind)
+        } else {
+            let resumingSuspended = run.wasSuspended
+            run.wasSuspended = false
+            if resumingSuspended && run.exchange != nil {
+                run.awaitingPostResumeByte = true
+            }
+            if run.headers != nil {
+                resumeRateClock(of: run)
+                speedWindow.markStart(at: clock())
+            }
+            run.exchange?.setSuspended(false)
+            run.requestHandle?.setPreemptionKind(run.currentPreemptionKind)
+            if run.priority == .player && run.position == run.start {
+                beginFirstByteWait(for: run)
+            }
+            signal()
+        }
+        syncAllTimers()
+    }
+
+    private func attachToExistingRun(_ existing: Run, readerID id: UUID) -> Run {
+        guard let reader = readers[id] else { preconditionFailure("Reader missing when attaching run") }
+        let wasOrphan = existing.owners.isEmpty
+        existing.owners.insert(id)
+        if wasOrphan || readers[existing.primaryOwner] == nil {
+            existing.primaryOwner = id
+            existing.registrationID = reader.registrationID
+            existing.upstream = reader.upstream
+            existing.refresh = reader.refresh
+        }
+        existing.suspendedByGrace = false
+        // core:F8: remove only the joining reader's own preemption entry (preserve any third reader's preemption).
+        existing.preemptedBy.remove(id)
+        cancelGraceTimer(for: existing)
+        readers[id]?.run = existing.id
+        if existing.pacingSuspended, let lead = pacingLead(for: existing), lead < pacingLowWater {
+            existing.pacingSuspended = false
+        }
+        syncSuspensionState(existing)
+        return existing
+    }
+
+    private func attachOrStartRun(for id: UUID, at offset: Int64, total: Int64,
+                                  markAwaitingFirstByte: Bool = true) -> Run {
+        guard let reader = readers[id] else { preconditionFailure("Reader missing when starting run") }
+        let candidates = runs.values.filter { canTakeOver($0, at: offset, for: reader.priority) }
+        if let existing = candidates.min(by: { lhs, rhs in
+            let lhsLive = !lhs.finished
+            let rhsLive = !rhs.finished
+            if lhsLive != rhsLive { return lhsLive }
+            let lhsHasBytes = offset < lhs.position
+            let rhsHasBytes = offset < rhs.position
+            if lhsHasBytes != rhsHasBytes { return lhsHasBytes }
+            return abs(lhs.position - offset) < abs(rhs.position - offset)
+        }) {
+            if markAwaitingFirstByte, reader.priority == .player, !reader.cacheOnly, existing.position <= offset {
+                readers[id]?.awaitingFirstByte = true
+            }
+            if reader.priority == .player && !reader.cacheOnly {
+                preemptCompetingPlayerRuns(for: id, at: offset, excluding: existing.id)
+            }
+            let attached = attachToExistingRun(existing, readerID: id)
+            syncAllTimers()
+            return attached
+        }
+        if reader.priority == .player && !reader.cacheOnly {
+            if markAwaitingFirstByte { readers[id]?.awaitingFirstByte = true }
+            preemptCompetingPlayerRuns(for: id, at: offset)
+        }
+        let started = startRun(for: id, at: offset, total: total)
+        syncAllTimers()
+        return started
+    }
+
+    private func startRun(for id: UUID, at offset: Int64, total: Int64) -> Run {
+        let reader = readers[id]!
+        let range = reader.range!
+        let aligned = alignedBlock(offset, total: total).lowerBound
+        // M4: start at exact offset unless <= 256 KiB past block start or in the last 4 MiB of the file.
+        let start = (offset - aligned <= Self.alignLeadLimit || total - offset <= Self.tailAlignWindow) ? aligned : offset
+        var limit = alignedEnd(range.upperBound, total: total)
+        let openEnded: Bool
+        if reader.priority == .background {
+            // M6: background readers never stream open-ended; each request covers at most 4 MiB.
+            openEnded = false
+            let maxEnd = min(total, start + Self.backgroundMaxSpan)
+            let capped: Int64
+            if maxEnd < total {
+                let alignedCap = maxEnd - (maxEnd % store.blockSize)
+                capped = alignedCap > start ? alignedCap : maxEnd
+            } else {
+                capped = total
+            }
+            limit = min(limit, capped)
+        } else {
+            openEnded = range.upperBound == total
+        }
+        let run = Run(owner: id, reader: reader, start: start, total: total,
+                      limit: max(start, limit), openEnded: openEnded, requestedAt: clock())
+        runs[run.id] = run
+        readers[id]?.run = run.id
+        // Gate background requests on this origin synchronously before the pump task runs (M6).
+        if reader.priority == .player { beginFirstByteWait(for: run) }
+        run.task = Task { await self.pump(run) }
+        return run
+    }
+
+    private func detach(_ id: UUID, from run: Run, preserveGrace: Bool) {
+        if readers[id]?.run == run.id { readers[id]?.run = nil }
+        run.owners.remove(id)
+        if run.primaryOwner == id, let replacement = run.owners.first {
+            run.primaryOwner = replacement
+            if let reader = readers[replacement] {
+                run.registrationID = reader.registrationID
+                run.upstream = reader.upstream
+                run.refresh = reader.refresh
+            }
+        }
+        if run.owners.isEmpty {
+            let canGrace = preserveGrace && graceDuration > .zero && run.priority == .player
+                && run.headers != nil
+                && !run.finished && run.failure == nil && run.fallback == nil
+                && !invalidated && run.position < run.limit
+            if canGrace {
+                run.suspendedByGrace = true
+                run.preemptedBy.removeAll()
+                syncSuspensionState(run)
+            } else {
+                _ = remove(run, releaseLeaseImmediately: true)
+            }
+        } else {
+            evictConsumedBlocks(of: run)
+            resumeIfBelowLowWater(run)
+        }
+    }
+
+    private func expireGraceRun(_ runID: UUID, token: UUID) {
+        guard let run = runs[runID],
+              run.graceTimerToken == token else { return }
+        // handoff:F1: clear timer state before any early return so a later syncAllTimers can re-arm.
+        cancelGraceTimer(for: run)
+        guard run.owners.isEmpty,
+              !hasAnyPlayerReaderWaitingForFirstByte else { return }
+        _ = remove(run, releaseLeaseImmediately: true)
+        cleanupIdleRenewals()
+    }
+
+    @discardableResult
+    private func remove(_ run: Run, releaseLeaseImmediately: Bool) -> RemoteByteStore.Lease? {
+        runs[run.id] = nil
+        for owner in run.owners where readers[owner]?.run == run.id {
+            readers[owner]?.run = nil
+            readers[owner]?.awaitingFirstByte = false
+        }
+        run.owners.removeAll()
+        run.finished = true
+        run.claimedBlock = nil
+        endFirstByteWait(for: run)
+        pauseRateClock(of: run)
+        cancelGraceTimer(for: run)
+        cancelSuspensionTimer(for: run)
+        cancelResumeParkedTimer(for: run)
+        run.task?.cancel()
+        run.task = nil
+        run.requestHandle?.cancel()
+        run.requestHandle = nil
+        run.exchange?.cancel()
+        run.exchange = nil
+        run.fallback?.cancel()
+        run.fallback = nil
+        run.buffers.removeAll()
+        let lease = run.lease
+        run.lease = nil
+        if releaseLeaseImmediately, let lease { scheduleLeaseRelease(lease, registrationID: run.registrationID) }
+        syncAllTimers()
+        signal()
+        return lease
+    }
+
+    private func scheduleLeaseRelease(_ lease: RemoteByteStore.Lease, registrationID: UUID?) {
+        let releaseID = UUID()
+        let task = Task {
+            await self.flushEnqueuedWrites(for: registrationID, lease: lease)
+            await self.store.unpin(lease)
+            self.pendingLeaseReleases[releaseID] = nil
+        }
+        pendingLeaseReleases[releaseID] = (registrationID, task)
+    }
+
+    private func alignedEnd(_ offset: Int64, total: Int64) -> Int64 {
+        guard offset > 0 else { return 0 }
+        return alignedBlock(min(offset, total) - 1, total: total).upperBound
+    }
+
+    private func runLease(for run: Run) -> RemoteByteStore.Lease? {
+        if let lease = run.lease { return lease }
+        if let lease = readers[run.primaryOwner]?.lease { return lease }
+        return run.owners.compactMap { readers[$0]?.lease }.first
+    }
+
+    private func competingRun(for block: Range<Int64>, excludingRun runID: UUID?, priority: RemoteCachePriority? = nil) -> Bool {
+        runs.values.contains { other in
+            guard other.id != runID, !other.finished, !other.isSuspended,
+                  other.claimedBlock == block.lowerBound else { return false }
+            if let priority, other.priority.rawValue < priority.rawValue { return false }
+            // Only wait for a run that will persist the block to the store.
+            return other.canStore || (other.headers == nil && runLease(for: other) != nil)
+        }
+    }
+
+    private func evictConsumedBlocks(of run: Run) {
+        let handedValues = run.owners.compactMap { readers[$0]?.handed }
+        guard let minHanded = handedValues.min(), let maxHanded = handedValues.max() else { return }
+        // core:F8: pace by the furthest-ahead owner while retaining blocks for slower owners inside
+        // the pacing window; evict anything further behind than `pacingHighWater` so memory stays bounded.
+        let windowFloor = max(Int64(0), run.position - pacingHighWater)
+        let anchor = min(maxHanded, max(minHanded, windowFloor))
+        let keepFrom: Int64
+        if anchor >= run.total {
+            keepFrom = run.total
+        } else {
+            keepFrom = alignedBlock(anchor, total: run.total).lowerBound
+        }
+        let evictBefore: Int64
+        if run.position >= run.total {
+            evictBefore = keepFrom
+        } else {
+            let currentBlockStart = alignedBlock(run.position, total: run.total).lowerBound
+            evictBefore = run.position == currentBlockStart ? keepFrom : min(keepFrom, currentBlockStart)
+        }
+        if evictBefore > run.firstHeld {
+            run.buffers = run.buffers.filter { $0.key >= evictBefore }
+            run.firstHeld = min(evictBefore, run.position)
+        }
+    }
+
+    private func pacingAnchor(for run: Run) -> Int64? {
+        run.owners.compactMap { readers[$0]?.handed }.max()
+    }
+
+    private func extraQueuedWriteBytes(for run: Run) -> Int64 {
+        guard run.canStore else { return 0 }
+        return writes.values.reduce(Int64(0)) { sum, job in
+            job.offset < run.firstHeld ? sum + Int64(job.data.count) : sum
+        }
+    }
+
+    private func pacingLead(for run: Run) -> Int64? {
+        guard let maxHanded = pacingAnchor(for: run) else { return nil }
+        return max(0, run.position - maxHanded) + extraQueuedWriteBytes(for: run)
+    }
+
+    private var writeQueueResumeThreshold: Int64 {
+        maxQueuedWriteBytes >= 2 * store.blockSize ? maxQueuedWriteBytes / 2 : 0
+    }
+
+    private func resumeIfBelowLowWater(_ run: Run) {
+        guard !run.finished, !run.suspendedTimedOut else { return }
+        var changed = false
+        if run.pacingSuspended, let lead = pacingLead(for: run), lead < pacingLowWater {
+            run.pacingSuspended = false
+            changed = true
+        }
+        if run.writeQueuePaused && queuedWriteBytes <= writeQueueResumeThreshold {
+            run.writeQueuePaused = false
+            changed = true
+        }
+        if changed {
+            syncSuspensionState(run)
+        }
+    }
+
+    private func startSuspensionTimerIfNeeded(for run: Run) {
+        guard run.suspensionTimer == nil, !run.finished else { return }
+        let limit = suspensionLimit
+        let runID = run.id
+        let token = UUID()
+        let sleepFn = timerSleep
+        run.suspensionTimerToken = token
+        run.suspensionTimer = Task { [weak self] in
+            do { try await sleepFn(limit) } catch { return }
+            await self?.expireSuspendedRun(runID, token: token)
+        }
+    }
+
+    private func expireSuspendedRun(_ runID: UUID, token: UUID? = nil) {
+        guard let run = runs[runID], !run.finished else { return }
+        if let token {
+            guard run.suspensionTimerToken == token else { return }
+            // handoff:F1: clear timer state before any early return so a later syncAllTimers can re-arm.
+            cancelSuspensionTimer(for: run)
+            if !run.isSuspended || (!run.preemptedBy.isEmpty && hasPreemptorWaitingForFirstByte(run)) { return }
+        } else {
+            guard run.isSuspended else { return }
+        }
+        run.suspendedTimedOut = true
+        run.pacingSuspended = false
+        run.writeQueuePaused = false
+        run.suspendedByGrace = false
+        run.preemptedBy.removeAll()
+        cancelGraceTimer(for: run)
+        cancelSuspensionTimer(for: run)
+        cancelResumeParkedTimer(for: run)
+        run.claimedBlock = nil
+        run.finished = true
+        run.failure = nil
+        endFirstByteWait(for: run)
+        pauseRateClock(of: run)
+        run.requestHandle?.cancel()
+        run.requestHandle = nil
+        run.exchange?.cancel()
+        run.exchange = nil
+        run.task?.cancel()
+        run.task = nil
+        if let lease = run.lease {
+            run.lease = nil
+            scheduleLeaseRelease(lease, registrationID: run.registrationID)
+        }
+        // Keep `run.buffers` in memory for active owners; when they drain it a fresh run starts.
+        if run.owners.isEmpty {
+            runs[runID] = nil
+            run.buffers.removeAll()
+            cleanupIdleRenewals()
+        }
+        syncAllTimers()
+        signal()
+    }
+
+    private func handlePermitPreemption(_ runID: UUID) {
+        guard let run = runs[runID], !run.finished else { return }
+        if run.priority == .background { return }
+        if run.owners.isEmpty {
+            _ = remove(run, releaseLeaseImmediately: true)
+            cleanupIdleRenewals()
+        } else if run.isSuspended {
+            expireSuspendedRun(runID)
+        }
+    }
+
+    private func waitWhileSuspended(_ run: Run) async throws {
+        while !run.suspendedTimedOut && !Task.isCancelled && !invalidated {
+            var newlySuspended = false
+            var emitPacing = false
+            if !run.pacingSuspended, let lead = pacingLead(for: run), lead >= pacingHighWater {
+                run.pacingSuspended = true
+                newlySuspended = true
+                emitPacing = true
+            }
+            if !run.writeQueuePaused, run.canStore, queuedWriteBytes > maxQueuedWriteBytes {
+                run.writeQueuePaused = true
+                newlySuspended = true
+            }
+            if newlySuspended {
+                syncSuspensionState(run)
+                if emitPacing, let anchor = pacingAnchor(for: run) {
+                    onPacing?(run.position, anchor)
+                }
+                signal()
+            }
+            guard run.isSuspended else { return }
+            try await wait(after: revision)
+        }
+    }
+
+    private func buffer(_ bytes: Data, at start: Int64, in run: Run, response: HTTPURLResponse) {
+        let block = alignedBlock(start, total: run.total)
+        run.wholeBlockStorable = run.wholeBlockStorable && Self.storable(response)
+        run.buffers[block.lowerBound, default: Data()].append(bytes)
+        run.position += Int64(bytes.count)
+        run.rateBytes += Int64(bytes.count)
+        speedWindow.record(bytes.count, at: clock())
+        noteDeliveredBytes(bytes.count)
+        if run.position == block.upperBound {
+            let bufferStart = max(block.lowerBound, run.start)
+            if bufferStart == block.lowerBound,
+               run.wholeBlockStorable,
+               let lease = runLease(for: run),
+               let data = run.buffers[block.lowerBound],
+               Int64(data.count) == block.upperBound - block.lowerBound {
+                enqueueWrite(data, at: block.lowerBound, lease: lease,
+                             registrationID: run.registrationID, contentType: response.mimeType)
+            }
+            run.wholeBlockStorable = true
+            run.claimedBlock = nil
+        }
+        evictConsumedBlocks(of: run)
+        var clearedFirstByteWait = false
+        for owner in run.owners where readers[owner]?.awaitingFirstByte == true {
+            if let cursor = readers[owner]?.cursor, run.position > cursor {
+                readers[owner]?.awaitingFirstByte = false
+                clearedFirstByteWait = true
+            }
+        }
+        if clearedFirstByteWait { syncAllTimers() }
+        signal()
+    }
+
+    private func enqueueWrite(_ bytes: Data, at offset: Int64, lease: RemoteByteStore.Lease,
+                              registrationID: UUID?, contentType: String?) {
+        guard writes[offset] == nil else { return }
+        let jobID = UUID()
+        writeSeq &+= 1
+        let seq = writeSeq
+        let previous = writeTail?.task
+        let beforeHook = onBeforeStoreWrite
+        let task = Task { [store, identity] in
+            await previous?.value
+            if let beforeHook { await beforeHook(offset) }
+            _ = await store.write(bytes, at: offset, for: identity, lease: lease, contentType: contentType)
+            self.finishWrite(offset: offset, id: jobID)
+        }
+        writeTail = (jobID, task)
+        queuedWriteBytes += Int64(bytes.count)
+        writes[offset] = WriteJob(id: jobID, seq: seq, offset: offset, data: bytes, contentType: contentType,
+                                  lease: lease, registrationID: registrationID, task: task)
+    }
+
+    private func finishWrite(offset: Int64, id: UUID) {
+        if let job = writes[offset], job.id == id {
+            writes[offset] = nil
+            queuedWriteBytes = max(0, queuedWriteBytes - Int64(job.data.count))
+        }
+        if writeTail?.id == id { writeTail = nil }
+        for run in runs.values where !run.finished {
+            resumeIfBelowLowWater(run)
+        }
+        signal()
+    }
+
+    /// core:N3: snapshot the tail job at entry and await only writes already queued up to this call
+    /// (scoped to `registrationID` when provided), so `endReader`, `unregister`, and usage/coverage
+    /// queries do not wait indefinitely while another registration streams.
+    func flushEnqueuedWrites(for registrationID: UUID? = nil, lease: RemoteByteStore.Lease? = nil) async {
+        if let registrationID {
+            let matching = writes.values.filter { job in
+                job.registrationID == registrationID || (lease != nil && job.lease == lease)
+            }
+            guard let latest = matching.max(by: { $0.seq < $1.seq }) else { return }
+            await latest.task.value
+            return
+        }
+        guard let current = writeTail else { return }
+        await current.task.value
+    }
+
+    private func pump(_ run: Run) async {
+        // failures:F7: place defer at the very top so EVERY exit (including invalidation during store.pin)
+        // marks the run finished, cleans up timers/handles/leases, and wakes all waiters.
+        defer {
+            endFirstByteWait(for: run)
+            pauseRateClock(of: run)
+            run.requestHandle?.cancel()
+            run.requestHandle = nil
+            run.exchange?.cancel()
+            run.exchange = nil
+            run.claimedBlock = nil
+            cancelGraceTimer(for: run)
+            cancelSuspensionTimer(for: run)
+            cancelResumeParkedTimer(for: run)
+            if invalidated && run.failure == nil && run.fallback == nil && !run.suspendedTimedOut {
+                run.failure = .changed
+            }
+            run.finished = true
+            for owner in run.owners where readers[owner]?.run == run.id && readers[owner]?.awaitingFirstByte == true {
+                readers[owner]?.awaitingFirstByte = false
+            }
+            if let lease = run.lease {
+                run.lease = nil
+                scheduleLeaseRelease(lease, registrationID: run.registrationID)
+            }
+            if run.owners.isEmpty {
+                runs[run.id] = nil
+                run.buffers.removeAll()
+                cleanupIdleRenewals()
+            }
+            syncAllTimers()
+            signal()
+        }
+        if run.persistent && !invalidated {
+            let lease = await store.pin(identity)
+            if Task.isCancelled || run.finished || invalidated {
+                await store.unpin(lease)
+                return
+            }
+            run.lease = lease
+        }
+        do {
+            if invalidated { throw RemoteCacheFetchError.changed }
+            if let lease = runLease(for: run),
+               let stretch = await fastPresentStretch(atOrAfter: run.start, lease: lease) {
+                if invalidated { throw RemoteCacheFetchError.changed }
+                if stretch.lowerBound <= run.start {
+                    run.limit = run.start
+                    return
+                }
+                run.limit = min(run.limit, stretch.lowerBound)
+            }
+            var consecutiveFailures = 0
+            var failureBudgetAnchor: Int64?
+            while run.position < run.limit {
+                try Task.checkCancellation()
+                try await waitWhileSuspended(run)
+                if run.suspendedTimedOut { return }
+                if invalidated { throw RemoteCacheFetchError.changed }
+                let start = run.position
+                let startBlock = alignedBlock(start, total: run.total)
+                if start == startBlock.lowerBound {
+                    if let lease = runLease(for: run),
+                       await fastHasBlock(at: start, lease: lease) ||
+                        writes[startBlock.lowerBound] != nil ||
+                        competingRun(for: startBlock, excludingRun: run.id, priority: run.priority) {
+                        if invalidated { throw RemoteCacheFetchError.changed }
+                        run.limit = start
+                        return
+                    }
+                    if invalidated { throw RemoteCacheFetchError.changed }
+                    run.claimedBlock = startBlock.lowerBound
+                }
+                let header = run.openEnded && run.limit == run.total
+                    ? "bytes=\(start)-"
+                    : "bytes=\(start)-\(run.limit - 1)"
+                let runID = run.id
+                let handle = RemoteCacheRequestHandle(kind: run.currentPreemptionKind) { [weak self] in
+                    Task { await self?.handlePermitPreemption(runID) }
+                }
+                run.requestHandle = handle
+                if run.priority == .player && !run.isSuspended {
+                    beginFirstByteWait(for: run)
+                }
+                if run.priority == .player && run.position == run.start {
+                    notePlayerAwaitingFirstByte(priority: run.priority, registrationID: run.registrationID)
+                }
+                do {
+                    let (exchange, activeUpstream) = try await upstream(for: run, method: "GET", range: header,
+                                                                        requestHandle: handle)
+                    run.exchange = exchange
+                    if Task.isCancelled || run.suspendedTimedOut {
+                        exchange.cancel()
+                        return
+                    }
+                    if invalidated {
+                        exchange.cancel()
+                        throw RemoteCacheFetchError.changed
+                    }
+                    if handle.wasPreempted {
+                        exchange.cancel()
+                        run.exchange = nil
+                        run.requestHandle = nil
+                        if run.priority == .background, !run.owners.isEmpty, !invalidated {
+                            run.claimedBlock = nil
+                            continue
+                        }
+                        if !run.owners.isEmpty { run.suspendedTimedOut = true }
+                        return
+                    }
+                    let http = exchange.response
+                    let response = Self.rawResponse(http)
+                    let observed = Self.observedLength(http, raw: response)
+                    if observed.map({ $0 != run.total }) == true {
+                        await invalidateRepresentation()
+                        throw RemoteCacheFetchError.changed
+                    }
+                    if Self.validatorStatus(identity, http) == false {
+                        await invalidateRepresentation()
+                        if canAdoptInitialFallback(for: run),
+                           let reader = readers[run.primaryOwner],
+                           let requested = reader.range,
+                           let content = Self.parseContentRange(http),
+                           content.total == run.total,
+                           content.range.lowerBound == start,
+                           content.range.upperBound >= requested.upperBound,
+                           Self.identityEncoded(http),
+                           response.contentLength == nil || response.contentLength == Int64(content.range.count) {
+                            run.fallback = exchange
+                            run.fallbackOwner = run.primaryOwner
+                            run.exchange = nil
+                            run.requestHandle = nil
+                            return
+                        }
+                        throw RemoteCacheFetchError.changed
+                    }
+                    if response.status == 200 {
+                        // core:F1: adopt a 200 only when starting a fresh run and its length equals total (identity-encoded).
+                        if run.position == run.start,
+                           response.contentLength == run.total,
+                           Self.identityEncoded(http),
+                           readers[run.primaryOwner] != nil {
+                            run.fallback = exchange
+                            run.fallbackOwner = run.primaryOwner
+                            run.exchange = nil
+                            run.requestHandle = nil
+                            return
+                        }
+                        throw RemoteCacheFetchError.invalidResponse
+                    }
+                    if !(200...299).contains(response.status) {
+                        clearPlayerAwaitingFirstByte(registrationID: run.registrationID)
+                        // core:F1: keep a non-2xx fallback ONLY when the primary owner has not yet received
+                        // any byte or committed a 206 response head; mid-stream runs must fail so error bodies
+                        // never stream into a loopback 206 media response.
+                        if canAdoptInitialFallback(for: run) {
+                            run.fallback = exchange
+                            run.fallbackOwner = run.primaryOwner
+                            run.exchange = nil
+                            run.requestHandle = nil
+                            return
+                        }
+                        if [401, 403, 410].contains(response.status) {
+                            throw RemoteCacheFetchError.unauthorized
+                        }
+                        throw RemoteCacheFetchError.invalidResponse
+                    }
+                    guard http.statusCode == 206,
+                          let content = Self.parseContentRange(http),
+                          content.total == run.total,
+                          content.range.lowerBound == start,
+                          content.range.upperBound <= run.limit,
+                          Self.identityEncoded(http),
+                          response.contentLength == nil || response.contentLength == Int64(content.range.count) else {
+                        throw RemoteCacheFetchError.invalidResponse
+                    }
+                    // core:F5 / failures:F4: compare server-sent validators (ETag, else Last-Modified)
+                    // across answers of one run, even when the identity validator is `.declared`.
+                    let responseETag = Self.strongETag(http)
+                    let responseLastModified = Self.httpLastModifiedSeconds(http)
+                    if !run.hasSeenResponse {
+                        run.hasSeenResponse = true
+                        run.seenETag = responseETag
+                        run.seenLastModified = responseLastModified
+                    } else {
+                        let validated: Bool
+                        if let prevETag = run.seenETag, let currETag = responseETag {
+                            guard prevETag == currETag else {
+                                await invalidateRepresentation()
+                                throw RemoteCacheFetchError.changed
+                            }
+                            validated = true
+                        } else if let prevLM = run.seenLastModified, let currLM = responseLastModified {
+                            guard prevLM == currLM else {
+                                await invalidateRepresentation()
+                                throw RemoteCacheFetchError.changed
+                            }
+                            validated = true
+                        } else {
+                            validated = false
+                        }
+                        if run.seenETag == nil, let currETag = responseETag { run.seenETag = currETag }
+                        if run.seenLastModified == nil, let currLM = responseLastModified { run.seenLastModified = currLM }
+                        if !validated && start != startBlock.lowerBound {
+                            run.wholeBlockStorable = false
+                        }
+                    }
+                    run.headers = response
+                    if let ct = response.contentType { knownContentType = ct }
+                    run.canStore = Self.storable(http) && runLease(for: run) != nil
+                    if run.isSuspended {
+                        exchange.setSuspended(true)
+                    } else {
+                        resumeRateClock(of: run)
+                        speedWindow.markStart(at: clock())
+                    }
+                    signal()
+                    let stoppedEarly = try await consume(exchange, activeUpstream: activeUpstream,
+                                                         through: content.range.upperBound,
+                                                         requestStart: start, into: run)
+                    if stoppedEarly || run.suspendedTimedOut {
+                        exchange.cancel()
+                        run.exchange = nil
+                        run.requestHandle = nil
+                        return
+                    }
+                    exchange.cancel()
+                    run.exchange = nil
+                    run.requestHandle = nil
+                    endFirstByteWait(for: run)
+                } catch is CancellationError {
+                    run.exchange?.cancel()
+                    run.exchange = nil
+                    run.requestHandle = nil
+                    if !Task.isCancelled, run.priority == .background, handle.wasPreempted, !run.owners.isEmpty, !invalidated {
+                        run.claimedBlock = nil
+                        continue
+                    }
+                    throw CancellationError()
+                } catch {
+                    run.exchange?.cancel()
+                    run.exchange = nil
+                    run.requestHandle?.cancel()
+                    run.requestHandle = nil
+                    run.claimedBlock = nil
+                    if run.suspendedTimedOut { return }
+                    let retryableFailure: RemoteCacheFetchError?
+                    if let fetchError = error as? RemoteCacheFetchError {
+                        switch fetchError {
+                        case .upstream, .timedOut:
+                            retryableFailure = fetchError
+                        case .endedEarly:
+                            // failures:F5: "ended early with < 4 bytes" means no-data ONLY when the
+                            // run itself has not reached its 4-byte prefix; a retry reset before 4 bytes
+                            // on a run that already delivered data is an ordinary network failure.
+                            let requiredPrefix = min(Int64(4), run.total - run.start)
+                            retryableFailure = (run.position - run.start >= requiredPrefix) ? .upstream : nil
+                        case .unauthorized, .invalidResponse, .redirectRefused, .changed, .refreshFailed, .nonNetwork:
+                            retryableFailure = nil
+                        }
+                    } else if error is AttemptFailure {
+                        retryableFailure = .upstream
+                    } else {
+                        // core:F6 / failures:F3: classify raw transport URLErrors; unknown/non-network errors stay non-retryable.
+                        let classified = RemoteCacheHTTPTransport.classifyTransportError(error)
+                        retryableFailure = (classified == .upstream || classified == .timedOut) ? classified : nil
+                    }
+                    // M2: a suspended task whose transport idle timeout or server drop fires while
+                    // suspended (or right upon resume before a fresh byte) is replaced quietly.
+                    if retryableFailure != nil, run.isSuspended || run.awaitingPostResumeByte {
+                        run.suspendedTimedOut = true
+                        run.failure = nil
+                        return
+                    }
+                    // M7 + failures:F1 (lead ruling): retry up to two consecutive failures per 4 MiB
+                    // progress window anchored at the FIRST failure of the streak; once >= 4 MiB have
+                    // arrived since that first failure, the streak resets (a drive dropping every 2 MiB
+                    // keeps playing with ~1 retry per 2 MiB; intended). Before the first body byte
+                    // arrives, respect the 50 s pre-first-byte retry window.
+                    if let retryableFailure {
+                        if let anchor = failureBudgetAnchor, run.position - anchor >= retryRecoveryBytes {
+                            consecutiveFailures = 0
+                            failureBudgetAnchor = nil
+                        }
+                        if consecutiveFailures < retryDelays.count {
+                            let delay = retryDelays[consecutiveFailures]
+                            let delaySeconds = Double(delay.components.seconds) + Double(delay.components.attoseconds) / 1e18
+                            let withinBudget = run.position > run.start || (clock() - run.requestedAt) + delaySeconds <= preHeaderRetryWindow
+                            if withinBudget {
+                                if failureBudgetAnchor == nil { failureBudgetAnchor = run.position }
+                                consecutiveFailures += 1
+                                try await sleep(delay)
+                                if Task.isCancelled || run.suspendedTimedOut { return }
+                                if invalidated { throw RemoteCacheFetchError.changed }
+                                continue
+                            }
+                            throw retryableFailure
+                        }
+                        throw retryableFailure
+                    }
+                    throw error
+                }
+            }
+            noteDeliveredBytes(0, complete: true)
+        } catch is CancellationError {
+            return
+        } catch {
+            // core:N2: an orphan/cancelled pump unwinding after unregister or removal must never
+            // record early-body-end or upstream-network failures for a retired registration.
+            if Task.isCancelled || run.suspendedTimedOut || run.finished || runs[run.id] !== run { return }
+            let failure: RemoteCacheFetchError
+            if let fetchError = error as? RemoteCacheFetchError { failure = fetchError }
+            else { failure = RemoteCacheHTTPTransport.classifyTransportError(error) }
+            if failure == .endedEarly { noteEarlyBodyEnd(registrationID: run.registrationID) }
+            if failure == .timedOut || failure == .upstream {
+                noteUpstreamNetworkFailure(failure, priority: run.priority, registrationID: run.registrationID)
+            } else {
+                clearPlayerAwaitingFirstByte(registrationID: run.registrationID)
+            }
+            run.failure = failure
+        }
+    }
+
+    /// Consumes bytes from `exchange` up to `end` (the Content-Range upper bound).
+    /// Returns true if the run stopped cleanly at a block boundary because the next block
+    /// is already present in the store or being fetched by another active run.
+    private func consume(_ exchange: RemoteCacheHTTPExchange, activeUpstream: RemoteCacheUpstream,
+                         through end: Int64, requestStart: Int64, into run: Run) async throws -> Bool {
+        var chunk = Data()
+        var consumed = 0
+        while run.position < end {
+            try await waitWhileSuspended(run)
+            if run.suspendedTimedOut { return true }
+            if invalidated { throw RemoteCacheFetchError.changed }
+            try Task.checkCancellation()
+            let block = alignedBlock(run.position, total: run.total)
+            if run.position == block.lowerBound, run.claimedBlock != block.lowerBound {
+                // M7 + failures:F1: re-verify the upstream authorizer off the fetcher actor (and off
+                // the main thread) at every new block boundary inside a run, at most one at a time.
+                if run.position > requestStart, activeUpstream.authorize != nil {
+                    try await RemoteCacheHTTPTransport.verifyAuthorizerOffActor(activeUpstream)
+                    try Task.checkCancellation()
+                    if run.suspendedTimedOut || run.finished { return true }
+                    if invalidated { throw RemoteCacheFetchError.changed }
+                }
+                if let lease = runLease(for: run) {
+                    if await fastHasBlock(at: run.position, lease: lease) ||
+                        writes[block.lowerBound] != nil ||
+                        competingRun(for: block, excludingRun: run.id, priority: run.priority) {
+                        if invalidated { throw RemoteCacheFetchError.changed }
+                        run.limit = run.position
+                        return true
+                    }
+                    if invalidated { throw RemoteCacheFetchError.changed }
+                }
+                try Task.checkCancellation()
+                run.claimedBlock = block.lowerBound
+            }
+            if consumed == chunk.count {
+                guard let bytes = try await exchange.next() else {
+                    // failures:F5: no-data is a property of the whole run, not a single retry response.
+                    let requiredPrefix = min(Int64(4), run.total - run.start)
+                    if run.position - run.start < requiredPrefix {
+                        throw RemoteCacheFetchError.endedEarly
+                    }
+                    throw AttemptFailure.prematureEOF
+                }
+                try Task.checkCancellation()
+                if invalidated { throw RemoteCacheFetchError.changed }
+                if bytes.isEmpty { continue }
+                run.awaitingPostResumeByte = false
+                endFirstByteWait(for: run)
+                guard Int64(bytes.count) <= end - run.position else {
+                    throw RemoteCacheFetchError.invalidResponse
+                }
+                chunk = bytes
+                consumed = 0
+            }
+            let width = min(chunk.count - consumed, Int(block.upperBound - run.position))
+            let first = chunk.startIndex + consumed
+            let startOffset = run.position
+            buffer(chunk.subdata(in: first..<(first + width)), at: startOffset, in: run, response: exchange.response)
+            consumed += width
+        }
+        if run.position == end {
+            if let extra = try await exchange.next(), !extra.isEmpty {
+                throw RemoteCacheFetchError.invalidResponse
+            }
+        }
+        return false
+    }
+
+    private func adoptFallback(_ exchange: RemoteCacheHTTPExchange, reader id: UUID,
+                               range: Range<Int64>, total: Int64, partial: Bool) throws -> Response {
+        let http = exchange.response
+        let response = Self.rawResponse(http)
+        readers[id]?.ranged = false
+        if invalidated, let content = Self.parseContentRange(http), content.range.contains(range.lowerBound) {
+            readers[id]?.raw = RawBody(exchange: exchange, output: range, stageLength: nil,
+                                      remaining: Int64(content.range.count), offset: content.range.lowerBound)
+            return Self.rangedResponse(range, total: total, partial: partial, contentType: response.contentType)
+        }
+        guard response.status == 200 else {
+            return try adoptRaw(exchange, id: id, method: "GET")
+        }
+        guard response.contentLength == total, Self.identityEncoded(http) else {
+            exchange.cancel()
+            throw RemoteCacheFetchError.invalidResponse
+        }
+        let mayStage = readers[id]?.lease != nil && range.lowerBound == 0 && range.upperBound == total && Self.storable(http)
+        readers[id]?.raw = RawBody(exchange: exchange, output: range, stageLength: mayStage ? total : nil, remaining: total)
+        speedWindow.markStart(at: clock())
+        return Self.rangedResponse(range, total: total, partial: partial,
+                                   contentType: response.contentType ?? readers[id]?.contentTypeHint)
+    }
+
+    private func probeHead(_ id: UUID, range: Range<Int64>, total: Int64, rangeHeader: String?) async throws -> Response {
+        let exchange = try await upstream(id, method: "GET", range: "bytes=0-0")
+        defer { exchange.cancel() }
+        clearPlayerAwaitingFirstByte(registrationID: readers[id]?.registrationID)
+        let http = exchange.response
+        let raw = Self.rawResponse(http)
+        let code = http.statusCode
+        guard [200, 206, 405, 416, 501].contains(code) else { return raw }
+        let observed = Self.observedLength(http, raw: raw)
+        if (observed != nil && observed != total) || Self.validatorStatus(identity, http) == false {
+            await invalidateRepresentation()
+        } else if observed == total, Self.identityEncoded(http), code == 200 || code == 206 {
+            return Self.rangedResponse(range, total: total, partial: rangeHeader != nil,
+                                       contentType: raw.contentType ?? readers[id]?.contentTypeHint)
+        }
+        exchange.cancel()
+        let original = try await upstream(id, method: "HEAD", range: rangeHeader)
+        defer { original.cancel() }
+        clearPlayerAwaitingFirstByte(registrationID: readers[id]?.registrationID)
+        return Self.rawResponse(original.response)
+    }
+
+    private func openRaw(_ id: UUID, method: String, rangeHeader: String?) async throws -> Response {
+        let exchange = try await upstream(id, method: method, range: rangeHeader)
+        return try adoptRaw(exchange, id: id, method: method)
+    }
+
+    private func adoptRaw(_ exchange: RemoteCacheHTTPExchange, id: UUID, method: String) throws -> Response {
+        let response = Self.rawResponse(exchange.response)
+        if !(200...299).contains(response.status) || method == "HEAD" {
+            clearPlayerAwaitingFirstByte(registrationID: readers[id]?.registrationID)
+        }
+        readers[id]?.ranged = false
+        // A 206 without Content-Range is passed through like the origin sent it; only a partial
+        // response whose bytes are content-encoded cannot be described faithfully and is refused.
+        if method == "GET", response.status == 206, !Self.identityEncoded(exchange.response) {
+            exchange.cancel()
+            throw RemoteCacheFetchError.invalidResponse
+        }
+        if method == "HEAD" || readers[id] == nil {
+            exchange.cancel()
+        } else {
+            readers[id]?.raw = RawBody(exchange: exchange, output: nil, stageLength: nil, remaining: response.contentLength)
+            speedWindow.markStart(at: clock())
+        }
+        return response
+    }
+
+    private func readRaw(_ id: UUID, raw initial: RawBody, lease: RemoteByteStore.Lease?) async throws -> Data? {
+        var raw = initial
+        let readerPriority = readers[id]?.priority ?? .background
+        let readerRegistrationID = readers[id]?.registrationID
+        do {
+            while (raw.output.map { raw.offset < $0.upperBound } ?? true) || raw.stageLength != nil {
+                guard let body = try await raw.exchange.next() else {
+                    guard raw.remaining == nil || raw.remaining == 0 else { throw RemoteCacheFetchError.invalidResponse }
+                    noteDeliveredBytes(0, complete: true)
+                    break
+                }
+                try Task.checkCancellation()
+                guard readers[id] != nil else { throw CancellationError() }
+                let size = Int64(body.count)
+                guard size <= Int64.max - raw.offset, raw.remaining.map({ size <= $0 }) ?? true else {
+                    throw RemoteCacheFetchError.invalidResponse
+                }
+                noteDeliveredBytes(body.count)
+                speedWindow.record(body.count, at: clock())
+                if let remaining = raw.remaining { raw.remaining = remaining - size }
+                let start = raw.offset
+                raw.offset += size
+                if raw.stageLength != nil, let lease {
+                    raw.staged.append(body)
+                    var blockStart = raw.offset - Int64(raw.staged.count)
+                    while Int64(raw.staged.count) >= store.blockSize {
+                        let width = Int(store.blockSize)
+                        let block = Data(raw.staged.prefix(width))
+                        raw.staged.removeFirst(width)
+                        _ = await store.write(block, at: blockStart, for: identity, lease: lease,
+                                              contentType: raw.exchange.response.mimeType, staging: true)
+                        blockStart += store.blockSize
+                    }
+                }
+                let startOfOutput = max(start, raw.output?.lowerBound ?? start)
+                let endOfOutput = min(raw.offset, raw.output?.upperBound ?? raw.offset)
+                if startOfOutput < endOfOutput {
+                    if let lease, raw.offset == raw.stageLength {
+                        // Publish before the last promised byte, after confirming clean upstream EOF.
+                        guard try await raw.exchange.next() == nil else { throw RemoteCacheFetchError.invalidResponse }
+                        noteDeliveredBytes(0, complete: true)
+                        try Task.checkCancellation()
+                        if !raw.staged.isEmpty {
+                            _ = await store.write(raw.staged, at: raw.offset - Int64(raw.staged.count), for: identity,
+                                                  lease: lease, contentType: raw.exchange.response.mimeType, staging: true)
+                        }
+                        _ = await store.commit(lease)
+                        finishRaw(id, raw: raw)
+                    } else {
+                        readers[id]?.raw = raw
+                    }
+                    let first = body.startIndex + Int(startOfOutput - start)
+                    let last = body.startIndex + Int(endOfOutput - start)
+                    return body.subdata(in: first..<last)
+                }
+            }
+            finishRaw(id, raw: raw)
+            return nil
+        } catch {
+            if !Task.isCancelled, readers[id] != nil, let fetchError = error as? RemoteCacheFetchError {
+                if fetchError == .endedEarly { noteEarlyBodyEnd(registrationID: readerRegistrationID) }
+                if fetchError == .timedOut || fetchError == .upstream {
+                    noteUpstreamNetworkFailure(fetchError, priority: readerPriority, registrationID: readerRegistrationID)
+                } else {
+                    clearPlayerAwaitingFirstByte(registrationID: readerRegistrationID)
+                }
+            }
+            finishRaw(id, raw: raw)
+            throw error
+        }
+    }
+
+    private func finishRaw(_ id: UUID, raw: RawBody) {
+        raw.exchange.cancel()
+        readers[id]?.raw = nil
+    }
+
+    private func upstream(for run: Run, method: String, range: String?,
+                          requestHandle: RemoteCacheRequestHandle) async throws -> (RemoteCacheHTTPExchange, RemoteCacheUpstream) {
+        let original = readers[run.primaryOwner]?.upstream ?? run.upstream
+        let refresh = readers[run.primaryOwner]?.refresh ?? run.refresh
+        let playerReader = run.priority == .player ? run.primaryOwner : nil
+        let firstByteToken = run.priority == .player ? run.id : nil
+        return try await openWithRefresh(original: original, refresh: refresh, method: method, range: range,
+                                         priority: run.priority, registrationID: run.registrationID,
+                                         playerReader: playerReader, firstByteToken: firstByteToken,
+                                         requestHandle: requestHandle, runID: run.id)
+    }
+
+    private func upstream(_ id: UUID, method: String, range: String?) async throws -> RemoteCacheHTTPExchange {
+        guard let reader = readers[id] else { throw CancellationError() }
+        let playerReader = reader.priority == .player ? id : nil
+        notePlayerAwaitingFirstByte(priority: reader.priority, registrationID: reader.registrationID)
+        do {
+            return try await openWithRefresh(original: reader.upstream, refresh: reader.refresh, method: method, range: range,
+                                             priority: reader.priority, registrationID: reader.registrationID,
+                                             playerReader: playerReader, firstByteToken: nil,
+                                             requestHandle: nil, runID: nil).0
+        } catch let error as RemoteCacheFetchError {
+            if !Task.isCancelled, readers[id] != nil {
+                if error == .endedEarly {
+                    noteEarlyBodyEnd(registrationID: reader.registrationID)
+                }
+                if error == .timedOut || error == .upstream {
+                    noteUpstreamNetworkFailure(error, priority: reader.priority, registrationID: reader.registrationID)
+                } else {
+                    clearPlayerAwaitingFirstByte(registrationID: reader.registrationID)
+                }
+            }
+            throw error
+        }
+    }
+
+    private func openWithRefresh(original: RemoteCacheUpstream, refresh: Refresh?, method: String, range: String?,
+                                 priority: RemoteCachePriority, registrationID: UUID?, playerReader: UUID?,
+                                 firstByteToken: UUID?,
+                                 requestHandle: RemoteCacheRequestHandle?,
+                                 runID: UUID?) async throws -> (RemoteCacheHTTPExchange, RemoteCacheUpstream) {
+        let attempted = renewals.last(where: { $0.original == original && $0.result != nil })?.result ?? original
+        let exchange = try await transport.open(attempted, method: method, range: range,
+                                                priority: priority, playerReader: playerReader,
+                                                firstByteToken: firstByteToken, requestHandle: requestHandle)
+        guard [401, 403, 410].contains(exchange.response.statusCode), let refresh else {
+            return (exchange, attempted)
+        }
+        exchange.cancel()
+        requestHandle?.detachHop()
+        let renewalID: UUID
+        let task: Task<RemoteCacheUpstream, Error>
+        if let existing = renewals.last(where: { $0.original == original && $0.attempted == attempted }) {
+            renewalID = existing.id
+            task = existing.task
+        } else {
+            let createdTask = Task { try await refresh() }
+            let renewal = Renewal(original: original, attempted: attempted, task: createdTask)
+            renewalID = renewal.id
+            task = createdTask
+            renewals.append(renewal)
+        }
+        // core:F6 / failures:F2 / failures:F3: separate refresh/resolve failures from upstream media
+        // transport failures so drive link-API/sign-out/keychain errors (including DriveFileBodyFailure
+        // thrown by refresh itself) are never mapped to .endedEarly, never retried as network failures,
+        // and never suppress the direct playback fallback.
+        let fresh: RemoteCacheUpstream
+        do {
+            fresh = try await task.value
+        } catch is CancellationError {
+            renewals.removeAll { $0.id == renewalID && $0.result == nil }
+            throw CancellationError()
+        } catch {
+            renewals.removeAll { $0.id == renewalID && $0.result == nil }
+            throw RemoteCacheFetchError.refreshFailed
+        }
+        try Task.checkCancellation()
+        if let index = renewals.lastIndex(where: { $0.id == renewalID }) {
+            renewals[index].result = fresh
+        }
+        if renewals.count > 8, let old = renewals.firstIndex(where: { $0.result != nil }) {
+            renewals.remove(at: old)
+        }
+        do {
+            let refreshedExchange = try await transport.open(fresh, method: method, range: range,
+                                                             priority: priority, playerReader: playerReader,
+                                                             firstByteToken: firstByteToken, requestHandle: requestHandle)
+            return (refreshedExchange, fresh)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as RemoteCacheFetchError {
+            if runID == nil && error == .endedEarly { noteEarlyBodyEnd(registrationID: registrationID) }
+            throw error
+        } catch {
+            if DriveFileBodyFailure.isBodyFailure(error) {
+                if runID == nil { noteEarlyBodyEnd(registrationID: registrationID) }
+                throw RemoteCacheFetchError.endedEarly
+            }
+            throw RemoteCacheHTTPTransport.classifyTransportError(error)
+        }
+    }
+
+    private func alignedBlock(_ offset: Int64, total: Int64) -> Range<Int64> {
+        let start = offset - offset % store.blockSize
+        return start..<(start + min(store.blockSize, total - start))
+    }
+
+    private func invalidateRepresentation() async {
+        invalidated = true
+        signal()
+        if readers.values.contains(where: { $0.lease != nil }) { await store.remove(identity) }
+        signal()
+    }
+
+    private func signal() {
+        revision &+= 1
+        let active = waiters
+        waiters.removeAll()
+        for waiter in active.values { waiter.resume() }
+    }
+
+    private func wait(after observed: UInt64) async throws {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || revision != observed { continuation.resume() }
+                else { waiters[id] = continuation }
+            }
+        } onCancel: {
+            Task { await self.cancelWait(id) }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func cancelWait(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume()
+    }
+
+    private static func rangedResponse(_ range: Range<Int64>, total: Int64, partial: Bool, contentType: String?) -> Response {
+        Response(status: partial ? 206 : 200, contentType: contentType, contentLength: range.upperBound - range.lowerBound,
+                 contentRange: partial && !range.isEmpty ? "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(total)" : nil,
+                 acceptsRanges: true)
+    }
+
+    private static func rawResponse(_ http: HTTPURLResponse) -> Response {
+        let content = parseContentRange(http)
+        let unsatisfied = http.value(forHTTPHeaderField: "Content-Range").flatMap { value -> String? in
+            guard http.statusCode == 416, value.hasPrefix("bytes */"), let total = integer(value.dropFirst(8)) else { return nil }
+            return "bytes */\(total)"
+        }
+        let satisfied = content.map { "bytes \($0.range.lowerBound)-\($0.range.upperBound - 1)/\($0.total.map(String.init) ?? "*")" }
+        let length = identityEncoded(http) ? http.value(forHTTPHeaderField: "Content-Length").flatMap { integer($0[...]) } : nil
+        let type = http.value(forHTTPHeaderField: "Content-Type").flatMap { value in
+            value.utf8.count <= 256 && value.utf8.allSatisfy { (32...126).contains($0) } ? value : nil
+        }
+        return Response(status: http.statusCode, contentType: type, contentLength: length,
+                        contentRange: satisfied ?? unsatisfied,
+                        acceptsRanges: http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes" || satisfied != nil)
+    }
+
+    private static func observedLength(_ response: HTTPURLResponse, raw: Response) -> Int64? {
+        switch raw.status {
+        case 200: return raw.contentLength
+        case 206: return parseContentRange(response)?.total
+        case 416: return raw.contentRange.flatMap { integer($0.dropFirst(8)) }
+        default: return nil
+        }
+    }
+
+    private static func parseContentRange(_ http: HTTPURLResponse) -> (range: Range<Int64>, total: Int64?)? {
+        guard http.statusCode == 206, let value = http.value(forHTTPHeaderField: "Content-Range"),
+              value.lowercased().hasPrefix("bytes ") else { return nil }
+        let sides = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard sides.count == 2 else { return nil }
+        let edges = sides[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard edges.count == 2, let start = integer(edges[0]), let end = integer(edges[1]), end >= start,
+              end < Int64.max else { return nil }
+        let total = integer(sides[1])
+        guard sides[1] == "*" || total.map({ end < $0 }) == true else { return nil }
+        return (start..<(end + 1), total)
+    }
+
+    private static func integer(_ value: Substring) -> Int64? {
+        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(value)
+    }
+
+    private static func identityEncoded(_ response: HTTPURLResponse) -> Bool {
+        let coding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        return coding == nil || coding == "identity"
+    }
+
+    private static func storable(_ response: HTTPURLResponse) -> Bool {
+        let cacheControl = response.value(forHTTPHeaderField: "Cache-Control") ?? ""
+        return !cacheControl.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "no-store" }
+    }
+
+    private static func strongETag(_ response: HTTPURLResponse) -> String? {
+        guard let raw = response.value(forHTTPHeaderField: "ETag")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.lowercased().hasPrefix("w/") else { return nil }
+        return raw
+    }
+
+    private static func httpLastModifiedDate(_ response: HTTPURLResponse) -> Date? {
+        response.value(forHTTPHeaderField: "Last-Modified").flatMap { value in
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+            return formatter.date(from: value)
+        }
+    }
+
+    private static func httpLastModifiedSeconds(_ response: HTTPURLResponse) -> Int64? {
+        guard let date = httpLastModifiedDate(response), date.timeIntervalSince1970.isFinite else { return nil }
+        return Int64(floor(date.timeIntervalSince1970))
+    }
+
+    private static func validatorStatus(_ identity: RemoteCacheIdentity, _ response: HTTPURLResponse) -> Bool? {
+        guard response.statusCode == 200 || response.statusCode == 206 else { return nil }
+        return identity.validator?.matches(etag: response.value(forHTTPHeaderField: "ETag"),
+                                           lastModified: httpLastModifiedDate(response))
+    }
+}

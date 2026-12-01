@@ -8,12 +8,39 @@ import Testing
     private var names: [String] { FlayerRenderSurfaces.all.map(\.name) }
 
     @Test func listContainsTheExpectedSurfacesAndNamesAreUnique() {
-        let expected = ["home-first-launch", "home-many", "home-few", "home-drag-over", "home-narrow-700", "home-narrow-520", "home-scrolled", "home-recents-page", "match-dialog-results", "player-chrome", "player-paused", "player-live", "player-error", "player-ended", "player-ended-single", "player-ended-countdown", "osd-message", "osd-volume",
+        let expected = ["home-first-launch", "home-first-launch-online-notice", "home-many", "home-few", "home-drag-over", "home-narrow-700", "home-narrow-520", "home-scrolled", "home-recents-page", "home-recents-mixed", "match-dialog-results", "player-chrome", "player-paused", "player-live", "player-error", "player-error-drive-file", "player-error-drive-retrying", "detail-error-drive-file", "settings-translation-openai-keychain-denied", "player-ended", "player-ended-single", "player-ended-countdown", "player-scrub-hover-picture", "player-scrub-hover-time", "player-narrow-scrub-hover-picture", "player-mini-scrub-hover-picture", "player-scrub-hover-edge-start", "player-scrub-hover-edge-end", "player-scrub-preview-network-time-only", "player-scrub-preview-network-cached", "settings-online-posters-tmdb-builtin-field", "osd-message", "osd-volume",
                         "overlay-palette", "overlay-quick-search-files", "overlay-translate", "inspector-playlist", "inspector-video-effects-smart",
-                        "inspector-video-effects-custom", "dialog-text", "dialog-shader-chain-levels", "settings-general", "settings-advanced",
-                        "panel-online-subtitles", "live-browser-start", "nas-webdav-files", "nas-media-server",
-                        "settings-accounts", "settings-accounts-signed-in", "settings-accounts-google", "accounts-google-notice", "login-window",
-                        "login-window-blocked", "login-window-google"]
+                        "inspector-video-effects-custom", "dialog-text", "dialog-shader-chain-levels", "settings-general", "settings-network", "settings-network-cache-empty", "settings-network-cache-off", "settings-network-cache-full", "settings-network-drive-frames", "settings-advanced",
+                        "panel-online-subtitles", "live-browser-start", "drives-media-server",
+                        "drives-quarkfs-legacy-available", "drives-quarkfs-not-running", "drives-quarkfs-webdav-stopped",
+                        "drives-quarkfs-port-taken", "drives-quarkfs-needs-setup", "drives-quarkfs-not-installed",
+                        "drives-mounted-fuse-volume", "drives-root", "drives-root-online-notice", "drives-root-starting", "drives-root-quarkfs-not-running", "drives-root-empty",
+                        "drives-add-webdav", "drives-add-server", "drives-add-share", "drives-folder-loading", "drives-folder-slow",
+                        "drives-folder-empty", "drives-folder-filter-none", "drives-folder-disconnected", "drives-folder-metered",
+                        "drives-folder-history-off", "drives-folder-pictures-loading", "drives-overlay-folder", "drives-overlay-folder-online-notice", "drives-overlay-root",
+                        "drives-folder-grid", "drives-folder-online-notice", "drives-folder-online-notice-narrow-640", "drives-folder-list", "drives-folder-no-data", "drives-folder-no-data-list", "drives-folder-generated", "drives-folder-read-failures", "drives-folder-bracketed", "drives-folder-numbered",
+                        "drives-folder-selection", "drives-folder-selection-narrow-640", "drives-folder-error", "drives-folder-long-names", "drives-folder-long-names-list", "drives-folder-narrow-640",
+                        "drives-folder-narrow-640-list", "drives-detail-series", "drives-detail-series-scrolled", "drives-detail-series-cast",
+                        "drives-detail-film", "drives-detail-film-info", "drives-detail-unmatched", "drives-detail-no-data", "drives-detail-online-notice",
+                        "drives-detail-history-off", "drives-detail-error", "drives-detail-narrow-640", "drives-overlay-detail",
+                        "drives-folder-many", "drives-folder-many-list", "drives-folder-contrast", "drives-folder-context-menu", "drives-folder-options-menu",
+                        "settings-accounts", "settings-accounts-signed-in", "settings-accounts-on", "accounts-browser-notice", "login-window",
+                        "login-window-blocked", "login-window-google",
+                        "menubar-glyph", "menubar-menu-standin-idle", "menubar-menu-standin-video", "menubar-menu-standin-live", "menubar-menu-standin-history-off",
+                        "panel-transcription-short", "panel-transcription-running-short",
+                        "panel-transcription-drive-preparing-short", "panel-transcription-drive-connecting-short",
+                        "panel-transcription-drive-analysing-short", "panel-transcription-drive-running-short",
+                        "panel-transcription-drive-over-limit-short", "panel-transcription-drive-cancelling-short",
+                        "panel-transcription-translate-running-short", "panel-transcription-translate-finished-short",
+                        "panel-transcription-translate-failed-short", "panel-transcription-translate-failed-narrow-short",
+                        "panel-transcription-translate-failed-stored", "panel-transcription-translate-failed-stored-short",
+                        "panel-transcription-finished-summary-short", "panel-transcription-finished-vad-off-short",
+                        "panel-transcription-finished-warning-short", "panel-transcription-error-short",
+                        "panel-transcription-loading-short", "panel-transcription-live-refused-short",
+                        "panel-transcription-same-language-short", "panel-transcription-web-stored-short",
+                        "panel-transcription-running-settings-expanded", "panel-transcription-drive-over-limit-min",
+                        "panel-transcription-translate-failed-narrow-min", "panel-transcription-finished-summary-large-text-short",
+                        "panel-transcription-drive-over-limit-large-text-min"]
         for name in expected { #expect(names.contains(name), "missing surface \(name)") }
         #expect(Set(names).count == names.count)
         for pane in FlayerSettingsPane.allCases { #expect(names.contains("settings-" + pane.rawValue)) }
@@ -47,8 +74,7 @@ import Testing
         }
     }
 
-    /// Gated: it builds a session and hosts real views (FLAYER_RENDER_UI_TEST=1). The command makes the isolated data root
-    /// process-wide (the environment is read once), so run this test in its own `swift test --filter` process.
+    /// Gated: it builds a session and hosts real views (FLAYER_RENDER_UI_TEST=1). Run in a filtered test process.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["FLAYER_RENDER_UI_TEST"] == "1"))
     func rendersTwoSurfacesInBothAppearances() throws {
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-" + UUID().uuidString, isDirectory: true)
@@ -118,18 +144,223 @@ import Testing
     }
 
     /// Gated like the test above (own process). A surface that switches an interface option on makes the app save it; in snapshot
-    /// mode that save lands in the run's own preferences domain, which lives outside the work folder and must not outlive the run.
+    /// mode that save stays in the injected `FlayerInMemoryDefaults` store, so no persistent domain or plist file is ever created
+    /// in the real `~/Library/Preferences`.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["FLAYER_RENDER_UI_TEST"] == "1"))
     func aRenderRunLeavesNoPreferencesDomainBehind() throws {
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-prefs-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: out) }
-        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", out.path, "--surface", "hud-playback-info", "--appearance", "dark"]) == 0)
-        let suite = try #require(FlayerUITestEnvironment.suiteName, "the run has an isolated data root")
+        let root = try FlayerUITestEnvironment.validatedRoot(in: out.appendingPathComponent(".render-work", isDirectory: true))
+        let suite = try FlayerUITestEnvironment.$renderRoot.withValue(root) {
+            try #require(FlayerUITestEnvironment.suiteName, "the run has an isolated data root")
+        }
         #expect(suite.hasPrefix("flayer.system.tests.ui."))
+        let preferencesDir = FlayerIsolatedDefaults.preferencesDirectory
+        let file = preferencesDir.appendingPathComponent(suite + ".plist")
+        #expect(UserDefaults.standard.persistentDomain(forName: suite) == nil, "no preferences domain exists before the run")
+        #expect(!FileManager.default.fileExists(atPath: file.path), "no preferences file exists before the run")
+        let matchingBefore = (try? FileManager.default.contentsOfDirectory(atPath: preferencesDir.path))?.filter { $0.hasPrefix(suite) } ?? []
+        #expect(matchingBefore.isEmpty, "the real preferences directory has no files for the run's suite before the run")
+        defer {
+            let hasDomain = UserDefaults.standard.persistentDomain(forName: suite) != nil
+            let hasFile = FileManager.default.fileExists(atPath: file.path)
+            if hasDomain || hasFile { FlayerIsolatedDefaults.removeDomain(suite) }
+        }
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", out.path, "--surface", "hud-playback-info", "--appearance", "dark"]) == 0)
+        #expect(FlayerUITestEnvironment.activeInMemoryDefaults == nil, "the in-memory defaults override ends with the run")
         let remaining = UserDefaults.standard.persistentDomain(forName: suite)
-        #expect(remaining?["flayer.ui.options.v1"] == nil, "the interface options saved by the run are gone with it")
-        #expect(remaining == nil || remaining?.isEmpty == true, "no preferences domain is left for the run's suite")
-        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences/" + suite + ".plist")
-        #expect(!FileManager.default.fileExists(atPath: file.path), "no preferences file is left for the run's suite")
+        #expect(remaining?["flayer.ui.options.v1"] == nil, "the interface options saved by the run never hit a persistent domain")
+        #expect(remaining == nil, "no persistent preferences domain is created for the run's suite")
+        #expect(!FileManager.default.fileExists(atPath: file.path), "no preferences file is created for the run's suite")
+        let matchingAfter = (try? FileManager.default.contentsOfDirectory(atPath: preferencesDir.path))?.filter { $0.hasPrefix(suite) } ?? []
+        #expect(matchingAfter.isEmpty, "the real preferences directory has no files for the run's suite after the run")
+    }
+
+    @Test func fixtureResetClearsEveryLeakedSessionHomeAndSharedSnapshotField() throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-fixture-reset-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let root = try FlayerUITestEnvironment.prepareRoot(in: work)
+        let suite = FlayerUITestEnvironment.suiteName(for: root)
+        let file = FlayerIsolatedDefaults.preferencesDirectory.appendingPathComponent(suite + ".plist")
+        let inMemory = FlayerInMemoryDefaults()
+        try FlayerUITestEnvironment.$renderRoot.withValue(root) {
+            try FlayerUITestEnvironment.$renderDefaults.withValue(inMemory) {
+                let preferences = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL)
+                try FlayerPreferencesStore.$scopedStore.withValue(preferences) {
+                    let fixture = try FlayerRenderFixture(work: work)
+                    defer { fixture.library.close() }
+                    let homeFixture = try fixture.homeFixture()
+                    defer { homeFixture.library.close() }
+
+                    // Dirty the main session, home session, and process-wide snapshot hooks.
+                    let trackID = FlayerTrackID(kind: .subtitle, raw: "2")
+                    let record = AIResultRecord.transcript(language: "ja", engine: .whisper, modelName: "small-q5_1", identity: nil, now: Date(timeIntervalSinceReferenceDate: 784_000_000))
+                    fixture.session.model.engine = .avfoundation
+                    fixture.session.model.subtitleStyle.fontSize = 64
+                    fixture.session.ui.holdIndicator = FlayerHoldIndicator(direction: .backward, rate: 2)
+                    fixture.session.ui.snapshotAIResults = [trackID: AISubtitleTrackResult(record: record, fileName: "ai.ja.srt", fromCache: false, canDelete: true)]
+                    fixture.session.ui.snapshotSubtitleNotice = "delete failed"
+                    fixture.session.ui.appleTranslationMessage = "translating"
+                    fixture.session.ui.routePickerOpen = true
+                    fixture.session.ui.routePickerRevealed = true
+                    fixture.session.ui.homeScrollOffsets[.home] = 240
+                    fixture.session.ui.navigation.openTitle(key: "title-1")
+                    fixture.session.ui.options.playbackInfoOverlay = true
+                    fixture.session.ui.keyboardFocus.setKeyboardNavigating(true)
+                    fixture.session.ui.keyboardFocus.simulateFocus(rank: 2)
+                    _ = fixture.session.ui.keyboardFocus.claimRank()
+                    fixture.session.controller.item.begin(generation: 99)
+                    fixture.session.controller.item.known(title: "Leaked", kind: .driveFile)
+                    fixture.session.controller.item.setStage(.ready)
+                    fixture.session.controller.remoteCacheStatus.begin(generation: 99, totalLength: 1000, persistent: true)
+                    fixture.session.controller.remoteCacheStatus.update(generation: 99, coveredRanges: [0..<500], progress: RemoteCacheProgress(bytesPresent: 500, totalLength: 1000, bytesPerSecond: 10))
+
+                    homeFixture.session.ui.updateNotice = FlayerUpdateNotice(release: FlayerRenderSurfaces.fixtureRelease)
+                    homeFixture.session.ui.pendingURLText = "https://live.bilibili.com/21452505"
+                    homeFixture.session.ui.holdIndicator = FlayerHoldIndicator(direction: .forward, rate: 2)
+                    homeFixture.session.home.posters.seed(FlayerRenderImages.poster(seed: 1), forKey: "seed-key")
+
+                    OpenAICompatiblePreferences.snapshotSummary = "DeepSeek · deepseek-chat"
+                    TranslateSheet.snapshotEngine.set(.openAICompatible)
+                    AudioEffectInspectorSources.stand = AudioEffectFixtureSource(device: AudioEffectFixtureSource.airPods, content: .stereo)
+                    FlayerPreferencesStore.shared.rememberLinkHost("media.example.invalid")
+
+                    fixture.reset()
+
+                    #expect(fixture.session.model.engine == .mpv)
+                    #expect(fixture.session.model.subtitleStyle == FlayerSubtitleStyle())
+                    #expect(fixture.session.ui.holdIndicator == nil)
+                    #expect(fixture.session.ui.snapshotAIResults == nil)
+                    #expect(fixture.session.ui.snapshotSubtitleNotice == nil)
+                    #expect(fixture.session.ui.appleTranslation == nil)
+                    #expect(fixture.session.ui.appleTranslationMessage == nil)
+                    #expect(!fixture.session.ui.routePickerOpen && !fixture.session.ui.routePickerRevealed)
+                    #expect(fixture.session.ui.homeScrollOffsets.isEmpty)
+                    #expect(fixture.session.ui.navigation == HomeNavigation())
+                    #expect(fixture.session.ui.options == FlayerUIOptions())
+                    #expect(FlayerUIOptions.load() == FlayerUIOptions())
+                    #expect(inMemory.isEmpty)
+                    #expect(!fixture.session.ui.keyboardFocus.isKeyboardNavigating)
+                    #expect(fixture.session.ui.keyboardFocus.simulatedFocusRank == nil)
+                    #expect(fixture.session.ui.keyboardFocus.claimRank() == 0)
+                    #expect(fixture.session.controller.item.identity == nil && fixture.session.controller.item.stage == .none)
+                    #expect(!fixture.session.controller.remoteCacheStatus.isActive && fixture.session.controller.remoteCacheStatus.coveredRanges.isEmpty)
+
+                    #expect(homeFixture.session.ui.updateNotice == nil)
+                    #expect(homeFixture.session.ui.pendingURLText.isEmpty)
+                    #expect(homeFixture.session.ui.holdIndicator == nil)
+                    let probeTitle = HomeFixtures.title("Probe.mkv")
+                    var keyedTitle = probeTitle; keyedTitle.key = "seed-key"
+                    #expect(homeFixture.session.home.posters.cachedUpdate(for: keyedTitle, pixelWidth: 324) == nil)
+
+                    #expect(OpenAICompatiblePreferences.snapshotSummary == nil)
+                    #expect(TranslateSheet.snapshotEngine.take() == nil)
+                    #expect(AudioEffectInspectorSources.stand == nil)
+                    #expect(FlayerPreferencesStore.shared.value.rememberedLinkHosts.isEmpty)
+                }
+            }
+        }
+        #expect(UserDefaults.standard.persistentDomain(forName: suite) == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// Gated like the render tests above (own process). Rendering surfaces in either order (and rendering
+    /// `inspector-subtitles` after `osd-hold-backward` and `inspector-subtitles-ai-delete-failed` versus alone)
+    /// must yield byte-for-byte identical PNGs.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLAYER_RENDER_UI_TEST"] == "1"))
+    func renderingSurfacesInEitherOrderAndAfterLeakyNeighboursProducesIdenticalPNGs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-order-" + UUID().uuidString, isDirectory: true)
+        let dirAB = root.appendingPathComponent("ab", isDirectory: true)
+        let dirBA = root.appendingPathComponent("ba", isDirectory: true)
+        let dirAlone = root.appendingPathComponent("alone", isDirectory: true)
+        let dirHomeAB = root.appendingPathComponent("home-ab", isDirectory: true)
+        let dirHomeBA = root.appendingPathComponent("home-ba", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", dirAB.path,
+                                               "--surface", "osd-hold-backward",
+                                               "--surface", "inspector-subtitles-ai-delete-failed",
+                                               "--surface", "inspector-subtitles",
+                                               "--appearance", "dark"]) == 0)
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", dirBA.path,
+                                               "--surface", "inspector-subtitles",
+                                               "--surface", "inspector-subtitles-ai-delete-failed",
+                                               "--surface", "osd-hold-backward",
+                                               "--appearance", "dark"]) == 0)
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", dirAlone.path,
+                                               "--surface", "inspector-subtitles",
+                                               "--appearance", "dark"]) == 0)
+
+        for name in ["osd-hold-backward--bright-frame--dark.png",
+                     "osd-hold-backward--dark-frame--dark.png",
+                     "inspector-subtitles-ai-delete-failed--bright-frame--dark.png",
+                     "inspector-subtitles-ai-delete-failed--dark-frame--dark.png",
+                     "inspector-subtitles--bright-frame--dark.png",
+                     "inspector-subtitles--dark-frame--dark.png"] {
+            let ab = try Data(contentsOf: dirAB.appendingPathComponent(name))
+            let ba = try Data(contentsOf: dirBA.appendingPathComponent(name))
+            #expect(!ab.isEmpty && ab == ba, "\(name) differed between AB and BA render orders")
+        }
+        for name in ["inspector-subtitles--bright-frame--dark.png",
+                     "inspector-subtitles--dark-frame--dark.png"] {
+            let afterLeaky = try Data(contentsOf: dirAB.appendingPathComponent(name))
+            let alone = try Data(contentsOf: dirAlone.appendingPathComponent(name))
+            #expect(!alone.isEmpty && afterLeaky == alone, "\(name) after osd-hold-backward/inspector-subtitles-ai-delete-failed differed from alone")
+        }
+
+        // Also verify homeFixture.reset() does not leak updateNotice across home surfaces.
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", dirHomeAB.path,
+                                               "--surface", "home-update-notice",
+                                               "--surface", "home-few",
+                                               "--appearance", "dark"]) == 0)
+        #expect(FlayerRenderUI.run(arguments: ["--render-ui", "--out", dirHomeBA.path,
+                                               "--surface", "home-few",
+                                               "--surface", "home-update-notice",
+                                               "--appearance", "dark"]) == 0)
+        for name in ["home-few--dark.png", "home-update-notice--dark.png"] {
+            let ab = try Data(contentsOf: dirHomeAB.appendingPathComponent(name))
+            let ba = try Data(contentsOf: dirHomeBA.appendingPathComponent(name))
+            #expect(!ab.isEmpty && ab == ba, "\(name) differed between home AB and BA render orders")
+        }
+    }
+
+    @Test func renderOptionsDoNotLeakAcrossSurfacesOrTouchDiskViaInMemoryDefaults() throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-inmem-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let root = try FlayerUITestEnvironment.prepareRoot(in: work)
+        let suite = FlayerUITestEnvironment.suiteName(for: root)
+        let plist = FlayerIsolatedDefaults.preferencesDirectory.appendingPathComponent(suite + ".plist")
+        #expect(!FileManager.default.fileExists(atPath: plist.path))
+
+        let inMemory = FlayerInMemoryDefaults()
+        try FlayerUITestEnvironment.$renderRoot.withValue(root) {
+            try FlayerUITestEnvironment.$renderDefaults.withValue(inMemory) {
+                let preferences = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL)
+                try FlayerPreferencesStore.$scopedStore.withValue(preferences) {
+                    let fixture = try FlayerRenderFixture(work: work)
+                    defer { fixture.library.close() }
+
+                    // Surface A switches an interface option on, triggering FlayerUIOptions.save().
+                    fixture.session.ui.options.playbackInfoOverlay = true
+                    fixture.session.ui.options.playlistStyle = 3
+                    #expect(FlayerUIOptions.load().playbackInfoOverlay)
+                    #expect(FlayerUIOptions.load().playlistStyle == 3)
+                    #expect(UserDefaults.standard.persistentDomain(forName: suite) == nil, "live save never creates a persistent domain")
+                    #expect(!FileManager.default.fileExists(atPath: plist.path), "live save never creates a plist file")
+
+                    // Before Surface B builds, reset() clears both the session options and the in-memory defaults store.
+                    fixture.reset()
+                    #expect(fixture.session.ui.options == FlayerUIOptions())
+                    #expect(FlayerUIOptions.load() == FlayerUIOptions())
+                    #expect(inMemory.isEmpty)
+                    let freshState = FlayerUIState()
+                    #expect(!freshState.options.playbackInfoOverlay && freshState.options.playlistStyle == 0)
+                }
+            }
+        }
+        #expect(UserDefaults.standard.persistentDomain(forName: suite) == nil)
+        #expect(!FileManager.default.fileExists(atPath: plist.path))
     }
 }

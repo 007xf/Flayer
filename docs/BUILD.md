@@ -119,8 +119,13 @@ python3 scripts/build-patched-mpv.py --output <mpv-build> --runtime-prefix <pref
 #     and downloads the pinned source archive (--source-archive FILE uses one you already have; the SHA-256 is checked either way)
 python3 scripts/build-whisper-cli.py --output <whisper-build> --deployment-target 15.0
 
-# 3. the yt-dlp and Streamlink helper applications (needs network access to PyPI)
-python3 scripts/build-live-helpers.py --output <helpers>
+# 3. the yt-dlp and Streamlink helper applications. It first builds the CPython 3.13.18 and the OpenSSL 3.5.9 (long-term-support line)
+#    that the helpers are frozen with (scripts/build-helper-python.py: arm64, deployment target 15.0, Command Line Tools compiler only,
+#    at most 4 jobs, 20 to 60 minutes), then installs the pinned PyPI modules (network access to PyPI, python.org and github.com).
+#    Both source archives are checked against a fixed SHA-256 before they are opened (--openssl-archive FILE / --python-archive FILE
+#    use archives you already have). Run it with `python3 -I`; the driver Python must be 3.12 or later (the Command Line Tools `/usr/bin/python3` is 3.9 and cannot run it) and must not be a
+#    Homebrew Python, and Homebrew is never read.
+python3 -I scripts/build-live-helpers.py --output <helpers> [--deployment-target 15.0] [--jobs 4]
 
 # 4. the application: the full edition from the full tree, the public edition from the public source export.
 #    The script verifies that the tree is the unchanged export (EXPORT-MANIFEST.json) and needs nothing else. The
@@ -223,6 +228,10 @@ marks the manifest as a development build (it refuses a Developer ID signature a
   `third_party/audio-data/index.json` is missing or differs from the recorded size and SHA-256, or the finished bundle lacks
   `Contents/Resources/AudioData/<file>` with that digest or its licence text and attribution in
   `Contents/Resources/Licenses/AudioData-SADIE-II/` (both editions carry the file);
+- the speech-detection model `third_party/model-data/ggml-silero-v5.1.2.bin`, its licence text or its record
+  `third_party/model-data/index.json` is missing or differs from the recorded size and SHA-256, or the finished bundle lacks
+  `Contents/Resources/ModelData/<file>` with that digest or its licence text and attribution in
+  `Contents/Resources/Licenses/ModelData-Silero-VAD/` (both editions carry the file);
 - a Mach-O file of the finished bundle needs a macOS newer than `--minimum-macos`, or is not arm64. All files are listed
   in the message; the claim is never derived upward. `README.md` must state the claimed version (`macOS 15.0 or later`);
 - a helper application or its licence folder is missing, or a helper reports a version other than the one in its manifest;
@@ -336,7 +345,7 @@ The same scripts as for a release make it ("Packaging a release", steps 1a to 2)
 - `scripts/build-patched-mpv.py --output <runtime>/mpv --runtime-prefix <runtime>/prefix --deployment-target 15.0` unpacks mpv
   into `<runtime>/mpv/mpv-0.41.0`, applies the three patches and writes `<runtime>/mpv/build/libmpv.2.dylib`.
 
-A runtime made some other way (for example the Homebrew bottles alone, as the runtime of the 0.3.0 release) works as long as the
+A runtime made some other way (for example the Homebrew bottles alone, as the runtime of the first 0.3.0 package) works as long as the
 layout above exists. The script refuses a runtime that lacks one of the four files, and one whose programs load a library from
 outside the runtime's prefix and the system (exit status 2). Nothing below the old runtime is written, signed, moved or rebuilt.
 
@@ -625,7 +634,9 @@ What the second check does **not** prove:
   libraries (built by Homebrew on macOS 15 against that system's SDK), on the FFmpeg libraries and the `ffmpeg` and `ffprobe` programs
   (built by the project; their load commands declare a minimum of 15.0), or on the two helper
   applications (the PyInstaller Python runtime, its extension modules and wheels: most of the Mach-O files in the bundle).
-  The helpers' files declare a minimum of 11.0 and are arm64; nothing shows that they, or the other components, load or run
+  The helpers' files are arm64 and declare a minimum of 11.0 (the PyPI wheels and the PyInstaller bootloader) or 15.0 (the CPython
+  and the OpenSSL that `scripts/build-helper-python.py` builds: libpython, its extension modules, libssl, libcrypto; the script checks
+  that every file of its result declares at most the target); nothing shows that they, or the other components, load or run
   below macOS 27.2.
 - Behaviour and appearance on an older system, or the presence of a framework on an older system. The check uses the SDK of
   the build machine (27.2), not a macOS 15 SDK, which is not available here.

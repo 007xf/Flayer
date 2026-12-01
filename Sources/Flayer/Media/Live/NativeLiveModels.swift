@@ -6,6 +6,7 @@ public struct NativeLiveError: LocalizedError, Sendable {
     public let message: String
     /// Recovery actions that replace the ones the category implies.
     public let recoveries: [FlayerRecovery]?
+    var browserCookieReadFailure: BrowserCookieReadFailure?
     public init(_ category: FlayerError.Category, _ message: String, recoveries: [FlayerRecovery]? = nil) {
         self.category = category; self.message = message; self.recoveries = recoveries
     }
@@ -133,6 +134,10 @@ public struct LiveResolutionTiming: Sendable {
 }
 
 public struct LiveRoomResolution: Sendable {
+    enum WebCacheScope: Sendable, Equatable {
+        case publicPlayback, memoryOnly, resolveAgain
+    }
+
     public let room: LiveRoomInfo
     public let candidates: [LiveStreamCandidate]
     public let selected: LiveStreamCandidate
@@ -140,6 +145,17 @@ public struct LiveRoomResolution: Sendable {
     public let resolvedAt: Date
     /// Durations contain no URL, session identifier or platform payload.
     public let timing: LiveResolutionTiming
+    var browserCookieReadFailure: BrowserCookieReadFailure? = nil
+    let webCacheScope: WebCacheScope
+
+    init(room: LiveRoomInfo, candidates: [LiveStreamCandidate], selected: LiveStreamCandidate, warnings: [String],
+         resolvedAt: Date, timing: LiveResolutionTiming, browserCookieReadFailure: BrowserCookieReadFailure? = nil,
+         webCacheScope: WebCacheScope = .memoryOnly) {
+        self.room = room; self.candidates = candidates; self.selected = selected; self.warnings = warnings
+        self.resolvedAt = resolvedAt; self.timing = timing
+        self.browserCookieReadFailure = browserCookieReadFailure; self.webCacheScope = webCacheScope
+    }
+
     public func toFlayerState(selected candidate: LiveStreamCandidate? = nil) -> FlayerLiveState {
         let active = candidate ?? selected
         var variants: [FlayerLiveVariant] = [], lines: [FlayerLiveLine] = []
@@ -183,7 +199,7 @@ public enum LiveNativeUtilities {
         return nil
     }
     /// An expiry time in seconds or milliseconds since 1970.
-    private static func lease(_ seconds: Double?) -> Date? {
+    static func lease(_ seconds: Double?) -> Date? {
         guard let seconds, seconds.isFinite else { return nil }
         let epoch = seconds > 10_000_000_000 ? seconds / 1000 : seconds
         // Huya also returns non-epoch sentinel values (e.g. 1).

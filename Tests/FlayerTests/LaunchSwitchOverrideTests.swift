@@ -95,12 +95,9 @@ import Testing
     // MARK: Forwarding
 
     @Test func forwardedLaunchesKeepSwitchesAndActionOnlyLaunchesArrive() throws {
-        let coordinator = InstanceCoordinator.shared
-        let previous = coordinator.openHandler, previousDirectory = coordinator.forwardDirectory
-        defer { coordinator.openHandler = previous; coordinator.forwardDirectory = previousDirectory }
         let folder = try temporaryFolder("Flayer-launch-forward-")
         defer { try? FileManager.default.removeItem(at: folder) }
-        coordinator.forwardDirectory = folder.appendingPathComponent("forward", isDirectory: true)
+        let coordinator = InstanceCoordinator(base: folder)
         var received: [LaunchOptions] = []
         coordinator.openHandler = { received.append($0) }
         let link = URL(string: "https://example.invalid/a.mp4")!
@@ -140,12 +137,9 @@ import Testing
     }
 
     @Test func forwardedLaunchesOpenOnlyInTheAddressedInstance() throws {
-        let coordinator = InstanceCoordinator.shared
-        let previous = coordinator.openHandler, previousDirectory = coordinator.forwardDirectory
-        defer { coordinator.openHandler = previous; coordinator.forwardDirectory = previousDirectory }
         let folder = try temporaryFolder("Flayer-launch-target-")
         defer { try? FileManager.default.removeItem(at: folder) }
-        coordinator.forwardDirectory = folder.appendingPathComponent("forward", isDirectory: true)
+        let coordinator = InstanceCoordinator(base: folder)
         var received: [LaunchOptions] = []
         coordinator.openHandler = { received.append($0) }
         let link = URL(string: "https://example.invalid/a.mp4")!
@@ -176,13 +170,9 @@ import Testing
     /// The lock owner removes hand-over files when it starts (before naming itself in the lock, so
     /// a launch forwarded to it afterwards survives) and synchronously when it releases the lock at quit.
     @Test func theLockOwnerRemovesHandOverFilesWhenStartingAndQuitting() throws {
-        let coordinator = InstanceCoordinator.shared
-        let previousLock = coordinator.lockURL, previousDirectory = coordinator.forwardDirectory
-        defer { coordinator.lockURL = previousLock; coordinator.forwardDirectory = previousDirectory }
         let folder = try temporaryFolder("Flayer-launch-lock-")
         defer { try? FileManager.default.removeItem(at: folder) }
-        coordinator.lockURL = folder.appendingPathComponent("instance.lock")
-        coordinator.forwardDirectory = folder.appendingPathComponent("forward", isDirectory: true)
+        let coordinator = InstanceCoordinator(base: folder)
         let link = URL(string: "https://example.invalid/a.mp4")!, arguments = ["/headers=X-Flayer-Launch: marker", link.absoluteString]
         func payload() throws -> String {
             let userInfo = try #require(coordinator.forwardUserInfo(arguments: arguments, directory: folder.path, urls: [link]))
@@ -355,10 +345,7 @@ import Testing
             #expect(try await plain.propertyString("http-header-fields")?.contains("X-Flayer-Launch") != true)
 
             // A launch forwarded from a second instance, through the private hand-over file.
-            let instances = InstanceCoordinator.shared
-            let previous = instances.openHandler, previousDirectory = instances.forwardDirectory
-            defer { instances.openHandler = previous; instances.forwardDirectory = previousDirectory }
-            instances.forwardDirectory = folder.appendingPathComponent("forward", isDirectory: true)
+            let instances = InstanceCoordinator(base: folder)
             instances.openHandler = { session.applyLaunchActions($0, openedMedia: session.openLaunchFiles($0)) }
             let userInfo = try #require(instances.forwardUserInfo(arguments: switches + [link], directory: folder.path, urls: [url]))
             start = c.generation

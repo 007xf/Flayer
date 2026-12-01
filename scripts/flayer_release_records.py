@@ -6,14 +6,21 @@ machine, so every rule has a unit test (scripts/tests/test_release_records.py).
 * a source-built component must be the one the runtime prefix and its own build manifest describe;
 * libmpv must have been built against the runtime prefix that is being packaged;
 * the surround data file must be the one third_party/audio-data/index.json pins, with its licence text and its attribution;
+* the model data (the bundled VAD model) must be the one third_party/model-data/index.json pins, with its licence text and its attribution;
 * the libraries that are bundled must come from the runtime prefix, and the sofalizer filter must be present whatever a record says.
 """
 import hashlib
+import json
+import os
 import pathlib
 import re
 
 AUDIO_DATA_FOLDER = "AudioData"
 AUDIO_LICENCE_FOLDER = "AudioData-SADIE-II"
+# The folder the application reads the bundled model from (ModelDataLocator.bundleFolderName) and the folder of its licence material.
+MODEL_DATA_FOLDER = "ModelData"
+MODEL_LICENCE_FOLDER = "ModelData-Silero-VAD"
+MODEL_NOTICE_FILE = "NOTICE-Silero-VAD.txt"
 SOURCE_BUILT_ORIGIN = "built from source by scripts/build-ffmpeg.py"
 # Filters the bundled ffmpeg must list. The record's "requiredFilters" can add to this list but never remove from it: a record edit cannot
 # switch the check off (scripts/build-ffmpeg.py, scripts/fetch-runtime-libraries.py and scripts/verify-portable-bundle.py use this one list).
@@ -144,6 +151,57 @@ def audio_data_bundle_problems(index, resources):
     return problems
 
 
+def model_data_entries(index):
+    return list(index.get("files", []))
+
+
+def model_data_problems(index, folder):
+    """Problems of the committed model files and licence texts in third_party/model-data (folder). An empty list of files is a problem."""
+    folder = pathlib.Path(folder)
+    entries = model_data_entries(index)
+    if not entries:
+        return ["third_party/model-data/index.json lists no model file"]
+    problems = []
+    for entry in entries:
+        for key, size_key, digest_key in (("file", "bytes", "sha256"), ("licenceFile", "licenceFileBytes", "licenceFileSHA256")):
+            path = folder / entry[key]
+            if not path.is_file():
+                problems.append("third_party/model-data/%s is missing" % entry[key])
+            elif path.stat().st_size != entry[size_key] or sha256_file(path) != entry[digest_key]:
+                problems.append("third_party/model-data/%s differs from its recorded size and SHA-256" % entry[key])
+        if pathlib.PurePosixPath(entry.get("dest", "")).parts[:1] != (MODEL_DATA_FOLDER,) or pathlib.PurePosixPath(entry["dest"]).name != entry["file"]:
+            problems.append("third_party/model-data/index.json: %s must be copied to %s/ under its own name" % (entry.get("file"), MODEL_DATA_FOLDER))
+        if entry.get("licence") != "MIT" or not entry.get("copyright") or not entry.get("modification"):
+            problems.append("third_party/model-data/index.json: %s needs its licence, copyright line and statement of change" % entry.get("file"))
+    if not index.get("attribution"):
+        problems.append("third_party/model-data/index.json has no attribution lines")
+    else:
+        text = "\n".join(index["attribution"])
+        problems += ["third_party/model-data/index.json: the attribution lacks the copyright line %r" % entry["copyright"] for entry in entries if entry.get("copyright") and entry["copyright"] not in text]
+    return problems
+
+
+def model_data_bundle_problems(index, resources):
+    """Problems of an assembled bundle (resources = Contents/Resources): every model file in ModelData/ with the recorded digest, and the
+    licence text and the attribution in Licenses/ModelData-Silero-VAD/."""
+    resources = pathlib.Path(resources)
+    problems = []
+    licences = resources / "Licenses" / MODEL_LICENCE_FOLDER
+    for entry in model_data_entries(index):
+        data = resources / MODEL_DATA_FOLDER / pathlib.Path(entry["dest"]).name
+        if not data.is_file():
+            problems.append("the bundle has no %s/%s" % (MODEL_DATA_FOLDER, data.name))
+        elif data.stat().st_size != entry["bytes"] or sha256_file(data) != entry["sha256"]:
+            problems.append("%s/%s in the bundle differs from the recorded file" % (MODEL_DATA_FOLDER, data.name))
+        licence = licences / entry["licenceFile"]
+        if not licence.is_file() or sha256_file(licence) != entry["licenceFileSHA256"]:
+            problems.append("the bundle lacks the licence text Licenses/%s/%s" % (MODEL_LICENCE_FOLDER, entry["licenceFile"]))
+    notice = licences / MODEL_NOTICE_FILE
+    if not index.get("attribution") or not notice.is_file() or notice.read_text(encoding="utf-8") != notice_text(index):
+        problems.append("the bundle lacks the attribution Licenses/%s/%s" % (MODEL_LICENCE_FOLDER, MODEL_NOTICE_FILE))
+    return problems
+
+
 def required_filters(*entries):
     """The filters the bundled ffmpeg must list: REQUIRED_FILTERS plus whatever the given record entries add."""
     names = set(REQUIRED_FILTERS)
@@ -158,6 +216,26 @@ def missing_filters(listing, required):
     if not names:
         return ["no filter list found in the ffmpeg -filters output"]
     return ["ffmpeg -filters does not list %s" % name for name in sorted(set(required) - names)]
+
+
+def runtime_prefix_path(given, manifest_name="runtime-manifest.json"):
+    """The path under which a runtime prefix is used. Its Mach-O files carry the absolute path the prefix was created under, so
+    that path is the one to work with: when the manifest names another path than the resolved folder and that path still reaches
+    this very folder (the tree was moved and a link was left at the old place), the recorded path is returned, unresolved. In every
+    other case the resolved folder is returned, and the verification refuses a prefix whose recorded path no longer leads to it."""
+    resolved = pathlib.Path(given).expanduser().resolve()
+    try:
+        recorded = json.loads((resolved / manifest_name).read_text(encoding="utf-8"))["prefix"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return resolved
+    if not isinstance(recorded, str) or recorded == str(resolved) or not os.path.isabs(recorded):
+        return resolved
+    try:
+        if os.path.isdir(recorded) and os.path.samefile(recorded, resolved):
+            return pathlib.Path(recorded)
+    except OSError:
+        pass
+    return resolved
 
 
 def foreign_dependency(resolved, prefix):

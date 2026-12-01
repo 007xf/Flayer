@@ -7,6 +7,11 @@ import UniformTypeIdentifiers
 
 public enum MPVRenderMode: String, Sendable { case software, openGL }
 
+public enum PlaybackSeekPrecision: Equatable, Sendable {
+    case exact
+    case keyframe
+}
+
 public final class MPVPropertyTransactionFence: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
@@ -46,6 +51,8 @@ public struct MPVBackendConfiguration: Sendable {
     /// variable; an explicit path lets a test enable the log for one backend without changing the
     /// environment that every other test in the process reads.
     public var logFile: String?
+    var initialVolume = 100.0
+    var initiallyMuted = false
     public init(libraryPath: String? = nil, audioEnabled: Bool = true,
                 frameWidth: Int = 960, frameHeight: Int = 540,
                 renderMode: MPVRenderMode = .software, hardwareDecoding: Bool = true,
@@ -178,6 +185,7 @@ public actor MPVBackend {
     public let libraryPath: String
     public let configuration: MPVBackendConfiguration
     private var handle: OpaquePointer?
+    private var stagedSubtitles: [String: StagedSubtitleFile] = [:]
     public nonisolated let renderer: MPVRenderer
     private var eventSignal: MPVCallbackSignal?
     private var properties: [String: MPVPropertyValue] = [:]
@@ -192,9 +200,15 @@ public actor MPVBackend {
     private var readyGeneration: UInt64?
     private var commandID: UInt64 = 0
     private var pending: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    private var pendingArtworkFrame: (id: UInt64, continuation: CheckedContinuation<RGBFrame?, Never>)?
     private var state: MPVPlaybackSnapshot.State = .idle
     private var sourceURL: URL?
+    private var networkCacheAtOpen: (policy: MPVNetworkCachePolicy, directory: URL)?
+    private var usesRemoteFileOptions = false
+    private var commandObserver: (@Sendable ([String]) -> Void)?
     private var desiredAutoplay = true
+    private var openingPlaybackIntent: PlaybackOpenIntent?
+    private var playbackHold: (direction: FlayerHoldDirection, savedRate: Double)?
     private var activeEntry: Int64?
     /// Native path of the entry setPreload appended after the current file.
     private var preloadedAddress: String?
@@ -229,6 +243,7 @@ public actor MPVBackend {
                 ("terminal", "no"), ("input-default-bindings", "no"),
                 ("input-vo-keyboard", "no"), ("osc", "no"), ("osd-level", "0"),
                 ("vo", "libmpv"), ("hwdec", MPVDecoderPolicy.hwdec(enabled: configuration.hardwareDecoding, renderMode: configuration.renderMode, needsSoftwareFrames: false)), ("volume-max", "200"), ("idle", "yes"),
+                ("volume", String(configuration.initialVolume)), ("mute", configuration.initiallyMuted ? "yes" : "no"),
                 ("keep-open", "always"), ("pause", "yes"), ("network-timeout", "15"),
                 ("audio-client-name", "Flayer"), ("sub-auto", "no")
             ] {
@@ -258,6 +273,13 @@ public actor MPVBackend {
     /// from its own beginning): a stream is fetched from there instead of from its start.
     @discardableResult
     public func load(url: URL, headers: [String: String] = [:], autoplay: Bool = true, startPosition: Double? = nil) async throws -> UInt64 {
+        try await load(url: url, headers: headers, autoplay: autoplay, startPosition: startPosition, openingPlaybackIntent: nil)
+    }
+
+    @discardableResult
+    func load(url: URL, headers: [String: String], autoplay: Bool, startPosition: Double? = nil,
+              networkCache: MPVNetworkCachePolicy.Source = .unchanged,
+              openingPlaybackIntent intent: PlaybackOpenIntent?) async throws -> UInt64 {
         guard url.isFileURL || ["https", "http", "rtsp", "rtmp", "rtmps", "srt", "udp", "rtp", "ftp", "ftps", "sftp", "dav", "davs", "av", "bd", "bluray"].contains(url.scheme?.lowercased() ?? "") else {
             throw MPVBackendError.invalidInput(FL("不支持的媒体地址协议"))
         }
@@ -276,10 +298,12 @@ public actor MPVBackend {
         }
         try requireOpen()
         let start = startPosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        if start == nil, url.isFileURL, headers.isEmpty, preloadedAddress == address, let token = try await adoptPreloaded(url, address: address, autoplay: autoplay) {
+        if start == nil, url.isFileURL, headers.isEmpty, preloadedAddress == address,
+           let token = try await adoptPreloaded(url, address: address, autoplay: autoplay, openingPlaybackIntent: intent) {
             return token
         }
         advanceGeneration(); let token = generation
+        openingPlaybackIntent = intent
         state = .loading; failure = nil; sourceURL = nil; activeEntry = nil; preloadedAddress = nil
         startPump()
         do {
@@ -287,16 +311,34 @@ public actor MPVBackend {
             try await command(["stop"])
             guard generation == token else { throw MPVBackendError.superseded }
             try setString("ab-loop-a", "no"); try setString("ab-loop-b", "no")
-            try setFlag("pause", !autoplay)
             let ordinary = headers.filter { !["user-agent", "referer"].contains($0.key.lowercased()) }
             try setStringList("http-header-fields", ordinary.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" })
             try setString("user-agent", headers.first { $0.key.lowercased() == "user-agent" }?.value ?? "Flayer/0.2")
             try setString("referrer", headers.first { $0.key.lowercased() == "referer" }?.value ?? "")
             try setString("sub-fonts-dir", fontsDirectory(near: url.isFileURL ? [url] : [])?.path ?? "")
             initialFrameRevision = frameRevision()
-            desiredAutoplay = autoplay; sourceURL = url
+            desiredAutoplay = intent?.wantsPlayback ?? autoplay
+            try setFlag("pause", !desiredAutoplay)
+            sourceURL = url
+            var fileOptions: [String] = []
+            if networkCache != .unchanged,
+               let policy = MPVNetworkCachePolicy(source: networkCache, availableMemory: MPVNetworkCachePolicy.availableMemory(),
+                                                  isHTTP: MPVNetworkCachePolicy.isHTTP(url)) {
+                fileOptions = policy.loadOptions
+                if networkCache == .remoteFile, let directory = MPVNetworkCacheSession.app.directory {
+                    networkCacheAtOpen = (policy, directory)
+                    let path = directory.path
+                    // mpv's fixed-length quote syntax protects a comma or percent in a user's path.
+                    fileOptions += ["demuxer-cache-dir=%\(path.utf8.count)%\(path)", "demuxer-cache-unlink-files=immediate"]
+                }
+            }
+            if MPVNetworkCachePolicy.usesExtendedNetworkTimeout(url: url, source: networkCache) {
+                usesRemoteFileOptions = true
+                fileOptions.append("network-timeout=\(Int(MPVNetworkCachePolicy.remoteFileNetworkTimeout))")
+            }
+            if let start { fileOptions.append("start=" + String(format: "%.3f", start)) }
             // loadfile <url> <flags> <index> <options>; the index applies to insertions only.
-            try await command(["loadfile", address, "replace"] + (start.map { ["-1", "start=" + String(format: "%.3f", $0)] } ?? []))
+            try await command(["loadfile", address, "replace"] + (fileOptions.isEmpty ? [] : ["-1", fileOptions.joined(separator: ",")]))
             guard generation == token else { throw MPVBackendError.superseded }
             try Task.checkCancellation()
         } catch {
@@ -342,11 +384,12 @@ public actor MPVBackend {
     /// Switches to the entry setPreload appended, so mpv reuses the demuxer it
     /// already prefetched. Returns nil when the native queue no longer holds that
     /// entry; load() then falls back to an ordinary stop + replace.
-    private func adoptPreloaded(_ url: URL, address: String, autoplay: Bool) async throws -> UInt64? {
+    private func adoptPreloaded(_ url: URL, address: String, autoplay: Bool, openingPlaybackIntent intent: PlaybackOpenIntent?) async throws -> UInt64? {
         preloadedAddress = nil
         guard sourceURL != nil, double("playlist-count") == 2, double("playlist-pos") == 0,
               string("playlist/1/filename") == address else { return nil }
         advanceGeneration(); let token = generation
+        openingPlaybackIntent = intent
         state = .loading; failure = nil; sourceURL = nil; activeEntry = nil
         startPump()
         do {
@@ -356,14 +399,16 @@ public actor MPVBackend {
             try setString("user-agent", "Flayer/0.2"); try setString("referrer", "")
             try setString("sub-fonts-dir", fontsDirectory(near: [url])?.path ?? "")
             initialFrameRevision = frameRevision()
-            desiredAutoplay = autoplay; sourceURL = url
+            desiredAutoplay = intent?.wantsPlayback ?? autoplay
+            sourceURL = url
             // play-index rather than next: if the finished file failed and mpv already
             // moved to this entry by itself, "next" would stop it; play-index replays it.
             try await command(["playlist-play-index", "1"])
             guard generation == token else { throw MPVBackendError.superseded }
             // Only now: while the finished file still sat at its keep-open end, mpv
             // would pause it again, and that global pause would carry into this entry.
-            try setFlag("pause", !autoplay)
+            desiredAutoplay = intent?.wantsPlayback ?? autoplay
+            try setFlag("pause", !desiredAutoplay)
             try Task.checkCancellation()
         } catch {
             if generation == token {
@@ -486,6 +531,22 @@ public actor MPVBackend {
 
     public func play() throws { try requireMedia(); try setFlag("pause", false); state = .playing }
     public func pause() throws { try requireMedia(); try setFlag("pause", true); state = .paused }
+    /// Apply an open's latest intent without marking its file as ready.
+    func applyOpeningPlaybackIntent(_ intent: PlaybackOpenIntent) throws {
+        guard openingPlaybackIntent === intent, sourceURL != nil,
+              state == .loading || state == .playing || state == .paused else { return }
+        let wantsPlayback = intent.wantsPlayback
+        guard wantsPlayback != desiredAutoplay else { return }
+        try setFlag("pause", !wantsPlayback)
+        desiredAutoplay = wantsPlayback
+        if state != .loading { state = wantsPlayback ? .playing : .paused }
+    }
+    /// Whether an open's intent is still held (tests: it must be gone once the open completed).
+    var holdsOpeningPlaybackIntent: Bool { openingPlaybackIntent != nil }
+    /// The open that owned `intent` is over: a later file-loaded event (a reload of the same file) must not re-apply it.
+    func finishOpeningPlaybackIntent(_ intent: PlaybackOpenIntent) {
+        if openingPlaybackIntent === intent { openingPlaybackIntent = nil }
+    }
     public func stop() async throws {
         try requireOpen(); advanceGeneration(); let token = generation
         sourceURL = nil; activeEntry = nil; preloadedAddress = nil; state = .idle; failure = nil
@@ -506,12 +567,68 @@ public actor MPVBackend {
         return true
     }
     public func seek(to seconds: Double) async throws {
+        try await seek(to: seconds, precision: .exact)
+    }
+    public func seek(to seconds: Double, precision: PlaybackSeekPrecision) async throws {
         try requireMedia()
         guard seconds.isFinite, flag("seekable") else { throw MPVBackendError.invalidInput(FL("当前媒体不可定位或时间无效")) }
         let duration = double("duration")
         let target = max(0, duration > 0 ? min(seconds, duration) : seconds)
         initialFrameRevision = frameRevision()
-        try await command(["seek", String(target), "absolute+exact"])
+        let flags = (precision == .keyframe && usesRemoteFileOptions) ? "absolute+keyframes" : "absolute+exact"
+        try await command(["seek", String(target), flags])
+    }
+    /// Relative shortcuts can race a native seekability change after the model was published.
+    func seekIfSeekable(to seconds: Double) async throws -> Bool {
+        guard flag("seekable"), state != .loading else { return false }
+        do {
+            try await seek(to: seconds, precision: .exact)
+            return true
+        } catch MPVBackendError.invalidInput(_) where !flag("seekable") || state == .loading {
+            return false
+        }
+    }
+    /// On HTTP(S) drive and remote files, relative steps use `relative+keyframes` so a forward step
+    /// never lands before the current position; local files and live/adaptive streams keep `absolute+exact`.
+    func seekIfSeekable(by delta: Double, fallbackAbsolute seconds: Double) async throws -> Bool {
+        guard flag("seekable"), state != .loading else { return false }
+        guard usesRemoteFileOptions else { return try await seekIfSeekable(to: seconds) }
+        do {
+            try requireMedia()
+            guard delta.isFinite else { throw MPVBackendError.invalidInput(FL("当前媒体不可定位或时间无效")) }
+            initialFrameRevision = frameRevision()
+            try await command(["seek", String(delta), "relative+keyframes"])
+            return true
+        } catch MPVBackendError.invalidInput(_) where !flag("seekable") || state == .loading {
+            return false
+        }
+    }
+
+    func beginPlaybackHold(_ direction: FlayerHoldDirection, generation expected: UInt64) throws {
+        consumeEvents()
+        guard generation == expected, state == .playing, !Task.isCancelled else { throw CancellationError() }
+        let rate = double("speed")
+        if direction == .forward { try setRate(FlayerScrubPlanner.rate) }
+        else { try pause() }
+        playbackHold = (direction, rate)
+        publishSnapshot()
+    }
+
+    func seekDuringPlaybackHold(to seconds: Double, generation expected: UInt64) async throws {
+        guard generation == expected, playbackHold?.direction == .backward, state == .paused else { throw CancellationError() }
+        try await seek(to: seconds, precision: .keyframe)
+    }
+
+    func endPlaybackHold(generation expected: UInt64, resume: Bool) throws {
+        guard generation == expected, let hold = playbackHold else { return }
+        consumeEvents()
+        defer { playbackHold = nil; publishSnapshot() }
+        if hold.direction == .forward {
+            try setRate(hold.savedRate)
+            refreshProperty("speed")
+        } else if resume, state == .paused {
+            try play()
+        }
     }
     public func stepFrame(backward: Bool = false) async throws { try requireMedia(); try await command([backward ? "frame-back-step" : "frame-step"]); state = .paused }
     public func setVolume(_ value: Double) throws {
@@ -542,9 +659,17 @@ public actor MPVBackend {
         try setDouble("chapter", Double(index))
     }
     /// `select` false adds the track without selecting it; `language` tags it (mpv does not
-    /// guess a language for files added this way).
+    /// guess a language for files added this way). Returns the file URL used by mpv.
+    @discardableResult
     public func loadSubtitle(url: URL, secondary: Bool = false, select: Bool = true, language: String? = nil, expectedGeneration: UInt64? = nil,
-                             expectedPrimarySubtitleID: Int? = nil, fence: MPVPropertyTransactionFence? = nil) async throws {
+                             expectedPrimarySubtitleID: Int? = nil, fence: MPVPropertyTransactionFence? = nil) async throws -> URL {
+        try await loadSubtitle(url: url, secondary: secondary, select: select, language: language, expectedGeneration: expectedGeneration,
+                               expectedPrimarySubtitleID: expectedPrimarySubtitleID, fence: fence, retaining: nil)
+    }
+    @discardableResult
+    func loadSubtitle(url: URL, secondary: Bool = false, select: Bool = true, language: String? = nil, expectedGeneration: UInt64? = nil,
+                      expectedPrimarySubtitleID: Int? = nil, fence: MPVPropertyTransactionFence? = nil,
+                      retaining stagedFile: StagedSubtitleFile?) async throws -> URL {
         guard url.isFileURL, !url.path.contains("\0") else { throw MPVBackendError.invalidInput(FL("字幕必须是有效的本地文件")) }
         try Task.checkCancellation()
         guard fence?.isCancelled != true,
@@ -552,6 +677,20 @@ public actor MPVBackend {
               expectedPrimarySubtitleID.map({ String($0) == string("sid") }) ?? true else { throw MPVBackendError.superseded }
         try requireMedia()
         let token = generation
+        let staged: StagedSubtitleFile?
+        if let stagedFile {
+            staged = stagedFile
+        } else if SubtitleLocator.urlWithSubtitleExtension(url) != url {
+            let stagedURL = try await WebDAVClient.stageSubtitleForPlayback(for: url)
+            staged = StagedSubtitleFile(url: stagedURL)
+            try Task.checkCancellation()
+            guard token == generation, fence?.isCancelled != true,
+                  expectedPrimarySubtitleID.map({ String($0) == string("sid") }) ?? true else { throw MPVBackendError.superseded }
+            try requireMedia()
+        } else {
+            staged = nil
+        }
+        let playbackURL = staged?.url ?? url
         let primary = string("sid") ?? "no"
         let beforeIDs: Set<Int> = secondary ? Set(currentTracks().filter { $0.kind == "sub" }.map(\.id)) : []
         // libass reads sub-fonts-dir when the new subtitle decoder starts.
@@ -559,10 +698,11 @@ public actor MPVBackend {
             try setString("sub-fonts-dir", fonts.path)
         }
         initialFrameRevision = frameRevision()
-        var arguments = ["sub-add", url.path, secondary || !select ? "auto" : "select"]
+        var arguments = ["sub-add", playbackURL.path, secondary || !select ? "auto" : "select"]
         // An empty title keeps mpv's own (the file name).
         if let language, !language.isEmpty { arguments += ["", language] }
         try await command(arguments)
+        if staged != nil { try Task.checkCancellation() }
         guard token == generation, fence?.isCancelled != true else { throw MPVBackendError.superseded }
         if secondary {
             try setString("sid", primary)
@@ -570,6 +710,14 @@ public actor MPVBackend {
             guard let added = candidates.last else { throw MPVBackendError.operation(FL("字幕加载后未发现新轨道")) }
             try selectTrack(kind: "secondary-sub", id: added.id)
         }
+        if let staged {
+            stagedSubtitles[playbackURL.path] = staged
+            refreshProperty("track-list")
+        }
+        return playbackURL
+    }
+    func retainStagedSubtitles(for paths: Set<String>) -> [String: StagedSubtitleFile] {
+        stagedSubtitles.filter { paths.contains($0.key) }
     }
     public func setSubtitleDelay(_ seconds: Double) throws {
         guard seconds.isFinite else { throw MPVBackendError.invalidInput(FL("字幕延迟无效")) }
@@ -579,6 +727,51 @@ public actor MPVBackend {
         try requireMedia()
         guard url.isFileURL, !url.path.contains("\0") else { throw MPVBackendError.invalidInput(FL("截图目标必须是本地文件")) }
         try await command(["screenshot-to-file", url.path, includeSubtitles ? "subtitles" : "video"])
+    }
+
+    /// Read the current decoded video picture without opening the source again.
+    func artworkFrame(expectedGeneration: UInt64, minimumPosition: Double) async -> RGBFrame? {
+        guard let handle, generation == expectedGeneration, state == .playing || state == .paused || state == .ended,
+              !flag("seeking"), double("time-pos") >= minimumPosition, pendingArtworkFrame == nil else { return nil }
+        startPump(); commandID &+= 1
+        let id = commandID
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<RGBFrame?, Never>) in
+                guard !Task.isCancelled else { continuation.resume(returning: nil); return }
+                pendingArtworkFrame = (id, continuation)
+                let words: [String] = ["screenshot-raw", "video", "bgr0"]
+                let arguments = words.map { strdup($0) }
+                defer { arguments.forEach { free($0) } }
+                let pointers: [UnsafePointer<CChar>?] = arguments.map { UnsafePointer<CChar>($0) } + [nil]
+                let status = pointers.withUnsafeBufferPointer { flayer_mpv_command(handle, id, $0.baseAddress) }
+                if status < 0 { finishArtworkFrame(id: id); return }
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    await self?.finishArtworkFrame(id: id)
+                }
+            }
+        } onCancel: {
+            Task { await self.finishArtworkFrame(id: id) }
+        }
+    }
+
+    private func finishArtworkFrame(id: UInt64, reply: UnsafePointer<flayer_mpv_event>? = nil) {
+        guard let request = pendingArtworkFrame, request.id == id else { return }
+        pendingArtworkFrame = nil
+        guard let reply else {
+            if let handle { flayer_mpv_abort_command(handle, id) }
+            request.continuation.resume(returning: nil)
+            return
+        }
+        let edge = PlaybackArtworkCapture.maximumEdge
+        var pixels = [UInt8](repeating: 0, count: edge * edge * 3)
+        var width: Int32 = 0, height: Int32 = 0
+        let success = pixels.withUnsafeMutableBufferPointer {
+            flayer_mpv_poster_frame(reply, Int32(edge), $0.baseAddress, $0.count, &width, &height)
+        }
+        let count = Int(width) * Int(height) * 3
+        request.continuation.resume(returning: success == 1
+            ? RGBFrame(width: Int(width), height: Int(height), pixels: Array(pixels.prefix(count))) : nil)
     }
 
     public func playbackSnapshot() -> MPVPlaybackSnapshot {
@@ -624,6 +817,7 @@ public actor MPVBackend {
         let continuations = pending.values; pending.removeAll()
         for continuation in continuations { continuation.resume(throwing: MPVBackendError.closed) }
         if let handle { self.handle = nil; flayer_mpv_close(handle) }
+        stagedSubtitles.removeAll()
         for continuation in snapshotContinuations.values { continuation.yield(buildSnapshot()); continuation.finish() }
         for continuation in eventContinuations.values { continuation.yield(.snapshot(buildSnapshot())); continuation.finish() }
         snapshotContinuations.removeAll(); eventContinuations.removeAll()
@@ -636,7 +830,7 @@ public actor MPVBackend {
         "hwdec-current", "ab-loop-a", "ab-loop-b", "sub-delay", "audio-delay", "estimated-vf-fps",
         "frame-drop-count", "decoder-frame-drop-count", "avsync", "video-bitrate", "audio-bitrate",
         "media-title", "width", "height", "vid", "aid", "sid", "secondary-sid", "idle-active", "eof-reached",
-        "video-codec", "audio-codec-name", "path", "file-format", "file-size", "current-tracks/video/decoder"
+        "video-codec", "audio-codec-name", "path", "current-tracks/video/decoder"
     ]
     private func startPump() {
         guard !pumpStarted, let handle else { return }
@@ -666,7 +860,10 @@ public actor MPVBackend {
             if event.event_id == 0 { break }
             switch event.event_id {
             case 5:
-                if let continuation = pending.removeValue(forKey: event.reply_id) {
+                if pendingArtworkFrame?.id == event.reply_id {
+                    let id = event.reply_id
+                    withUnsafePointer(to: &event) { finishArtworkFrame(id: id, reply: $0) }
+                } else if let continuation = pending.removeValue(forKey: event.reply_id) {
                     if event.error < 0 { continuation.resume(throwing: MPVBackendError.operation(String(cString: flayer_mpv_error(handle, event.error)))) }
                     else { continuation.resume() }
                 }
@@ -685,7 +882,14 @@ public actor MPVBackend {
                     preloadedAddress = nil; submitUntracked(["stop"])
                 }
             case 8:
-                if matchesCurrentPath() { readyGeneration = generation; state = desiredAutoplay ? .playing : .paused; failure = nil; Self.observedProperties.forEach(refreshProperty) }
+                if matchesCurrentPath() {
+                    if let openingPlaybackIntent { try? applyOpeningPlaybackIntent(openingPlaybackIntent) }
+                    readyGeneration = generation
+                    state = desiredAutoplay ? .playing : .paused
+                    failure = nil
+                    Self.observedProperties.forEach(refreshProperty)
+                    enableNetworkDiskCacheIfUseful()
+                }
             case 7:
                 guard sourceURL != nil, activeEntry == event.playlist_entry_id else { continue }
                 if event.end_reason == 4 {
@@ -712,7 +916,7 @@ public actor MPVBackend {
                         state = properties[key]?.bool == true ? .paused : .playing
                     }
                 }
-            case 1: state = .closed
+            case 1: state = .closed; stagedSubtitles.removeAll()
             default: break
             }
         }
@@ -724,9 +928,24 @@ public actor MPVBackend {
         if ["ftp", "ftps"].contains(sourceURL.scheme?.lowercased() ?? "") { return (try? Self.ftpMediaAddress(sourceURL)) == path }
         return path == (sourceURL.isFileURL ? sourceURL.path : sourceURL.absoluteString)
     }
+    private func enableNetworkDiskCacheIfUseful() {
+        guard let (policy, directory) = networkCacheAtOpen else { return }
+        networkCacheAtOpen = nil
+        guard let capacity = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+              capacity > 0, policy.usesDisk(format: string("file-format"), seekable: flag("seekable"),
+                                            duration: double("duration"), sourceBytes: double("file-size"),
+                                            availableDisk: UInt64(capacity)) else { return }
+        // mpv opens its temporary packet file on this runtime change. The previous option is
+        // restored on the next file, even if the next load is a preload adoption.
+        try? setString("file-local-options/cache-on-disk", "yes")
+    }
+    func setCommandObserver(_ observer: (@Sendable ([String]) -> Void)?) {
+        commandObserver = observer
+    }
     private func command(_ arguments: [String]) async throws {
         try requireOpen(); startPump(); commandID &+= 1
         let id = commandID
+        commandObserver?(arguments)
         try await withTaskCancellationHandler(operation: {
           try Task.checkCancellation()
           try await withCheckedThrowingContinuation { continuation in
@@ -756,7 +975,14 @@ public actor MPVBackend {
         continuation.resume(throwing: CancellationError())
     }
     private func advanceGeneration() {
-        generation &+= 1; readyGeneration = nil
+        // stop/reload may reach this actor before the coordinator's cleanup.
+        if playbackHold?.direction == .forward, let rate = playbackHold?.savedRate {
+            try? setRate(rate)
+            refreshProperty("speed")
+        }
+        playbackHold = nil
+        generation &+= 1; readyGeneration = nil; openingPlaybackIntent = nil; networkCacheAtOpen = nil; usesRemoteFileOptions = false
+        if let request = pendingArtworkFrame { finishArtworkFrame(id: request.id) }
         propertyTransactionRevisions.removeAll()
         let old = pending; pending.removeAll()
         for (id, continuation) in old {
@@ -1106,6 +1332,14 @@ public actor MPVBackend {
     private func refreshProperty(_ key: String) {
         let value = nativeValue(key)
         let old = properties.updateValue(value, forKey: key)
+        if !stagedSubtitles.isEmpty {
+            if key == "track-list", case .array = value {
+                let activePaths = tracks().filter { $0.kind == "sub" && $0.external }.compactMap(\.externalFilename)
+                StagedSubtitleFile.releaseMissing(from: &stagedSubtitles, activePaths: Set(activePaths))
+            } else if key == "idle-active", value.bool == true {
+                stagedSubtitles.removeAll()
+            }
+        }
         if old != value { for sink in eventContinuations.values { sink.yield(.propertyChanged(key, value)) } }
     }
     private func buildSnapshot(positionOverride: Double? = nil) -> MPVPlaybackSnapshot {
@@ -1119,9 +1353,10 @@ public actor MPVBackend {
         let ranges = (properties["demuxer-cache-state"]?["seekable-ranges"].items ?? []).compactMap { item -> ClosedRange<Double>? in
             guard let start = item["start"].double, let end = item["end"].double, end >= start else { return nil }; return start...end
         }
-        return MPVPlaybackSnapshot(state: state, generation: generation, title: text("media-title"),
+        let reportedState = playbackHold?.direction == .backward && state == .paused ? .playing : state
+        return MPVPlaybackSnapshot(state: reportedState, generation: generation, title: text("media-title"),
             position: positionOverride ?? number("time-pos"), duration: number("duration"), seekable: flag("seekable"),
-            buffering: flag("paused-for-cache"), volume: number("volume"), rate: number("speed"),
+            buffering: flag("paused-for-cache"), volume: number("volume"), rate: playbackHold?.savedRate ?? number("speed"),
             width: Int(number("width")), height: Int(number("height")), tracks: tracks(), chapters: chapters(),
             error: failure, renderer: configuration.renderMode == .openGL ? "libmpv OpenGL / \(hardware)" : "libmpv software RGB0 / CPU decode",
             nativeIdle: handle == nil || flag("idle-active"), muted: flag("mute"),

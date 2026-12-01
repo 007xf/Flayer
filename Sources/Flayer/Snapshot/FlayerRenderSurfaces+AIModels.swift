@@ -25,12 +25,15 @@ extension FlayerRenderSurfaces {
 
     private static func downloadDialog(_ name: String, requirement: WhisperDownloadRequirement, note: String,
                                        phase: WhisperModelDownloadModel.Phase = .consent, progress: WhisperDownloadProgress? = nil,
-                                       current: WhisperModelEntry? = nil, selected: String? = nil) -> FlayerRenderSurface {
+                                       current: WhisperModelEntry? = nil, selected: String? = nil,
+                                       onDisk: [String: WhisperAvailableModel.Verification] = [:], bundledVAD: String? = nil,
+                                       manual: Bool = false, scrolled: Bool = false) -> FlayerRenderSurface {
         .init(name: name, group: "dialog") { env in
-            let model = WhisperModelDownloadModel(requirement: requirement, downloader: IdleDownloader(), finish: { _ in })
+            let model = WhisperModelDownloadModel(requirement: requirement, downloader: IdleDownloader(), onDisk: onDisk, bundledVADVersion: bundledVAD,
+                                                  isManual: manual, finish: { _ in })
             if let selected { model.selectedID = selected }
             model.showForSnapshot(phase: phase, progress: progress, current: current)
-            var built = dialog(env, width: FlayerMetrics.dialogWidth) { WhisperModelDownloadView(model: model) }
+            var built = dialog(env, width: FlayerMetrics.dialogWidth) { WhisperModelDownloadView(model: model, scrolledToEnd: scrolled) }
             built.notes.append(note)
             return built
         }
@@ -40,10 +43,13 @@ extension FlayerRenderSurfaces {
 
     private static func installed(_ name: String, _ bytes: Int64) -> WhisperFolderFile { WhisperFolderFile(name: name, bytes: bytes) }
 
-    private static func modelsSection(_ name: String, files: [WhisperFolderFile], width: CGFloat = 640, height: CGFloat = 340, note: String) -> FlayerRenderSurface {
+    private static func modelsSection(_ name: String, files: [WhisperFolderFile], width: CGFloat = 640, height: CGFloat = 340, note: String,
+                                      found: [WhisperAvailableModel]? = nil) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: CGSize(width: width, height: height)) { env in
             env.fixture.apply(.playing)
             let model = WhisperModelListModel(folder: modelsFolder, listFiles: { _ in files })
+            model.searchesOnAppear = false
+            if let found { model.apply(WhisperModelInventory(modelFolder: modelsFolder, models: found)) }
             let content = Form { WhisperModelsSettingsSection(model: model) }
                 .formStyle(.grouped)
                 .tint(FlayerPalette.accent)
@@ -58,9 +64,24 @@ extension FlayerRenderSurfaces {
         }
     }
 
+    /// 下载模型… with two catalogue models already on this Mac (verified) and the voice detection model bundled: every other catalogue
+    /// model is offered.
+    private static var groupedRequirement: WhisperDownloadRequirement {
+        let present: Set<String> = ["ggml-small-q5_1", "ggml-kotoba-whisper-v2.0-q5_0"]
+        let missing = WhisperModelCatalog.entries.filter { !present.contains($0.id) }
+        return WhisperDownloadRequirement(folder: modelsFolder, readyModel: nil, choices: missing, preselected: missing.first, needsVAD: false,
+                                          existingVAD: modelsFolder.appendingPathComponent(WhisperModelLayout.vadModelName))
+    }
+
+    private static let groupedOnDisk: [String: WhisperAvailableModel.Verification] = ["ggml-small-q5_1": .verified, "ggml-kotoba-whisper-v2.0-q5_0": .verified]
+
     static let aiModels: [FlayerRenderSurface] = [
-        downloadDialog("dialog-whisper-model-consent", requirement: consentRequirement(needsModel: true),
-                       note: "Consent state: the recommended model is selected, the VAD model is added, nothing has been downloaded."),
+        downloadDialog("dialog-whisper-model-consent", requirement: groupedRequirement,
+                       note: "Download Model dialog: the grouped list (Recommended, General, Japanese, English, Add-ons) with large-v3 q5_0 selected; small q5_1 and kotoba v2.0 q5_0 are on this Mac (verified, not selectable); the Silero v6.2.0 add-on carries the bundled-version badge (fixture value, no file is read); size, source, licence and destination under the list.",
+                       selected: "ggml-large-v3-q5_0", onDisk: groupedOnDisk, bundledVAD: "v5.1.2", manual: true),
+        downloadDialog("dialog-whisper-model-consent-scrolled", requirement: groupedRequirement,
+                       note: "The same list scrolled to its end: the English and Add-ons groups.",
+                       selected: "ggml-large-v3-q5_0", onDisk: groupedOnDisk, bundledVAD: "v5.1.2", manual: true, scrolled: true),
         downloadDialog("dialog-whisper-model-consent-vad-only", requirement: consentRequirement(needsModel: false),
                        note: "Consent state when a speech model is already there and only the VAD model is missing."),
         downloadDialog("dialog-whisper-model-progress", requirement: consentRequirement(needsModel: true),
@@ -86,5 +107,15 @@ extension FlayerRenderSurfaces {
                                                                 installed(WhisperModelLayout.vadModelName, 885_098)], width: 400, height: 460,
                       note: "A narrow settings pane: rows that do not fit on one line stack (name above, size and Delete button below), all rows together."),
         modelsSection("settings-whisper-models-empty", files: [], note: "No model file: the empty list."),
+        modelsSection("settings-whisper-models-discovered", files: [installed("ggml-small-q5_1.bin", 190_085_487), installed(WhisperModelLayout.vadModelName, 885_098)],
+                      height: 520, note: "The search found models elsewhere on this Mac: Flayer's own copy carries its verified badge, the ones outside the folder are listed read only with where they were found and have no Delete button.",
+                      found: [WhisperAvailableModel(url: modelsFolder.appendingPathComponent("ggml-small-q5_1.bin"), bytes: 190_085_487, source: .flayer,
+                                                    entry: WhisperModelCatalog.entry(forFileName: "ggml-small-q5_1.bin"), vadURL: nil),
+                              WhisperAvailableModel(url: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".watch-cli/models/ggml-large-v3-turbo.bin"), bytes: 1_624_555_275,
+                                                    source: .discovered(folder: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".watch-cli/models")),
+                                                    entry: nil, vadURL: nil),
+                              WhisperAvailableModel(url: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("whisper.cpp/models/ggml-base-q5_1.bin"), bytes: 59_707_625,
+                                                    source: .discovered(folder: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("whisper.cpp/models")),
+                                                    entry: WhisperModelCatalog.entry(forFileName: "ggml-base-q5_1.bin"), vadURL: nil)]),
     ]
 }

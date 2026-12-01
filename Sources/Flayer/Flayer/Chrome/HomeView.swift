@@ -15,7 +15,7 @@ struct HomeView: View {
 
     @ObservedObject private var store: FlayerHomeModelStore
     @StateObject private var liveRooms = FlayerLocal<[(LibraryItem, FlayerLivePlatformInfo)]>([])
-    @StateObject private var page = FlayerLocal(HomePage.home)
+    @StateObject private var scrollPosition = FlayerLocal(ScrollPosition())
     @StateObject private var launch: FlayerLocal<LaunchRun>
     @StateObject private var heroArt: FlayerLocal<HomeArt>
     @StateObject private var scrolled = FlayerLocal(false)
@@ -23,6 +23,7 @@ struct HomeView: View {
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
     @Environment(\.flayerSnapshot) private var snapshot
     @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.titleDetailFixture) private var detailFixture
 
     /// The live state of the launch moment on this screen.
     struct LaunchRun {
@@ -52,7 +53,29 @@ struct HomeView: View {
     }
 
     private var home: FlayerHomeService { session.home }
+    /// Which page the column shows lives in the session, not here: this view is torn down while media plays.
+    private var route: HomeRoute { session.ui.navigation.route }
+    private var page: HomePage { route.page }
+
+    private func select(_ page: HomePage) {
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { session.ui.navigation.select(page) }
+    }
+
+    /// A poster was clicked: the page of that title replaces the home page (the scroll offset of the page left is kept for the way back).
+    /// `byClick`: a mouse click did it, so the window may turn the second click of a double-click into playback (see `HomeNavigation`).
+    private func openDetail(_ title: HomeTitle, byClick: Bool) {
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) {
+            if byClick { session.ui.navigation.openTitleByClick(title) } else { session.ui.navigation.openTitle(key: title.key) }
+        }
+    }
     private var titleActions: HomeTitleActions { HomeTitleActions(session: session) }
+
+    /// A title that is no longer in the library has no page: back to where it was opened from, so that the route, the sidebar and the back
+    /// keys agree with what the column shows.
+    private func dropStaleTitle(missing: Bool) {
+        guard missing, store.hasLoaded, route.titleKey != nil else { return }
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() }
+    }
 
     // MARK: Body
 
@@ -64,7 +87,7 @@ struct HomeView: View {
             ZStack {
                 HStack(spacing: 0) {
                     if layout.sidebarVisible {
-                        HomeSidebar(page: page.value, select: { page.value = $0 }, openAction: { $0.run(session: session) },
+                        HomeSidebar(page: page, select: { select($0) }, openAction: { $0.run(session: session) },
                                     openSettings: { session.onShowSettings?(nil) }, width: sidebarWidth)
                     }
                     content(layout: layout, height: proxy.size.height)
@@ -74,15 +97,24 @@ struct HomeView: View {
             }
         }
         .task {
-            if snapshot?.homeRecentsPage == true { page.value = .recents }
+            if snapshot?.homeRecentsPage == true { session.ui.navigation.select(.recents) }
             home.start()
             store.refresh()
         }
         .task(id: store.model.hero?.key) { await followHero() }
         .task { await runLaunchMoment() }
+        .task(id: FlayerUpdateChecker.shared.pendingAutomaticNotice?.version) { takeUpdateNotice() }
         .onReceive(session.controller.library.$recentItems) { items in
             liveRooms.value = Self.liveRooms(from: items, detector: session.liveDetector)
         }
+    }
+
+    // MARK: Update notice
+
+    /// A weekly check found a newer release: the notice is taken from the checker (which then never offers it again) and kept on the
+    /// session until one of its two buttons is pressed. The checker returns nothing in a UI test or a snapshot.
+    private func takeUpdateNotice() {
+        withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { session.ui.adoptUpdateNotice() }
     }
 
     // MARK: Launch moment
@@ -103,27 +135,52 @@ struct HomeView: View {
 
     // MARK: Content
 
-    private func content(layout: HomeLayout.Frame, height: CGFloat) -> some View {
+    @ViewBuilder private func content(layout: HomeLayout.Frame, height: CGFloat) -> some View {
         let model = store.model
-        return ZStack(alignment: .top) {
-            wash(model: model)
-            scroller(model: model, layout: layout, height: height)
-            HomeTopRow(compact: layout.compactTopRow, scrolled: scrolled.value || snapshot?.homeScrolled == true, page: page.value,
-                       selectPage: { page.value = $0 }, openPalette: { session.ui.overlay = .palette },
-                       openAction: { $0.run(session: session) })
-                .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolled.value)
+        let detailTitle = route.titleKey.flatMap { model.title(forKey: $0) }
+        ZStack(alignment: .top) {
+            if let detailTitle {
+                TitleDetailScreen(session: session, title: detailTitle, layout: layout, height: height, fixture: detailFixture, selectPage: { select($0) })
+                    .id(detailTitle.key)
+                    .transition(FlayerMotion.transition(.move(.trailing), reduceMotion: reduceMotion))
+            } else {
+                homeColumn(model: model, layout: layout, height: height)
+                    .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+            }
         }
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: detailTitle?.key)
+        .task(id: store.hasLoaded) { dropStaleTitle(missing: detailTitle == nil) }
+        // The same check when the title disappears while its page is open (the history was cleared, say).
+        .onChange(of: detailTitle == nil) { _, missing in dropStaleTitle(missing: missing) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay { if isDropTargeted || snapshot?.dropTargeted == true { dropOverlay } }
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: isDropTargeted)
     }
 
+    private func homeColumn(model: HomeModel, layout: HomeLayout.Frame, height: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            wash(model: model)
+            if route == .drives {
+                // The drive browser is a page of this column: it has its own scrolling and its own levels (`NASBrowserState`). It draws the
+                // column's top row itself, because its detail level replaces it with a title page's (back pill, sticky play button).
+                DriveBrowserView(session: session, host: .page, home: DriveHomeChrome(layout: layout, page: page, selectPage: { select($0) }))
+            } else {
+                scroller(model: model, layout: layout, height: height)
+                HomeTopRow(compact: layout.compactTopRow, scrolled: scrolled.value || snapshot?.homeScrolled == true, page: page,
+                           selectPage: { select($0) }, openPalette: { session.ui.overlay = .palette },
+                           openAction: { $0.run(session: session) })
+                    .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolled.value)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     /// The colour wash: the hero's poster, blurred, at 16 % behind the top 360 pt and fading out downwards (the brand gradient at
     /// 8 % on the first-launch screen). Off under Reduce Transparency and when there is no hero.
     @ViewBuilder private func wash(model: HomeModel) -> some View {
-        if !reduceTransparency, store.hasLoaded {
+        if !reduceTransparency, store.hasLoaded, route != .drives {
             let fade = LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-            if page.value == .home, model.hero != nil, let backdrop = heroArt.value.backdrop {
+            if route == .home, model.hero != nil, let backdrop = heroArt.value.backdrop {
                 Image(nsImage: backdrop).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
                     .frame(maxWidth: .infinity).frame(height: FlayerMetrics.homeWashHeight).clipped()
                     .opacity(FlayerMetrics.homeWashOpacity).mask(fade)
@@ -142,11 +199,22 @@ struct HomeView: View {
 
     private func scroller(model: HomeModel, layout: HomeLayout.Frame, height: CGFloat) -> some View {
         ScrollViewReader { proxy in
-            HomePageScroll(page: page.value) {
+            HomePageScroll(page: page) {
                 VStack(alignment: .leading, spacing: FlayerMetrics.homeBlockGap) {
                     if let failure = session.openFailure {
                         ErrorCard(error: failure, session: session)
                             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                    }
+                    if let notice = session.ui.updateNotice {
+                        // Shown once, only here: the home screen never sits over a playing video or its controls.
+                        FlayerInlineNotice(text: notice.text, actions: [
+                            FlayerNoticeAction(title: notice.openTitle) {
+                                FlayerUpdateStatusModel.shared.openReleasePage(notice.release)
+                                session.ui.updateNotice = nil
+                            },
+                            FlayerNoticeAction(title: notice.laterTitle) { session.ui.updateNotice = nil },
+                        ])
+                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                     }
                     if store.hasLoaded { blocks(model: model, layout: layout, height: height) }
                 }
@@ -159,10 +227,20 @@ struct HomeView: View {
             .environment(\.homeWallScroll, HomeWallScroll(viewportHeight: height, scrollTo: { key, anchor in
                 withAnimation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion)) { proxy.scrollTo(key, anchor: anchor) }
             }))
-            .modifier(HomeScrollTracking { isScrolled in
+            .scrollPosition(Binding(get: { scrollPosition.value }, set: { scrollPosition.value = $0 }))
+            .modifier(HomeScrollTracking(update: { isScrolled in
                 if scrolled.value != isScrolled { scrolled.value = isScrolled }
-            })
-            .onChange(of: page.value) { scrolled.value = false }
+            }, offset: { session.ui.homeScrollOffsets[page] = $0 }))
+            .onChange(of: page) { scrolled.value = false }
+            .task(id: store.hasLoaded) {
+                // Back from a title page: the page is where it was left and the poster that opened the title has keyboard focus again.
+                // The restore is taken once the wall is there, so a later rebuild of this column (after playback, say) does not run it again.
+                guard store.hasLoaded, session.ui.navigation.pendingRestore != nil else { return }
+                if let offset = session.ui.homeScrollOffsets[page], offset > 0 { scrollPosition.value.scrollTo(y: offset) }
+                // The wall's and the hero's own tasks (they read the key in the same pass) have started by the time this one yields.
+                await Task.yield()
+                _ = session.ui.navigation.takeRestore()
+            }
             .opacity(store.hasLoaded ? 1 : 0)
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: store.hasLoaded)
             .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: session.openFailure != nil)
@@ -181,31 +259,43 @@ struct HomeView: View {
     @ViewBuilder private func blocks(model: HomeModel, layout: HomeLayout.Frame, height: CGFloat) -> some View {
         let perform: (HomeTitleAction, HomeTitle) -> Void = { titleActions.perform($0, on: $1) }
         if model.isEmpty && liveRooms.value.isEmpty {
-            HomeFirstLaunch(innerWidth: layout.innerWidth) { $0.run(session: session) }
-                .frame(minHeight: max(height - FlayerMetrics.homeTopRowHeight - FlayerMetrics.homeBottomInset - FlayerMetrics.homeFirstLaunchLift, 0))
-        } else if page.value == .recents {
+            let available = max(height - FlayerMetrics.homeTopRowHeight - FlayerMetrics.homeBottomInset - FlayerMetrics.homeFirstLaunchLift, 0)
+            VStack(spacing: 0) {
+                if home.showsOnlineNotice {
+                    onlinePosterNotice
+                        .padding(.bottom, FlayerMetrics.homeBlockGap)
+                }
+                Spacer(minLength: 0)
+                HomeFirstLaunch(innerWidth: layout.innerWidth) { $0.run(session: session) }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: available)
+        } else if route == .recents {
             HomeWallSection(titles: model.allTitles, layout: layout, home: home, perform: perform,
-                            openAction: { $0.run(session: session) })
+                            openAction: { $0.run(session: session) }, openDetail: { openDetail($0, byClick: $1) }, restoreFocusKey: session.ui.navigation.pendingRestore)
                 .id(Self.wallAnchor)
         } else {
             if let hero = model.hero {
                 HomeHero(title: hero, art: heroArt.value, continueWatching: model.continueWatching, showsStrip: layout.showsContinueStrip, stripCount: layout.stripCount,
-                         stacked: layout.heroStacked, home: home, perform: perform)
+                         stacked: layout.heroStacked, home: home, perform: perform, openDetail: { openDetail($0, byClick: $1) },
+                         restoreFocusKey: session.ui.navigation.pendingRestore.flatMap { key in model.wall.contains { $0.key == key } ? nil : key })
             }
-            if home.showsOnlineNotice && !model.isEmpty {
-                FlayerInlineNotice(text: FL("Flayer 会把播放过的片名发给 Bangumi、TVmaze 和 TMDB 来查找海报，不发送文件路径。"), actions: [
-                    FlayerNoticeAction(title: FL("知道了")) { home.keepOnlineMatching() },
-                    FlayerNoticeAction(title: FL("关闭联网匹配")) { home.turnOffOnlineMatching() },
-                ])
-                .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-            }
+            if home.showsOnlineNotice { onlinePosterNotice }
             HomeWallSection(titles: model.wall, layout: layout, home: home, perform: perform,
-                            openAction: { $0.run(session: session) })
+                            openAction: { $0.run(session: session) }, openDetail: { openDetail($0, byClick: $1) }, restoreFocusKey: session.ui.navigation.pendingRestore)
                 .id(Self.wallAnchor)
             if !liveRooms.value.isEmpty {
                 HomeLiveRooms(rooms: liveRooms.value) { item in session.open(.init(source: .url(item.url))) }
             }
         }
+    }
+
+    private var onlinePosterNotice: some View {
+        FlayerInlineNotice(text: FlayerOnlinePosterNotice.text, actions: [
+            FlayerNoticeAction(title: FL("知道了")) { home.keepOnlineMatching() },
+            FlayerNoticeAction(title: FL("关闭联网匹配")) { home.turnOffOnlineMatching() },
+        ])
+        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
     }
 
     // MARK: Drop target
@@ -274,10 +364,13 @@ struct HomePageScroll<Content: View>: View {
 /// `HomeLayout.isScrolled` decides from the offset.
 private struct HomeScrollTracking: ViewModifier {
     let update: (Bool) -> Void
+    /// The offset from the content's rest position, kept per page for the way back from a title page.
+    var offset: (CGFloat) -> Void = { _ in }
 
     func body(content: Content) -> some View {
         content.onScrollGeometryChange(for: Bool.self, of: { geometry in
             HomeLayout.isScrolled(contentOffsetY: geometry.contentOffset.y, topInset: geometry.contentInsets.top)
         }, action: { _, isScrolled in update(isScrolled) })
+        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }, action: { _, y in offset(y) })
     }
 }

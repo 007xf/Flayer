@@ -34,9 +34,14 @@ public actor ArtworkResolver {
     private let store: ArtworkStore
     private var producer: ArtworkProducer
     private let clock: @Sendable () -> Date
+    private let drives: any RemoteDriveResolving
     private var inFlight: [String: Task<ArtworkOutcome, Never>] = [:]
     private var storedSinceTrim = 0
     private var recordsHistory = true
+    /// The per-drive "read video frames" switch by drive id; a missing id means on.
+    private var driveFrameReading: [String: Bool] = [:]
+    private let remoteFrameSampler: @Sendable (MediaSource, any RemoteDriveResolving, EmbeddedCoverTools) async -> PosterFrameOutcome
+    private var historyRevision = 0
     private let maximumConcurrentRuns: Int
     private var activeRuns = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
@@ -44,23 +49,63 @@ public actor ArtworkResolver {
     /// `maximumConcurrentRuns` bounds how many pipelines (ffmpeg, frame sampling, drawing) run at once, so a wall
     /// of many tiles does not start one process chain per tile.
     public init(store: ArtworkStore, producer: ArtworkProducer = ArtworkProducer(), maximumConcurrentRuns: Int = 3,
+                drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+                remoteFrameSampler: @escaping @Sendable (MediaSource, any RemoteDriveResolving, EmbeddedCoverTools) async -> PosterFrameOutcome = {
+                    await PosterFrameSampler.chooseRemote(from: $0, drives: $1, tools: $2)
+                },
                 clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.remoteFrameSampler = remoteFrameSampler
         self.store = store
         self.producer = producer
         self.maximumConcurrentRuns = max(1, maximumConcurrentRuns)
         self.clock = clock
+        self.drives = drives
     }
 
     /// Follows 记录播放历史. With it off nothing new is identified, written or fetched: a title only gets the
     /// picture that is already stored for it, if any.
-    public func setRecordsHistory(_ enabled: Bool) { recordsHistory = enabled }
+    public func setRecordsHistory(_ enabled: Bool) {
+        guard recordsHistory != enabled else { return }
+        recordsHistory = enabled
+        historyRevision &+= 1
+        if !enabled { for task in inFlight.values { task.cancel() } }
+    }
+
+    /// Follows the per-drive switch for reading video frames (by drive id; a missing id means on). With a drive's
+    /// switch off no frame is read from it to make a poster; the title keeps the poster it would get when sampling fails.
+    public func setDriveFrameReading(_ reading: [String: Bool]) { driveFrameReading = reading }
+
+    func readsFrames(fromDrive driveID: String) -> Bool { driveFrameReading[driveID] ?? true }
+
+    var canSampleFrames: Bool { producer.sampleFrames }
+
+    func frameRetryDue(forKey key: String, items: [ArtworkItem] = []) -> Bool {
+        guard recordsHistory, let record = store.record(forKey: key), ArtworkFrameAttempt.isTitleOnly(record) else { return false }
+        if producer.sampleFrames, ArtworkFrameAttempt.isDue(record, at: clock()) { return true }
+        return items.prefix(ArtworkIdentifier.maximumItems).contains {
+            guard let url = MediaPersistence.source(forURL: $0.url, drives: drives)?.url else { return false }
+            return store.hasPlaybackFrame(for: url)
+        }
+    }
+
+    /// Intake for a video frame the running engine has already decoded. The caller's generation belongs
+    /// to the playback open, so a late capture cannot bring back data after a clear.
+    func offerPlaybackFrame(_ frame: RGBFrame, for url: URL, generation: Int, frameToken: Int? = nil) -> Bool {
+        guard recordsHistory, generation == store.currentGeneration, let token = store.frameWorkToken,
+              frameToken == nil || frameToken == token,
+              let stableURL = MediaPersistence.source(forURL: url, drives: drives)?.url else { return false }
+        let cropped = frame.croppingBlackBars()
+        guard cropped.width >= 64, cropped.height >= 36, PosterFrameScorer.score(cropped).isAcceptable else { return false }
+        return store.savePlaybackFrame(cropped, for: stableURL, generation: generation, frameToken: token)
+    }
 
     /// The privacy switch ("online poster matching"). With no provider installed this changes nothing. Installing
     /// `OnlineArtworkService.providers()` and following the preference is all the wiring the online stage needs.
     public func setOnlineEnabled(_ enabled: Bool) { producer.onlineEnabled = enabled }
     public func setProviders(_ providers: [any ArtworkProvider]) {
         let enabled = producer.onlineEnabled
-        producer = ArtworkProducer(probe: producer.probe, tools: producer.tools, providers: providers, onlineEnabled: enabled, sampleFrames: producer.sampleFrames)
+        producer.providers = Dictionary(providers.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
+        producer.onlineEnabled = enabled
     }
 
     /// One media item: identify it (name, folders, NFO), remember what was identified for its row, resolve the
@@ -68,34 +113,47 @@ public actor ArtworkResolver {
     /// `onlineAllowed: false` leaves the online step out of this run (a generated poster is made at once and is looked at
     /// again online by a later run), so a wall can show a poster without waiting for the network.
     public func resolve(_ item: ArtworkItem, force: Bool = false, onlineAllowed: Bool = true) async -> ArtworkOutcome {
-        await resolve(items: [item], seriesKey: nil, force: force, onlineAllowed: onlineAllowed)
+        await resolve(items: [item], seriesKey: nil, force: force, onlineAllowed: onlineAllowed, allowFrameSampling: true, retryFrames: false)
     }
 
     /// A series (or any title) by key, from the files that belong to it, most relevant first. The files are used
     /// in that order for side-car artwork, embedded covers and the frame.
-    public func resolve(seriesKey: String, items: [ArtworkItem], force: Bool = false, onlineAllowed: Bool = true) async -> ArtworkOutcome {
-        await resolve(items: items, seriesKey: seriesKey, force: force, onlineAllowed: onlineAllowed)
+    public func resolve(seriesKey: String, items: [ArtworkItem], force: Bool = false, onlineAllowed: Bool = true,
+                        allowFrameSampling: Bool = true, retryFrames: Bool = false) async -> ArtworkOutcome {
+        await resolve(items: items, seriesKey: seriesKey, force: force, onlineAllowed: onlineAllowed,
+                      allowFrameSampling: allowFrameSampling, retryFrames: retryFrames)
     }
 
-    private func resolve(items: [ArtworkItem], seriesKey: String?, force: Bool, onlineAllowed: Bool) async -> ArtworkOutcome {
+    private func resolve(items: [ArtworkItem], seriesKey: String?, force: Bool, onlineAllowed: Bool,
+                         allowFrameSampling: Bool, retryFrames: Bool) async -> ArtworkOutcome {
         // Read before any work starts: a clear of the history in the meantime makes every write of this run refuse.
         let generation = store.currentGeneration
+        let frameToken = store.frameWorkToken
+        let revision = historyRevision
         guard let title = await ArtworkIdentifier.prepare(items: items, key: seriesKey) else {
             return ArtworkOutcome(key: seriesKey ?? "", source: .miss, record: nil, fileURL: nil, reusedExisting: false, displayTitle: "",
                                   parsed: ParsedMediaTitle(), report: PosterProductionReport())
         }
-        guard recordsHistory else {
+        guard generation == store.currentGeneration else {
+            return outcome(title, record: nil, url: nil, reused: false, report: PosterProductionReport())
+        }
+        guard recordsHistory, let frameToken, frameToken == store.frameWorkToken, revision == historyRevision else {
             let url = store.lookup(key: title.key).readyURL
             let record = url == nil ? nil : store.record(forKey: title.key)
             return outcome(title, record: record, url: url, reused: record != nil, report: PosterProductionReport())
         }
         remember(title, generation: generation)
-        let flight = title.key + "#g\(generation)" + (force ? "#force" : "") + (onlineAllowed ? "" : "#offline")
+        let flight = title.key + "#g\(generation)#h\(revision)#f\(frameToken)"
+            + (force ? "#force" : "") + (onlineAllowed ? "" : "#offline")
+            + (allowFrameSampling ? "" : "#placeholder") + (retryFrames ? "#retryFrame" : "")
         if let running = inFlight[flight] {
             statistics.coalesced += 1
             return await running.value
         }
-        let task = Task { await self.run(title, force: force, generation: generation, onlineAllowed: onlineAllowed) }
+        let task = Task {
+            await self.run(title, force: force, generation: generation, frameToken: frameToken, historyRevision: revision,
+                           onlineAllowed: onlineAllowed, allowFrameSampling: allowFrameSampling, retryFrames: retryFrames)
+        }
         inFlight[flight] = task
         let outcome = await task.value
         inFlight[flight] = nil
@@ -195,9 +253,14 @@ public actor ArtworkResolver {
         if waiting.isEmpty { activeRuns -= 1 } else { waiting.removeFirst().resume() }
     }
 
-    private func run(_ title: PreparedTitle, force: Bool, generation: Int, onlineAllowed: Bool) async -> ArtworkOutcome {
+    private func run(_ title: PreparedTitle, force: Bool, generation: Int, frameToken: Int, historyRevision revision: Int,
+                     onlineAllowed: Bool, allowFrameSampling: Bool, retryFrames: Bool) async -> ArtworkOutcome {
         await acquireSlot()
         defer { releaseSlot() }
+        guard !Task.isCancelled, recordsHistory, revision == historyRevision,
+              generation == store.currentGeneration, frameToken == store.frameWorkToken else {
+            return outcome(title, record: nil, url: nil, reused: false, report: PosterProductionReport())
+        }
         statistics.runs += 1
         let key = title.key
         let existing = store.record(forKey: key)
@@ -215,11 +278,35 @@ public actor ArtworkResolver {
         case .knownMiss: skipOnline = true
         case .expired, .missing: break
         }
-        let result = await producer.produce(title, existing: current, force: force, skipOnline: skipOnline || !onlineAllowed, now: clock())
+        let store = self.store, drives = self.drives, tools = producer.tools, sampler = remoteFrameSampler
+        let result = await producer.produce(title, existing: current, force: force, skipOnline: skipOnline || !onlineAllowed,
+                                            now: clock(), allowFrameSampling: allowFrameSampling, retryFrames: retryFrames,
+                                            remoteFrame: { url in
+            guard let driveID = drives.driveID(of: url), await self.readsFrames(fromDrive: driveID) else { return nil }
+            return await store.sampleRemote(url, generation: generation, frameToken: frameToken) {
+                var source = MediaSource(url: url, kind: .url)
+                source.driveID = driveID
+                return await sampler(source, drives, tools)
+            }
+        }, playbackFrame: {
+            for identified in title.items {
+                guard let stable = MediaPersistence.source(forURL: identified.item.url, drives: drives)?.url else { continue }
+                if let frame = store.playbackFrame(for: stable, generation: generation, frameToken: frameToken) { return frame }
+            }
+            return nil
+        })
         statistics.networkRequests += result.report.networkRequests
         statistics.httpRequests += result.report.httpRequests
 
-        if let kept = result.kept {
+        guard !Task.isCancelled, recordsHistory, revision == historyRevision,
+              generation == store.currentGeneration, frameToken == store.frameWorkToken else {
+            return outcome(title, record: nil, url: nil, reused: false, report: result.report)
+        }
+        if var kept = result.kept {
+            if let stamp = result.retainedStamp {
+                kept = store.refreshGeneratedStamp(kept, stamp: stamp, renewedOnlineAttempt: result.renewedOnlineAttempt,
+                                                   generation: generation, frameToken: frameToken) ?? kept
+            }
             statistics.reused += 1
             store.markUsed(keys: [key])
             return outcome(title, record: kept, url: store.fileURL(for: kept), reused: true, report: result.report)
@@ -230,7 +317,7 @@ public actor ArtworkResolver {
         do {
             let record = try store.store(production.artwork, key: key, source: production.source, provider: production.provider,
                                          providerID: production.providerID, expiresAt: production.expiresAt, sourceStamp: production.stamp,
-                                         contentFacts: production.contentFacts, ifGeneration: generation)
+                                         contentFacts: production.contentFacts, ifGeneration: generation, ifFrameToken: frameToken)
             statistics.stored += 1
             storedSinceTrim += 1
             if storedSinceTrim >= 25 { storedSinceTrim = 0; store.trimCache() }

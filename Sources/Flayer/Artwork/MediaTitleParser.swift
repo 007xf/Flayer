@@ -70,8 +70,9 @@ public struct ParsedMediaTitle: Equatable, Sendable {
 ///   technical tag; a bare year that is the last thing in a dot separated name is a year too (scene style).
 ///   A bare trailing number in a space separated name stays in the title and is kept as `yearCandidate`.
 /// - A year candidate later than `maxYear` (by default the current year plus one) is never a year, in any rule.
-/// - R2 a name made only of digits is a title. R3 a title-initial number is never the year, except
-///   `(YYYY) Title`, `[YYYY] Title` and `YYYY - Title`.
+/// - R2 a name made only of digits is a title, except that 1 to 4 ASCII digits inside a recognised series or season
+///   folder (excluding plausible years 1900...maxYear) is an episode number; five or more digits and plausible years
+///   stay text. R3 a title-initial number is never the year, except `(YYYY) Title`, `[YYYY] Title` and `YYYY - Title`.
 /// - R4 noise tags are removed only after the title has started. R5 "Episode" / "Season" without a number
 ///   is not a marker. R6 episode without season leaves the season nil. R7 multi-episode names give the
 ///   first and last number.
@@ -96,12 +97,50 @@ public enum MediaTitleParser {
 
     /// `parents` is ordered from the farthest to the nearest folder.
     public static func parse(name: String, isFolder: Bool = false, parents: [String] = [], maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
-        var result = parseLeaf(name, isFolder: isFolder, maxYear: maxYear)
-        // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
-        if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) { result.title = ""; result.alternateTitle = nil }
+        let parentHasSeriesOrSeason: Bool = {
+            guard !isFolder, let nearest = parents.last else { return false }
+            return isSeriesOrSeasonFolder(nearest, maxYear: maxYear)
+        }()
+        var result: ParsedMediaTitle
+        if !isFolder, parentHasSeriesOrSeason, let bareEpisode = bareNumericEpisode(from: name, maxYear: maxYear) {
+            result = ParsedMediaTitle()
+            result.episode = bareEpisode
+        } else {
+            result = parseLeaf(name, isFolder: isFolder, parentHasSeason: parentHasSeriesOrSeason, maxYear: maxYear)
+            // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
+            if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) { result.title = ""; result.alternateTitle = nil }
+        }
         applyContext(to: &result, leafName: name, parents: parents, maxYear: maxYear)
         finalizeKind(&result, isFolder: isFolder)
         return result
+    }
+
+    private static func stripMediaExtension(_ rawName: String) -> String {
+        var name = String(rawName.prefix(512))
+        if let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].count <= 5,
+           mediaExtensions.contains(name[name.index(after: dot)...].lowercased()) {
+            name = String(name[..<dot])
+        }
+        return name
+    }
+
+    private static func isSeriesOrSeasonFolder(_ folderName: String, maxYear: Int) -> Bool {
+        if specialsFolderRegex.firstMatch(in: folderName, range: NSRange(folderName.startIndex..., in: folderName)) != nil {
+            return true
+        }
+        let parsed = parseLeaf(folderName, isFolder: true, maxYear: maxYear)
+        return parsed.season != nil || parsed.kind == .seriesFolder || parsed.episodeCount != nil
+    }
+
+    /// A file whose stem (without media extension) is 1 to 4 ASCII digits (excluding plausible years
+    /// 1900...maxYear and zero) is an episode number when placed inside a recognised series or season folder.
+    private static func bareNumericEpisode(from rawName: String, maxYear: Int) -> Int? {
+        let stem = stripMediaExtension(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...4).contains(stem.count),
+              stem.allSatisfy({ $0.isASCII && $0.isNumber }),
+              bareYear(stem, maxYear: maxYear) == nil,
+              let value = Int(stem), value > 0 else { return nil }
+        return value
     }
 
     /// The season a folder name stands for ("Season 02", "S2", "第二季", "Specials" -> 0), or nil when the
@@ -158,7 +197,7 @@ public enum MediaTitleParser {
         "3gp", "ogv", "vob", "iso", "divx", "asf", "mka", "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "strm"
     ]
 
-    private static func parseLeaf(_ rawName: String, isFolder: Bool, maxYear: Int) -> ParsedMediaTitle {
+    private static func parseLeaf(_ rawName: String, isFolder: Bool, parentHasSeason: Bool = false, maxYear: Int) -> ParsedMediaTitle {
         // File names are at most 255 bytes; anything longer is not a name worth reading in full.
         var name = String(rawName.prefix(512))
         if !isFolder, let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].count <= 5,
@@ -201,6 +240,12 @@ public enum MediaTitleParser {
         text = codecDotRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2")
 
         var tokens = tokenise(text)
+        if !isFolder, var bracketed = parseBracketedEpisode(tokens, parentHasSeason: parentHasSeason, maxYear: maxYear) {
+            bracketed.providerIDs = work.result.providerIDs
+            if isExtra { bracketed.kind = .extra }
+            else if bracketed.season == 0 { bracketed.kind = .special }
+            return bracketed
+        }
         var leadingYear: Int?
 
         // Leading release group, leading year forms.
@@ -362,6 +407,201 @@ public enum MediaTitleParser {
         if result.hasReleaseGroup, result.episode != nil || result.kind == .special || result.kind == .extra { result.animeHint = true }
         result.animeNumbered = work.viaDash
         return result
+    }
+
+    // MARK: Fully bracketed episode leaves
+
+    private static let bracketTechnicalWords: Set<String> = [
+        "dolby", "vision", "audio", "sub", "subs", "ass", "srt", "pgs", "sup",
+        "chs", "cht", "jpn", "eng", "kor", "gb", "big5", "raw", "rip", "mux",
+        "pcm", "yuv420p", "yuv420p10", "bt2020", "bt709", "v2", "v3", "v4",
+        "final", "uncensored", "dual-audio", "mkv", "mp4"
+    ]
+
+    private static let bracketTechnicalCJKTags: [String] = [
+        "简日双语", "繁日双语", "简繁日", "简日", "繁日", "简中", "繁中",  // l10n-ignore: file name vocabulary, matched against names, never shown
+        "日配", "国配", "字幕", "无字", "生肉", "熟肉", "压制", "特效"  // l10n-ignore: file name vocabulary, matched against names, never shown
+    ]
+
+    private static func isBracketTechnicalWord(_ word: String, maxYear: Int) -> Bool {
+        let lower = word.lowercased()
+        if lower.isEmpty { return true }
+        if noiseLevel(word) != .none { return true }
+        if languageTags.contains(lower) || bracketTechnicalWords.contains(lower) { return true }
+        if fpsRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return true }
+        if hexChecksumRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return true }
+        if word.allSatisfy({ "-/+&|._".contains($0) }) { return true }
+        // Check compound CJK tag made of cjkTags + bracketTechnicalCJKTags.
+        var rest = Substring(word)
+        let combinedCJK = cjkTags + bracketTechnicalCJKTags
+        outer: while !rest.isEmpty {
+            for tag in combinedCJK where rest.hasPrefix(tag) {
+                rest = rest.dropFirst(tag.count)
+                continue outer
+            }
+            return false
+        }
+        return true
+    }
+
+    private static func parseBracketSeasonGroup(_ group: [Token]) -> (season: Int, seasonEnd: Int?)? {
+        if group.count == 1 {
+            let text = group[0].text
+            let lower = text.lowercased()
+            if let m = seasonOnlyRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               let season = self.group(m, 1, lower).flatMap(Int.init) {
+                return (season, nil)
+            }
+            if let m = seasonRangeRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               let first = self.group(m, 1, lower).flatMap(Int.init),
+               let last = self.group(m, 2, lower).flatMap(Int.init) {
+                return (first, last == first ? nil : last)
+            }
+            if let m = chineseSeasonRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let season = self.group(m, 1, text).flatMap(number) {
+                return (season, nil)
+            }
+        } else if group.count == 2 {
+            let firstLower = group[0].text.lowercased()
+            if ["season", "series"].contains(firstLower),
+               let m = rangeNumberRegex.firstMatch(in: group[1].text, range: NSRange(group[1].text.startIndex..., in: group[1].text)),
+               let first = self.group(m, 1, group[1].text).flatMap(Int.init) {
+                let last = self.group(m, 2, group[1].text).flatMap(Int.init)
+                return (first, last == first ? nil : last)
+            }
+        }
+        let compact = group.map(\.text).joined()
+        if let m = chineseSeasonRegex.firstMatch(in: compact, range: NSRange(compact.startIndex..., in: compact)),
+           let season = self.group(m, 1, compact).flatMap(number) {
+            return (season, nil)
+        }
+        return nil
+    }
+
+    private static func parseBracketEpisodeGroup(_ group: [Token], allowBareNumber: Bool) -> (episode: Int, episodeEnd: Int?)? {
+        if group.count == 1 {
+            let text = group[0].text
+            let range = NSRange(text.startIndex..., in: text)
+            if let m = episodeOnlyRegex.firstMatch(in: text, range: range),
+               let ep = self.group(m, 1, text).flatMap(Int.init) {
+                let end = self.group(m, 2, text).flatMap(Int.init)
+                return (ep, end == ep ? nil : end)
+            }
+            if let m = chineseEpisodeRegex.firstMatch(in: text, range: range),
+               let first = self.group(m, 1, text).flatMap(number) {
+                let last = self.group(m, 2, text).flatMap(number)
+                return (first, last == first ? nil : last)
+            }
+            if allowBareNumber,
+               let m = bracketBareEpisodeRegex.firstMatch(in: text, range: range),
+               let headText = self.group(m, 1, text),
+               bareYear(headText, maxYear: 2099) == nil,
+               let first = Int(headText) {
+                let last = self.group(m, 2, text).flatMap(Int.init)
+                return (first, last == first ? nil : last)
+            }
+        } else if group.count == 2 {
+            let firstLower = group[0].text.lowercased()
+            let second = group[1].text
+            if ["ep", "e", "episode"].contains(firstLower),
+               let m = bracketExplicitEpisodeNumberRegex.firstMatch(in: second, range: NSRange(second.startIndex..., in: second)),
+               let first = self.group(m, 1, second).flatMap(Int.init) {
+                let last = self.group(m, 2, second).flatMap(Int.init)
+                return (first, last == first ? nil : last)
+            }
+        }
+        let compact = group.map(\.text).joined()
+        if let m = chineseEpisodeRegex.firstMatch(in: compact, range: NSRange(compact.startIndex..., in: compact)),
+           let first = self.group(m, 1, compact).flatMap(number) {
+            let last = self.group(m, 2, compact).flatMap(number)
+            return (first, last == first ? nil : last)
+        }
+        return nil
+    }
+
+    private static func parseBracketSeasonEpisodeGroup(_ group: [Token]) -> (season: Int, episode: Int, episodeEnd: Int?)? {
+        guard group.count == 1 else { return nil }
+        let text = group[0].text
+        let range = NSRange(text.startIndex..., in: text)
+        if let m = seasonEpisodeRegex.firstMatch(in: text, range: range),
+           let season = self.group(m, 1, text).flatMap(Int.init),
+           let episode = self.group(m, 2, text).flatMap(Int.init) {
+            let tail = self.group(m, 3, text).map { ints(in: $0) } ?? []
+            let end = tail.last.flatMap { $0 != episode ? $0 : nil }
+            return (season, episode, end)
+        }
+        return nil
+    }
+
+    /// Parses a leaf name composed solely of bracket groups starting with `[season][episode]`, `[S01E01]`,
+    /// or `[episode]` (bare numbers only when the nearest parent folder is a recognised season folder).
+    private static func parseBracketedEpisode(_ tokens: [Token], parentHasSeason: Bool, maxYear: Int) -> ParsedMediaTitle? {
+        guard !tokens.isEmpty, tokens.allSatisfy({ $0.bracket != nil }) else { return nil }
+        var groups: [[Token]] = []
+        for token in tokens {
+            if let last = groups.last?.last, last.group == token.group {
+                groups[groups.count - 1].append(token)
+            } else {
+                groups.append([token])
+            }
+        }
+        guard let firstGroup = groups.first, firstGroup.first?.bracket == "[" else { return nil }
+
+        var result = ParsedMediaTitle()
+        var nextIndex: Int
+
+        if groups.count >= 2, groups[1].first?.bracket == "[",
+           let season = parseBracketSeasonGroup(firstGroup),
+           let episode = parseBracketEpisodeGroup(groups[1], allowBareNumber: true) {
+            result.season = season.season
+            result.seasonEnd = season.seasonEnd
+            result.episode = episode.episode
+            result.episodeEnd = episode.episodeEnd
+            nextIndex = 2
+        } else if let se = parseBracketSeasonEpisodeGroup(firstGroup) {
+            result.season = se.season
+            result.episode = se.episode
+            result.episodeEnd = se.episodeEnd
+            nextIndex = 1
+        } else if let episode = parseBracketEpisodeGroup(firstGroup, allowBareNumber: parentHasSeason) {
+            result.episode = episode.episode
+            result.episodeEnd = episode.episodeEnd
+            nextIndex = 1
+        } else {
+            return nil
+        }
+
+        for group in groups[nextIndex...] {
+            let words = group.map(\.text)
+            if group.count == 1, let year = bareYear(words[0], maxYear: maxYear) {
+                if result.year == nil { result.year = year }
+                continue
+            }
+            if words.allSatisfy({ isBracketTechnicalWord($0, maxYear: maxYear) }) {
+                continue
+            }
+            if result.episodeTitle == nil {
+                let candidate = restorePlaceholders(words.joined(separator: " "))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " -:"))
+                if !candidate.isEmpty, candidate.contains(where: { $0.isLetter || $0.isNumber }) {
+                    result.episodeTitle = candidate
+                }
+            }
+        }
+
+        return result
+    }
+
+    /// True when the interior text of a bracket group is a season marker, an explicit episode marker,
+    /// or made entirely of technical tags / checksums (used by generated-tile label fallback).
+    static func isSeasonEpisodeOrTechnicalBracketGroup(_ rawText: String, maxYear: Int = defaultMaxYear()) -> Bool {
+        let text = normalise(rawText)
+        let tokens = tokenise(text)
+        guard !tokens.isEmpty else { return true }
+        if parseBracketSeasonGroup(tokens) != nil { return true }
+        if parseBracketSeasonEpisodeGroup(tokens) != nil { return true }
+        if parseBracketEpisodeGroup(tokens, allowBareNumber: false) != nil { return true }
+        return tokens.map(\.text).allSatisfy { isBracketTechnicalWord($0, maxYear: maxYear) }
     }
 
     // MARK: Normalisation and tokenising
@@ -903,8 +1143,9 @@ public enum MediaTitleParser {
 
         if let folderSeason {
             if result.season == nil { result.season = folderSeason }
-            // A file name with no number in a season folder names the episode (R2: a name made only of digits
-            // is text, never an episode number).
+            // A file name with no episode number in a season folder names the episode (a bare 1 to 4 digit name
+            // inside a recognised series or season folder was already read as an episode unless it is a plausible
+            // year; five or more digits and plausible years stay text).
             if result.episode == nil, result.airDate == nil, !result.title.isEmpty, result.kind == .movie || result.kind == .unknown {
                 if result.episodeTitle == nil { result.episodeTitle = result.title }
                 result.title = ""
@@ -956,7 +1197,11 @@ public enum MediaTitleParser {
     private static let dateRegex = rx(#"(?<!\d)((?:19|20)\d{2})[.\-]((?:0[1-9]|1[0-2]))[.\-]((?:0[1-9]|[12]\d|3[01]))(?!\d)"#)
     private static let codecDotRegex = rx(#"\b([hx])\.(26[45])\b"#)
     private static let digitsRegex = rx(#"\d+"#)
-    private static let resolutionRegex = rx(#"^(?:hd)?\d{3,4}[pi]$|^[248]k$"#)
+    private static let resolutionRegex = rx(#"^(?:hd)?\d{3,4}[pi]$|^[248]k$|^\d{3,4}[x×*]\d{3,4}[pi]?$"#)
+    private static let fpsRegex = rx(#"^\d{2,3}fps$"#)
+    private static let hexChecksumRegex = rx(#"^[0-9a-f]{8}$"#)
+    private static let bracketBareEpisodeRegex = rx(#"^(\d{1,3})(?:v\d)?(?:-(\d{1,3}))?$"#)
+    private static let bracketExplicitEpisodeNumberRegex = rx(#"^(\d{1,4})(?:v\d)?(?:-(\d{1,4}))?$"#)
     private static let codecRegex = rx(#"^(?:[hx]26[45]|hevc|10bit|8bit)$"#)
     private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
     private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
@@ -985,5 +1230,5 @@ public enum MediaTitleParser {
                                                       "multi", "dual", "vostfr", "truefrench", "hindi", "thai", "swedish", "danish", "norwegian",
                                                       "dutch", "polish", "turkish", "portuguese", "cantonese", "mandarin"]
     private static let screenRecordingRegex = rx(#"^(?:screen ?recording|屏幕录制|录屏|screen_recording)[ _-]*(\d{4}-\d{2}-\d{2})?"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
-    private static let specialsFolderRegex = rx(#"^(?:specials?|sps?|特别篇|特典|特别篇|番外)$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let specialsFolderRegex = rx(#"^(?:specials?|sps?|特别篇|特典|番外)$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
 }

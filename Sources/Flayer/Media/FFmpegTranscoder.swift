@@ -151,8 +151,7 @@ public enum FFmpegTranscoder {
         }
     }
     private static var defaultCacheDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Flayer/MediaCache", isDirectory: true)
+        FlayerStorageLocations.applicationSupport.appendingPathComponent("MediaCache", isDirectory: true)
     }
     public static func cacheSizeMB() -> Double {
         guard let files = FileManager.default.enumerator(at: defaultCacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }

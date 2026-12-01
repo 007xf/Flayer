@@ -260,4 +260,86 @@ struct HomeViewTests {
         let ok = await model.choose(candidate())
         #expect(!ok && model.errorText == HomeActionError.noPicture.message && model.choosingID == nil)
     }
+
+    // MARK: Wall grid row alignment
+
+    @MainActor
+    @Test func mixedCardsInARowAlignTheirPicturesAndTitlesAtTheTop() throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-WallAlign-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let library = MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite"))
+        defer { library.close() }
+        let preferences = FlayerPreferencesStore(fileURL: folder.appendingPathComponent("prefs.json"))
+        let home = FlayerHomeService(library: library, preferences: preferences, online: nil, builder: HomeFixtures.builder, isPassive: true)
+
+        let titles = HomeFixtures.model([
+            HomeFixtures.row(1, "Night Shift E01.mkv", daysAgo: 1, duration: 2700, position: 1200),
+            HomeFixtures.row(2, "Alpine Aerial Clip.mkv", daysAgo: 2, duration: 1820, position: 640),
+            HomeFixtures.row(3, "Unmatched Recording.mkv", daysAgo: 3, duration: 1560),
+            HomeFixtures.row(4, "Platform Seven (2020).mkv", daysAgo: 4, duration: 7200, watched: true),
+        ]).allTitles
+        #expect(titles.count == 4)
+        #expect(!titles[0].captionText.isEmpty && titles[1].captionText.isEmpty && titles[2].captionText.isEmpty && !titles[3].captionText.isEmpty)
+
+        // Poster (2:3), landscape frame picture (16:9), placeholder (nil), poster (2:3).
+        home.posters.seed(FlayerRenderImages.poster(seed: 1, size: NSSize(width: 324, height: 486)), forKey: titles[0].key)
+        home.posters.seed(FlayerRenderImages.poster(seed: 2, size: NSSize(width: 480, height: 270), playMark: false), forKey: titles[1].key)
+        home.posters.seed(FlayerRenderImages.poster(seed: 4, size: NSSize(width: 324, height: 486)), forKey: titles[3].key)
+
+        final class Box {
+            var pictures: [String: CGRect] = [:]
+            var titles: [String: CGRect] = [:]
+            var cells: [String: CGRect] = [:]
+        }
+        let box = Box()
+        let grid = HomeWallGrid(titles: titles, columns: 4, tileWidth: 140, home: home, perform: { _, _ in })
+            .environment(\.flayerReportPosterFrames, true)
+            .onPreferenceChange(FlayerPosterPictureFrameKey.self) { box.pictures = $0 }
+            .onPreferenceChange(FlayerPosterTitleFrameKey.self) { box.titles = $0 }
+            .onPreferenceChange(FlayerPosterCellFrameKey.self) { box.cells = $0 }
+            .padding(FlayerMetrics.homeMargin)
+            .frame(width: 720, height: 420, alignment: .topLeading)
+            .flayerTextScaleRoot()
+            .flayerHostedRoot()
+
+        let host = NSHostingView(rootView: AnyView(grid))
+        host.frame = NSRect(x: 0, y: 0, width: 720, height: 420)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        for _ in 0..<8 {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        window.contentView = nil
+        window.close()
+
+        let names = titles.map(\.displayTitle)
+        for name in names {
+            #expect(box.pictures[name] != nil, "missing picture frame for \(name)")
+            #expect(box.titles[name] != nil, "missing title frame for \(name)")
+            #expect(box.cells[name] != nil, "missing cell frame for \(name)")
+        }
+        let firstPic = try #require(box.pictures[names[0]])
+        let firstTitle = try #require(box.titles[names[0]])
+        let twoLineCell = try #require(box.cells[names[0]])
+        let oneLineCell = try #require(box.cells[names[1]])
+        #expect(twoLineCell.height > oneLineCell.height + 5,
+                "mixed row genuinely mixes 2-line (\(twoLineCell.height)) and 1-line (\(oneLineCell.height)) tiles")
+
+        for name in names {
+            let pic = try #require(box.pictures[name])
+            let titleRect = try #require(box.titles[name])
+            #expect(abs(pic.minY - firstPic.minY) < 0.5,
+                    "\(name) picture top \(pic.minY) != \(names[0]) \(firstPic.minY)")
+            #expect(abs(pic.height - firstPic.height) < 0.5 && abs(pic.width - firstPic.width) < 0.5,
+                    "\(name) picture size \(pic.size) != \(firstPic.size)")
+            #expect(abs(titleRect.minY - firstTitle.minY) < 0.5,
+                    "\(name) title top \(titleRect.minY) != \(names[0]) \(firstTitle.minY)")
+        }
+    }
 }

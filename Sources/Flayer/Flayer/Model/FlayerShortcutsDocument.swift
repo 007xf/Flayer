@@ -27,10 +27,12 @@ enum FlayerShortcutsDocument {
         out.append("## Changing the bindings")
         out.append("")
         out.append("Open Settings (⌘,) and choose **Keyboard & Mouse** (键盘与鼠标). Click a command's shortcut field and press the new key;")  // l10n-ignore: document text, not interface
-        out.append("a key that is already in use is taken from the other command. The same pane has two switches: the classic layout")
-        out.append("(section 3 below), which is off by default, and \"Disable Flayer's built-in single-key shortcuts\" (section 2).")
+        out.append("a key that is already in use is taken from the other command. The same pane has three switches: the classic layout")
+        out.append("(section 3 below), which is off by default; \"Disable Flayer's built-in single-key shortcuts\" (section 2); and \"Hold → / ← to change speed\"")
+        out.append("(on by default), which turns the two hold rows of section 2 off so that the arrows only seek.")
         out.append("")
         out.append(english(FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。")))
+        out.append("⌘1, ⌘2 and ⌘R belong to the drive browser while it is on screen; with the classic layout on, these menu items take precedence over the classic ascending, descending and sharpen bindings.")
         out.append("")
 
         out.append("## 1. Menu bar")
@@ -91,6 +93,12 @@ enum FlayerShortcutsDocument {
     private static func cell(_ text: String) -> String { text.replacingOccurrences(of: "|", with: "\\|") }
 
     private static func builtInRows() -> [Row] {
+        keyRows() + FlayerBuiltInHoldKey.allCases.map { key in
+            Row(shortcut: english(key.shortcutLabel), english: english(key.title), chinese: chinese(key.title))
+        }
+    }
+
+    private static func keyRows() -> [Row] {
         FlayerBuiltInKey.allCases.map { key in
             func shortcut() -> String {
                 let keys = key.chordKeys.map { FlayerKeyChord(key: $0).display }

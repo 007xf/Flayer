@@ -195,6 +195,8 @@ public struct NetworkShareEntry: Identifiable, Hashable, Sendable {
     public let modified: Date?
     /// For providers that address items by an opaque identifier instead of a URL (none does yet).
     public var itemID: String? = nil
+    /// Entity tag returned by a WebDAV listing (nil for folders and non-WebDAV sources).
+    public var etag: String? = nil
 }
 
 public enum NetworkShareBrowser {
@@ -232,7 +234,7 @@ public enum NetworkShareBrowser {
     static func kind(of url: URL, isFolder: Bool) -> NetworkShareEntry.Kind? {
         if isFolder { return .folder }
         if PlaylistStore.isMediaFile(url) { return .media }
-        if SubtitleLocator.supportedExtensions.contains(url.pathExtension.lowercased()) { return .subtitle }
+        if SubtitleLocator.subtitleExtension(of: url) != nil { return .subtitle }
         return nil
     }
 
@@ -244,10 +246,91 @@ public enum NetworkShareBrowser {
         }
     }
 
-    /// Mounted volumes that are not local disks (SMB, AFP, NFS, WebDAV mounted in Finder).
-    public static func mountedNetworkVolumes() -> [URL] {
-        let keys: [URLResourceKey] = [.volumeIsLocalKey]
-        let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
-        return volumes.filter { (try? $0.resourceValues(forKeys: Set(keys)))?.volumeIsLocal == false }
+    /// Kernel mount facts read from `statfs` / `getfsstat`; tests inject values directly.
+    public struct MountedVolumeInfo: Equatable, Sendable {
+        public let mountPoint: URL
+        public let fileSystemType: String
+        public let mountSource: String
+        public let flags: UInt32
+        public let extendedFlags: UInt32
+
+        public init(mountPoint: URL, fileSystemType: String, mountSource: String = "", flags: UInt32 = 0, extendedFlags: UInt32 = 0) {
+            self.mountPoint = mountPoint
+            self.fileSystemType = fileSystemType
+            self.mountSource = mountSource
+            self.flags = flags
+            self.extendedFlags = extendedFlags
+        }
+    }
+
+    private static let networkFileSystemTypes: Set<String> = ["smbfs", "afpfs", "nfs", "webdav", "ftp", "cifs"]
+    private static let fuseFileSystemTypes: Set<String> = ["macfuse", "osxfuse", "osxfusefs", "fusefs", "fuse", "fuse-t", "fuset"]
+
+    /// Decides from the mount's filesystem type name, source device and `statfs` flags (never by volume name)
+    /// whether a mount belongs in 已挂载网络卷: network shares (SMB/AFP/NFS/WebDAV) and user-mounted FUSE /
+    /// NFS-loopback volumes (such as QuarkFS's macFUSE mount under `~/Quark`). System volumes, local disks,
+    /// disk images and the boot volume stay out.
+    public static func shouldListAsNetworkVolume(_ volume: MountedVolumeInfo) -> Bool {
+        let path = volume.mountPoint.standardizedFileURL.path
+        guard !path.isEmpty, path != "/" else { return false }
+        let excludedFlags = UInt32(MNT_ROOTFS) | UInt32(MNT_DONTBROWSE) | UInt32(MNT_AUTOMOUNTED)
+        guard (volume.flags & excludedFlags) == 0 else { return false }
+        guard (volume.extendedFlags & UInt32(MNT_EXT_ROOT_DATA_VOL)) == 0 else { return false }
+        if path == "/dev" || path.hasPrefix("/dev/")
+            || path == "/System" || path.hasPrefix("/System/")
+            || path == "/Library" || path.hasPrefix("/Library/")
+            || path == "/private/var/vm" || path.hasPrefix("/private/var/vm/")
+            || path == "/private/var/db" || path.hasPrefix("/private/var/db/") {
+            return false
+        }
+        let source = volume.mountSource.lowercased()
+        if source.hasPrefix("/dev/disk") || source.hasPrefix("/dev/rdisk") { return false }
+        let fsType = volume.fileSystemType.lowercased()
+        if networkFileSystemTypes.contains(fsType) { return true }
+        if fuseFileSystemTypes.contains(fsType)
+            || fsType.hasPrefix("macfuse_") || fsType.hasPrefix("osxfuse_")
+            || fsType.hasPrefix("fuse_") || fsType.hasPrefix("fuse-") {
+            return true
+        }
+        return false
+    }
+
+    /// Reads the kernel mount table without blocking on unresponsive shares (`MNT_NOWAIT`).
+    public static func systemMounts() -> [MountedVolumeInfo] {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [] }
+        var buffer = Array<statfs>(repeating: .init(), count: Int(count) + 8)
+        let actual = getfsstat(&buffer, Int32(buffer.count * MemoryLayout<statfs>.size), MNT_NOWAIT)
+        guard actual > 0 else { return [] }
+        return buffer.prefix(Int(actual)).compactMap { fs -> MountedVolumeInfo? in
+            let mountPath = cString(fs.f_mntonname)
+            guard !mountPath.isEmpty else { return nil }
+            return MountedVolumeInfo(
+                mountPoint: URL(fileURLWithPath: mountPath, isDirectory: true),
+                fileSystemType: cString(fs.f_fstypename),
+                mountSource: cString(fs.f_mntfromname),
+                flags: fs.f_flags,
+                extendedFlags: fs.f_flags_ext
+            )
+        }
+    }
+
+    private static func cString<T>(_ tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+    }
+
+    /// Mounted network shares and user-mounted FUSE / NFS-loopback volumes (SMB, AFP, NFS, WebDAV, macFUSE, FUSE-T).
+    public static func mountedNetworkVolumes(mounts: () -> [MountedVolumeInfo] = NetworkShareBrowser.systemMounts) -> [URL] {
+        var seen = Set<String>()
+        return mounts()
+            .filter(shouldListAsNetworkVolume)
+            .map { $0.mountPoint.standardizedFileURL }
+            .filter { seen.insert($0.path).inserted }
+            .sorted { a, b in
+                let order = a.lastPathComponent.localizedStandardCompare(b.lastPathComponent)
+                return order == .orderedSame ? a.path < b.path : order == .orderedAscending
+            }
     }
 }

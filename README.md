@@ -1,280 +1,298 @@
 # Flayer
 
-[简体中文](#简体中文) | English
+[简体中文](README.zh-CN.md) | English
 
-Flayer is a native macOS video player built on libmpv and AVFoundation (Apple
-Silicon only; the released app needs macOS 15.0 or later). It plays local files, network streams, live rooms
-and files on network drives, with an interface written in SwiftUI and AppKit.
+Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine, and it keeps what you watch in a home screen with posters, a library and a history. This is version 0.5.6. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
 
-Flayer has a full command menu, configurable keyboard shortcuts, an optional
-classic shortcut layout and a command line with slash switches. It is an
-independent project.
+<img src="docs/images/en/player.png" width="820" alt="The Flayer playback window in the dark appearance: a title pill with file facts at the top left, four buttons at the top right and the transport bar at the bottom">
 
-## Features
+The playback window, playing a generated sample clip. The pill at the top left shows the title and the facts of the file (4K 2160p, HEVC 10bit, 5.1, HW Decode, and mpv as the engine in use). The four buttons at the top right are Picture in Picture, Open Live Page, Command Palette and Inspector. The transport bar has seek back and forward by 10 seconds, play and pause, next item, the elapsed time, a seek bar with chapter marks, the duration, volume, speed, the subtitle menu, full screen and a More menu (previous and next, audio tracks, picture effects, AirPlay, screenshot and Inspector); web and live videos add a quality menu. The bar hides while a video plays.
 
-- **Two playback engines**: libmpv for broad format support, and the system
-  engine (AVFoundation); Flayer picks one per file and you can switch.
-- **Video**: HDR10 / HLG, hardware decoding, deinterlacing, rotation and aspect
-  controls, frame capture, and a chain of open-source mpv shaders
-  (Anime4K, ArtCNN, FSRCNNX, RAVU, SSimDownscaler, SSimSuperRes,
-  CfL chroma prediction and non-local-means denoising).
-- **Audio**: equalizer, normalisation, delay, channel layouts, external audio
-  tracks.
-- **Subtitles**: SRT, ASS/SSA, WebVTT, PGS and more; styled rendering with
-  fonts from the file's folder; a secondary subtitle; timing adjustment; online
-  search and translation with services you configure.
-- **Live streams and danmaku**: Bilibili, Douyu, Huya, Douyin, CHZZK, SOOP,
-  SHOWROOM, Twitch, Kick and YouTube; quality and line selection; danmaku
-  overlay where the platform provides it.
-- **Web videos**: paste a page address; pick the quality (resolution and frame
-  rate) while playing.
-- **Network drives**: SMB shares, Jellyfin and Emby servers, WebDAV servers
-  (AList / OpenList, `rclone serve webdav`, pCloud, Yandex.Disk and similar),
-  PikPak through its WebDAV endpoint, and Quark Drive through
-  [QuarkFS](https://github.com/007xf/QuarkFS). Passwords are stored only in the
-  macOS Keychain.
-- **Playlists, history and resume**, AirPlay, a quick command search, and a
-  command line (`Flayer "movie.mkv" /seek=00:30:00 /sub=...`) and `flayer://`
-  links for scripts.
+## At a glance
 
-## Download
+- Two playback engines: libmpv (with VideoToolbox hardware decoding) and the system engine (AVFoundation). Flayer picks one per file, and you can change it for the file you are watching.
+- Picture: HDR output, picture-effect modes that choose upscaling, deband and anime shaders for each file, 20 built-in effects and a set of open-source mpv shaders.
+- Sound: audio effect modes (Smart, Original, Night, Voice, Custom), a 10-band equalizer, volume normalization, headphone surround, and a correction curve and delay remembered for each output device.
+- Subtitles: many formats, styling, a second subtitle, retiming, online search, translation with three kinds of services, and speech-to-subtitle recognition that runs on your Mac.
+- A home screen with Continue Watching and a poster wall, and a title page with overview, cast, episodes and file details.
+- Network drives: SMB shares, Jellyfin and Emby servers, WebDAV servers (including PikPak) and Quark Drive through [QuarkFS](https://github.com/007xf/QuarkFS), with a cache for the parts of a remote video you have watched.
+- Live rooms on 34 platforms and danmaku for five of them, plus web videos from pages that yt-dlp understands.
+- The interface comes in 10 languages, with a command palette, configurable keyboard shortcuts, a command line and `flayer://` links.
 
-Get the disk image from the [Releases](../../releases/latest) page, open it and
-drag Flayer into Applications.
+## Screens
 
-The app is ad-hoc signed and not notarized with an Apple Developer ID, so
-Gatekeeper blocks the first launch. To open it:
+The pictures below are rendered from invented sample data. They do not show anyone's files, accounts or history.
+
+### Home
+
+<img src="docs/images/en/home.png" width="820" alt="The Flayer home screen: the Continue Watching card with Up Next posters, and the Recently Played poster wall">
+
+The home screen. A search field at the top takes a title or a command. The Continue Watching card shows the poster, the season and episode, a progress bar with the time left, Resume and Play from Start, and Up Next posters on the right. Below it, Recently Played is a wall of posters (23 titles here) with watched marks and, for series, the episode to continue. The sidebar has Home, Recently Played, File or Folder…, Web Address…, Live, NAS & Media Library and Settings.
+
+### Title page
+
+<img src="docs/images/en/detail.png" width="820" alt="A title page for a film: poster, title, genres, director, overview, Resume and Play from Start, the Cast and crew row and the file facts">
+
+A title page, here for a film. The header shows the poster, the kind, year and running time, the title, the genres and director, a shortened overview with a More link, the progress with Resume and Play from Start, and a Home button at the top left. Below it are the Cast and crew row (12 people here, each with the role played) and the File section with the file name, its folder and its facts (3840 × 2160, HEVC, E-AC-3, MKV, 3 audio tracks, 5 subtitle tracks). A series shows an Episodes section instead of File, with Mark as Watched and Mark as Unwatched, and a Details section lists further facts when there are any. Posters, overviews and cast come from local files or, if you leave online matching on, from the services named under Privacy and network use.
+
+### Network drive browser
+
+<img src="docs/images/en/drives.png" width="820" alt="The NAS and Media Library browser showing one season of a WebDAV drive as a grid of episode tiles">
+
+File › NAS & Media Library… (⇧⌘N) browses cloud drives, SMB shares, mounted network volumes and media servers as a grid or a list. The picture shows one season on a WebDAV drive: the title, the path (NAS & Media Library › Home WebDAV › Deep Sea › S01), the counts (12 videos, 2 watched, 1 in progress, 1 folder), a Filter field and the grid and list switch. Each tile has a picture, a name, the size and length, and either Watched or the time left; watched videos carry a check mark. A tile that stands for a folder (Extras) is the first. Two episodes show why they have no picture, "No data" with the line "The cloud drive didn't send data" under it and "Timed out", and two more show a film icon in place of a picture.
+
+### Picture effects
+
+<img src="docs/images/en/picture-effects.png" width="400" alt="The Video tab of the Inspector with the playback engine, picture adjustments, geometry and the Shaders section set to Custom">
+
+The Video tab of the Inspector, as a narrow panel. From the top: the Playback Engine (mpv (Recommended) or System AVFoundation), Picture Adjustments (brightness, contrast, saturation, hue, gamma, sharpen and denoise, with Reset All, and the Deband and Deinterlace switches), Geometry (rotate, flip, Aspect Ratio and Zoom) and the Shaders section. Picture effects is set to Custom here, so the "Now: Custom Shader Chain" line, the Pre-scale and Post-scale lines (None), Presets and Edit Shader Chain follow. The picture-effect mode (Smart, Light, Anime, Sharp, Off or Custom) is chosen in the same section, and its "Now" line says what is active and why. The note at the bottom counts the 20 ported shaders of this edition, the upscalers from the mpv ecosystem and the .glsl files of the shaders folder.
+
+### Audio effects
+
+<img src="docs/images/en/audio-effects.png" width="820" alt="The Audio tab of the Inspector beside the playing picture: audio tracks, effect mode Smart, output device, current loudness, volume and delay">
+
+The Audio tab of the Inspector beside the playing picture (the Inspector button at the top right is lit). It lists the audio tracks of the file, with the one in use checked, and Load External Audio. Under Audio effects, Mode is Smart and a line says what is active ("Now: speaker curve + light volume balance (Built-in Speakers)"). The output device is shown with an Adjust button, then the current loudness (On target, -18 LUFS), the Volume (80 %), the Audio Delay and the switch that preserves the pitch when the speed changes. In Custom mode the same tab offers tone, night, voice, volume normalization, headphone surround and per-device correction.
+
+### Speech to subtitles
+
+<img src="docs/images/en/ai-subtitles.png" width="400" alt="The AI Transcription window after a finished run: engine and models, quality, language, translation settings and the result summary">
+
+The AI Transcription window after a finished run. Under Recognition Engine, the engine is Whisper.cpp (on-device, Metal-accelerated) and the models found on this Mac are listed with their size and a Verified or Unverified badge, with Download Model…, Choose File… and Refresh; below are the recognition quality (Fast, Balanced, Precise), the language (Auto-Detect, which listens to the first 30 seconds only) and an Advanced fold. Translate After Transcription has the target language, Translation only or Bilingual, and the translation engine. Current Media names the file and its source. At the bottom, audio extraction, transcription and translation are ticked (412 lines), a summary names the saved subtitle file and reports that voice detection was on, 214 segments were found, 12 lines have rough timing and 7 repeated lines were removed, and the Transcribe and Load Subtitles button starts a run. While a run is going, a bar there shows the step, the elapsed time and a Cancel button. The panel turns the speech of the current video into a subtitle file on this Mac, using Whisper.cpp or Apple speech recognition.
+
+### Two subtitle lines
+
+<img src="docs/images/en/subtitles.png" width="820" alt="The playback window with two subtitle lines at the bottom of the picture, a Spanish line above an English line">
+
+Two subtitle lines on the picture: a Spanish line on top in smaller type and its English line below in larger type, the way a second subtitle track or a bilingual translation is shown. The transport bar below is the same as in the playback window.
+
+### Live rooms
+
+<img src="docs/images/en/live.png" width="820" alt="The Live Browser start page with the address field, the Frequent platforms and the All Platforms row">
+
+The start page of File › Live Browser… (⇧⌘L). The address field takes a live site or a live room address; next to it are back, forward, reload and a button for the platform overview. The text explains that "Play natively in Flayer" at the top plays an open live room in Flayer's own player with the best quality and line chosen automatically, and that signing in works here and under Settings › Accounts with the same sign-in data. The Frequent group shows the platforms opened lately (Huya, Bilibili Live, Twitch and YouTube Live here), and the All Platforms row, which opens the full grid, counts 21: the platforms that have a home page to browse. Flayer recognises 34 live platforms in all (see Live rooms and danmaku).
+
+### Command palette
+
+<img src="docs/images/en/command-palette.png" width="820" alt="The command palette over the playing video, with a search field and the first results of the command list">
+
+The command palette (⌘K, in the View and Help menus) opens over the video. The field reads "Search all commands" and the counter at its right shows how many items are listed (624 here); each result has its name on the left and its menu path at the right (Open › Default Open Action, Open › Navigate and so on). It searches by name, by pinyin initials and in the interface language, and shows a command's shortcut when it has one.
+
+### Settings
+
+<img src="docs/images/en/settings.png" width="820" alt="The Settings window on the Video pane, with the pane list and a search field in the sidebar">
+
+The Settings window (⌘,) on its Video pane, which holds Deinterlace, Frame Interpolation (Display Resample) and Color and HDR (Native HDR display (EDR), the experimental mpv engine EDR output, tone mapping, target gamut, target transfer function and peak brightness). The sidebar has a search field and the pages General, Playback, Decoding & Engine, Video, Audio, Subtitles, Subtitle Translation, Live, Accounts, Playlist & Library, Screenshots & Recording, Network, Keyboard & Mouse, Appearance & OSD and Extensions, and one more below them (Advanced & Diagnostics): 15 panes and an Accounts page after Live. Most of the privacy switches named in this document are there.
+
+## Features in detail
+
+### Playback engines and formats
+
+- **libmpv** is the default engine. It reads a wide range of containers and codecs and renders styled subtitles with libass. Hardware decoding uses VideoToolbox and can be switched off in Settings › Decoding & Engine.
+- **The system engine (AVFoundation)** is used automatically for HDR and Dolby Vision files in MP4, MOV or M4V that this Mac can hardware-decode, so that the system can output HDR (EDR). Everything else goes to libmpv. Settings › Decoding & Engine › Default engine can force one engine, and the Inspector's Playback Engine menu changes it for the current file.
+- **Files.** Flayer opens the usual video containers (MP4, MKV, MOV, AVI, WebM, MPEG, TS and others), audio formats (MP3, FLAC, AAC, Opus, WAV, APE, WavPack, DSD and others), disc images, Blu-ray folders, and the playlist formats M3U, M3U8, PLS, ASX, WPL, XSPF and CUE. The full extension list is in `Sources/Flayer/Playlist/PlaylistStore.swift`.
+- **Network addresses.** HTTP and HTTPS, FTP, RTSP, RTMP and RTMPS, MMS, UDP, RTP and SRT addresses can be opened with File › Open URL… (⌘U). The Network pane has an HTTP proxy setting.
+- **DVD playback** is not available on current macOS.
+
+### Picture
+
+- **HDR.** Native HDR display (EDR) is on by default where the screen supports it. Where it does not, or where it is switched off, HDR is mapped to SDR; the tone mapping, target gamut, target transfer function and peak brightness can be set, and an ICC profile can be chosen. Dolby Vision is shown with correct colours only through the system engine; libmpv cannot reproduce them. An experimental EDR output for libmpv is a separate switch that needs a restart.
+- **Decoding and display.** Hardware decoding (VideoToolbox), a quality preset (Best Quality, Balanced, Best Performance), deinterlacing (Off, Automatic for interlaced sources, Always On), frame interpolation by display resampling, and a temporal scaler.
+- **Picture adjustments in the Inspector.** Brightness, contrast, saturation, hue, gamma, sharpen, denoise and deband; geometry (rotate left and right, flip horizontally and vertically, aspect ratio, zoom).
+- **Picture-effect modes.** These decide which shaders run, for each file, so that nobody has to build a chain by hand. They need the libmpv engine and its OpenGL display; the system engine does not run shaders.
+  - *Smart* (the default) chooses from the source, the output size, the power state and the machine's load: it upscales only when the picture is enlarged by at least 1.3 times, uses a lighter upscaler for higher frame rates and heavily compressed sources, adds a standard or strong deband for compressed sources, and uses no shaders on HDR.
+  - *Light* is the smart choice limited to the lightweight level, without guessing the content type.
+  - *Anime* uses the Anime4K chain of your choice (mode C by default; A and B on request) with chroma prediction and the standard deband. Smart mode picks chain C by itself only when the picture is enlarged at least 1.2 times and a dandanplay match says the video is animation, or a media-server item has an animation genre (a genre name containing "anime" or "animation", or their Chinese or Japanese words); it never guesses from the file name.
+  - *Sharp* is the smart choice plus a limited sharpener at one of four levels: Subtle, Standard, Strong or Original.
+  - *Off* runs no shaders and no automatic deband.
+  - *Custom* runs exactly the chain you set up (before and after scaling).
+  - A run-time guard samples dropped and late frames once a second. When more than 5 % of the frames of a 5-second window are late, it steps the level down one rung and tells you; a ceiling for that kind of material is remembered only after it has been seen twice. Settings › Decoding & Engine › Picture effects can clear the remembered step-downs and limits the effect level on battery. The rules, thresholds and the limits of the measurements behind them are in [docs/PICTURE_EFFECTS.md](docs/PICTURE_EFFECTS.md).
+- **Presets** (Custom mode, Inspector or Settings): Shaders Off, FSRCNNX High-Quality Upscale, RAVU Light Upscale, SSimSuperRes Upscale Refinement, three Anime presets (Mode C, Denoise + Upscale; Mode A, Restore + Sharpen; Mode B, Soft Restore), Sharpen (Overshoot-Limited), Sharpen After Scaling (Overshoot-Limited), Denoise (Light), Denoise (Strong), and SSimDownscaler Perceptual Downscale.
+- **Open-source mpv shaders**, by name: Anime4K (highlight clamp, CNN restore, soft restore, 2× upscale and denoise variants in sizes M and S, and the Auto Downscale pre-stages), ArtCNN C4F16 (very demanding, meant for sources of 480p and below), RAVU Lite R3, FSRCNNX 8-0-4-1, SSimSuperRes, SSimDownscaler, CfL Chroma Prediction Lite (for animation), and Non-Local Means denoise in a light and a strong variant. Their licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Bundled shaders are checked against a pinned SHA-256 before use. Your own `.glsl` files (mpv user shaders) go into the Shaders folder in Flayer's Application Support folder and appear as My Shaders.
+- **The 20 built-in effects** form the Classic Effects group of the shader chain editor. Nineteen are ports of pixel shaders from an open-source Windows video player (GPL-3.0-or-later; each source file names its upstream path and commit), and one, BT.601 to BT.709 Matrix, was written for Flayer. They fall into these groups:
+  - *Sharpening*: Sharpen (3×3), SharpenComplex (jim.ro), SharpenComplex2 and Edge Sharpen v1.1 (jim.ro). All four have the Subtle, Standard, Strong and Original levels.
+  - *Noise and interlacing*: Denoise and Deinterlace (Blend).
+  - *Levels and colour*: Levels (16-235 Remap), Levels (SD Only), ProcAmp Adjustment, BT.601 to BT.709 Matrix, YV12 chroma upsampling fix, Grayscale, Invert Colors and Night Vision.
+  - *Stylizing*: Contour (Edge Detection) and Emboss.
+  - *Frame*: Letterbox.
+  - *Animated*: Sphere (ray-traced), Spotlight and Wave. Their animation follows the frame count, not the video's timestamps.
+- **Capture.** Screenshot (⌥⌘S, or S in the player) can include the subtitles, put the date and playback time in the file name, copy to the clipboard, and save either the frame as shown on screen (scaling, shaders and colour processing included) or the video's original pixels. Export Frames saves up to 200 frames at widths of 16 to 3840 pixels, optionally with a contact sheet of up to 10 columns.
+
+### Sound
+
+- **Audio effect modes** (Inspector › Audio effects, and Settings › Audio): *Smart* adjusts to the output device (speakers, headphones, Bluetooth) and to the source (channels, type, live loudness); *Original* leaves the sound alone apart from the device's remembered delay; *Night* applies night compression; *Voice* applies voice boost; *Custom* is a set of switches you choose. Night and Voice have the strengths Light, Medium and Strong. Changing a single setting by hand switches to Custom.
+- **Custom mode** offers: Tone (Off, Bass Boost, Bright, Warm, Cinema), Night, Voice, Volume normalization (Off, Light, Strong, Precise), Headphone surround, and Correct per device (a gentle curve for speakers and one for headphones).
+- **Equalizer.** Ten bands from 31.25 Hz to 16 kHz, with a reset, working in every mode; it is the one effect that remains on the system engine.
+- **Volume normalization.** Auto, Off, Light, Strong or Precise. With Auto, music is not normalized and live streams use the fast balancing; Precise cannot be used on a live stream. The loudness target is -18 LUFS, and the Inspector shows the current short-term loudness and a "Wide range" mark for large jumps.
+- **Headphone surround** turns 5.1 and 7.1 sources into surround on headphones using a data file derived from the SADIE II database (University of York, Apache-2.0). It works only when the output is a pair of headphones, only for 5.1 and 7.1 sources, and only while the data file and the filter are available. It is switched off while "Allow system Spatial Audio" is on in Settings › Audio, or when you have set an output channel layout yourself. The Inspector says which of these reasons applies.
+- **Output devices.** Flayer follows the system output (or a device you choose in Settings › Audio) and recognises the kind of device: built-in speakers, wired headphones, Bluetooth headphones, AirPods, external speakers or an amplifier, and AirPlay. You can correct a wrong guess, add a delay for a device, and Flayer remembers both for that device (Settings › Audio › Remembered devices). Bluetooth devices get conservative settings, and multichannel sound goes straight to an HDMI receiver. After a switch of device, Flayer can show a short notice of what changed.
+- **Passthrough.** Compressed audio (AC3, DTS, TrueHD) can be passed to an external decoder. While it is on, the audio effects, the equalizer, pitch preservation and the other audio processing are unavailable, and frame interpolation cannot be used.
+- **Delay and processing.** Audio delay in the Inspector (and the remembered delay of the device), pitch preservation when the speed changes, channel layouts (mono, stereo, left or right to both ears, swap), balance, stereo width, bass and treble, vocal removal by the centre channel, soft clipping, dynamic compression and ReplayGain by track or album.
+
+### Subtitles
+
+- **Formats.** SRT, ASS and SSA, WebVTT, SAMI, MicroDVD, MPL2 and TMP are read; the load dialog and the open commands accept .srt, .ass, .ssa, .vtt, .sub, .idx, .smi, .sami, .sup, .lrc and .ttml files. Embedded subtitle tracks are listed in the subtitle menu. A bitmap subtitle (a .sup file, or a PGS track) is not text, so the Subtitle Browser cannot list its lines; whether it shows depends on the engine, and it was not tested for this release.
+- **Styling.** Font, size, colour, outline, shadow, background box and bottom margin in the Inspector and in Settings › Subtitles; "Override ASS styles" replaces the styling of ASS subtitles with yours. The engine must be libmpv for style overrides.
+- **Second subtitle.** Secondary Subtitles (Bilingual) shows two tracks at once.
+- **Timing.** Subtitle Delay (adjustable in steps, including 0.1 second), and Retime Subtitles, which writes a new file by offset, by frame-rate conversion (1 to 240 fps) or by two-point sync, and keeps styles and effect tags.
+- **Subtitle Browser** (⌥⌘D) lists the lines of the selected text subtitle track, lets you search the text and copy all of it. Bitmap subtitles cannot be browsed.
+- **Online search** (Subtitles › Search Subtitles Online…) uses OpenSubtitles with an API key of your own. For a local video file it sends the file hash and a title phrase together in one search and lists the results by language, release name, rating and downloads. Only the files you pick are downloaded, from opensubtitles.com, opensubtitles.org or osdb.link.
+- **Translation** (Playback › Translate Subtitles…, ⌘T) keeps the original timing and styles and writes a new file, which loads when it is done. It supports SRT, WebVTT, ASS and SSA files and offers output as Translation only or Bilingual (Original + Translation). Three kinds of service: Apple Translation (on this Mac, offline once the language models are installed), DeepLX (an address you enter; HTTPS, or HTTP for a service on this Mac; no public server is built in; an optional token is kept in the Keychain), and OpenAI-compatible APIs (presets for OpenAI, DeepSeek, SiliconFlow, Alibaba Cloud Bailian, Zhipu, OpenRouter and Ollama on this Mac, or any address you enter; the key is kept in the Keychain).
+- **AI Transcription** (Subtitles › Transcribe with AI…) creates a subtitle from the speech of a video. Two engines: *Whisper.cpp* (on this Mac, with Metal acceleration) and *Apple speech recognition* (on this Mac). You choose the spoken language or, with Whisper.cpp, let Flayer detect it from the first 30 seconds (Apple speech recognition cannot detect the language: choose it first, and macOS asks for permission to use speech recognition on first use), a recognition quality (Fast; Balanced, which is recommended and skips parts without voices and removes repeated and common hallucinated lines; or Precise), and an optional prompt of names and terms that is never written into the subtitle. The audio is extracted on your Mac with FFmpeg, also from network videos (the audio is read from the video's host), and the recognition runs locally.
+  - *The model.* Speech models for Whisper.cpp are not part of the app. The first time you need one, a dialog lists the models with size, source and licence; nothing is downloaded until you press Download. The files come from Hugging Face repositories named in the dialog (ggerganov/whisper.cpp, Kotoba Technologies, Hugging Face's own distil-whisper, and ggml-org/whisper-vad for the voice-detection model), their size and SHA-256 are compared with values built into Flayer, and a file that does not match is never used. They are saved in Application Support/Flayer/Models. Models you already have are found without a download: besides that folder, Flayer looks in `~/.watch-cli/models`, `~/.cache/whisper.cpp`, `~/.cache/whisper`, `~/whisper.cpp/models` and `~/Library/Caches/whisper`, and lists what it finds there with a Verified or Unverified badge; Choose File… adds a model from anywhere else. A small voice-detection model (Silero VAD) is bundled with the app, and the same dialog can download a newer one.
+  - *Apple speech recognition* uses no model file from Flayer's list. With the newer engine on macOS 26 and later, when the language model is missing, Flayer asks macOS to install it and the system downloads it from Apple, without Flayer's dialog; the rules are in the Privacy and network use section.
+  - *What is kept.* While play history is on, finished subtitles are stored in Flayer's folder in the system Caches folder (in a Transcripts subfolder) so that the same video can reuse the result; you can choose "Use Existing Result" or "Recognize Again". With play history off, nothing is indexed or reused: the files are written to a temporary folder that Flayer removes. Clearing the play history deletes the stored results. Live streams cannot be transcribed.
+  - *Translation of the result.* "Translate After Transcription" translates the new subtitle into a language you pick (Apple Translation or an OpenAI-compatible API), as translation only or bilingual.
+
+### Home screen, recently played and title pages
+
+- **Home** shows Continue Watching (Resume, Play from Start, Up Next), a wall of Recently Played posters and Recent Live Rooms. You can drag videos, folders or web addresses into the window. A poster can be matched by hand (Match Poster…), replaced by an image of your own (Choose Image…), restored to the automatic one, or removed from Recently Played.
+- **Posters** can come from a cover embedded in the file, an NFO file, an image next to the video, a frame taken from the video, a poster Flayer generates, or an online source. You can also choose an image of your own.
+- **Online posters.** Find Posters Online (Settings › General › Privacy) is on by default, with a notice the first time. It sends the cleaned title of a played video, of a folder you browse in NAS & Media Library, or of a video whose title page you open there, to Bangumi, TVmaze and TMDB, one after another, until one finds a poster. Details are in the Privacy and network use section.
+- **Title pages** show the overview, cast and crew, episodes and file facts (container, video and audio codec, resolution, number of audio and subtitle tracks). Opening a title page asks TMDB for the overview, cast and episode list when a TMDB key is in use; the overview and cast are cached on this Mac for up to 7 days. Titles from Jellyfin or Emby use the server's own metadata.
+- Recently played items, positions and the poster wall are kept only while Settings › General › Privacy › "Keep playback history and library" is on.
+
+### Network drives
+
+- **Kinds.** SMB shares (File › NAS & Media Library…, Add Share…; macOS mounts them and asks for the password, and Flayer does not store it) and mounted network volumes; Jellyfin and Emby servers (the server kind is detected; Flayer asks the server for the original file and does not limit bit rate or resolution); WebDAV servers (AList / OpenList, `rclone serve webdav`, pCloud, Yandex.Disk, Jianguoyun and similar); PikPak through its WebDAV address (the user name and password are the ones you create for Flayer in PikPak › WebDAV › Add Client, not your account password; PikPak may offer WebDAV only to paying members); and Quark Drive through the separate [QuarkFS](https://github.com/007xf/QuarkFS) app, which must be installed (Flayer opens it in the background if it is not running, reads its local connection file and does not store its password).
+- **Browser.** A grid or list of folders and videos with a picture for each video, watched marks and a title page. When a drive answers but sends no data, Flayer says so instead of showing a decoder error. Pictures are, in order, an online still, a picture saved earlier, and a frame read from the video.
+- **Frame reading.** For cloud-drive folders in the browser, Flayer reads at most 12 MiB per video (24 MiB for files of 1 GiB or more) from your own drive when you open the folder, one file at a time per drive, never on a metered network, and pauses while a network video plays. The Home screen can also read frames, in the background and at most 12 MiB per video, for a video you played from a registered drive that has no other poster; that frame becomes the title's automatic poster. It is on by default and can be switched off for each drive, in Settings › Network › NAS & Media Servers ("Read Video Frames From" the drive) or in the browser's menu ("Read Video Frames"); that one switch stops both. The frames read for the browser are kept as small JPEG files in Flayer's Caches folder (`drive-frames`) for at most 30 days and 200 MB; a frame read for the Home screen is kept with the other automatic posters. Nothing is kept while play history is off, and Clear Playback History… removes both.
+- **Watched marks** need play history to be on. Flayer can also report playback progress to the Jellyfin or Emby server you signed in to ("Sync playback progress to media servers", on by default).
+- **Credentials.** WebDAV passwords and the access tokens of Jellyfin and Emby are stored in the macOS Keychain and sent in request headers to the server you added whenever Flayer talks to it: browsing, pictures, subtitles and playback. `http://` is accepted only for addresses on this Mac or on the local network, and there the password or token travels unencrypted; public addresses must use `https://`. SMB passwords are handled by macOS. QuarkFS's connection password is read when needed and never written anywhere.
+- **Byte cache for remote files.** Videos on cloud drives, direct HTTP(S) links and web videos play through a cache on this Mac (Settings › Network › Network video cache). The player reads from a server on 127.0.0.1 that fetches the file in 1 MiB blocks and keeps the blocks you have watched on disk. When you seek, the player asks for the new position: blocks already on disk are read from disk and only missing parts are fetched from the drive, so reopening or jumping back does not download the same part again. The seek bar shows the stretches that are cached. The cache is on by default with a limit of 8 GiB (1 to 64 GiB can be chosen), leaves at least 2 GiB of disk space free, and is emptied by Clear cache or by clearing the play history. Live streams, HLS and DASH manifests, files on SMB shares and mounted volumes, and playback to an AirPlay receiver with the system engine do not use it, and it needs a server that honours byte-range requests.
+
+### Live rooms and danmaku
+
+- **Platforms.** Flayer recognises rooms on these 34 platforms, in the order of its list: Bilibili Live, Douyu, Huya, Douyin Live, Kuaishou Live, Twitch, YouTube Live, AcFun Live, YY Live, Kick, SOOP, CHZZK, TwitCasting, TikTok Live, Huajiao Live, Weibo Live, Niconico Live, X / Twitter, SHOWROOM, OPENREC / mellow-fan (compatible), ABEMA, BIGO LIVE, 17LIVE, Facebook Live, Vimeo Live, Dailymotion, DLive, VK Live, GoodGame, Nimo TV, Picarto, Mixcloud Live, Steam Broadcast and Livestream. Bilibili, Douyu, Huya and Douyin are resolved by Flayer's own code; the others go through the bundled helper programs yt-dlp and Streamlink, so whether a platform works depends on those tools and on the platform. The list is what Flayer recognises, not a promise that every platform plays.
+- **Live Browser** (File › Live Browser…, ⇧⌘L) opens the platforms' own web pages in an embedded web view with separate web data for each platform; the pages load and run their own scripts and set their own cookies there. "Open Live Page…" (⌘L) takes an address. The player chooses quality and line by itself and lets you change them.
+- **Danmaku.** For live rooms, danmaku is available on Bilibili, Huya, Douyin, Douyu and Twitch; other rooms say that danmaku is not supported there yet. For Douyin rooms the danmaku comes from the live page, which Flayer loads in a hidden web view with a temporary website store and, if you have signed in, that platform's sign-in cookies. Opacity, speed, display area, font size, density and blocked words (a whole line written as /regex/ is a regular expression) can be set. For video files, danmaku can be loaded from a local Bilibili XML or ASS file (File › Load Danmaku File…) or matched on the dandanplay service (Subtitles › dandanplay Danmaku…, with your own Open Platform AppId and AppSecret kept in the Keychain).
+
+### Web videos and accounts
+
+- **Web videos.** Paste a page address into File › Open URL…; a video page, a live room or text that contains an address all work. Flayer resolves the page with yt-dlp or Streamlink and plays the stream it finds. You choose the default quality (Best, up to 1080p, 720p or 480p, Data Saver) and can change the resolution and frame rate while playing; deno, an optional component, lets yt-dlp reach YouTube's highest-quality formats.
+- **Sign-in.** You can sign in to 17 platforms inside Flayer (Settings › Accounts). The sign-in windows are embedded web views too, so the platform's own page runs its scripts there; each platform has its own web data, and "Clear Sign-In Data for This Platform…" removes it.
+- **Use browser sign-in** (Settings › Accounts) is **off by default**. It can be turned on only after a notice that you have to read and accept (Agree and Continue). Then, each time you press Read, the yt-dlp helper copies the cookies of the browser you chose (Safari, Chrome, Firefox, Edge, Brave, Vivaldi, Opera or Chromium) to a private temporary file (all cookies of that browser; no network request is made for this), which is deleted after reading, and Flayer imports the sign-in cookies of the listed platforms (15 of the 17; CHZZK and YouTube are not imported) into its own per-platform web storage, as if you had signed in inside Flayer. Google and YouTube cookies are never stored: each time a YouTube address is resolved, and when you press Check in the YouTube row, the helper reads them from the browser again and makes a request to YouTube. macOS may ask for Keychain access (Chrome-family browsers) or Full Disk Access (Safari). Sign Out removes a platform's imported sign-in, and turning the switch off stops further reads. A platform may treat such access as unusual and restrict the account, so a spare account is advised.
+
+### Playlists, history and resume
+
+- **Playlists.** A playlist panel with search, shuffle, loop modes (Off, Single Item, Playlist), plain or thumbnail view, drag and drop, and the formats M3U, M3U8, PLS, ASX, WPL, XSPF and CUE. The current playlist is saved automatically.
+- **Resume.** "Remember playback position and resume where you left off" and "Reopen the last played file at launch" are in Settings › General. Bookmarks (⌘B), chapters, A-B loop (A) and a Scene Browser are available from the player keys, the Inspector and the View menu.
+- **History** is recorded while "Keep playback history and library" is on. "Clear Playback History…" (Settings › Playlist & Library) deletes the history and what was made from it; the complete list is under Privacy and network use. Favorites and bookmarks stay.
+- **Windows and output.** Full screen, a Mini Player (⌥⌘M), Picture in Picture and an AirPlay button in the controls.
+- **After playback** (Settings › Playback) can quit Flayer, or put the Mac to sleep or shut it down, with a 30-second countdown you can cancel.
+
+### Menu-bar item
+
+A Flayer item in the menu bar shows what is playing (or "Nothing Playing"; the title is hidden while play history is off) with Pause or Play, Previous and Next, a Recently Played list, Open File…, Open URL…, NAS & Media Library…, Show Flayer Window, Settings… and Quit. It is shown by default and can be hidden in Settings › General › Menu Bar.
+
+### Keyboard, command search, command line and links
+
+- **Keyboard.** The menu bar key equivalents, the player keys (Space, arrows, F, M, A, B, S, I, P and others) and the optional classic layout are listed in [docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md). They can be changed in Settings › Keyboard & Mouse. Scroll adjusts the volume, double-click toggles full screen, and a trackpad swipe seeks.
+- **Command Palette** (⌘K) searches the commands that work on macOS by name and by pinyin initials, and in the interface language; a menu entry that the catalogue lists twice is offered once (624 items in the picture above). The command catalogue holds 811 commands: 532 are fully implemented, 175 partly, and 104 do not apply on macOS, and those 104 are not offered. **Quick Search** (⌘F) is one navigator over files, subtitles, albums, addresses, remote locations, bookmarks, menus, live rooms and the current playlist.
+- **Command line.** `Flayer "movie.mkv" /seek=00:30:00 /sub="movie.en.srt"`. Switches include `/add`, `/insert`, `/autoplay`, `/same`, `/sort`, `/randomize`, `/new`, `/current`, `/clipboard`, `/seek`, `/sub`, `/aud`, `/user_agent`, `/referer`, `/headers`, `/title`, `/volume`, `/filedlg`, `/urldlg`, `/folderdlg`, `/simple` and `/help`; `/atv`, `/dtv`, `/dvd` and `/cd` are accepted but do nothing on macOS. Wildcards are allowed, `-` reads a stream from standard input, and `Flayer --version` prints the version.
+- **`flayer://open?url=<address>`** opens a file, HTTP(S) or stream address in Flayer. Links from other apps, and addresses sent with the Services menu item Open Link in Flayer, are not opened at once: Flayer asks "Open this external link?" and offers Open Once, Open and Remember This Source (the source is the exact host of the target address) or Cancel. Remembered sources are listed in Settings › General › External Links and can be cleared there. Files opened from Finder or the Dock open directly.
+
+### Updates
+
+- **Flayer itself.** Flayer asks the GitHub releases API of this project ([github.com/007xf/Flayer/releases](https://github.com/007xf/Flayer/releases)) for the latest release (Flayer menu › Check for Updates…, and automatically at launch or activation at most once every seven days while Settings › General › Flayer Updates › Automatically Check for Flayer Updates is on, which is the default). It only compares version numbers and shows a notice with the release notes and a link to the release page. It never downloads or installs anything. The request carries a User-Agent that names Flayer, no cookies and no information about your files.
+- **Helper components** (yt-dlp, deno and Streamlink; Settings › Live › Stream Helpers & Decoders). A weekly check is **off by default**; once you switch it on, it runs at launch when a check is due (switching it on starts nothing by itself), and you can also check by hand. It asks GitHub and only notifies you. Installing an update is your action, and without it the bundled copies are used. Streamlink has no upstream macOS build: it is checked, but updated with Flayer.
+
+### Languages of the interface
+
+Simplified Chinese (简体中文), Traditional Chinese (繁體中文), English, Japanese (日本語), Korean (한국어), Spanish (Español), French (Français), German (Deutsch), Brazilian Portuguese (Português (Brasil)) and Russian (Русский). Until you choose a language, Flayer follows the first language of the system list at every launch; if that language is not one of the ten, the interface is in English. Settings › General › Interface Language changes it, and Flayer asks to reopen to apply the change.
+
+## Install
+
+Get the disk image from the [Releases](../../releases/latest) page, open it and drag Flayer into Applications.
+
+The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported in this release. The application was run and tested on macOS 27.2 only. Support for macOS 15 and 26 rests on build settings and static checks (the minimum system version and the architecture of every file in the bundle, and a check of the C and Objective-C system symbols the executable and libmpv import), not on having run it there. Swift API availability is enforced by the compiler against the macOS 27.2 SDK only; it was not checked independently, and the bottle libraries, `ffmpeg`, `whisper-cli` and the two helper applications were not import-checked. Before macOS 26 the interface uses standard material backgrounds instead of the newer glass material.
+
+The app is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. To open it:
 
 1. Open Flayer once and click **Done** in the dialog, not **Move to Trash**.
-2. Within about an hour, go to System Settings → Privacy & Security, find the
-   Flayer message under Security, click **Open Anyway** and enter your login password.
+2. Within about an hour, go to System Settings → Privacy & Security, find the Flayer message under Security, click **Open Anyway** and enter your login password.
 3. Confirm **Open** in the dialog that follows.
 
-If macOS says the app is damaged, download it again and compare the SHA-256 of the
-disk image with the one in the release notes. As a last resort, and only for a download
-you have verified, `xattr -dr com.apple.quarantine /Applications/Flayer.app` removes the
-quarantine flag (it switches Gatekeeper's check off for this app).
+If macOS says the app is damaged, download it again and compare the SHA-256 of the disk image with the one in the release notes. As a last resort, and only for a download you have verified, `xattr -dr com.apple.quarantine /Applications/Flayer.app` removes the quarantine flag (it switches Gatekeeper's check off for this app).
 
 ## Build from source
 
-Requirements: macOS 15 or later to build and run from source, Xcode Command Line Tools
-(Swift 6 toolchain). The disk image on the Releases page is for Apple Silicon only and
-needs macOS 15.0 or later; Intel Macs are not supported in this release. The application
-was run and tested on macOS 27.2 only. Support for macOS 15 and 26 rests on build
-settings and static checks (the minimum system version and the architecture of every
-file in the bundle, and a check of the C and Objective-C system symbols the executable and
-libmpv import), not on having run it there. Swift API availability is enforced by the
-compiler against the macOS 27.2 SDK only; it was not checked independently, and the
-bottle libraries, `ffmpeg`, `whisper-cli` and the two helper applications were not import-checked. A source build targets macOS 15 (the compiler enforces the availability of the APIs it uses); it was built with that target, not run on macOS 15.
-Before macOS 26 the interface uses standard material backgrounds instead of the newer
-glass material, and Apple's on-device translation needs macOS 15.
-A libmpv build is needed at run time for the mpv engine; see
-[docs/BUILD.md](docs/BUILD.md).
+You need macOS 15 or later on Apple Silicon and Swift 5.9 or later (tested with Swift 6.4 from the Command Line Tools; full Xcode is not required). A source build targets macOS 15 (the compiler enforces the availability of the APIs it uses); it was built with that target, not run on macOS 15. A libmpv build is needed at run time for the mpv engine; see [docs/BUILD.md](docs/BUILD.md) for the runtime libraries and for how a release is packaged.
 
 ```bash
 make build
-```
-
-```bash
 make test
 ```
 
-## What this repository does not contain
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) lists the modules of the source and their interfaces.
 
-Some optional resources are not part of the public edition: 14 video effects and
-two legacy language tables. The app runs without them; the corresponding video
-effects are shown as unavailable.
+## Privacy and network use
 
-## Privacy and network behaviour
+**What the application sends on its own.** Flayer contains no analytics or crash-reporting code: a search of `Sources`, `Package.swift` (which declares no third-party Swift packages), the `Makefile`, `scripts` and `third_party` for the names of common analytics and crash-reporting libraries and services (telemetry, analytics, Sentry, Firebase, Crashlytics, Mixpanel, Amplitude, Bugsnag, Matomo, PostHog and similar) found no use of any such library or service (the only matches are unrelated words, such as the amplitude parameter of a shader and identifiers like isEntry), and Flayer sends no usage statistics or crash reports. This statement covers Flayer's own code. The bundled programs (mpv, FFmpeg, whisper-cli, yt-dlp, Streamlink) are separate software with their own behaviour; Flayer starts them only for local work (pictures, thumbnails, probing files) and for the cases below. Flayer writes the names of opened files to the macOS system log on your Mac; it does not send them anywhere.
 
-- No telemetry. The only update check is the optional weekly check for helper
-  components (yt-dlp and similar), which is off unless you turn it on in Settings;
-  it only notifies and never installs by itself.
-- Requests to streaming sites use a desktop-browser User-Agent, as most
-  open-source clients do. Other requests identify themselves as Flayer.
-- Features that send data to a service you choose: subtitle search (file hash,
-  name, size, duration), danmaku matching (file name, a hash of the first 16 MiB,
-  size, duration) and, with DeepLX or an OpenAI-compatible service, subtitle
-  translation (the subtitle text goes to the address you entered). Apple's
-  translation runs on this Mac.
-- Online poster matching (on by default, with a notice the first time; Settings,
-  General, Privacy turns it off) sends the cleaned title of a played video, and a
-  second title when the name has two, to Bangumi, TVmaze and TMDB, together with your
-  IP address as any web request does. The services are asked in turn, in an order that
-  depends on the kind of video, and the search stops at the first poster found, so not
-  every service receives every title; TVmaze is not asked for films or anime, and TMDB
-  only when a key exists. The kind of video only decides which search endpoint or type
-  filter is used; the year and provider ids are not sent. The title is derived from
-  the file or folder name or from an NFO file next to the video (resolution, codec and
-  release tags removed), so a personal name in it is sent too; the path, the
-  unprocessed file name and any file hash are not. Names that look like camera files,
-  screen recordings or counters are not sent. Pictures are kept in your cache folder;
-  TMDB's for at most six months.
-- TMDB key: the released application (the disk image) carries a built-in TMDB key
-  that every copy shares, so that posters work without each user applying for a key.
-  It is a plain file inside the application and is sent to TMDB with each request.
-  A key you enter in Settings takes priority. TMDB can revoke the shared key; TMDB
-  posters then stop until a new build. A build from source has no key, and TMDB is
-  not asked until you enter your own.
-- Speech recognition: Apple's runs on this Mac and no audio is uploaded. On macOS 15,
-  and when Flayer falls back to the older Apple engine on macOS 26 or later, it works
-  only on the device: if the language you chose has no on-device model on this Mac,
-  the engine is reported as unavailable and nothing is sent to Apple; use Whisper
-  instead. With the newer engine on macOS 26 and later, the system downloads its
-  speech model for the language from Apple when it is missing (only the model is
-  fetched). Speech models for whisper.cpp are not included; they are downloaded from
-  Hugging Face only after you press the download button in the consent dialog, and
-  their size and SHA-256 are checked.
-- The optional Google option (Settings, Accounts; off by default) makes the helper
-  tool (yt-dlp) read the cookie store of the browser you choose when a YouTube address
-  is resolved. Flayer itself does not read or store those cookies. macOS may ask for
-  Keychain access (Chrome-family browsers) or Full Disk Access (Safari); these prompts
-  are yours to answer. The service may treat such access as unusual and limit the
-  account, so a spare Google account is advised.
-- The optional update of helper components (yt-dlp, deno) installs what the upstream
-  GitHub release publishes; the checksum it is checked against comes from the same
-  release, so you trust that release. Without it the bundled copies are used.
-- Script extensions run in an interpreter (JavaScriptCore) inside the Flayer process,
-  not in a separate process or an operating-system sandbox, and they can control
-  playback. By default a script has no network access, cannot start programs, can
-  write files only inside Flayer's configuration folder, and can read only its own
-  folders and media, subtitle, image and text or data files. Network and wider file
-  access are off unless they are enabled in the extension settings. Install only
-  scripts you trust.
-- Clearing the play history (Settings) removes the recent list, playback positions,
-  history addresses, frame preview thumbnails, cached AI subtitles, automatic posters
-  and the automatically saved current playlist. Rows of played files stay in the local
-  library database; they drop out of search unless they have another reason to appear
-  (an indexed folder, a rating, a favourite, a bookmark, a subtitle you loaded or a
-  playlist entry). Downloaded online subtitles and the subtitle-translation cache stay
-  in the cache folder. The system log is not touched; Flayer writes the names of opened
-  files to it.
-- AI subtitles are saved in the system caches folder (Flayer/Transcripts, in a subfolder
-  with a random name) as files named after the video, also while play-history
-  recording is off. They stay there until the play history is cleared.
-- The Quark Drive source reads the connection password that QuarkFS stores for
-  local players, and uses it only for the QuarkFS address on this Mac.
+The table lists every case in which Flayer contacts a host by itself or sends something derived from your files. Any request also shows your IP address to the host, as every web request does.
 
-## Licence
+| Case | Contacts | What is sent | When | How to switch it off |
+| --- | --- | --- | --- | --- |
+| Update check | `api.github.com` (the project's releases) | A GET request with a User-Agent that names Flayer; no cookies, no file data | At launch or activation, at most once per 7 days; or when you choose Check for Updates… | Settings › General › Flayer Updates › Automatically Check for Flayer Updates |
+| Helper component check | `api.github.com`; downloads from `github.com` and GitHub's release hosts | A GET request for the latest release of yt-dlp, deno and Streamlink (Streamlink is only checked); nothing from your files | Only if the weekly check is on (off by default; it runs at launch when a check is due, not when you switch it on) or you check by hand; installing is your action | Settings › Live › Stream Helpers & Decoders |
+| Online posters and details | `api.bgm.tv`, `api.tvmaze.com`, `api.themoviedb.org`, and pictures from `lain.bgm.tv`, `static.tvmaze.com`, `image.tmdb.org` | The cleaned title of a played video, of a folder you browse in NAS & Media Library, or of a video whose title page you open there (a second title when the name has two); for TMDB also its key; for a title page, the TMDB id, the season and the interface language. Not the path, not the unprocessed file name, not a file hash; names that look like camera files, screen recordings or counters are skipped. A personal name in a title is sent. | While Find Posters Online is on (default, with a notice the first time) and play history is on; the services are asked in turn and the search stops at the first poster | Settings › General › Privacy › Find Posters Online; the notice's "Turn off online matching"; Keep playback history and library |
+| Subtitle search | `api.opensubtitles.com`; downloads from `opensubtitles.com`, `opensubtitles.org`, `osdb.link` | In one search request: the OpenSubtitles hash (computed from the first and last 64 KiB of the file and its size) together with the title words cleaned from the file name, the languages you ask for, and your API key (and your sign-in token, if one is stored). When you press Download and Load: the id of the chosen file (and the token), after which the file is fetched from the download host named in the answer | Only when you press Search by File Hash for a local video file, and Download and Load for a result | Do not use Online Subtitles; remove the key |
+| Subtitle translation | The address you enter (DeepLX, an OpenAI-compatible API); Apple's on-device translation sends nothing | The plain text of the subtitle lines (to an OpenAI-compatible API in batches of up to about 20 lines, with neighbouring lines as context); with DeepLX an optional token, with the API a key. Without subtitle text: a model-list request that carries the key (and a second one when Test Connection finds the model missing), the fixed test sentence of Test Connection, and the word "Hi" that the Test Connection of DeepLX sends | While a translation runs; when you open Settings › Subtitle Translation, choose a service there, press Return in its address or key field, or press the refresh button beside the model field ("Refresh model list") while a key is saved or the service needs none (the model-list request); when you press Test Connection | Choose Apple Translation and do not press Test Connection; to stop the model-list request, leave the address empty (an address is asked for its list when you open the pane, with the key if one is saved) |
+| Whisper model download | `huggingface.co`, and `*.huggingface.co` and `*.hf.co` for redirects | An ordinary download request for a fixed file | Only after you press Download in the consent dialog; size and SHA-256 are checked | Do not press Download |
+| Apple speech models | Apple, through macOS | The system downloads the speech model of the language if it is missing (Flayer asks macOS to install it; the consent dialog of the Whisper models does not apply), only with the newer engine on macOS 26 and later | When you use Apple speech recognition | Use Whisper.cpp instead |
+| Live rooms and web videos | The platform or site of the address you open, and its stream and danmaku servers, through Flayer's own resolvers and the helpers yt-dlp and Streamlink | The page address, request headers set for the platform, and the sign-in cookies of that platform if you have signed in | Only when you open such an address | Do not open such addresses |
+| Addresses you open yourself | The host of the address (a direct link or a stream address) and the hosts a playlist names, contacted by the player itself | The address, a User-Agent that names Flayer (unless the source sets another), any Referer or headers the source sets, and the HTTP proxy if you set one in Settings › Network | Only when you open the address | Do not open such addresses |
+| Embedded web pages | The platform's own pages: Live Browser (a home page or the address you open), the sign-in windows (the platform's sign-in page) and, for Douyin danmaku, the live page in a hidden web view | The pages load and run their own scripts and set their own cookies, in website data kept separately for each platform (the hidden Douyin view uses a temporary store with that platform's sign-in cookies, if you signed in); what a page itself sends is up to the page | Only while you use Live Browser or a sign-in window, and while danmaku runs for a Douyin room | Do not open Live Browser or a sign-in window; turn danmaku off; "Clear Sign-In Data for This Platform…" removes the stored data |
+| Browser sign-in | The browser's cookie store (local); for the YouTube request, YouTube through yt-dlp with the browser's Google sign-in | Read copies all cookies of the browser to a private temporary file and deletes it after reading; it makes no network request. The YouTube request comes from the Check button and from playing YouTube addresses, and the helper reads the browser's store again each time | Only after you accept the notice and turn the switch on: Read is local; the YouTube request when you press Check and each time a YouTube address is opened | Settings › Accounts › Use browser sign-in (off by default) |
+| dandanplay danmaku | `api.dandanplay.net` | The file name without extension, the MD5 hash of the first 16 MiB, the file size and duration, or a title you type; your AppId and a signature made with your AppSecret | Only when you match or search a video | Do not use dandanplay Danmaku… |
+| Network drives and media servers | The servers and shares you added, and QuarkFS on this Mac | Sign-in requests, file requests (including the frame reading described under Network drives), WebDAV passwords and media-server tokens in the request headers and, with "Sync playback progress to media servers" (on by default), the playback progress to Jellyfin or Emby | While you use the drive | Remove the drive; switch the progress sync off in Settings › Network; the per-drive "Read Video Frames From" switch there stops frame reading |
+| Local cache server | `127.0.0.1` on this Mac | Video bytes between the player and the cache | While a remote video plays | Settings › Network › Network video cache |
 
-Flayer is free software, licensed under the GNU General Public License, version 3 or (at your option) any later
-version; see [LICENSE](LICENSE). Flayer is distributed in the hope that it will be useful, but without any warranty.
-
-Some files in this repository were written by others and keep their own licences (GPL-3.0-or-later, LGPL-3.0-or-later,
-LGPL-2.1-or-later, MIT, ISC, Unlicense); each says so in its header, and all of them are listed with their authors and
-sources in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The application you download from Releases also contains
-mpv, FFmpeg, whisper.cpp (the `whisper-cli` program) and other libraries and helper programs; their licences are listed in the same file and are in the app under
-`Contents/Resources/Licenses`, and where the source code of each release is, with a written offer for it, is in
-[docs/SOURCES.md](docs/SOURCES.md).
-
-## Acknowledgements
-
-Flayer builds on the work of many projects and people. They are named, with what Flayer uses or learned from each, in
-[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md); the licences of what ships are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Both are also in the app's Help menu.
+- **Streaming sites** are asked with a desktop-browser User-Agent. Flayer's own other requests identify themselves as Flayer; the bundled helper programs send their own User-Agents.
+- **Subtitle translation** with DeepLX or an OpenAI-compatible service sends the subtitle text to the address you entered; that service's terms and privacy policy apply to it. Opening the translation settings, refreshing the model list there and pressing Test Connection also contact that address, as the table says. Apple's translation runs on this Mac.
+- **Speech recognition.** Apple's runs on this Mac and no audio is uploaded. On macOS 15, and when Flayer falls back to the older Apple engine on macOS 26 or later, it works only on the device: if the language you chose has no on-device model on this Mac, the engine is reported as unavailable and nothing is sent to Apple; use Whisper instead. With the newer engine on macOS 26 and later, the system downloads the speech model for the language from Apple when it is missing (only the model is fetched). Whisper.cpp runs on this Mac too.
+- **The TMDB key.** The released application (the disk image) carries a built-in TMDB key that every copy shares, so that posters work without each user applying for a key. It is a plain file inside the application and is sent to TMDB with each request. A key you enter in Settings takes priority. TMDB can revoke the shared key; TMDB posters then stop until a new build. A build from source has no key, and TMDB is not asked until you enter your own.
+- **Script extensions** run in an interpreter (JavaScriptCore) inside the Flayer process, not in a separate process or an operating-system sandbox, and they can control playback. By default a script has no network access, cannot start programs, can write files only inside Flayer's configuration folder, and can read only its own folders and media, subtitle, image and text or data files. Network and wider file access are off, and the released interface has no switch for them; they can be changed only by editing the keys `allowNetwork` and `allowFileSystem` in the `extensions` object of `settings.json` in `~/Library/Application Support/Flayer`. Install only scripts you trust.
+- **Clearing the play history** (Settings › Playlist & Library) removes the recent list with its playback positions, watched marks and play counts, recent live rooms, history addresses, preview thumbnails, frames read from network drives, downloaded online subtitles, the subtitle-translation cache, cached AI subtitles, automatic posters (images you chose stay), the automatically saved current playlist, the resolved web-video addresses and the network video cache. A played file's row in the local library database is deleted too, unless the file has another reason to be there (it is in an indexed folder, has a rating, is a favorite or has a bookmark, has a subtitle you loaded yourself, or is in the playlist); such a row only loses its playback data. Favorites and bookmarks stay. The system log is not touched.
+- **Where things are stored.** Most preferences, the playlist, the library database, speech models and your own shaders are in `~/Library/Application Support/Flayer`; a few settings (the translation addresses and model names, and the interface language choice) are in the app's macOS preferences file in `~/Library/Preferences`; caches (thumbnails, the remote byte cache, AI subtitles, downloaded subtitles, the translation cache and others) are in `~/Library/Caches/Flayer`. Passwords and keys (WebDAV passwords, Jellyfin and Emby tokens, translation keys, the OpenSubtitles key, the dandanplay credentials, your TMDB key) are in the macOS Keychain.
 
 ## Disclaimer
 
-- Flayer is an independent open-source project. It is not affiliated with, endorsed by or sponsored by any
-  media-player project, streaming service, platform, network-drive or media-server product, or any company whose name
-  appears in this repository.
-- Flayer is a player. This project does not host, store, upload, distribute or index any video, audio, subtitle,
-  danmaku, image or other content. The releases contain the application and its libraries only. What you play, and
-  where it comes from, is your choice.
-- You are responsible for the content you open with Flayer and for having the right to use it, for the terms of
-  service of every site, platform, service or server you connect to (including account, region, rate-limit and
-  membership rules), and for the laws that apply to you. Flayer does not bypass logins, paywalls, membership limits or
-  DRM, and must not be used to do so.
-- The software is provided "as is", without warranty of any kind, express or implied, and the authors are not liable
-  for any claim, damage or loss arising from its use, to the extent permitted by law. See the licence for the full text.
-- Third-party services that Flayer can talk to (subtitle search, translation, danmaku matching, live platforms, cloud
-  drives) are run by their owners; Flayer sends them only what a feature needs (see "Privacy and network behaviour"),
-  and those services' own terms and privacy policies apply to that data.
-- All product, service and company names, including names of streaming and video platforms, cloud-drive and
-  media-server products, Apple, macOS, AirPlay, and names of media formats and codecs, are trademarks or registered
-  trademarks of their respective owners. They are used only to say what Flayer works with; no endorsement is implied.
-  The Flayer name and icon identify this project; please do not use them for a modified version in a way that suggests
-  it comes from this project.
-- Flayer includes open-source implementations of media codecs. A licence under this project's copyright is not a
-  licence under any third party's patents; where a format requires a patent licence in your country, obtaining it is
-  your responsibility.
+Flayer is an independent, non-commercial, open-source project. It is not affiliated with, endorsed by or sponsored by any streaming service, live platform, network-drive provider, media server, subtitle site, model publisher or other player project. Product and service names, including those of platforms, drives, servers and subtitle and metadata services, Apple, macOS and AirPlay, and of media formats and codecs, belong to their owners and are used here only to say what Flayer can connect to or play. The Flayer name and icon identify this project; please do not use them for a modified version in a way that suggests it comes from this project.
 
-## Takedown and rights concerns
+**No content.** Flayer provides no content. It does not host, store, upload, distribute or index any video, audio, subtitle, danmaku or image; the releases contain the application and its libraries only. It plays what you already have the right to access. It does not circumvent DRM, does not bypass sign-in, payment or membership checks, and does not unlock paid features, and it must not be used to. You are responsible for the content you open, for following the terms of each service, site or server you connect to (including account, region, rate-limit and membership rules), and for the law where you live. Flayer includes open-source implementations of media codecs; a licence under this project's copyright is not a licence under anyone's patents, and where a format needs a patent licence in your country, getting it is your responsibility.
 
-If you are a rights holder, or you act for one, and you believe that something in this repository or in its releases
-infringes your rights (for example a file, a name, an image or a description), please open an issue in this
-repository's Issues tab. Give:
+**Live rooms and web videos** are opened through Flayer's own resolvers and the bundled helper programs yt-dlp and Streamlink, which are third-party software (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Platforms change without notice, so any of them may stop working at any time. Some platforms forbid third-party clients in their terms, and using one may put your account at risk.
 
-1. what you are concerned about, with the file path, release or URL;
-2. which right you hold and why you think it is affected (a link to the original or to your registration helps);
-3. how we can reach you, if you do not want to discuss it in public (you may say so in the issue and we will arrange a
-   private channel).
+**Browser sign-in state** (Settings › Accounts › Use browser sign-in) is optional and off by default, and it sits behind a risk notice that you must accept. Pressing Read briefly writes all cookies of the chosen browser (all sites) to a private temporary file, which is deleted after reading. Using it is your decision and your risk.
 
-We read every report in good faith. Where a claim is valid, the material is removed or corrected promptly, and the
-issue is updated to say what was done. This project does not host the content of any video or streaming service;
-concerns about content on a third-party service must be sent to that service.
+**Network drives through third-party bridges or unofficial endpoints**, for example QuarkFS for Quark Drive and the WebDAV address of PikPak, are used at your own risk. The services behind them may change or refuse access, and an account may be restricted. Passwords and keys are kept in the macOS Keychain; SMB passwords are managed by macOS, and QuarkFS's connection password is read when needed and never stored by Flayer.
 
----
+**Online metadata.** This product uses the TMDB API but is not endorsed or certified by TMDB. Flayer sends TMDB the cleaned title of a video (and the kind of video only decides which search is used) and, for a title page, the TMDB id, the season and the interface language; this can be switched off in Settings › General › Privacy › Find Posters Online. TV metadata and images also come from TVmaze.com (CC BY-SA), and anime data from Bangumi (bgm.tv), with the same cleaned title. Subtitle search uses OpenSubtitles (the hash and a title phrase), danmaku matching uses dandanplay (file name, hash of the first 16 MiB, size, duration), and these services' own terms and privacy policies apply to what they receive.
 
-## 简体中文
+**Speech to subtitles.** Whisper.cpp speech models are downloaded from their publisher only after you agree in the dialog. With Apple speech recognition on macOS 26 and later, macOS downloads the language model from Apple when it is missing, without that dialog (see Privacy and network use). Recognition runs on this Mac. Translation of subtitles sends the subtitle text to the service you configured.
 
-Flayer 是一款基于 libmpv 与 AVFoundation 的 macOS 原生视频播放器（仅支持 Apple Silicon；发布的应用需要 macOS 15.0 及以上，从源码构建需要 macOS 15 及以上；不支持 Intel Mac；应用只在 macOS 27.2 上运行和测试过，对 macOS 15 与 26 的支持依据构建设置和静态检查，而非实机运行；macOS 26 之前界面使用标准材质背景，不使用新的玻璃材质；Apple 本机翻译需要 macOS 15），
-可以播放本地文件、网络流、直播间以及网盘和局域网共享里的文件。
+**No warranty.** As the GNU General Public License, version 3, says in sections 15 and 16 (in plain words): Flayer is provided "as is", without warranty of any kind, express or implied, including any warranty of merchantability or fitness for a purpose. To the extent the law allows, the authors and contributors are not liable for any damage that comes from using or not being able to use it, including loss of data, restrictions on an account with a third-party service, or any other damage. The released application is not notarized and was tested on a single macOS version (27.2).
 
-Flayer 提供完整的命令菜单、可自定义的快捷键、可选的经典快捷键布局，以及使用斜杠开关的命令行。
-它是一个独立项目。
+**Security reports, takedown and rights concerns.** Please raise them by opening an issue in this repository's Issues tab. For a security problem, say that you have one and ask for a private way to send the details, rather than posting them in public. If you are a rights holder or act for one and believe that something in this repository or its releases infringes your rights (a file, a name, an image or a description), give the file path, release or URL; the right you hold and why you think it is affected (a link to the original or to your registration helps); and how we can reach you if you do not want to discuss it in public. Reports are read in good faith, and where a claim is valid, the material is removed or corrected and the issue says what was done. This project does not host the content of any video or streaming service; concerns about content on a third-party service must go to that service.
 
-**主要功能**：mpv 与系统双播放内核；HDR、硬件解码与开源 mpv 着色器；多种字幕格式、
-次字幕、在线字幕与翻译；哔哩哔哩、斗鱼、虎牙、抖音、CHZZK 等平台的直播与弹幕；
-网页视频清晰度选择；SMB、Jellyfin / Emby、WebDAV、PikPak 以及通过
-[QuarkFS](https://github.com/007xf/QuarkFS) 接入的夸克网盘；播放列表、历史与续播、AirPlay。
+## Licence, notices and sources
 
-**下载**：在 [Releases](../../releases/latest) 页面下载磁盘映像，打开后把 Flayer 拖入「应用程序」。
-应用未经 Apple 公证，首次打开会被 Gatekeeper 拦截，请按以下步骤操作：
+Flayer is free software, licensed under the GNU General Public License, version 3 or (at your option) any later version; see [LICENSE](LICENSE). It is distributed in the hope that it will be useful, but without any warranty.
 
-1. 先打开一次 Flayer，在弹出的对话框中点击「完成」，不要点「移到废纸篓」。
-2. 在大约一小时内，进入「系统设置 → 隐私与安全性」，在「安全性」下找到关于 Flayer 的提示，点击「仍要打开」并输入登录密码。
-3. 在随后出现的对话框中点击「打开」。
+Some files in this repository were written by others and keep their own licences (GPL-3.0-or-later, LGPL-3.0-or-later, LGPL-2.1-or-later, MIT, ISC, Unlicense); each says so in its header, and all of them are listed with their authors and sources in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The application you download from Releases also contains mpv, FFmpeg, whisper.cpp (the `whisper-cli` program), yt-dlp, Streamlink and other libraries and helper programs; their licences are listed in the same file and are in the app under `Contents/Resources/Licenses`. Where the source code of each release is, with a written offer for it, is in [docs/SOURCES.md](docs/SOURCES.md). The surround data and the voice-detection model are separate data files under their own licences, not covered by the GNU General Public License.
 
-如果 macOS 提示应用「已损坏」，请重新下载，并将磁盘映像的 SHA-256 与发布说明中的值对照。最后手段（仅限已核对过的下载）：`xattr -dr com.apple.quarantine /Applications/Flayer.app` 可移除隔离标记，相当于对该应用关闭 Gatekeeper 检查。
+Flayer builds on the work of many projects and people. They are named, with what Flayer uses or learned from each, in [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md). Both documents are also in the app's Help menu (Acknowledgements, Open-Source Licences).
 
-**公开版不包含的内容**：一部分可选资源（14 个画面效果和两份旧语言表）不属于公开版，
-相应的画面效果会显示为不可用，其余功能不受影响。
+## Known limits of 0.5.6
 
-**隐私与网络行为**：
-
-- 无遥测；唯一的更新检查是可选的每周辅助组件检查，默认关闭，只提示，不会自动安装。
-- 访问流媒体站点的请求使用桌面浏览器的 User-Agent，其他请求以 Flayer 自称。
-- 会把数据发给你所选服务的功能：字幕搜索（文件哈希、名称、大小、时长）、弹幕匹配（文件名、前 16 MiB 的哈希、大小、时长）；使用 DeepLX 或 OpenAI 兼容接口翻译字幕时，字幕文本发往你填写的地址。Apple 翻译在本机完成。
-- 在线海报匹配（默认开启，首次有提示；可在「设置 › 通用 › 隐私」关闭）会向 Bangumi、TVmaze 和 TMDB 发送所播放视频清理后的标题（名称含两个标题时还有第二个标题），并与任何网络请求一样带上你的 IP 地址。各服务按视频类型决定的顺序依次询问，找到第一张海报就停止，因此并非每个服务都会收到每个标题；电影和动画不会询问 TVmaze，TMDB 只在有密钥时询问。视频类型只用来决定使用哪个搜索接口或类型筛选；不发送年份和各站点编号。标题来自文件名、文件夹名或视频旁的 NFO 文件（已去掉分辨率、编码和发布组标记），其中的人名也会被发送；不发送路径、未处理的文件名和文件哈希。看起来像相机文件、屏幕录制或计数编号的名称不会被发送。图片保存在你的缓存文件夹中，TMDB 的最多保存六个月。
-- TMDB 密钥：发布的应用（磁盘映像）内置一个所有副本共用的 TMDB 密钥，让海报无需每位用户自己申请密钥即可使用。它是应用内的一个明文文件，每次请求都会发给 TMDB。你在设置中填写的密钥优先使用。TMDB 可以撤销这个共用密钥，撤销后 TMDB 海报会停止，直到发布新版本。从源码构建的版本不含密钥，填写自己的密钥之前不会请求 TMDB。
-- 语音识别：Apple 的在本机运行，不会上传音频。在 macOS 15 上，以及在 macOS 26 及以上回退到较旧的 Apple 引擎时，它只在本机工作：如果所选语言在这台 Mac 上没有本机模型，该引擎会显示为不可用，也不会向 Apple 发送任何内容，请改用 Whisper。在 macOS 26 及以上使用较新的引擎时，若缺少该语言的语音模型，系统会从 Apple 下载（只下载模型）。whisper.cpp 的语音模型不随应用提供，只有在授权对话框中点击下载按钮后才会从 Hugging Face 下载，并校验大小和 SHA-256。
-- 可选的 Google 选项（「设置 › 账号」，默认关闭）会让辅助程序（yt-dlp）在解析 YouTube 地址时读取你所选浏览器的 Cookie 库。Flayer 本身不读取也不保存这些 Cookie。macOS 可能会询问钥匙串访问（Chrome 系浏览器）或完全磁盘访问（Safari），这些提示由你自己回答。服务方可能把这种访问视为异常访问并限制账号，建议使用备用 Google 账号。
-- 可选的辅助组件更新（yt-dlp、deno）会安装上游 GitHub 发布页提供的文件；用于校验的校验值来自同一个发布页，因此你信任的是该发布页。不更新时使用应用自带的版本。
-- 脚本扩展在 Flayer 进程内的解释器（JavaScriptCore）中运行，不是独立进程，也没有操作系统级沙盒，并且可以控制播放。默认情况下脚本不能访问网络、不能启动程序，只能在 Flayer 的配置文件夹内写入文件，只能读取自己的文件夹以及媒体、字幕、图片和文本或数据文件。网络和更宽的文件访问默认关闭，需要在扩展设置中开启。请只安装你信任的脚本。
-- 清除播放历史（设置中）会删除最近播放列表、播放位置、历史网址、预览缩略图、缓存的 AI 字幕、自动获取的海报，以及自动保存的当前播放列表。已播放文件的记录仍保留在本地媒体库数据库中；如果没有其他出现的理由（已索引的文件夹、评分、收藏、书签、手动加载的字幕或播放列表条目），它们不再出现在搜索里。已下载的在线字幕和字幕翻译缓存仍留在缓存文件夹。系统日志不受影响；Flayer 会把打开过的文件名写入系统日志。
-- AI 字幕保存在系统缓存文件夹（Flayer/Transcripts 下随机命名的子文件夹）中，文件以视频名命名；关闭播放历史记录时也会保存，直到清除播放历史才会删除。
-- 夸克网盘来源会读取 QuarkFS 为本地播放器保存的连接密码，并只用于这台 Mac 上的 QuarkFS 地址。
-
-**许可证**：Flayer 是自由软件，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权（见 [LICENSE](LICENSE)），
-发布时不附带任何担保。仓库中有些文件由他人编写，保留各自文件头中的许可证，列于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-从 Releases 下载的应用还包含 mpv、FFmpeg 等库和辅助程序，其许可证见同一文件和应用内的 `Contents/Resources/Licenses`；
-各发布版本的源代码位置与书面承诺见 [docs/SOURCES.md](docs/SOURCES.md)。
-
-**致谢**：Flayer 建立在许多项目与作者的工作之上，详见 [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)；随应用发布内容的许可证见
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。两份文件也可从应用的「帮助」菜单打开。
-
-**免责声明**：
-
-- Flayer 是一个独立的开源项目，与任何播放器项目、视频或直播平台、网盘或媒体服务器产品，以及本仓库中出现名称的任何公司均无关联，也未获其认可、赞助或授权。
-- Flayer 只是一个播放器。本项目不托管、存储、上传、分发或索引任何视频、音频、字幕、弹幕、图片或其他内容；发布包中只有应用及其所需的库。播放什么、内容从哪里来，由您自己决定。
-- 您应对使用 Flayer 打开的内容及自己是否有权使用该内容负责，应遵守所连接的每个网站、平台、服务或服务器的服务条款（包括账号、地区、频率与会员规则）以及您所在地适用的法律法规。Flayer 不绕过登录、付费、会员限制或 DRM，也不得被用于此类目的。
-- 软件按「原样」提供，不附带任何明示或默示的担保；在法律允许的范围内，作者不对因使用本软件产生的任何索赔、损害或损失承担责任。完整条款见许可证。
-- Flayer 可以连接的第三方服务（字幕搜索、翻译、弹幕匹配、直播平台、网盘）由其所有者运营；Flayer 只发送功能所需的数据（见「Privacy and network behaviour」一节），这些数据适用该服务自己的条款与隐私政策。
-- 文中出现的所有产品、服务与公司名称，包括视频与直播平台、网盘与媒体服务器产品、Apple、macOS、AirPlay 以及媒体格式和编解码器的名称，均为其各自所有者的商标或注册商标，仅用于说明 Flayer 可与之配合使用，不表示任何认可。Flayer 的名称与图标用于标识本项目；修改版请勿以暗示其来自本项目的方式使用。
-- Flayer 包含媒体编解码器的开源实现。本项目版权下的许可不等于任何第三方专利的许可；如果某种格式在您所在国家或地区需要专利许可，应由您自行取得。
-
-**侵权处理（侵删）**：如果您是权利人或其代理人，并认为本仓库或其发布内容中的某项内容（例如某个文件、名称、图片或描述）侵犯了您的合法权益，
-请在本仓库的 Issues 页提交 Issue，并说明：(1) 您所指的内容，以及对应的文件路径、发布版本或网址；(2) 您享有的权利，以及您认为该内容如何影响了该权利（附上原作品或权利证明链接更有助于核实）；
-(3) 我们如何联系您；如果您不希望公开讨论，请在 Issue 中说明，我们会安排私下沟通渠道。我们会认真对待每一份反馈，权利主张成立的，会及时删除或更正相关内容，并在 Issue 中说明处理结果。
-本项目不托管任何视频或直播服务的内容；涉及第三方服务上内容的问题，请直接向该服务反映。
+- Apple Silicon only. The released app needs macOS 15.0 or later, was run and tested on macOS 27.2 only, and is ad-hoc signed and not notarized, so Gatekeeper blocks the first launch (see Install). It has no hardened runtime and is not sandboxed: it runs with your full user rights, like any program you start yourself.
+- The public edition has 20 built-in picture effects; 14 optional effects and two legacy language tables are not part of it, and the effects that depend on them are not offered.
+- Picture effects run on the libmpv engine only. The thresholds behind Smart mode come from measurements on one Apple M4 machine with still images and timing reports of a debug build; no viewing test was done, no second machine was measured, and the run-time guard may have to step down on slower Macs ([docs/PICTURE_EFFECTS.md](docs/PICTURE_EFFECTS.md)).
+- Dolby Vision keeps its colours only on the system engine for MP4, MOV or M4V files this Mac can hardware-decode, and subtitles added to such a file need libmpv and change its colours. Experimental EDR output on libmpv needs a restart.
+- Of the 811 commands in the catalogue, 175 are only partly implemented and 104 do not apply on macOS; Analog and Digital TV, DVD playback and some capture commands are not available.
+- Drives have their own limits: speed, rate limits, file-size limits and availability are the drive's. A drive that answers but sends no data produces an error after a few seconds. PikPak may offer WebDAV to members only. Quark Drive needs the separate QuarkFS app to be installed. The byte cache needs a server that honours range requests.
+- Live and web video support depends on yt-dlp, Streamlink and the platforms; sites change and helpers break, which is why Settings can check for newer helper versions.
+- Headphone surround needs headphones, a 5.1 or 7.1 source and the bundled data file; the passthrough mode turns the audio effects off.
+- Apple's speech recognition depends on the language models installed on the Mac, and Whisper models are large downloads.
+- Screen-capture and recording commands are marked as partly implemented in the command catalogue.

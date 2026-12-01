@@ -277,7 +277,7 @@ import Testing
     }
 
     @MainActor private final class Fixture {
-        let dir: URL, defaults: UserDefaults, suite: String
+        let dir: URL, defaults: UserDefaults
         let c: PlaybackCoordinator, runtime: CommandCatalogRuntime, system: FlayerSystemCommandService
         var errors: [String] = []
         private var listener: Task<Void,Never>?
@@ -285,7 +285,7 @@ import Testing
             _ = NSApplication.shared
             dir = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-system-acceptance-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            suite = "flayer.system.tests." + UUID().uuidString; defaults = UserDefaults(suiteName: suite)!
+            defaults = TemporaryDefaults.make()
             var preferences = FlayerSystemCommandService.Preferences(); preferences.preventScreensaver = false; preferences.similarFiles = .selected
             defaults.set(try JSONEncoder().encode(preferences), forKey: FlayerSystemCommandService.defaultsKey)
             c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
@@ -305,6 +305,6 @@ import Testing
         func wait(_ predicate: () -> Bool) async throws {
             for _ in 0..<300 { if predicate() { return }; try await Task.sleep(nanoseconds: 10_000_000) }; throw MPVBackendError.timedOut
         }
-        func finish() { listener?.cancel(); runtime.shutdown(); c.close(); c.library.close(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+        func finish() { listener?.cancel(); runtime.shutdown(); c.close(); c.library.close(); try? FileManager.default.removeItem(at: dir) }
     }
 }

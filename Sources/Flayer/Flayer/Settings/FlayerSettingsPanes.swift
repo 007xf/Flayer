@@ -24,10 +24,16 @@ struct GeneralSettingsPane: View {
                 .disabled(!FlayerLanguageChoice.isAvailable)
                 .onAppear { language.value = FlayerLanguageChoice.selection }
             }
+            Section(FL("Flayer 更新")) {
+                FlayerUpdateSettingsRows()
+            }
             Section(FL("启动与退出")) {
                 Toggle(FL("记忆播放位置，下次从中断处继续"), isOn: $store.value.resumePlayback)
                 Toggle(FL("启动时自动打开上次播放的文件"), isOn: $store.value.reopenLastOnLaunch)
                 Toggle(FL("播放中退出前确认"), isOn: $store.value.confirmQuitWhilePlaying)
+            }
+            Section(FL("菜单栏")) {
+                Toggle(FL("在菜单栏中显示 Flayer"), isOn: $store.value.showMenuBarItem)
             }
             Section(FL("默认播放器")) {
                 LabeledContent(FL("常见视频与音频格式")) {
@@ -43,6 +49,9 @@ struct GeneralSettingsPane: View {
                 Toggle(FL("记录播放历史与媒体库"), isOn: $store.value.persistHistory)
                 SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在「播放列表与媒体库」中清除。"))
                 OnlinePosterMatchingSection(session: session)
+            }
+            Section(FL("外部链接")) {
+                ExternalLinkSourcesRows()
             }
         }
     }
@@ -350,10 +359,6 @@ struct SubtitleSettingsPane: View {
     let session: FlayerSession
     @Bindable private var store = FlayerPreferencesStore.shared
     private let families = [FL("系统默认")] + NSFontManager.shared.availableFontFamilies
-    /// The two language rows of 自动选择 (label, placeholder), for the shared label column.
-    private static var languageColumn: [(label: String, prompt: String?)] {
-        [(FL("首选字幕语言"), "zh, chi, en"), (FL("首选音轨语言"), FL("ja, jpn（留空保持文件默认）"))]
-    }
 
     var body: some View {
         Form {
@@ -363,10 +368,8 @@ struct SubtitleSettingsPane: View {
             Section(FL("自动选择")) {
                 Toggle(FL("文件没有默认字幕时自动选择字幕轨"), isOn: $store.value.autoSelectSubtitles)
                 FlayerArrangementGroup {
-                    // One column: one label width, so both fields start at one x and have one width (and, when a placeholder is
-                    // long, both keep their text leading).
-                    SettingsFieldRow(label: FL("首选字幕语言"), text: $store.value.subtitleLanguages, prompt: "zh, chi, en", column: Self.languageColumn)
-                    SettingsFieldRow(label: FL("首选音轨语言"), text: $store.value.audioLanguages, prompt: FL("ja, jpn（留空保持文件默认）"), column: Self.languageColumn)
+                    SettingsFieldRow(label: FL("首选字幕语言"), text: $store.value.subtitleLanguages, prompt: "zh, chi, en")
+                    SettingsFieldRow(label: FL("首选音轨语言"), text: $store.value.audioLanguages, prompt: FL("ja, jpn（留空保持文件默认）"))
                 }
                 SettingsNote(text: FL("按顺序匹配 ISO 639 语言代码，逗号分隔；手动选择的轨道不会被覆盖。"))
             }
@@ -600,7 +603,7 @@ struct LiveSettingsPane: View {
                 SettingsNote(text: FL("本地弹幕文件（B 站 XML、ASS）可在「文件 › 加载弹幕文件…」中打开。"))
             }
             Section(FL("直播浏览器登录数据")) {
-                SettingsNote(text: FL("每个平台使用独立的网页数据；Flayer 本身不读取系统浏览器的 Cookie，只有开启“设置 › 账号”中的 Google 选项时，辅助程序才为 YouTube 地址读取。清除后需要重新登录该平台。"))
+                SettingsNote(text: FL("每个平台使用独立的网页数据。在“设置 › 账号”中开启“使用浏览器中的登录状态”并按“读取”，可从浏览器登录这些平台。清除后需要重新登录该平台。"))
                 ForEach(session.liveDetector.supportedPlatforms, id: \.id) { platform in
                     LabeledContent {
                         if cleared.value.contains(platform.id) {
@@ -659,7 +662,7 @@ struct LibrarySettingsPane: View {
     private func clearHistory() {
         let alert = NSAlert()
         alert.messageText = FL("清除全部播放历史？")
-        alert.informativeText = FL("最近播放、播放位置、历史网址、预览缩略图和缓存的 AI 字幕都会被删除，收藏夹和书签保留。此操作无法撤销。")
+        alert.informativeText = FL("最近播放、播放位置、历史网址、预览缩略图、缓存的 AI 字幕和网络视频缓存都会被删除，收藏夹和书签保留。此操作无法撤销。")
         alert.addButton(withTitle: FL("清除")); alert.addButton(withTitle: FL("取消"))
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -860,6 +863,8 @@ private struct CaptureFolderSection: View {
 
 struct NetworkSettingsPane: View {
     let session: FlayerSession
+    /// Snapshots and tests: stand-in usage provider so fixtures never read a real cache folder.
+    var cacheEnvironment: RemoteCacheSettingsEnvironment? = nil
     @Bindable private var store = FlayerPreferencesStore.shared
 
     var body: some View {
@@ -868,9 +873,10 @@ struct NetworkSettingsPane: View {
                 SettingsFieldRow(label: FL("HTTP 代理"), text: $store.value.httpProxy, prompt: "http://127.0.0.1:7890")
                 SettingsNote(text: FL("用于网络媒体连接（HTTP / HLS / DASH，含解析后的直播流）。直播网页解析与在线服务跟随系统设置中的代理。留空表示不使用。"))
             }
+            RemoteCacheSettingsSection(session: session, environment: cacheEnvironment)
             NASSettingsSection()
             Section(FL("说明")) {
-                SettingsNote(text: FL("直播和网页解析按平台自动设置请求头；Flayer 本身不读取系统浏览器的 Cookie（仅开启“设置 › 账号”的 Google 选项时，辅助程序才为 YouTube 地址读取），不绕过登录、付费或 DRM；令牌只保存在钥匙串中。"))
+                SettingsNote(text: FL("直播和网页解析按平台自动设置请求头；只有在“设置 › 账号”中开启“使用浏览器中的登录状态”并按“读取”时，Flayer 才读取浏览器。不绕过登录、付费或 DRM。"))
             }
         }
     }

@@ -244,7 +244,7 @@ import Testing
 }
 
 @MainActor private final class QueueAcceptanceFixture {
-    let folder:URL,store:PlaylistStore,library:MediaLibrary,controller:CatalogFixtureController,runtime:CommandCatalogRuntime,service:CommandPlaylistServices,catalog:CommandCatalog,defaults:UserDefaults,suite:String
+    let folder:URL,store:PlaylistStore,library:MediaLibrary,controller:CatalogFixtureController,runtime:CommandCatalogRuntime,service:CommandPlaylistServices,catalog:CommandCatalog,defaults:UserDefaults
     let items:[MediaSource],originals:[Data]
     init() throws {
         folder=FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-queue-acceptance-"+UUID().uuidString)
@@ -259,7 +259,7 @@ import Testing
             sources.append(MediaSource(url:path,title:title))
         }
         items=sources;originals=try sources.map { try Data(contentsOf:$0.url) }
-        suite="flayer.system.tests.queue."+UUID().uuidString;defaults=try #require(UserDefaults(suiteName:suite))
+        defaults=TemporaryDefaults.make()
         store=PlaylistStore(fileURL:folder.appendingPathComponent("playlist.json"),defaults:defaults);library=MediaLibrary(databaseURL:folder.appendingPathComponent("library.sqlite"))
         controller=CatalogFixtureController();catalog=try CommandCatalog();runtime=CommandCatalogRuntime(controller:controller,catalog:catalog)
         let current=sources[1]
@@ -281,5 +281,5 @@ import Testing
         #expect(runtime.perform(id));#expect(runtime.lastError == nil,"\(record.id) \(runtime.lastError?.message ?? "")")
     }
     func assertSourcesUnmodified() { for (index,item) in items.enumerated() { #expect((try? Data(contentsOf:item.url)) == originals[index]) } }
-    func close() { runtime.shutdown();store.flush();library.close();defaults.removePersistentDomain(forName:suite);try? FileManager.default.removeItem(at:folder) }
+    func close() { runtime.shutdown();store.flush();library.close();try? FileManager.default.removeItem(at:folder) }
 }

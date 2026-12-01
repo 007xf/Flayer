@@ -13,9 +13,18 @@ struct HomeHero: View {
     let stacked: Bool
     let home: FlayerHomeService
     let perform: (HomeTitleAction, HomeTitle) -> Void
+    /// The hero's poster opens the title's page on a click and plays on a double-click.
+    var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
+    /// The page of this title was just left by going back: the poster takes keyboard focus once (set only when the wall has no tile for it).
+    var restoreFocusKey: String?
+
+    @StateObject private var clicks = HomePosterClicks()
+    @FocusState private var posterFocused: Bool
 
     var body: some View {
-        Group {
+        clicks.openDetail = { openDetail(title, $0) }
+        clicks.play = { perform(.play, title) }
+        return Group {
             if stacked {
                 VStack(alignment: .leading, spacing: FlayerSpace.lg) {
                     poster(width: FlayerMetrics.homeHeroPosterStacked)
@@ -44,11 +53,18 @@ struct HomeHero: View {
     // MARK: Pieces
 
     private func poster(width: CGFloat) -> some View {
-        Button { perform(.play, title) } label: {
+        Button { clicks.resolver.press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent)) } label: {
             HomePosterFace(image: art.image, width: width, progress: nil, finished: false, shadow: .heroPoster)
         }
         .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
-        .accessibilityLabel(FL("继续播放") + " " + title.displayTitle)
+        .focused($posterFocused)
+        .task { if let key = restoreFocusKey, key == title.key { posterFocused = true } }
+        .onKeyPress(keys: [.return], phases: .down) { press in
+            if press.modifiers.contains(.command) { clicks.resolver.playNow() } else { clicks.resolver.openNow() }
+            return .handled
+        }
+        .accessibilityLabel(title.displayTitle)
+        .accessibilityActions { Button(FL("继续播放")) { clicks.resolver.playNow() } }
         .contextMenu { HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster) { perform($0, title) } }
     }
 
@@ -79,13 +95,13 @@ struct HomeHero: View {
                 ForEach(continueWatching.prefix(stripCount)) { next in
                     HomeArtLoader(title: next, home: home) { art in
                         Button { perform(.play, next) } label: {
-                            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                            VStack(alignment: .center, spacing: FlayerSpace.xs) {
                                 HomePosterFace(image: art.image, width: FlayerMetrics.homeHeroNextPoster, progress: next.progress, finished: false, shadow: nil)
                                 // The strip's posters have no tile caption of their own: a generated poster carries no text, so the
                                 // title goes under it, one line, in the hero's secondary white.
                                 Text(next.displayTitle).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.OnImage.textSecondary)
-                                    .lineLimit(1).truncationMode(.tail)
-                                    .frame(width: FlayerMetrics.homeHeroNextPoster, alignment: .leading)
+                                    .lineLimit(1).truncationMode(.tail).multilineTextAlignment(.center)
+                                    .frame(width: FlayerMetrics.homeHeroNextPoster, alignment: .center)
                             }
                         }
                         .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()

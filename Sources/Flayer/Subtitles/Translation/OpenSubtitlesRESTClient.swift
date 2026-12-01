@@ -113,7 +113,10 @@ public final class OpenSubtitlesRESTClient {
         let query = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         return query.count >= 2 ? String(query.prefix(120)) : nil
     }
-    public func download(_ hit: OnlineSubtitleHit) async throws -> Data {
+    /// Finishes on the same actor as the caller's cache write and the history clear.
+    @MainActor public func download(_ hit: OnlineSubtitleHit) async throws -> Data {
+        let cache = FlayerSubtitleCaches.application
+        let generation = cache.downloadGeneration
         guard let id = Int(hit.downloadID), id > 0 else { throw OpenSubtitlesRESTError.invalidResponse }
         let body = try JSONSerialization.data(withJSONObject: ["file_id": id])
         let data = try await requestJSON(configuration.endpoint.appendingPathComponent("download"), method: "POST", body: body)
@@ -128,6 +131,7 @@ public final class OpenSubtitlesRESTClient {
         request.setValue(configuration.userAgent, forHTTPHeaderField: "User-Agent")
         let payload = try await boundedData(for: request, maximumBytes: SubtitleTranslationService.maximumInputBytes)
         guard !payload.isEmpty else { throw OpenSubtitlesRESTError.invalidResponse }
+        guard generation == cache.downloadGeneration else { throw CancellationError() }
         return payload
     }
     private func requestJSON(_ url: URL, method: String, body: Data? = nil) async throws -> Data {

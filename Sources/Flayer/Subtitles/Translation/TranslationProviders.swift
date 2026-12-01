@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import LocalAuthentication
+import os
 #if canImport(Translation)
 import Translation
 #endif
@@ -8,48 +9,234 @@ import Translation
 /// Only the account identifier belongs in app settings. The token belongs in Keychain.
 public protocol TranslationCredentialStoring {
     func token(for account: String) throws -> String?
+    func hasToken(for account: String) -> Bool
     func setToken(_ token: String?, for account: String) throws
+    func isAccessDenied(for account: String) -> Bool
+    func retryAfterDenial(account: String)
 }
 
-public struct TranslationCredentialStore: TranslationCredentialStoring {
+public extension TranslationCredentialStoring {
+    func hasToken(for account: String) -> Bool { (try? token(for: account)) != nil }
+    func isAccessDenied(for account: String) -> Bool { false }
+    func retryAfterDenial(account: String) {}
+}
+
+protocol TranslationCredentialBackend: Sendable {
+    func readData(service: String, account: String) -> (OSStatus, Data?)
+    func readAttributes(service: String, account: String) -> OSStatus
+    func write(_ data: Data, service: String, account: String) -> OSStatus
+    func delete(service: String, account: String) -> OSStatus
+}
+
+public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable,
+    CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let service: String
-    public init(service: String = "org.flayer.translation") { self.service = service }
+    private let backend: any TranslationCredentialBackend
+
+    private struct Key: Hashable, Sendable { let service: String; let account: String }
+    private static let session = OSAllocatedUnfairLock(initialState: [Key: Entry]())
+
+    public init(service: String = "org.flayer.translation") {
+        self.init(service: service, backend: SystemTranslationCredentialBackend())
+    }
+
+    init(service: String, backend: any TranslationCredentialBackend) {
+        self.service = service
+        self.backend = backend
+    }
+
+    public var description: String { "TranslationCredentialStore" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+
+    func entry(for account: String) -> Entry {
+        let key = Key(service: service, account: account)
+        return Self.session.withLock { entries in
+            if let entry = entries[key] { return entry }
+            let entry = Entry()
+            entries[key] = entry
+            return entry
+        }
+    }
 
     public func token(for account: String) throws -> String? {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service, kSecAttrAccount as String: account,
-                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
-                                    kSecUseAuthenticationContext as String: context]
-        var value: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &value)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = value as? Data, let token = String(data: data, encoding: .utf8) else {
-            throw SubtitleTranslationError.keychain(status)
+        try entry(for: account).token {
+            let (status, data) = backend.readData(service: service, account: account)
+            if status == errSecItemNotFound { return .success(nil) }
+            guard status == errSecSuccess, let data, let token = String(data: data, encoding: .utf8) else {
+                return .failure(.keychain(status))
+            }
+            return .success(token)
         }
-        return token
+    }
+
+    public func hasToken(for account: String) -> Bool {
+        entry(for: account).hasToken { backend.readAttributes(service: service, account: account) }
+    }
+
+    public func isAccessDenied(for account: String) -> Bool { entry(for: account).isAccessDenied }
+    public func retryAfterDenial(account: String) { entry(for: account).retryAfterDenial() }
+
+    static func isDenial(_ status: OSStatus) -> Bool {
+        status == errSecUserCanceled || status == errSecAuthFailed
     }
 
     public func setToken(_ token: String?, for account: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
-        guard let token, !token.isEmpty else {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw SubtitleTranslationError.keychain(status) }
-            return
+        let value = token.flatMap { $0.isEmpty ? nil : $0 }
+        try entry(for: account).setToken(value) {
+            if let value { return backend.write(Data(value.utf8), service: service, account: account) }
+            return backend.delete(service: service, account: account)
         }
-        let data = Data(token.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let created = SecItemAdd(item as CFDictionary, nil)
-            guard created == errSecSuccess else { throw SubtitleTranslationError.keychain(created) }
-        } else if status != errSecSuccess { throw SubtitleTranslationError.keychain(status) }
+    }
+
+    // Each item has its own condition. A data read releases it while the Keychain is busy,
+    // so an attributes-only presence probe can still proceed while a data read is in flight.
+    final class Entry: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+        private typealias TokenResult = Result<String?, SubtitleTranslationError>
+        private final class Read { var result: TokenResult? }
+        private let condition = NSCondition()
+        private var activeRead: Read?
+        private var cachedToken: TokenResult?
+        private var presence: Bool?
+        private var waiters = 0
+        /// Test hook: called under the lock with the number of callers now waiting on the in-flight read.
+        var waiterObserver: (@Sendable (Int) -> Void)?
+
+        var description: String { "TranslationCredentialStore.Entry" }
+        var debugDescription: String { description }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+
+        func token(read: () -> Result<String?, SubtitleTranslationError>) throws -> String? {
+            condition.lock()
+            defer { condition.unlock() }
+            if let activeRead {
+                // This flight's result still belongs to its waiters even when a transient
+                // error leaves the cache empty for the next caller.
+                waiters += 1
+                waiterObserver?(waiters)
+                defer { waiters -= 1 }
+                while true {
+                    if let result = activeRead.result { return try result.get() }
+                    condition.wait()
+                }
+            }
+            if let cachedToken { return try cachedToken.get() }
+            let flight = Read()
+            activeRead = flight
+            condition.unlock()
+            let result = read()
+            condition.lock()
+            switch result {
+            case .success(let value):
+                cachedToken = result
+                presence = value != nil
+            case .failure(.keychain(let status)) where TranslationCredentialStore.isDenial(status):
+                cachedToken = result
+            case .failure:
+                break
+            }
+            flight.result = result
+            activeRead = nil
+            condition.broadcast()
+            return try result.get()
+        }
+
+        func hasToken(readAttributes: () -> OSStatus) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            if let presence { return presence }
+            if case .failure? = cachedToken { return false }
+            switch readAttributes() {
+            case errSecSuccess:
+                presence = true
+                return true
+            case errSecItemNotFound:
+                cachedToken = .success(nil)
+                presence = false
+            case let status where TranslationCredentialStore.isDenial(status):
+                cachedToken = .failure(.keychain(status))
+            default:
+                break
+            }
+            return false
+        }
+
+        var isAccessDenied: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            if case .failure? = cachedToken { return true }
+            return false
+        }
+
+        func retryAfterDenial() {
+            condition.lock()
+            defer { condition.unlock() }
+            if case .failure? = cachedToken { cachedToken = nil }
+        }
+
+        func setToken(_ token: String?, write: () -> OSStatus) throws {
+            condition.lock()
+            defer { condition.unlock() }
+            while activeRead != nil { condition.wait() }
+            let status = write()
+            guard status == errSecSuccess || (token == nil && status == errSecItemNotFound) else {
+                cachedToken = nil
+                presence = nil
+                throw SubtitleTranslationError.keychain(status)
+            }
+            cachedToken = .success(token)
+            presence = token != nil
+        }
     }
 }
+
+private struct SystemTranslationCredentialBackend: TranslationCredentialBackend {
+    private func query(service: String, account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    private func read(service: String, account: String, returning attribute: CFString) -> (OSStatus, CFTypeRef?) {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var query = query(service: service, account: account)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String] = context
+        query[attribute as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        return (status, value)
+    }
+
+    func readData(service: String, account: String) -> (OSStatus, Data?) {
+        let (status, value) = read(service: service, account: account, returning: kSecReturnData)
+        return (status, value as? Data)
+    }
+
+    func readAttributes(service: String, account: String) -> OSStatus {
+        read(service: service, account: account, returning: kSecReturnAttributes).0
+    }
+
+    func write(_ data: Data, service: String, account: String) -> OSStatus {
+        var item = query(service: service, account: account)
+        let status = SecItemUpdate(item as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status }
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    func delete(service: String, account: String) -> OSStatus {
+        SecItemDelete(query(service: service, account: account) as CFDictionary)
+    }
+}
+
+protocol DeepLXTokenMigrationPreferences {
+    func bool(forKey key: String) -> Bool
+    func string(forKey key: String) -> String?
+    func set(_ value: Bool, forKey key: String)
+}
+
+extension UserDefaults: DeepLXTokenMigrationPreferences {}
 
 public struct DeepLXConfiguration: Codable, Sendable {
     private static let tokenAccountPrefix = "flayer.deeplx."
@@ -79,11 +266,35 @@ public struct DeepLXConfiguration: Codable, Sendable {
         return tokenAccountPrefix + OpenAICompatibleConfiguration.origin(of: endpoint)
     }
 
-    static func migrateLegacyToken(defaults: UserDefaults = .standard,
+    /// An explicit Save or Test after a denied launch-time migration: forget the denial and run the migration again.
+    static func retryDeferredLegacyMigration(defaults: any DeepLXTokenMigrationPreferences = UserDefaults.standard,
+                                             credentials: any TranslationCredentialStoring = TranslationCredentialStore()) {
+        let deniedKey = "flayer.translate.didDeferDeniedDeepLXTokenMigration"
+        guard defaults.bool(forKey: deniedKey) else { return }
+        defaults.set(false, forKey: deniedKey)
+        credentials.retryAfterDenial(account: tokenAccountPrefix + "default")
+        migrateLegacyToken(defaults: defaults, credentials: credentials)
+    }
+
+    static func migrateLegacyToken(defaults: any DeepLXTokenMigrationPreferences = UserDefaults.standard,
                                    credentials: any TranslationCredentialStoring = TranslationCredentialStore()) {
         let migratedKey = "flayer.translate.didMigrateDeepLXToken"
+        let deniedKey = "flayer.translate.didDeferDeniedDeepLXTokenMigration"
         let legacyAccount = tokenAccountPrefix + "default"
-        guard !defaults.bool(forKey: migratedKey), let token = try? credentials.token(for: legacyAccount) else { return }
+        guard !defaults.bool(forKey: migratedKey), !defaults.bool(forKey: deniedKey) else { return }
+        let legacyToken: String?
+        do {
+            legacyToken = try credentials.token(for: legacyAccount)
+        } catch SubtitleTranslationError.keychain(let status) where TranslationCredentialStore.isDenial(status) {
+            // Leave a possibly existing item untouched. A later launch should not prompt again
+            // or move that credential to an endpoint edited after access was denied.
+            defaults.set(true, forKey: deniedKey)
+            return
+        } catch { return }
+        guard let token = legacyToken else {
+            defaults.set(true, forKey: migratedKey)
+            return
+        }
 
         // A failed Keychain operation must not let a later endpoint edit rescope this token.
         defaults.set(true, forKey: migratedKey)
