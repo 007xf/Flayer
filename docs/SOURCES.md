@@ -284,7 +284,7 @@ the medium. This offer is valid for three years from the date of each release an
 for download, and applies to anyone who received the application.
 
 For release v0.5.6 you do not need to ask for the components that the project builds itself: the exact source archives the build
-used are attached to the v0.5.6 release on the project's Releases page, next to the disk image. They are FFmpeg 9.0.2, libmysofa
+used are published on the separate release page Flayer 0.5.6 source archives (https://github.com/007xf/Flayer/releases/tag/v0.5.6-sources), not on the release that carries the disk image. They are FFmpeg 9.0.2, libmysofa
 1.3.5, mpv 0.41.0, whisper.cpp 1.9.5 and, for the helper applications, CPython 3.13.18 and OpenSSL 3.5.9 (compare each with the
 SHA-256 in sections 2, 3.1, 4.1 and 4.2). FFmpeg and mpv are the LGPL/GPL components among them; libmysofa (BSD-3-Clause),
 whisper.cpp (MIT), CPython (PSF-2.0) and OpenSSL (Apache-2.0) are attached for convenience. The patches that
