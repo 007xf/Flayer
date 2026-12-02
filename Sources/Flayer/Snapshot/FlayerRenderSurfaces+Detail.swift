@@ -9,7 +9,8 @@ private typealias SampleText = FlayerRenderSampleText
 enum FlayerRenderDetail {
     enum Scene {
         case film, filmFewCast, filmLongOverview, filmOverviewExpanded
-        case series, series60, seriesSources, noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
+        case series, series60, seriesSources, seriesFilms, seriesSeason, seriesSpecialsCard, seriesFilmsUnnumbered
+        case noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
     }
 
     private static var folder: String { SampleText.pick("/Volumes/Shelf/影片", latin: "/Volumes/Shelf/Films") }  // l10n-ignore
@@ -38,6 +39,10 @@ enum FlayerRenderDetail {
         case .series: return series(title)
         case .series60: return series60(title)
         case .seriesSources: return seriesSources(title)
+        case .seriesFilms: return starRingSeries(title, selected: .films)
+        case .seriesSeason: return starRingSeries(title, selected: .numbered(2))
+        case .seriesSpecialsCard: return starRingSeries(title, selected: .specials)
+        case .seriesFilmsUnnumbered: return starRingSeries(title, selected: .unnumbered, includeUnnumbered: true)
         case .noMatch: return localOnly(title, state: .none(.noMatch))
         case .matchingOff: return localOnly(title, state: .none(.matchingOff))
         case .unavailable: return localOnly(title, state: .unavailable)
@@ -183,7 +188,23 @@ enum FlayerRenderDetail {
     ]) }
 
     private static func series(_ title: HomeTitle) -> TitleDetailFixture {
-        var files: [TitleDetailFile] = [seriesFile(10, title, season: 0, episode: 1, duration: 900, watched: true, special: true, name: "\(title.displayTitle).SP01.\(SampleText.pick("幕后", latin: "Behind the Scenes")).mkv")]  // l10n-ignore
+        var files: [TitleDetailFile] = [
+            seriesFile(10, title, season: 0, episode: 1, duration: 900, watched: true, special: true, name: "\(title.displayTitle).SP01.\(SampleText.pick("幕后", latin: "Behind the Scenes")).mkv"),  // l10n-ignore
+            TitleDetailFile(
+                id: 11,
+                url: URL(fileURLWithPath: "\(folder)/\(title.displayTitle)/\(title.displayTitle).S01E08.5.1080p.mkv"),
+                title: "\(title.displayTitle).S01E08.5.1080p.mkv",
+                season: 0,
+                episode: nil,
+                episodeTitle: SampleText.pick("面具之轨迹", latin: "Path of the Mask"),  // l10n-ignore
+                isSpecial: true,
+                fractionalEpisode: "8.5",
+                duration: 1440,
+                watched: true,
+                lastPlayed: Date(timeIntervalSince1970: 1_799_000_011),
+                technical: .init(container: "mkv", videoCodec: "H.264", audioCodec: "AAC", resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 2)
+            ),
+        ]
         for number in 1...10 {
             switch number {
             case 1, 2, 3: files.append(seriesFile(100 + Int64(number), title, season: 1, episode: number, watched: true))
@@ -351,6 +372,267 @@ enum FlayerRenderDetail {
         return fixture
     }
 
+    /// Invented franchise `星环战记` (`Star Ring Chronicle`) covering theatrical films, multi-season card switching,
+    /// specials/unnumbered fallback chips, placement notes (`按时长归类` and `手动归类`), and unmatched film fallback.
+    private static func starRingSeries(_ title: HomeTitle, selected: TitleDetailSeason.ID, includeUnnumbered: Bool = false) -> TitleDetailFixture {
+        let seriesName = SampleText.pick("星环战记", latin: "Star Ring Chronicle")  // l10n-ignore
+        let baseFolder = "\(folder)/\(seriesName)"
+        let s1Folder = SampleText.pick("第 1 季", latin: "Season 1")  // l10n-ignore
+        let rootFolderLabel = SampleText.pick("剧集根目录", latin: "Series Root")  // l10n-ignore
+
+        func epFile(_ id: Int64, season: Int?, episode: Int?, fractional: String? = nil, specialTag: String? = nil,
+                    duration: Double = 1440, resume: Double = 0, watched: Bool = false, special: Bool = false,
+                    note: TitleDetailPlacementNote? = nil, fileName: String) -> TitleDetailFile {
+            TitleDetailFile(
+                id: id,
+                url: URL(fileURLWithPath: "\(baseFolder)/\(fileName)"),
+                title: fileName,
+                season: season,
+                episode: episode,
+                isSpecial: special,
+                fractionalEpisode: fractional,
+                specialTag: specialTag,
+                duration: duration,
+                resumePosition: resume,
+                watched: watched,
+                lastPlayed: (watched || resume > 0) ? Date(timeIntervalSince1970: 1_799_100_000 + Double(id)) : nil,
+                technical: .init(container: "mkv", videoCodec: "HEVC", audioCodec: "AAC",
+                                 resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 2),
+                frameThumbnailFile: URL(fileURLWithPath: "/private/fixture/star-ring/frames/\(id).jpg"),
+                placementNote: note
+            )
+        }
+
+        // Specials (Season 0) — 2 items above the fold: one fractional recap, one OVA promoted by length
+        let spFiles: [TitleDetailFile] = [
+            epFile(701, season: 0, episode: nil, fractional: "8.5", duration: 1440, special: true,
+                   fileName: "Specials/\(seriesName) 8.5.mkv"),
+            epFile(703, season: 0, episode: nil, specialTag: "OVA", duration: 1800, special: true,
+                   note: .byLengthSpecial(folderLabel: rootFolderLabel, fileMinutes: 30, episodeMinutes: 24,
+                                          matchedName: SampleText.pick("OVA · 晴空的旋律", latin: "OVA · Clear Sky Melody")),  // l10n-ignore
+                   fileName: "Bonus_Track.mkv"),
+        ]
+        // Season 1 (ep 1..6 watched, ep 7 in progress)
+        var epFiles: [TitleDetailFile] = spFiles
+        for n in 1...8 {
+            epFiles.append(epFile(
+                710 + Int64(n), season: 1, episode: n, duration: 1440,
+                resume: n == 7 ? 600 : 0, watched: n < 7,
+                fileName: "S01/\(seriesName).S01E\(String(format: "%02d", n)).mkv"
+            ))
+        }
+        // Season 2 (unwatched)
+        for n in 1...4 {
+            epFiles.append(epFile(
+                730 + Int64(n), season: 2, episode: n, duration: 1440,
+                fileName: "S02/\(seriesName).S02E\(String(format: "%02d", n)).mkv"
+            ))
+        }
+        if includeUnnumbered {
+            epFiles.append(epFile(
+                751, season: nil, episode: nil, duration: 1500, watched: false,
+                note: .manual,
+                fileName: SampleText.pick("剧集番外未编号.mkv", latin: "Unnumbered_Bonus_Cut.mkv")  // l10n-ignore
+            ))
+            epFiles.append(epFile(
+                752, season: nil, episode: nil, duration: 1380, watched: true,
+                fileName: SampleText.pick("先导预告集.mkv", latin: "Pilot_Preview.mkv")  // l10n-ignore
+            ))
+        }
+
+        // Films (3 films so all key states stay above the fold:
+        // #1 watched + by-length note, #2 partly watched + selected, #3 unmatched)
+        let filmNames = SampleText.pick(
+            ["星环战记 Ⅰ 起源", "复活的星环"],  // l10n-ignore
+            latin: ["Star Ring I: Origin", "Star Ring: Awakening"]
+        )
+        let filmOverviews = SampleText.pick([
+            "以新的视角重构第一季前半段：凌川第一次坐上星环驾驶舱的那一夜，以及晨曦号如何在包围中突围。",  // l10n-ignore
+            "正篇结束一年后的完全新作。沉睡的星环在废弃的轨道城市中再次苏醒，凌川与旧日的对手不得不再度并肩作战。",  // l10n-ignore
+        ], latin: [
+            "Retells the opening half of season one: the night Lingchuan activates Star Ring and the Dawn's breakout from Jupiter orbit.",
+            "A standalone sequel set one year after the series finale. As the dormant Star Ring awakens inside an abandoned colony, old rivals fight side by side.",
+        ])
+        let filmPosters = (1...2).compactMap { TMDBDetailImage(kind: .poster, path: "/star-film-p\($0).jpg") }
+        let film2Backdrop = TMDBDetailImage(kind: .backdrop, path: "/star-film-b2.jpg")
+        let s1Poster = TMDBDetailImage(kind: .poster, path: "/star-s1.jpg")
+        let s2Poster = TMDBDetailImage(kind: .poster, path: "/star-s2.jpg")
+
+        let film1File = TitleDetailFile(
+            id: 801, url: URL(fileURLWithPath: "\(baseFolder)/S01/disc_extra_01.mkv"), title: "disc_extra_01",
+            duration: 135 * 60, watched: true, lastPlayed: Date(timeIntervalSince1970: 1_799_200_000),
+            placementNote: .byLengthFilm(folderLabel: s1Folder, fileMinutes: 135, episodeMinutes: 24)
+        )
+        let film2File = TitleDetailFile(
+            id: 802, url: URL(fileURLWithPath: "\(baseFolder)/Movies/【Ⅱ 复活的星环】.mkv"), title: "【Ⅱ 复活的星环】",  // l10n-ignore
+            duration: 112 * 60, resumePosition: 66 * 60, watched: false, lastPlayed: Date(timeIntervalSince1970: 1_799_300_000)
+        )
+        let film3File = TitleDetailFile(
+            id: 803, url: URL(fileURLWithPath: "\(baseFolder)/Movies/【Ⅲ 归途】.mkv"), title: "【Ⅲ 归途】",  // l10n-ignore
+            duration: 98 * 60,
+            placementNote: .manual
+        )
+
+        let films: [TitleDetailMemberFilm] = [
+            TitleDetailMemberFilm(
+                id: "star-film-1", file: film1File, lockedTMDBMovieID: "4001", matchedTitle: filmNames[0], matchedYear: 2017,
+                placementNote: film1File.placementNote,
+                descriptor: .init(partNumber: 1, romanLabel: "Ⅰ", subtitle: SampleText.pick("起源", latin: "Origin"))  // l10n-ignore
+            ),
+            TitleDetailMemberFilm(
+                id: "star-film-2", file: film2File, lockedTMDBMovieID: "4002", matchedTitle: filmNames[1], matchedYear: 2019,
+                descriptor: .init(partNumber: 2, romanLabel: "Ⅱ", subtitle: SampleText.pick("复活的星环", latin: "Awakening"))  // l10n-ignore
+            ),
+            TitleDetailMemberFilm(
+                id: "star-film-3", file: film3File,
+                placementNote: .manual,
+                descriptor: .init(partNumber: 3, romanLabel: "Ⅲ", subtitle: SampleText.pick("归途", latin: "Homeward"))  // l10n-ignore
+            ),
+        ]
+
+        let local = TitleDetailLocal(
+            titleKey: title.key, displayTitle: seriesName, year: 2006, kind: .series,
+            files: epFiles, preferredFileID: 717, films: films, initialFilmKey: "star-film-2",
+            fileExists: { _ in true }
+        )
+
+        let animationGenre = TMDBGenre(id: 16, name: SampleText.pick("动画", latin: "Animation"))  // l10n-ignore
+        let sciFiGenre = TMDBGenre(id: 878, name: SampleText.pick("科幻", latin: "Sci-Fi"))  // l10n-ignore
+        let adventureGenre = TMDBGenre(id: 12, name: SampleText.pick("冒险", latin: "Adventure"))  // l10n-ignore
+        let creator = TMDBPerson(id: 10, name: SampleText.pick("远山朔", latin: "Saku Toyama"), profile: nil)  // l10n-ignore
+        let film2Director = TMDBPerson(id: 11, name: SampleText.pick("白川由纪", latin: "Yuki Shirakawa"), profile: nil)  // l10n-ignore
+
+        var seriesTMDB = TMDBTitleDetails()
+        seriesTMDB.title = seriesName
+        seriesTMDB.originalTitle = "Star Ring Chronicle"
+        seriesTMDB.originalLanguage = "ja"
+        seriesTMDB.overview = SampleText.pick(
+            "星历 2140 年，环绕木星的六座轨道城市因能源配额爆发战争。少年驾驶员凌川在一次撤离中意外启动了被封存的古代机体「星环」，从此卷入一场关于真相与背叛的漫长战事。",  // l10n-ignore
+            latin: "In Star Year 2140, six orbital cities around Jupiter go to war over energy quotas. During an evacuation, young pilot Lingchuan awakens the sealed ancient frame Star Ring and is drawn into a long conflict of truth and betrayal."
+        )
+        seriesTMDB.runtimeMinutes = 24
+        seriesTMDB.releaseDate = "2006-04-06"
+        seriesTMDB.genres = [animationGenre, sciFiGenre]
+        seriesTMDB.creators = [creator]
+        seriesTMDB.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+        seriesTMDB.seasons = [
+            TMDBSeasonSummary(seasonNumber: 0, name: nil, overview: nil, airDate: nil, episodeCount: 2, poster: nil),
+            TMDBSeasonSummary(
+                seasonNumber: 1, name: nil,
+                overview: SampleText.pick(
+                    "凌川加入独立舰队「晨曦号」，在木卫轨道线上与联合军周旋，并逐渐发现星环机体与失踪父亲之间的联系。",  // l10n-ignore
+                    latin: "Lingchuan joins the independent vessel Dawn across the Jovian orbital front while uncovering links between Star Ring and his missing father."
+                ),
+                airDate: "2006-04-06", episodeCount: 25, poster: s1Poster
+            ),
+            TMDBSeasonSummary(
+                seasonNumber: 2, name: nil,
+                overview: SampleText.pick(
+                    "停战两年后，昔日战友分属不同阵营。凌川受命护送一位身份不明的少女前往土星，旧日的面具下藏着第二次战争的起因。",  // l10n-ignore
+                    latin: "Two years after the armistice, former allies stand on opposite sides. Ordered to escort an unnamed girl to Saturn, Lingchuan uncovers the spark of a second war."
+                ),
+                airDate: "2008-04-06", episodeCount: 25, poster: s2Poster
+            ),
+        ]
+        seriesTMDB.cast = castNames.prefix(8).enumerated().map { idx, entry in
+            TMDBCastMember(id: idx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/star-person\(idx).jpg"))
+        }
+
+        let s0Episodes: [TMDBEpisodeDetails] = [
+            TMDBEpisodeDetails(
+                number: 1,
+                name: SampleText.pick("8.5 面具之轨迹", latin: "8.5 Path of the Mask"),  // l10n-ignore
+                overview: SampleText.pick("第一季与第二季之间的空白：面具男人的过去第一次被揭开。", latin: "Bridges the gap between seasons, revealing the masked officer's past."),  // l10n-ignore
+                airDate: "2007-03-02", runtimeMinutes: 24, still: TMDBDetailImage(kind: .still, path: "/star-sp1.jpg")
+            ),
+            TMDBEpisodeDetails(
+                number: 2,
+                name: SampleText.pick("OVA · 晴空的旋律", latin: "OVA · Clear Sky Melody"),  // l10n-ignore
+                overview: SampleText.pick("战后的一个夏日，晨曦号的船员们难得地放了一天假。", latin: "On one quiet summer afternoon after the war, the crew of the Dawn takes a rare day off."),  // l10n-ignore
+                airDate: "2009-08-07", runtimeMinutes: 30, still: TMDBDetailImage(kind: .still, path: "/star-sp2.jpg")
+            ),
+        ]
+        let s2Names = SampleText.pick(["两年后", "护送", "无名的少女", "土星航线"], latin: ["Two Years Later", "The Escort", "The Unnamed Girl", "Saturn Route"])  // l10n-ignore
+        let s2Overviews = SampleText.pick([
+            "停战协议签署后的第七百天，凌川在土星港口接到了一份没有署名的任务。",  // l10n-ignore
+            "护送对象是一位不肯说出名字的少女，她似乎认识星环。",  // l10n-ignore
+            "她说出的第一句话，是凌川父亲的代号。",  // l10n-ignore
+            "进入土星光环带前夜，联合舰队的拦截信号出现在雷达边缘。",  // l10n-ignore
+        ], latin: [
+            "Seven hundred days after the treaty, Lingchuan receives an unsigned mission at Saturn Port.",
+            "The passenger refuses to give her name, yet she seems to recognize Star Ring.",
+            "The first words she speaks are Lingchuan's father's call sign.",
+            "On the eve of crossing Saturn's rings, interceptor signals appear along the radar perimeter.",
+        ])
+        let s2Episodes = (1...4).map { n in
+            TMDBEpisodeDetails(
+                number: n, name: s2Names[n - 1], overview: s2Overviews[n - 1],
+                airDate: String(format: "2008-04-%02d", 6 + (n - 1) * 7), runtimeMinutes: 24,
+                still: TMDBDetailImage(kind: .still, path: "/star-s2-e\(n).jpg")
+            )
+        }
+
+        let candidates: [TMDBMovieCandidate] = [
+            TMDBMovieCandidate(id: "4001", title: filmNames[0], overview: filmOverviews[0], releaseDate: "2017-10-21", poster: filmPosters[0]),
+            TMDBMovieCandidate(id: "4002", title: filmNames[1], overview: filmOverviews[1], releaseDate: "2019-02-09", poster: filmPosters[1], backdrop: film2Backdrop),
+        ]
+        let runtimes = [135, 112]
+        let dates = ["2017-10-21", "2019-02-09"]
+        var movieDetails: [String: TMDBTitleDetails] = [:]
+        for idx in 0..<2 {
+            var d = TMDBTitleDetails()
+            d.title = filmNames[idx]
+            d.originalTitle = "Star Ring Movie \(idx + 1)"
+            d.overview = filmOverviews[idx]
+            d.releaseDate = dates[idx]
+            d.runtimeMinutes = runtimes[idx]
+            d.genres = idx == 1 ? [animationGenre, sciFiGenre, adventureGenre] : [animationGenre, sciFiGenre]
+            d.directors = [idx == 1 ? film2Director : creator]
+            d.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+            d.poster = filmPosters[idx]
+            if idx == 1 {
+                d.backdrop = film2Backdrop
+                d.cast = castNames.prefix(6).enumerated().map { cIdx, entry in
+                    TMDBCastMember(id: 50 + cIdx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/star-person\(cIdx).jpg"))
+                }
+            }
+            movieDetails["400\(idx + 1)"] = d
+        }
+
+        var fixture = TitleDetailFixture(local: local, enrichment: .ready(seriesTMDB, freshness: .fresh))
+        fixture.poster = FlayerRenderImages.poster(seed: 19, size: NSSize(width: 360, height: 540), playMark: false)
+        fixture.backdrop = backdrop(seed: 11)
+        fixture.tmdbBackdrop = backdrop(seed: 11)
+        fixture.seasons[0] = TMDBSeasonDetails(seasonNumber: 0, name: nil, overview: nil, airDate: nil, poster: nil, episodes: s0Episodes)
+        fixture.seasons[2] = TMDBSeasonDetails(
+            seasonNumber: 2, name: nil,
+            overview: seriesTMDB.seasons[2].overview,
+            airDate: "2008-04-06", poster: s2Poster, episodes: s2Episodes
+        )
+        fixture.movieCandidates = candidates
+        fixture.filmDetails = movieDetails
+        fixture.selectedSeason = selected
+        fixture.selectedFilmKey = "star-film-2"
+
+        if let s1Poster { fixture.images[s1Poster] = FlayerRenderImages.poster(seed: 22, size: NSSize(width: 360, height: 540), playMark: false) }
+        if let s2Poster { fixture.images[s2Poster] = FlayerRenderImages.poster(seed: 35, size: NSSize(width: 360, height: 540), playMark: false) }
+        for (idx, p) in filmPosters.enumerated() {
+            fixture.images[p] = FlayerRenderImages.poster(seed: 41 + idx * 19, size: NSSize(width: 360, height: 540), playMark: false)
+        }
+        if let film2Backdrop { fixture.images[film2Backdrop] = backdrop(seed: 17) }
+        for ep in s0Episodes + s2Episodes {
+            if let still = ep.still {
+                fixture.images[still] = FlayerRenderImages.poster(seed: ep.number * 11 + 5, size: NSSize(width: 320, height: 180), playMark: false)
+            }
+        }
+        for (idx, member) in seriesTMDB.cast.enumerated() {
+            if let profile = member.profile {
+                fixture.images[profile] = FlayerRenderImages.poster(seed: idx + 6, size: NSSize(width: 144, height: 144), playMark: false)
+            }
+        }
+        return fixture
+    }
+
     /// A title TMDB knows nothing of: the local frames, the file names and the technical facts carry the page.
     private static func localOnly(_ title: HomeTitle, state: TitleDetailEnrichment<TMDBTitleDetails>) -> TitleDetailFixture {
         var files: [TitleDetailFile] = []
@@ -408,7 +690,12 @@ extension FlayerRenderSurfaces {
         detailSurface("detail-film-few-cast", .filmFewCast, note: "Three people in the cast (no fade, no chevrons); the second file is not on disk."),
         detailSurface("detail-film-long-overview", .filmLongOverview, note: "A 600-character overview, collapsed to three lines with the show-more button."),
         detailSurface("detail-film-overview-expanded", .filmOverviewExpanded, note: "The same overview expanded: the card grows and the buttons move down with it."),
-        detailSurface("detail-series", .series, note: "Specials, two seasons and an unnumbered file; S1E4 is partly watched and next up; S1E7-8 is one file; E6 has no still and no synopsis."),
+        detailSurface("detail-series", .series, note: "Specials, two seasons, an inline decimal-special pointer row after episode 8, and an unnumbered file; S1E4 is partly watched and next up; S1E7-8 is one file; E6 has no still and no synopsis."),
+        detailSurface("detail-series-films", .seriesFilms, size: CGSize(width: 1180, height: 980), note: "Series with Films selected: partly watched film selected in the header card, one row marked by length, and one unmatched film row marked manual."),
+        detailSurface("detail-series-season", .seriesSeason, note: "Series with Season 2 selected: the header card shows Season 2's poster, name, overview, and play button."),
+        detailSurface("detail-series-specials-card", .seriesSpecialsCard, note: "Series with Specials selected: header card falls back to the series poster and overview with the fallback info chip; one OVA row carries the length note."),
+        detailSurface("detail-series-films-unnumbered", .seriesFilmsUnnumbered, size: CGSize(width: 1180, height: 980), note: "Series with both Films and Unnumbered groups: Unnumbered selected with its fallback chip and a row carrying the manual placement note."),
+        detailSurface("detail-narrow-640-series-films", .seriesFilms, size: CGSize(width: 640, height: 820), note: "Compact 640 pt window with Films selected: compact card, group picker, and compact 42x63 film rows."),
         detailSurface("detail-series-60", .series60, note: "A 60-episode season, scrolled so that the pinned header shows under the top row."),
         detailSurface("detail-series-sources", .seriesSources, size: CGSize(width: 1180, height: 1280), note: "One season of six episodes across local files and two remote drives (Archive Drive, Cloud Box): merged alternate copies with also-on text, drive-only rows with drive display names, listed-but-never-played rows without track badges, and known track counts including zero."),
         detailSurface("detail-no-match", .noMatch, note: "No TMDB match: local frames, file names and technical facts, and the inline match-poster action."),

@@ -489,4 +489,62 @@ struct TitleDetailFolderDiscovererTests {
         #expect(TitleDetailFolderDiscoverer.defaultListLocalFolder(tempDir, limit: 2) == nil,
                 "folder exceeding entry limit is refused like WebDAVClient.entryLimit")
     }
+
+    @Test func discoveryPopulatesFractionalEpisodeSpecialTagAndIsSpecialAcrossLayouts() async throws {
+        let rig = try HomeLibraryRig(label: "discover-specials")
+        defer { rig.finish() }
+
+        // Layout 1: 星环战记 with S01/ (episodes + 08.5 + 17.5 + 2 OVAs) and S02/.
+        let xRoot = rig.root.appendingPathComponent("动漫/（2006）星环战记", isDirectory: true)
+        let xS01 = xRoot.appendingPathComponent("S01", isDirectory: true)
+        let xS02 = xRoot.appendingPathComponent("S02", isDirectory: true)
+        try FileManager.default.createDirectory(at: xS01, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: xS02, withIntermediateDirectories: true)
+
+        let ep1Name = "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv"
+        let ep2Name = "【S01】【02】【转折】【HEVC 3840×2160P FLAC】.mkv"
+        let r85Name = "【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv"
+        let r175Name = "【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv"
+        let ovaEmptyName = "【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv"
+        let ovaTitledName = "【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv"
+        let s02Ep1Name = "【S02】【01】【新篇】【HEVC 3840×2160P FLAC】.mkv"
+        for name in [ep1Name, ep2Name, r85Name, r175Name, ovaEmptyName, ovaTitledName] {
+            try Data([0x00]).write(to: xS01.appendingPathComponent(name))
+        }
+        try Data([0x00]).write(to: xS02.appendingPathComponent(s02Ep1Name))
+
+        let playedX = try rig.insert(ep1Name, daysAgo: 1, duration: 1_440, watched: true, folder: xS01.path)
+        let discoverer = TitleDetailFolderDiscoverer()
+        let discoveredX = await discoverer.discover(
+            existingFiles: [TitleDetailFile(id: playedX.id, url: playedX.url, title: ep1Name, season: 1, episode: 1)],
+            keys: ["星环战记|2006"],
+            isSeries: true
+        )
+        #expect(discoveredX.count == 6)
+        let d85 = try #require(discoveredX.first { $0.fractionalEpisode == "8.5" })
+        #expect(d85.isSpecial && d85.season == 0 && d85.episode == nil && d85.episodeTitle == "面具 の 轨迹")
+        let d175 = try #require(discoveredX.first { $0.fractionalEpisode == "17.5" })
+        #expect(d175.isSpecial && d175.season == 0 && d175.episode == nil && d175.episodeTitle == "面具 の 真相")
+        let dOVAs = discoveredX.filter { $0.specialTag == "OVA" }
+        #expect(dOVAs.count == 2 && dOVAs.allSatisfy { $0.isSpecial && $0.season == 0 && $0.episode == nil })
+        #expect(dOVAs.contains { $0.episodeTitle == "星之梦境" } && dOVAs.contains { $0.episodeTitle == nil })
+
+        // Layout 2: 晴空物语 directly under series folder.
+        let yDir = rig.root.appendingPathComponent("动漫/（2007）晴空物语", isDirectory: true)
+        try FileManager.default.createDirectory(at: yDir, withIntermediateDirectories: true)
+        let yEp1Name = "【S01】【01】【起跑的少女】【HEVC 3840×2160 FLAC】.mkv"
+        let yOVAName = "【S01】【OVA】【】【HEVC 3840×2160 FLAC】.mkv"
+        try Data([0x00]).write(to: yDir.appendingPathComponent(yEp1Name))
+        try Data([0x00]).write(to: yDir.appendingPathComponent(yOVAName))
+
+        let playedY = try rig.insert(yEp1Name, daysAgo: 1, duration: 1_440, watched: true, folder: yDir.path)
+        let discoveredY = await discoverer.discover(
+            existingFiles: [TitleDetailFile(id: playedY.id, url: playedY.url, title: yEp1Name, season: 1, episode: 1)],
+            keys: ["晴空物语|2007"],
+            isSeries: true
+        )
+        #expect(discoveredY.count == 1)
+        let yOVA = try #require(discoveredY.first)
+        #expect(yOVA.isSpecial && yOVA.season == 0 && yOVA.episode == nil && yOVA.specialTag == "OVA" && yOVA.episodeTitle == nil)
+    }
 }

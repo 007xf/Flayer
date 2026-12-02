@@ -33,7 +33,8 @@ public extension OnlineArtworkClient {
         let data: Data
         do { data = try await fetchImage(at: match.imageURL) } catch ArtworkOnlineError.http(404) { return nil }
         return ProviderPoster(data: data, provider: identifier, providerID: match.providerID,
-                              expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb), contentFacts: match.contentFacts)
+                              expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb),
+                              contentFacts: match.contentFacts, title: match.title, year: match.year)
     }
 
     /// The picture of a listed candidate (the same download as after an automatic match). Only the address the service gave is
@@ -43,7 +44,8 @@ public extension OnlineArtworkClient {
         let data: Data
         do { data = try await fetchImage(at: candidate.posterURL) } catch ArtworkOnlineError.http(404) { return nil }
         return ProviderPoster(data: data, provider: identifier, providerID: candidate.providerID,
-                              expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb), contentFacts: candidate.contentFacts)
+                              expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb),
+                              contentFacts: candidate.contentFacts, title: candidate.title, year: candidate.year)
     }
 }
 

@@ -1,6 +1,6 @@
 # Flayer User Guide
 
-The detailed companion of the [README](../README.md): features, privacy and network use, known limits of 0.6.0, and the full install, disclaimer and licence text.
+The detailed companion of the [README](../README.md): features, privacy and network use, known limits of 0.6.1, and the full install, disclaimer and licence text.
 
 [简体中文](USER_GUIDE.zh-CN.md) | English
 
@@ -70,6 +70,7 @@ The detailed companion of the [README](../README.md): features, privacy and netw
 - **Posters** can come from a cover embedded in the file, an NFO file, an image next to the video, a frame taken from the video, a poster Flayer generates, or an online source. You can also choose an image of your own.
 - **Online posters.** Find Posters Online (Settings › General › Privacy) is on by default, with a notice the first time. It sends the cleaned title of a played video, of a folder you browse in NAS & Media Library, or of a video whose title page you open there, to Bangumi, TVmaze and TMDB, one after another, until one finds a poster. Details are in the Privacy and network use section.
 - **Title pages** show the overview, cast and crew, episodes and file facts (container, video and audio codec, resolution, number of audio and subtitle tracks). Opening a title page asks TMDB for the overview, cast and episode list when a TMDB key is in use; the overview and cast are cached on this Mac for up to 7 days. Titles from Jellyfin or Emby use the server's own metadata.
+- **Series pages** group the files into Films, Specials and the seasons, and the card at the top follows the group you select. Recap episodes numbered between two episodes (8.5) and OVAs are listed under Specials and joined to the TMDB specials; a recap also gets a pointer row in its season. Videos in a folder named like `Movies`, `Films` or `剧场版` inside the series folder are the series' films, as are films whose matched title starts with the series title; to tell them apart Flayer asks TMDB for the films of the series by the series title only. A file that its folder and name cannot place is placed by its length when exactly one film or special fits. Every row can be placed by hand (Place In ▸ Episodes / Specials / Films); these choices are kept when play history is cleared and can be removed in Settings › Library (Clear Manual Placements…).
 - Recently played items, positions and the poster wall are kept only while Settings › General › Privacy › "Keep playback history and library" is on.
 
 ### Network drives
@@ -152,7 +153,7 @@ The table lists every case in which Flayer contacts a host by itself or sends so
 - **Clearing the play history** (Settings › Playlist & Library) removes the recent list with its playback positions, watched marks and play counts, recent live rooms, history addresses, preview thumbnails, frames read from network drives, downloaded online subtitles, the subtitle-translation cache, cached AI subtitles, automatic posters (images you chose stay), the automatically saved current playlist, the resolved web-video addresses and the network video cache. A played file's row in the local library database is deleted too, unless the file has another reason to be there (it is in an indexed folder, has a rating, is a favorite or has a bookmark, has a subtitle you loaded yourself, or is in the playlist); such a row only loses its playback data. Favorites and bookmarks stay. The system log is not touched.
 - **Where things are stored.** Most preferences, the playlist, the library database, speech models and your own shaders are in `~/Library/Application Support/Flayer`; a few settings (the translation addresses and model names, and the interface language choice) are in the app's macOS preferences file in `~/Library/Preferences`; caches (thumbnails, the remote byte cache, AI subtitles, downloaded subtitles, the translation cache and others) are in `~/Library/Caches/Flayer`. Passwords and keys (WebDAV passwords, Jellyfin and Emby tokens, translation keys, the OpenSubtitles key, the dandanplay credentials, your TMDB key) are in the macOS Keychain.
 
-## Known limits of 0.6.0
+## Known limits of 0.6.1
 
 - Apple Silicon only. The released app needs macOS 15.0 or later, was run and tested on macOS 27.2 only, and is ad-hoc signed and not notarized, so Gatekeeper blocks the first launch (see [Install](../README.md#install)). It has no hardened runtime and is not sandboxed: it runs with your full user rights, like any program you start yourself.
 - The public edition has 20 built-in picture effects; 14 optional effects and two legacy language tables are not part of it, and the effects that depend on them are not offered.

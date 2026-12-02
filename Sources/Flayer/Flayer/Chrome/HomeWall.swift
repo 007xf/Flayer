@@ -38,7 +38,10 @@ struct HomeTile: View {
                 clicks.resolver.press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent))
             }
             .background(HomeMenuAnchorView(anchor: anchor))
-            .contextMenu { HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster) { perform($0, title) } }
+            .contextMenu {
+                HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster,
+                              canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
+            }
             .onKeyPress(keys: [.return], phases: .down) { press in
                 if HomePosterRule.outcome(on: .wallTile, press.modifiers.contains(.command) ? .commandReturn : .returnKey) == .play {
                     clicks.resolver.playNow()
@@ -48,7 +51,8 @@ struct HomeTile: View {
                 return .handled
             }
             .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
-                anchor.popUp(title, hasUserPoster: art.hasUserPoster) { perform($0, title) }
+                anchor.popUp(title, hasUserPoster: art.hasUserPoster,
+                             canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
                 return .handled
             }
         }
@@ -329,7 +333,8 @@ extension HomeCaption {
     /// The short form for a tile too narrow for `text` ("S1 · E4"): only a caption with both a season and an episode has one; every
     /// other caption is as short as it gets and returns `text`.
     var compactText: String {
-        if case .episode(let season?, let episode?) = self { return FL("第 \(season) 季 · 第 \(episode) 集", context: "compact") }
+        if case .episode(let season?, let episode?) = self, season > 0 { return FL("第 \(season) 季 · 第 \(episode) 集", context: "compact") }
+        if case .seriesFilm = self { return FL("剧场版") }
         return text
     }
 }

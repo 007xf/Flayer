@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.6.0 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
+Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.6.1 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
 
 <img src="docs/images/zh-Hans/player.png" width="820" alt="Flayer 的深色播放窗口">
 
@@ -48,7 +48,7 @@ Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 App
 
 在 [Releases](../../releases/latest) 页面下载磁盘映像，打开后把 Flayer 拖入「应用程序」。
 
-发布的应用需要 macOS 15.0 及以上，仅支持 Apple Silicon，不支持 Intel Mac。应用只在 macOS 27.2 上运行和测试过；对 macOS 15 与 26 的支持依据构建设置和静态检查，而非实机运行（见[已知限制](docs/USER_GUIDE.zh-CN.md#060-的已知限制)和[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)）。
+发布的应用需要 macOS 15.0 及以上，仅支持 Apple Silicon，不支持 Intel Mac。应用只在 macOS 27.2 上运行和测试过；对 macOS 15 与 26 的支持依据构建设置和静态检查，而非实机运行（见[已知限制](docs/USER_GUIDE.zh-CN.md#061-的已知限制)和[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)）。
 
 应用是临时（ad-hoc）签名，未经 Apple 开发者 ID 公证，首次打开会被 Gatekeeper 拦截，请按以下步骤操作：
 
@@ -101,6 +101,6 @@ Flayer 是自由软件，依据 GNU 通用公共许可证第 3 版或（由您�
 
 ## 更多文档
 
-- [用户指南](docs/USER_GUIDE.zh-CN.md)：[功能详述](docs/USER_GUIDE.zh-CN.md#功能详述)、[隐私与网络行为](docs/USER_GUIDE.zh-CN.md#隐私与网络行为)、[0.6.0 的已知限制](docs/USER_GUIDE.zh-CN.md#060-的已知限制)、[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)、[完整免责声明](docs/USER_GUIDE.zh-CN.md#完整免责声明)、[许可证详述](docs/USER_GUIDE.zh-CN.md#许可证详述)
+- [用户指南](docs/USER_GUIDE.zh-CN.md)：[功能详述](docs/USER_GUIDE.zh-CN.md#功能详述)、[隐私与网络行为](docs/USER_GUIDE.zh-CN.md#隐私与网络行为)、[0.6.1 的已知限制](docs/USER_GUIDE.zh-CN.md#061-的已知限制)、[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)、[完整免责声明](docs/USER_GUIDE.zh-CN.md#完整免责声明)、[许可证详述](docs/USER_GUIDE.zh-CN.md#许可证详述)
 - [键盘快捷键](docs/KEYBOARD_SHORTCUTS.md)
 - [画面效果](docs/PICTURE_EFFECTS.md)

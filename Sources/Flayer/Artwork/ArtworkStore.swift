@@ -116,8 +116,39 @@ public struct ArtworkRecord: Equatable, Sendable {
     public var lastUsedAt: Date
     /// TMDB movie / tv flag and genre ids of the matched row, kept for the audio effects; nil when unknown or not from TMDB.
     public var contentFacts: PosterContentFacts? = nil
+    /// Localized title as returned by the matched online provider (e.g. TMDB); nil when not from an online match.
+    public var matchedTitle: String? = nil
+    /// Release or first-air year as returned by the matched online provider; nil when unknown.
+    public var matchedYear: Int? = nil
 
     public func isExpired(at now: Date) -> Bool { expiresAt.map { $0 <= now } ?? false }
+}
+
+/// Manual placement role chosen by the user for a single media file path (`media_placement.role`).
+public enum MediaPlacementRole: String, Sendable, Equatable, Codable {
+    case episode
+    case special
+    case film
+    case standalone
+}
+
+/// One per-file manual placement / match override row in `media_placement`.
+public struct MediaPlacementRecord: Equatable, Sendable {
+    public var path: String
+    public var role: MediaPlacementRole
+    /// Series key that owns this file when placed into a series (e.g. via "加入剧集…" or row menu), or nil for `.standalone`.
+    public var seriesKey: String?
+    /// Hand-chosen TMDB reference: a TMDB movie id for a film, or a season-0 episode number for a special.
+    public var tmdbRef: String?
+    public var updatedAt: Date
+
+    public init(path: String, role: MediaPlacementRole, seriesKey: String? = nil, tmdbRef: String? = nil, updatedAt: Date = Date()) {
+        self.path = path
+        self.role = role
+        self.seriesKey = seriesKey
+        self.tmdbRef = tmdbRef
+        self.updatedAt = updatedAt
+    }
 }
 
 public enum ArtworkLookup: Equatable, Sendable {
@@ -138,6 +169,8 @@ public enum ArtworkStoreError: Error, Equatable, Sendable {
     case fileWriteFailed
     /// The history was cleared after the work that wanted to write this began.
     case cleared
+    /// Play history recording is turned off, so manual placement writes are refused.
+    case historyOff
 }
 
 public enum ArtworkExpiry {
@@ -170,6 +203,8 @@ public final class ArtworkStore: @unchecked Sendable {
     private var playingSource: URL?
     private var remoteSamples: [URL: (UUID, Task<PosterFrameOutcome, Never>)] = [:]
     private var hasContentColumns = false
+    private var hasMatchedTitleColumns = false
+    private var hasPlacementTable = false
 
     public convenience init(databaseURL: URL, directories: ArtworkDirectories, cacheLimit: Int = ArtworkStore.defaultCacheLimit,
                 clock: @escaping @Sendable () -> Date = { Date() }) throws {
@@ -189,6 +224,8 @@ public final class ArtworkStore: @unchecked Sendable {
         self.clears = ClearCounter.shared(forPath: databaseURL.standardizedFileURL.path)
         guard database.tableExists("media_identity"), database.tableExists("artwork") else { throw ArtworkStoreError.notMigrated }
         ensureContentColumns()
+        ensureMatchedTitleColumns()
+        ensurePlacementTable()
         removeRetiredFolders(for: directories.cache)
         removeRetiredFolders(for: directories.titleDetails)
         detailCache.prune(generation: clears.value)
@@ -206,6 +243,24 @@ public final class ArtworkStore: @unchecked Sendable {
             if !database.columnExists("content_genres", in: "artwork") { _ = try? database.execute("ALTER TABLE artwork ADD COLUMN content_genres TEXT;") }
         }
         hasContentColumns = present()
+    }
+
+    /// Two nullable columns on `artwork` for the matched online title and year. Additive and without a schema version bump.
+    private func ensureMatchedTitleColumns() {
+        func present() -> Bool { database.columnExists("matched_title", in: "artwork") && database.columnExists("matched_year", in: "artwork") }
+        if !present() {
+            if !database.columnExists("matched_title", in: "artwork") { _ = try? database.execute("ALTER TABLE artwork ADD COLUMN matched_title TEXT;") }
+            if !database.columnExists("matched_year", in: "artwork") { _ = try? database.execute("ALTER TABLE artwork ADD COLUMN matched_year INTEGER;") }
+        }
+        hasMatchedTitleColumns = present()
+    }
+
+    /// Additive `media_placement` table for per-file manual placement overrides and hand-chosen TMDB refs.
+    private func ensurePlacementTable() {
+        if !database.tableExists("media_placement") {
+            _ = try? database.execute(MediaLibrary.mediaPlacementSchema)
+        }
+        hasPlacementTable = database.tableExists("media_placement")
     }
 
     /// Changes whenever automatic data is cleared. A caller reads it before it starts working and hands it back
@@ -447,6 +502,7 @@ public final class ArtworkStore: @unchecked Sendable {
     @discardableResult
     public func store(_ image: NormalizedArtwork, key: String, source: ArtworkSource, provider: String = "", providerID: String = "",
                       expiresAt: Date? = nil, sourceStamp: String = "", contentFacts: PosterContentFacts? = nil,
+                      matchedTitle: String? = nil, matchedYear: Int? = nil,
                       ifGeneration expected: Int? = nil, ifFrameToken frameToken: Int? = nil) throws -> ArtworkRecord {
         guard source != .user, source != .miss, !key.isEmpty else { throw ArtworkStoreError.unsupported }
         lock.lock(); defer { lock.unlock() }
@@ -460,13 +516,15 @@ public final class ArtworkStore: @unchecked Sendable {
         }
         let name = try write(image, key: key, into: directories.cache)
         let now = clock()
-        // The facts belong to the matched title: a refresh of the same provider id without new facts keeps the stored ones.
+        // The facts and matched title belong to the matched online entry: refreshing the same provider id without new values keeps the stored ones.
         let sameTitle = existing.map { $0.provider == provider && $0.providerID == providerID && !provider.isEmpty } ?? false
         let facts = contentFacts ?? (sameTitle ? existing?.contentFacts : nil)
+        let normalizedTitle = Self.nonEmpty(matchedTitle) ?? (sameTitle ? existing?.matchedTitle : nil)
+        let resolvedYear = matchedYear ?? (sameTitle ? existing?.matchedYear : nil)
         let record = ArtworkRecord(titleKey: key, source: source, provider: provider, providerID: providerID, fileName: name,
                                    fileSize: Int64(image.data.count), width: image.width, height: image.height, sourceStamp: sourceStamp,
                                    fetchedAt: now, expiresAt: expiresAt, attempts: 0, userLocked: existing?.userLocked ?? false, lastUsedAt: now,
-                                   contentFacts: facts)
+                                   contentFacts: facts, matchedTitle: normalizedTitle, matchedYear: resolvedYear)
         do { try upsert(record) } catch {
             try? fileManager.removeItem(at: directories.cache.appendingPathComponent(name))
             throw error
@@ -503,7 +561,9 @@ public final class ArtworkStore: @unchecked Sendable {
     }
 
     /// The user picked a candidate (provider and id); the automatic work keeps to it. The picture comes with a later `store`.
-    public func lockMatch(key: String, provider: String, providerID: String) throws {
+    public func lockMatch(key: String, provider: String, providerID: String,
+                          contentFacts: PosterContentFacts? = nil,
+                          matchedTitle: String? = nil, matchedYear: Int? = nil) throws {
         guard !key.isEmpty, !provider.isEmpty, !providerID.isEmpty else { throw ArtworkStoreError.unsupported }
         lock.lock(); defer { lock.unlock() }
         let existing = recordsLocked([key])[key]
@@ -511,7 +571,8 @@ public final class ArtworkStore: @unchecked Sendable {
         removeFile(of: existing, except: nil)
         let now = clock()
         try upsert(ArtworkRecord(titleKey: key, source: .online, provider: provider, providerID: providerID, fileName: "", fileSize: 0, width: 0,
-                                 height: 0, sourceStamp: "", fetchedAt: now, expiresAt: now, attempts: 0, userLocked: true, lastUsedAt: now))
+                                 height: 0, sourceStamp: "", fetchedAt: now, expiresAt: now, attempts: 0, userLocked: true, lastUsedAt: now,
+                                 contentFacts: contentFacts, matchedTitle: Self.nonEmpty(matchedTitle), matchedYear: matchedYear))
     }
 
     /// Remembers that nothing was found, so the title is not asked about again until `retryAfter` has passed.
@@ -725,42 +786,194 @@ public final class ArtworkStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Manual placements
+
+    public func placement(forPath path: String) -> MediaPlacementRecord? {
+        guard !path.isEmpty else { return nil }
+        return placements(forPaths: [path])[path]
+    }
+
+    public func placements(forPaths paths: [String]) -> [String: MediaPlacementRecord] {
+        guard !paths.isEmpty else { return [:] }
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { return [:] }
+        var result: [String: MediaPlacementRecord] = [:]
+        var remaining = paths[...]
+        while !remaining.isEmpty {
+            let chunk = Array(remaining.prefix(500))
+            remaining = remaining.dropFirst(chunk.count)
+            let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            guard let rows = try? database.query("SELECT path, role, series_key, tmdb_ref, updated_at FROM media_placement WHERE path IN (\(marks))",
+                                                 chunk.map { .text($0) }) else { continue }
+            for row in rows {
+                if let record = Self.placement(from: row) { result[record.path] = record }
+            }
+        }
+        return result
+    }
+
+    public func placements(forSeriesKeys keys: [String]) -> [MediaPlacementRecord] {
+        let nonEmpty = keys.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return [] }
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { return [] }
+        var result: [MediaPlacementRecord] = []
+        var remaining = nonEmpty[...]
+        while !remaining.isEmpty {
+            let chunk = Array(remaining.prefix(500))
+            remaining = remaining.dropFirst(chunk.count)
+            let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            guard let rows = try? database.query("SELECT path, role, series_key, tmdb_ref, updated_at FROM media_placement WHERE series_key IN (\(marks))",
+                                                 chunk.map { .text($0) }) else { continue }
+            for row in rows {
+                if let record = Self.placement(from: row) { result.append(record) }
+            }
+        }
+        return result
+    }
+
+    public func allPlacements() -> [String: MediaPlacementRecord] {
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable,
+              let rows = try? database.query("SELECT path, role, series_key, tmdb_ref, updated_at FROM media_placement") else { return [:] }
+        var result: [String: MediaPlacementRecord] = [:]
+        for row in rows {
+            if let record = Self.placement(from: row) { result[record.path] = record }
+        }
+        return result
+    }
+
+    public var placementCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { return 0 }
+        return Int((try? database.scalarInt("SELECT COUNT(*) FROM media_placement")) ?? 0)
+    }
+
+    @discardableResult
+    public func setPlacement(path: String, role: MediaPlacementRole, seriesKey: String? = nil, tmdbRef: String? = nil,
+                             persistHistory: Bool = true) throws -> MediaPlacementRecord {
+        guard persistHistory else { throw ArtworkStoreError.historyOff }
+        guard !path.isEmpty else { throw ArtworkStoreError.unsupported }
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { throw ArtworkStoreError.notMigrated }
+        let now = clock()
+        let normalizedSeries = Self.nonEmpty(seriesKey)
+        let normalizedRef = Self.nonEmpty(tmdbRef)
+        let record = MediaPlacementRecord(path: path, role: role, seriesKey: normalizedSeries, tmdbRef: normalizedRef, updatedAt: now)
+        try database.run("""
+            INSERT INTO media_placement (path, role, series_key, tmdb_ref, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET role=excluded.role, series_key=excluded.series_key,
+                tmdb_ref=excluded.tmdb_ref, updated_at=excluded.updated_at
+            """, [.text(record.path), .text(record.role.rawValue),
+                  record.seriesKey.map(SQLiteValue.text) ?? .null,
+                  record.tmdbRef.map(SQLiteValue.text) ?? .null,
+                  .real(record.updatedAt.timeIntervalSince1970)])
+        return record
+    }
+
+    public func setPlacements(paths: [String], role: MediaPlacementRole, seriesKey: String? = nil, tmdbRef: String? = nil,
+                              preserveExistingTMDBRef: Bool = false, persistHistory: Bool = true) throws {
+        guard persistHistory else { throw ArtworkStoreError.historyOff }
+        let valid = paths.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { throw ArtworkStoreError.unsupported }
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { throw ArtworkStoreError.notMigrated }
+        let now = clock().timeIntervalSince1970
+        let normalizedSeries = Self.nonEmpty(seriesKey)
+        let explicitRef = Self.nonEmpty(tmdbRef)
+        try database.transaction {
+            for path in valid {
+                let effectiveRef: String?
+                if explicitRef != nil {
+                    effectiveRef = explicitRef
+                } else if preserveExistingTMDBRef {
+                    let existing = (try? database.query("SELECT tmdb_ref FROM media_placement WHERE path = ? LIMIT 1", [.text(path)]))?.first
+                    effectiveRef = Self.nonEmpty(existing?["tmdb_ref"]?.stringValue)
+                } else {
+                    effectiveRef = nil
+                }
+                try database.run("""
+                    INSERT INTO media_placement (path, role, series_key, tmdb_ref, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET role=excluded.role, series_key=excluded.series_key,
+                        tmdb_ref=excluded.tmdb_ref, updated_at=excluded.updated_at
+                    """, [.text(path), .text(role.rawValue),
+                          normalizedSeries.map(SQLiteValue.text) ?? .null,
+                          effectiveRef.map(SQLiteValue.text) ?? .null,
+                          .real(now)])
+            }
+        }
+    }
+
+    /// Removes one manual placement row. Always allowed even when play history is off, since deleting
+    /// stored state never records new history.
+    public func removePlacement(forPath path: String, persistHistory: Bool = true) throws {
+        try removePlacements(forPaths: [path], persistHistory: persistHistory)
+    }
+
+    /// Removes manual placement rows for `paths`. Always allowed even when play history is off, since deleting
+    /// stored state never records new history.
+    public func removePlacements(forPaths paths: [String], persistHistory: Bool = true) throws {
+        _ = persistHistory
+        let valid = paths.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { return }
+        try database.transaction {
+            var remaining = valid[...]
+            while !remaining.isEmpty {
+                let chunk = Array(remaining.prefix(500))
+                remaining = remaining.dropFirst(chunk.count)
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                try database.run("DELETE FROM media_placement WHERE path IN (\(marks))", chunk.map { .text($0) })
+            }
+        }
+    }
+
+    /// Deletes every row in `media_placement` (used by Settings › 清除手动归类).
+    /// Always allowed even when play history is off, since deleting stored state never records new history.
+    @discardableResult
+    public func clearAllPlacements() throws -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard hasPlacementTable else { return 0 }
+        let before = Int((try? database.query("SELECT COUNT(*) AS c FROM media_placement"))?.first?["c"]?.intValue ?? 0)
+        try database.run("DELETE FROM media_placement")
+        return before
+    }
+
     // MARK: Rows
 
     private func upsert(_ record: ArtworkRecord) throws {
+        var columns = ["title_key", "source", "provider", "provider_id", "file", "file_size", "width", "height",
+                       "source_stamp", "fetched_at", "expires_at", "attempts", "user_locked", "last_used_at"]
         var values: [SQLiteValue] = [.text(record.titleKey), .text(record.source.rawValue), .text(record.provider), .text(record.providerID), .text(record.fileName),
                   .integer(record.fileSize), .integer(Int64(record.width)), .integer(Int64(record.height)), .text(record.sourceStamp),
                   .real(record.fetchedAt.timeIntervalSince1970), SQLiteValue.date(record.expiresAt), .integer(Int64(record.attempts)),
                   .integer(record.userLocked ? 1 : 0), .real(record.lastUsedAt.timeIntervalSince1970)]
         if hasContentColumns {
-            let columns = record.contentFacts?.columnValues
-            values.append(columns.map { .text($0.media) } ?? .null)
-            values.append(columns.map { .text($0.genres) } ?? .null)
-            try database.run("""
-                INSERT INTO artwork (title_key, source, provider, provider_id, file, file_size, width, height, source_stamp, fetched_at,
-                                     expires_at, attempts, user_locked, last_used_at, content_media, content_genres)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(title_key) DO UPDATE SET source=excluded.source, provider=excluded.provider, provider_id=excluded.provider_id,
-                    file=excluded.file, file_size=excluded.file_size, width=excluded.width, height=excluded.height,
-                    source_stamp=excluded.source_stamp, fetched_at=excluded.fetched_at, expires_at=excluded.expires_at,
-                    attempts=excluded.attempts, user_locked=excluded.user_locked, last_used_at=excluded.last_used_at,
-                    content_media=excluded.content_media, content_genres=excluded.content_genres
-                """, values)
-            return
+            let factCols = record.contentFacts?.columnValues
+            columns.append(contentsOf: ["content_media", "content_genres"])
+            values.append(factCols.map { .text($0.media) } ?? .null)
+            values.append(factCols.map { .text($0.genres) } ?? .null)
         }
-        try database.run("""
-            INSERT INTO artwork (title_key, source, provider, provider_id, file, file_size, width, height, source_stamp, fetched_at,
-                                 expires_at, attempts, user_locked, last_used_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(title_key) DO UPDATE SET source=excluded.source, provider=excluded.provider, provider_id=excluded.provider_id,
-                file=excluded.file, file_size=excluded.file_size, width=excluded.width, height=excluded.height,
-                source_stamp=excluded.source_stamp, fetched_at=excluded.fetched_at, expires_at=excluded.expires_at,
-                attempts=excluded.attempts, user_locked=excluded.user_locked, last_used_at=excluded.last_used_at
-            """, values)
+        if hasMatchedTitleColumns {
+            columns.append(contentsOf: ["matched_title", "matched_year"])
+            values.append(Self.nonEmpty(record.matchedTitle).map(SQLiteValue.text) ?? .null)
+            values.append(Self.optional(record.matchedYear))
+        }
+        let colList = columns.joined(separator: ", ")
+        let placeholders = Array(repeating: "?", count: columns.count).joined(separator: ", ")
+        let updates = columns.dropFirst().map { "\($0)=excluded.\($0)" }.joined(separator: ", ")
+        try database.run("INSERT INTO artwork (\(colList)) VALUES (\(placeholders)) ON CONFLICT(title_key) DO UPDATE SET \(updates)", values)
     }
 
     private static func record(from row: [String: SQLiteValue]) -> ArtworkRecord? {
         guard let key = row["title_key"]?.stringValue, let raw = row["source"]?.stringValue, let source = ArtworkSource(rawValue: raw) else { return nil }
+        let matchedYear: Int? = row["matched_year"].flatMap { value in
+            if case .null = value { return nil }
+            return value.intValue.map(Int.init)
+        }
         return ArtworkRecord(titleKey: key, source: source, provider: row["provider"]?.stringValue ?? "", providerID: row["provider_id"]?.stringValue ?? "",
                              fileName: row["file"]?.stringValue ?? "", fileSize: row["file_size"]?.intValue ?? 0,
                              width: Int(row["width"]?.intValue ?? 0), height: Int(row["height"]?.intValue ?? 0), sourceStamp: row["source_stamp"]?.stringValue ?? "",
@@ -768,7 +981,28 @@ public final class ArtworkStore: @unchecked Sendable {
                              expiresAt: row["expires_at"].flatMap { value -> Date? in if case .null = value { return nil }; return value.doubleValue.map { Date(timeIntervalSince1970: $0) } },
                              attempts: Int(row["attempts"]?.intValue ?? 0), userLocked: (row["user_locked"]?.intValue ?? 0) != 0,
                              lastUsedAt: Date(timeIntervalSince1970: row["last_used_at"]?.doubleValue ?? 0),
-                             contentFacts: PosterContentFacts.fromColumns(media: row["content_media"]?.stringValue, genres: row["content_genres"]?.stringValue))
+                             contentFacts: PosterContentFacts.fromColumns(media: row["content_media"]?.stringValue, genres: row["content_genres"]?.stringValue),
+                             matchedTitle: Self.nonEmpty(row["matched_title"]?.stringValue),
+                             matchedYear: matchedYear)
+    }
+
+    static func placement(from row: [String: SQLiteValue]) -> MediaPlacementRecord? {
+        guard let path = row["path"]?.stringValue, !path.isEmpty,
+              let rawRole = row["role"]?.stringValue,
+              let role = MediaPlacementRole(rawValue: rawRole) else { return nil }
+        return MediaPlacementRecord(
+            path: path,
+            role: role,
+            seriesKey: Self.nonEmpty(row["series_key"]?.stringValue),
+            tmdbRef: Self.nonEmpty(row["tmdb_ref"]?.stringValue),
+            updatedAt: Date(timeIntervalSince1970: row["updated_at"]?.doubleValue ?? 0)
+        )
+    }
+
+    private static func nonEmpty(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func identity(from row: [String: SQLiteValue]) -> MediaIdentityRecord? {

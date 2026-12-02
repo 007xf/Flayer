@@ -80,7 +80,8 @@ final class FlayerHomeService {
          classicRecentURLsClearer: @escaping @MainActor () -> Void = {},
          playlistAutosaveClearer: @escaping @MainActor () -> Void = {},
          artworkPlaybackCaptureInvalidator: @escaping @MainActor () -> Void = {},
-         remoteCacheClearer: @escaping @MainActor () -> Void = {}) {
+         remoteCacheClearer: @escaping @MainActor () -> Void = {},
+         probeDuration: (@Sendable (URL) async -> Double?)? = nil) {
         self.library = library
         let preferences = preferences ?? .shared
         let isPassive = isPassive ?? FlayerSnapshotMode.isActive
@@ -93,7 +94,8 @@ final class FlayerHomeService {
         let posters = FlayerPosterStore(artworkStore: artworkStore, resolver: library.artworkResolver,
                                         byteLimit: posterByteLimit ?? FlayerPosterStore.defaultByteLimit, isPassive: isPassive)
         self.posters = posters
-        let detailReader = TitleDetailLocalReader(databaseURL: library.databaseURL, fileExists: builder.fileExists, acceptsRemote: builder.acceptsRemote)
+        let detailReader = TitleDetailLocalReader(databaseURL: library.databaseURL, fileExists: builder.fileExists,
+                                                  acceptsRemote: builder.acceptsRemote, drives: drives)
         let detailDiscoverer = discoverer ?? TitleDetailFolderDiscoverer(
             drives: drives,
             acceptsRemote: builder.acceptsRemote,
@@ -104,7 +106,8 @@ final class FlayerHomeService {
         )
         self.titleDetail = FlayerTitleDetailService(reader: detailReader, discoverer: detailDiscoverer, store: artworkStore, posters: posters, online: online,
                                                    allowsMatching: { preferences.value.onlinePosterMatching },
-                                                   recordsHistory: { preferences.value.persistHistory }, isPassive: isPassive)
+                                                   recordsHistory: { preferences.value.persistHistory }, isPassive: isPassive,
+                                                   drives: drives, probeDuration: probeDuration)
         self.opener = opener
         self.queueWidener = queueWidener
         self.revealer = revealer
@@ -233,6 +236,20 @@ final class FlayerHomeService {
         model.refresh()
     }
 
+    /// 清除手动归类: deletes every `media_placement` row so automatic series/film/special classification applies again.
+    /// Returns `.success(removedCount)` or `.failure(error)` so callers can distinguish a DB error from an empty table.
+    @discardableResult
+    func clearManualPlacements() -> Result<Int, Error> {
+        guard let store = library.artworkStore else { return .failure(ArtworkStoreError.notMigrated) }
+        do {
+            let removed = try store.clearAllPlacements()
+            model.refresh()
+            return .success(removed)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     // MARK: Playback artwork
 
     func artworkPlaybackOpened(_ url: URL) {
@@ -270,6 +287,11 @@ final class FlayerHomeService {
         let playingURL = title.resumeItem.url
         opener(FlayerOpenRequest(source: .url(playingURL), startTime: startTime))
         queueWideningTask?.cancel()
+        // A resumable member film plays alone and never widens into an episode queue (decisions 9 & 12).
+        guard title.resumesMemberFilmKey == nil else {
+            queueWideningTask = nil
+            return
+        }
         let drives = self.drives
         queueWideningTask = Task { [weak self] in
             guard let self else { return }
@@ -295,10 +317,10 @@ final class FlayerHomeService {
         return true
     }
 
-    /// 从最近播放中移除: every file of the title leaves the recent list (see `MediaLibrary.removeFromRecent`); favorites and
-    /// bookmarks are kept.
+    /// 从最近播放中移除: every file of the title (including attached member films) leaves the recent list
+    /// (see `MediaLibrary.removeFromRecent`); favorites and bookmarks are kept.
     func removeFromRecent(_ title: HomeTitle) {
-        library.removeFromRecent(mediaIDs: title.mediaIDs, titleKeys: title.memberKeys)
+        library.removeFromRecent(mediaIDs: title.allMediaIDsWithFilms, titleKeys: title.allMemberKeysWithFilms)
         model.refresh()   // the tile goes away; the other titles keep their posters
     }
 
@@ -329,6 +351,7 @@ final class FlayerHomeService {
         guard let resolver else { return .failure(.posterStoreUnavailable) }
         do { try await resolver.restoreAutomatic(forKey: title.key) } catch { return .failure(.saveFailed) }
         posters.invalidate(key: title.key)
+        model.refresh()
         return .success(())
     }
 
@@ -364,7 +387,9 @@ final class FlayerHomeService {
         } catch {
             return .failure(.noPicture)
         }
+        await resolver.ensureIdentities(for: title.artworkItems, key: title.key)
         posters.invalidate(key: title.key)
+        model.refresh()
         return .success(())
     }
 }

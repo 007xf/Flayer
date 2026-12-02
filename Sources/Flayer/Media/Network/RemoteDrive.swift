@@ -94,6 +94,9 @@ public protocol RemoteDriveResolving: Sendable {
     /// Passive folder listing: lists `folder` only when the owning drive is already ready, never launching
     /// a helper process or prompting. Returns nil when not owned, not ready, or on any error.
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]?
+    /// Passive resolution: resolves `source` only when the owning drive is already ready, never launching
+    /// a helper process or prompting. Returns nil when not owned, not ready, or on any error.
+    func resolveIfReady(_ source: MediaSource) async -> MediaSource?
 }
 
 public extension RemoteDriveResolving {
@@ -113,6 +116,7 @@ public extension RemoteDriveResolving {
         throw URLError(.resourceUnavailable)
     }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
+    func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
 }
 
 public extension RemoteDriveResolving {
@@ -179,6 +183,9 @@ public protocol RemoteDriveProvider: Sendable {
     /// Passive listing: lists `folder` only when already ready without launching helper processes or prompting.
     /// Returns nil when not ready or on any error.
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]?
+    /// Passive resolution: resolves `source` only when already ready without launching helper processes or prompting.
+    /// Returns nil when not ready or on any error.
+    func resolveIfReady(_ source: MediaSource) async -> MediaSource?
     /// The stable, secret-free `MediaSource` that identifies `entry` in the library and caches, built
     /// synchronously without network I/O. Must produce the same identity that `playbackSource(for:)` writes
     /// into playback history.
@@ -215,6 +222,7 @@ public extension RemoteDriveProvider {
     var preparingNote: String? { nil }
     var providerVersion: String? { nil }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
+    func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
     func stableSource(for entry: NetworkShareEntry) -> MediaSource {
         var source = MediaSource(url: entry.url, kind: .url, title: entry.url.deletingPathExtension().lastPathComponent)
         source.driveID = id
@@ -406,6 +414,11 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
     public func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
         guard let provider = owner(of: folder.url) else { return nil }
         return await provider.listIfReady(folder)
+    }
+
+    public func resolveIfReady(_ source: MediaSource) async -> MediaSource? {
+        guard let provider = owner(of: source.url) else { return nil }
+        return await provider.resolveIfReady(source)
     }
 
     func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {

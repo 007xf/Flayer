@@ -135,6 +135,26 @@ struct HomeMatchDialog: View {
         }
     }
 
+    /// Presents the match dialog for a single film row inside a series' `剧场版` group (Decision 13; UI spec).
+    static func presentForFilm(
+        home: FlayerHomeService,
+        initialTitle: String,
+        year: Int?,
+        window: NSWindow?,
+        onChoose: @escaping (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
+    ) async {
+        let backend = HomeMatchModel.Backend(
+            search: { text, y, kind in await home.searchCandidates(title: text, year: y, kind: kind) },
+            poster: { await home.candidatePoster($0, pixelWidth: FlayerMetrics.posterPixelWidth / 2) },
+            choose: onChoose,
+            turnOnMatching: { await home.turnOnOnlineMatching() }
+        )
+        let model = HomeMatchModel(title: initialTitle, year: year, kind: .film, phase: .idle, backend: backend)
+        let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
+            HomeMatchDialog(model: model) { finish($0) }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.lg) {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {

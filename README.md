@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.6.0. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
+Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.6.1. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
 
 <img src="docs/images/en/player.png" width="820" alt="The Flayer playback window in the dark appearance">
 
@@ -48,7 +48,7 @@ The pictures below are rendered from invented sample data. They do not show anyo
 
 Get the disk image from the [Releases](../../releases/latest) page, open it and drag Flayer into Applications.
 
-The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.2 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits-of-060) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
+The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.2 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits-of-061) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
 
 The app is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. To open it:
 
@@ -99,6 +99,6 @@ Files written by others keep their own licences and are listed with their author
 
 ## More documentation
 
-- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits of 0.6.0](docs/USER_GUIDE.md#known-limits-of-060), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
+- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits of 0.6.1](docs/USER_GUIDE.md#known-limits-of-061), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
 - [Keyboard shortcuts](docs/KEYBOARD_SHORTCUTS.md)
 - [Picture effects](docs/PICTURE_EFFECTS.md)

@@ -379,4 +379,54 @@ import Testing
         #expect(await cache.image(for: file, at: 1) != nil)
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [output.lastPathComponent])
     }
+
+    @Test func clearingHistoryKeepsManualPlacementsWhileWipingAutomaticArtworkAndRefusesWritesWhenHistoryOff() throws {
+        let rig = try HomeLibraryRig(label: "placement-privacy")
+        defer { rig.finish() }
+        let library = rig.library
+        let film = try rig.insert("星环战记 Ⅰ 起源.mkv", daysAgo: 1)
+        let store = try #require(library.artworkStore)
+        let path = try #require(MediaLibrary.placementPath(for: film.url))
+        try store.setPlacement(path: path, role: .film, seriesKey: "星环战记|2006", tmdbRef: "9001", persistHistory: true)
+        try store.lockMatch(key: "untitled-film1", provider: "tmdb", providerID: "9001",
+                            matchedTitle: "星环战记 Ⅰ 起源", matchedYear: 2017)
+        let userPic = try ArtworkImageNormalizer.normalize(ArtworkTestSupport.jpeg(width: 200, height: 300, seed: 9))
+        try store.setUserImage(userPic, key: "user-kept")
+
+        let preferences = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("preferences.json"))
+        let home = FlayerHomeService(library: library, preferences: preferences, online: nil)
+        defer { home.model.reader.close() }
+        home.clearPlayHistory()
+
+        // Manual placement survives 清除播放历史 just like user-chosen images, while automatic/online artwork is cleared.
+        let kept = try #require(store.placement(forPath: path))
+        #expect(kept.role == .film && kept.seriesKey == "星环战记|2006" && kept.tmdbRef == "9001")
+        #expect(store.record(forKey: "user-kept")?.source == .user)
+        #expect(store.record(forKey: "untitled-film1") == nil)
+
+        // When persistHistory is off, reads and deletions succeed, while writes of new placements are still refused.
+        preferences.value.persistHistory = false
+        #expect(store.placement(forPath: path) == kept)
+        #expect(throws: ArtworkStoreError.historyOff) {
+            try store.setPlacement(path: path, role: .standalone, persistHistory: preferences.value.persistHistory)
+        }
+        #expect(store.placement(forPath: path) == kept)
+        try store.removePlacement(forPath: path, persistHistory: preferences.value.persistHistory)
+        #expect(store.placement(forPath: path) == nil)
+
+        // Settings › 清除手动归类… deletes every placement row even while persistHistory is off,
+        // returns .success(0) when already empty, and surfaces DB errors as .failure instead of 0.
+        preferences.value.persistHistory = true
+        try store.setPlacement(path: path, role: .film, seriesKey: "星环战记|2006", tmdbRef: "9001", persistHistory: true)
+        preferences.value.persistHistory = false
+        let cleared = try home.clearManualPlacements().get()
+        #expect(cleared == 1 && store.placementCount == 0)
+        #expect(try home.clearManualPlacements().get() == 0)
+        store.close()
+        if case .failure = home.clearManualPlacements() {
+            // Expected: DB error surfaces as .failure rather than misreporting "nothing to clear".
+        } else {
+            Issue.record("clearManualPlacements should return .failure when the database delete fails")
+        }
+    }
 }

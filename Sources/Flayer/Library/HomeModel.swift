@@ -46,6 +46,10 @@ public enum HomeCaption: Equatable, Sendable {
     case year(Int)
     /// A series that is not finished: where it will resume. A missing part is left out.
     case episode(season: Int?, episode: Int?)
+    /// A season-0 special that is not finished: "特别篇", optionally followed by an episode/decimal label or parsed title/tag.
+    case special(episode: Int? = nil, fractionalEpisode: String? = nil, detail: String? = nil)
+    /// A series whose most recently played resumable item is one of its member films: "剧场版 · <film title>".
+    case seriesFilm(title: String)
     /// A series that is finished: how many episodes were played.
     case episodeCount(Int)
 
@@ -55,13 +59,55 @@ public enum HomeCaption: Equatable, Sendable {
         case .year(let year): return String(year)
         case .episode(let season, let episode):
             switch (season, episode) {
+            case let (0?, episode?): return FL("特别篇") + " · " + FL("第 \(episode) 集")
+            case (0?, nil): return FL("特别篇")
             case let (season?, episode?): return FL("第 \(season) 季 · 第 \(episode) 集")
             case let (nil, episode?): return FL("第 \(episode) 集")
             case let (season?, nil): return FL("第 \(season) 季")
             case (nil, nil): return ""
             }
+        case .special(let episode, let fractionalEpisode, let detail):
+            let base = FL("特别篇")
+            if let episode {
+                return base + " · " + FL("第 \(episode) 集")
+            }
+            if let fractionalEpisode, !fractionalEpisode.isEmpty {
+                return base + " · " + FL("第 \(verbatim: fractionalEpisode) 集")
+            }
+            if let detail {
+                let cleaned = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty, cleaned != base, cleaned != "特别篇" {  // l10n-ignore: deduplicates filename tag against localized specials label
+                    return base + " · " + cleaned
+                }
+            }
+            return base
+        case .seriesFilm(let title):
+            let base = FL("剧场版")
+            let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return base }
+            if cleaned.hasPrefix(base) { return cleaned }
+            return base + " · " + cleaned
         case .episodeCount(let count): return count == 1 ? FL("1 集") : FL("\(count) 集")
         }
+    }
+}
+
+/// A film attached to a Home series (automatically by folder/title rules or manually via `media_placement`).
+/// Stored separately from `HomeTitle.items` / `memberKeys` / `artworkItems` so the series key, poster, and TMDB lookup stay episode-only.
+public struct HomeMemberFilm: Equatable, Sendable, Identifiable {
+    public var title: HomeTitle
+    public var isManual: Bool
+    /// Explicit matched title from `artwork.matched_title` when present; nil avoids exposing a raw filename stem.
+    public var matchedTitle: String?
+    /// Explicit matched year from `artwork.matched_year` when present; nil avoids leaking a filename-parsed year.
+    public var matchedYear: Int?
+    public var id: String { title.key }
+
+    public init(title: HomeTitle, isManual: Bool = false, matchedTitle: String? = nil, matchedYear: Int? = nil) {
+        self.title = title
+        self.isManual = isManual
+        self.matchedTitle = matchedTitle
+        self.matchedYear = matchedYear
     }
 }
 
@@ -111,6 +157,10 @@ public struct HomeTitle: Equatable, Sendable, Identifiable {
     public var caption: HomeCaption
     /// The files are on this Mac (the first of them can be shown in Finder).
     public var canReveal: Bool
+    /// Franchise films folded into this series (empty for standalone films). Strictly separate from `items` and `memberKeys`.
+    public var memberFilms: [HomeMemberFilm] = []
+    /// Non-nil when `resumeItem` belongs to one of `memberFilms` (resumed more recently than any resumable episode).
+    public var resumesMemberFilmKey: String? = nil
 
     public var captionText: String { caption.text }
 
@@ -125,13 +175,24 @@ public struct HomeTitle: Equatable, Sendable, Identifiable {
     /// Where "resume" starts: the saved position when the file is resumable, otherwise the start.
     public var resumeStartTime: Double? { resumeItem.isResumable ? resumeItem.resumePosition : nil }
 
-    /// The files in the order the poster resolver looks at them (the file that resumes first, then the most recent).
+    /// The files in the order the poster resolver looks at them (strictly episode-only for series so member films
+    /// never overwrite their own `media_identity.series_key` with the series key).
     public var artworkItems: [ArtworkItem] {
-        let ordered = [resumeItem] + items.filter { $0.id != resumeItem.id }
+        let lead: HomeItem
+        if resumesMemberFilmKey != nil {
+            lead = items.first(where: \.isResumable) ?? items[0]
+        } else {
+            lead = resumeItem
+        }
+        let ordered = [lead] + items.filter { $0.id != lead.id }
         return ordered.prefix(ArtworkIdentifier.maximumItems).map { ArtworkItem(mediaID: $0.id, url: $0.url, libraryTitle: $0.title) }
     }
 
     public var mediaIDs: [Int64] { items.map(\.id) }
+    /// All media ids of the series plus its attached member films (used when removing the whole series tile from Recent).
+    public var allMediaIDsWithFilms: [Int64] { items.map(\.id) + memberFilms.flatMap { $0.title.mediaIDs } }
+    /// All artwork keys of the series plus its attached member films.
+    public var allMemberKeysWithFilms: [String] { memberKeys + memberFilms.flatMap { $0.title.memberKeys } }
 }
 
 // MARK: - Model
@@ -153,6 +214,16 @@ public struct HomeModel: Equatable, Sendable {
     public var isEmpty: Bool { allTitles.isEmpty }
 
     public func title(forKey key: String) -> HomeTitle? { allTitles.first { $0.key == key || $0.memberKeys.contains(key) } }
+
+    /// Looks up a member film folded inside any Home series by its film key.
+    public func memberFilm(forKey key: String) -> (series: HomeTitle, film: HomeMemberFilm)? {
+        for series in allTitles where !series.memberFilms.isEmpty {
+            if let film = series.memberFilms.first(where: { $0.title.key == key || $0.title.memberKeys.contains(key) }) {
+                return (series, film)
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Builder
@@ -180,11 +251,22 @@ public struct HomeModelBuilder: Sendable {
         var row: HomeMediaRow
         var key: String
         var title: String
+        var alternateTitle: String = ""
         var year: Int?
         var season: Int?
         var episode: Int?
         var isSeries: Bool
+        var rawKind: MediaTitleKind = .unknown
         var guess: MediaKindGuess
+        var fractionalEpisode: String? = nil
+        var specialTag: String? = nil
+        var episodeTitle: String? = nil
+        var isSpecial: Bool = false
+        var isSeriesMovie: Bool = false
+        var hasOnlineMatch: Bool = false
+        var matchedTitle: String? = nil
+        var matchedYear: Int? = nil
+        var contentFacts: PosterContentFacts? = nil
     }
 
     private struct Group {
@@ -202,7 +284,15 @@ public struct HomeModelBuilder: Sendable {
         // A film and a series with the same cleaned title (and year) are two titles: the film takes a key of its own.
         let seriesKeys = Set(prepared.filter(\.isSeries).map(\.key))
         for var item in prepared {
-            if !item.isSeries, seriesKeys.contains(item.key), !item.key.hasSuffix(Self.filmKeySuffix) { item.key += Self.filmKeySuffix }
+            if !item.isSeries, seriesKeys.contains(item.key), !item.key.hasSuffix(Self.filmKeySuffix) {
+                if item.row.placement?.role == .film || item.row.placement?.role == .standalone {
+                    // Files manually promoted out of a series folder keep distinct per-file keys so multiple
+                    // promoted files from the same series don't collapse into a single film tile.
+                    item.key = ArtworkIdentifier.fallbackKey(forTitle: item.row.url.isFileURL ? item.row.url.standardizedFileURL.path : item.row.url.absoluteString)
+                } else {
+                    item.key += Self.filmKeySuffix
+                }
+            }
             if let at = index[item.key] {
                 groups[at].items.append(item)
             } else {
@@ -210,7 +300,8 @@ public struct HomeModelBuilder: Sendable {
                 groups.append(Group(key: item.key, members: [item.key], items: [item]))
             }
         }
-        var titles = Self.merged(groups).map(Self.title(from:))
+        let mergedGroups = Self.merged(groups)
+        var titles = Self.foldMemberFilms(from: mergedGroups)
         titles.sort { $0.lastPlayed > $1.lastPlayed }
         if titles.count > Self.maximumTitles { titles = Array(titles.prefix(Self.maximumTitles)) }
         let unfinished = titles.filter(\.isUnfinished)
@@ -231,7 +322,7 @@ public struct HomeModelBuilder: Sendable {
                 MediaPersistence.canonicalWebVideoURL(row.url) == row.url else { return nil }
         let title = row.libraryTitle.isEmpty ? row.url.lastPathComponent : row.libraryTitle
         return Prepared(row: row, key: "network-\(row.mediaID)", title: title, year: nil, season: nil,
-                        episode: nil, isSeries: false, guess: .unknown)
+                        episode: nil, isSeries: false, rawKind: .unknown, guess: .unknown)
     }
 
     static let networkKeyPrefix = "network-"
@@ -265,23 +356,109 @@ public struct HomeModelBuilder: Sendable {
         return !isLegitimateSeriesKeyAlias(storedKey: storedKey, parsed: parsed)
     }
 
+    /// True when a `.name`-sourced `media_identity` row had no episode number and a fresh parse
+    /// now classifies the file as a special (e.g., a decimal recap previously stored as `kind = .episode, season = 1`).
+    /// `.nfo` identities are never healed; user-locked posters keep their locked `seriesKey` and match while
+    /// agreeing with `ArtworkResolver.remember(_:generation:)` on special classification.
+    static func shouldHealStoredSpecialClassification(sourceRaw: String, storedEpisode: Int?,
+                                                      storedKind: MediaTitleKind, storedSeason: Int?,
+                                                      parsed: ParsedMediaTitle) -> Bool {
+        guard sourceRaw == IdentitySource.name.rawValue, storedEpisode == nil, parsed.kind == .special else {
+            return false
+        }
+        return storedKind != .special || storedSeason != parsed.season
+    }
+
     private static func prepare(_ row: HomeMediaRow) -> Prepared {
         let fallbackTitle = row.libraryTitle.isEmpty ? row.url.deletingPathExtension().lastPathComponent : row.libraryTitle
         let parsed = row.url.isFileURL ? MediaTitleParser.parse(url: row.url) : MediaTitleParser.parse(path: row.url.path)
+        let manualRole = row.placement?.role
         if let identity = row.identity,
            !shouldHealStoredIdentity(storedKey: identity.seriesKey, sourceRaw: identity.source, userLocked: identity.userLocked, parsed: parsed) {
-            let title = identity.title.isEmpty ? fallbackTitle : identity.title
+            let lockedTitle = identity.userLocked ? identity.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let baseTitle = identity.title.isEmpty ? fallbackTitle : identity.title
+            let title = (lockedTitle?.isEmpty == false ? lockedTitle! : baseTitle)
+            let year = (identity.userLocked ? identity.matchedYear : nil) ?? identity.year
             var key = identity.seriesKey
-            if key.isEmpty { key = MediaTitleParser.titleKey(title: title, year: identity.year) }
-            if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: title) }
-            return Prepared(row: row, key: key, title: title, year: identity.year, season: identity.season, episode: identity.episode,
-                            isSeries: [.episode, .special, .seriesFolder].contains(identity.kind), guess: identity.guess)
+            if key.isEmpty { key = MediaTitleParser.titleKey(title: baseTitle, year: identity.year) }
+            if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: baseTitle) }
+            let healSpecial = shouldHealStoredSpecialClassification(
+                sourceRaw: identity.source, storedEpisode: identity.episode,
+                storedKind: identity.kind, storedSeason: identity.season, parsed: parsed
+            )
+            let kind = healSpecial ? parsed.kind : identity.kind
+            var season = healSpecial ? parsed.season : identity.season
+            let episode = healSpecial ? parsed.episode : identity.episode
+            var isSeries = [.episode, .special, .seriesFolder].contains(kind)
+            var isSpecial = kind == .special || season == 0
+            if let manualRole {
+                switch manualRole {
+                case .film, .standalone:
+                    isSeries = false
+                    isSpecial = false
+                case .episode:
+                    isSeries = true
+                    isSpecial = false
+                    if season == 0 { season = nil }
+                    if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                case .special:
+                    isSeries = true
+                    isSpecial = true
+                    season = 0
+                    if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                }
+            }
+            let useParsedSpecial = healSpecial || isSpecial
+            let resolvedGuess: MediaKindGuess = {
+                if identity.guess != .unknown { return identity.guess }
+                if identity.userLocked, let facts = identity.contentFacts {
+                    if facts.genreIDs.contains(16) { return .anime }
+                    return facts.media == .movie ? .film : .series
+                }
+                return .unknown
+            }()
+            return Prepared(row: row, key: key, title: title, alternateTitle: identity.alternateTitle, year: year, season: season, episode: episode,
+                            isSeries: isSeries, rawKind: kind, guess: resolvedGuess,
+                            fractionalEpisode: useParsedSpecial && episode == nil ? parsed.fractionalEpisode : nil,
+                            specialTag: useParsedSpecial ? parsed.specialTag : nil,
+                            episodeTitle: useParsedSpecial ? parsed.episodeTitle : nil,
+                            isSpecial: isSpecial,
+                            isSeriesMovie: parsed.isSeriesMovie,
+                            hasOnlineMatch: identity.artworkSource == .online,
+                            matchedTitle: identity.matchedTitle,
+                            matchedYear: identity.matchedYear,
+                            contentFacts: identity.contentFacts)
         }
         let title = parsed.title.isEmpty ? fallbackTitle : parsed.title
         var key = parsed.titleKey
         if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: title) }
-        return Prepared(row: row, key: key, title: title, year: parsed.year, season: parsed.season, episode: parsed.episode,
-                        isSeries: [.episode, .special, .seriesFolder].contains(parsed.kind), guess: parsed.kindGuess)
+        var season = parsed.season
+        var isSeries = [.episode, .special, .seriesFolder].contains(parsed.kind)
+        var isSpecial = parsed.kind == .special || parsed.season == 0
+        if let manualRole {
+            switch manualRole {
+            case .film, .standalone:
+                isSeries = false
+                isSpecial = false
+            case .episode:
+                isSeries = true
+                isSpecial = false
+                if season == 0 { season = nil }
+                if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+            case .special:
+                isSeries = true
+                isSpecial = true
+                season = 0
+                if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+            }
+        }
+        return Prepared(row: row, key: key, title: title, alternateTitle: parsed.alternateTitle ?? "", year: parsed.year, season: season, episode: parsed.episode,
+                        isSeries: isSeries, rawKind: parsed.kind, guess: parsed.kindGuess,
+                        fractionalEpisode: parsed.episode == nil ? parsed.fractionalEpisode : nil,
+                        specialTag: parsed.specialTag,
+                        episodeTitle: parsed.episodeTitle,
+                        isSpecial: isSpecial,
+                        isSeriesMovie: parsed.isSeriesMovie)
     }
 
     /// Keys of the same series that differ only by a year that some files carry and others lack are one title: the files
@@ -308,6 +485,219 @@ public struct HomeModelBuilder: Sendable {
         a.row.lastPlayed != b.row.lastPlayed ? a.row.lastPlayed > b.row.lastPlayed : a.row.mediaID > b.row.mediaID
     }
 
+    private struct SeriesProfile {
+        var titleIndex: Int
+        var key: String
+        var memberKeys: Set<String>
+        var baseKeys: Set<String>
+        var rootKeys: Set<String>
+        var knownTitles: [String]
+        var premiereYear: Int?
+        var contentFacts: PosterContentFacts?
+    }
+
+    /// Evaluates manual placement precedence and automatic membership rules (folder rule + matched-title rule
+    /// with Guards 1-7), folding qualifying films into their parent series' `memberFilms`.
+    private static func foldMemberFilms(from groups: [Group]) -> [HomeTitle] {
+        var built = groups.map(Self.title(from:))
+        var seriesProfiles: [SeriesProfile] = []
+        seriesProfiles.reserveCapacity(groups.count)
+        // Track non-generic bare-season-folder parents (`（2006）星环战记` for `S01/[Group] Hoshi no Wa - 01.mkv`)
+        // and every series group that occupies each directory so only roots uniquely claimed by a single series
+        // are accepted when the file title uses a different script than the folder name.
+        var candidateRootsByProfile: [Int: Set<String>] = [:]
+        var seriesDirectoryOccupants: [String: Set<Int>] = [:]
+
+        for (idx, group) in groups.enumerated() where group.isSeries {
+            let memberKeySet = Set(group.members + [group.key])
+            let baseKeys = Set(memberKeySet.map(SeriesFilmRules.baseKey(of:)).filter { !$0.isEmpty })
+            var rootKeys = Set<String>()
+            var candidateRoots = Set<String>()
+            var knownTitles: [String] = []
+            var seenTitles = Set<String>()
+            func addTitle(_ text: String?) {
+                guard let text else { return }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seenTitles.insert(trimmed).inserted else { return }
+                knownTitles.append(trimmed)
+            }
+            addTitle(built[idx].displayTitle)
+            for item in group.items {
+                if let root = SeriesFilmRules.seriesRootDirectory(forEpisodeURL: item.row.url, seriesBaseKeys: baseKeys) {
+                    let key = SeriesFilmRules.directoryKey(for: root)
+                    rootKeys.insert(key)
+                    seriesDirectoryOccupants[key, default: []].insert(idx)
+                } else if let candidate = SeriesFilmRules.candidateSeasonParentRoot(forEpisodeURL: item.row.url) {
+                    let key = SeriesFilmRules.directoryKey(for: candidate)
+                    candidateRoots.insert(key)
+                    seriesDirectoryOccupants[key, default: []].insert(idx)
+                }
+                // Record ancestor folders (parent, grandparent, and season-parent's parent) so a shared
+                // non-generic folder holding multiple series is never treated as a single series' root.
+                if let parent = SeriesFilmRules.parentDirectory(of: item.row.url) {
+                    seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: parent), default: []].insert(idx)
+                    if let grand = SeriesFilmRules.parentDirectory(of: parent) {
+                        seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: grand), default: []].insert(idx)
+                        if MediaTitleParser.seasonNumber(ofFolderName: parent.lastPathComponent) != nil,
+                           let great = SeriesFilmRules.parentDirectory(of: grand) {
+                            seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: great), default: []].insert(idx)
+                        }
+                    }
+                }
+                addTitle(item.title)
+                addTitle(item.matchedTitle)
+                addTitle(item.alternateTitle)
+            }
+            let premiereYear = group.items.compactMap { $0.matchedYear ?? $0.year }.min() ?? built[idx].year
+            let contentFacts = group.items.compactMap(\.contentFacts).first
+            let profileIdx = seriesProfiles.count
+            if !candidateRoots.isEmpty {
+                candidateRootsByProfile[profileIdx] = candidateRoots
+            }
+            seriesProfiles.append(SeriesProfile(
+                titleIndex: idx,
+                key: group.key,
+                memberKeys: memberKeySet,
+                baseKeys: baseKeys,
+                rootKeys: rootKeys,
+                knownTitles: knownTitles,
+                premiereYear: premiereYear,
+                contentFacts: contentFacts
+            ))
+        }
+        for (profileIdx, candidates) in candidateRootsByProfile {
+            let titleIdx = seriesProfiles[profileIdx].titleIndex
+            for rootKey in candidates {
+                let occupants = seriesDirectoryOccupants[rootKey] ?? []
+                if occupants == [titleIdx] {
+                    seriesProfiles[profileIdx].rootKeys.insert(rootKey)
+                }
+            }
+        }
+        guard !seriesProfiles.isEmpty else { return built }
+
+        func resolveSeriesIndex(forSeriesKey targetKey: String) -> Int? {
+            if let exact = seriesProfiles.first(where: { $0.key == targetKey }) { return exact.titleIndex }
+            if let member = seriesProfiles.first(where: { $0.memberKeys.contains(targetKey) }) { return member.titleIndex }
+            let targetBase = SeriesFilmRules.baseKey(of: targetKey)
+            guard !targetBase.isEmpty else { return nil }
+            let byBase = seriesProfiles.filter { $0.baseKeys.contains(targetBase) }
+            return byBase.count == 1 ? byBase[0].titleIndex : nil
+        }
+
+        var absorbedIndices = Set<Int>()
+        var filmsBySeries: [Int: [HomeMemberFilm]] = [:]
+
+        for (idx, group) in groups.enumerated() where !group.isSeries {
+            let filmTitle = built[idx]
+            // Guard 2: exclude network streams, home videos, and screen recordings.
+            guard !isNetworkKey(group.key),
+                  !group.items.contains(where: { $0.rawKind == .homeVideo || $0.rawKind == .recording }) else {
+                continue
+            }
+
+            // Guard 1: manual placement always wins (latest updatedAt if a multi-file film has multiple placement rows).
+            let filmMatchedTitle = group.items.compactMap(\.matchedTitle).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let filmMatchedYear = group.items.compactMap(\.matchedYear).first
+            let placements = group.items.compactMap(\.row.placement).sorted { $0.updatedAt > $1.updatedAt }
+            if let manual = placements.first {
+                switch manual.role {
+                case .standalone:
+                    continue
+                case .film:
+                    if let targetKey = manual.seriesKey, let seriesIdx = resolveSeriesIndex(forSeriesKey: targetKey) {
+                        filmsBySeries[seriesIdx, default: []].append(HomeMemberFilm(title: filmTitle, isManual: true, matchedTitle: filmMatchedTitle, matchedYear: filmMatchedYear))
+                        absorbedIndices.insert(idx)
+                    }
+                    continue
+                case .episode, .special:
+                    // Handled during prepare (becomes series item) or left untouched if no matching series key.
+                    continue
+                }
+            }
+
+            // Rule A (Decision 1): file directly inside a films folder directly inside a unique series root.
+            let folderMatches = seriesProfiles.filter { profile in
+                group.items.contains { SeriesFilmRules.isFileDirectlyInFilmsFolder(fileURL: $0.row.url, seriesRootKeys: profile.rootKeys) }
+            }
+            if folderMatches.count == 1 {
+                filmsBySeries[folderMatches[0].titleIndex, default: []].append(HomeMemberFilm(title: filmTitle, isManual: false, matchedTitle: filmMatchedTitle, matchedYear: filmMatchedYear))
+                absorbedIndices.insert(idx)
+                continue
+            } else if folderMatches.count > 1 {
+                // Ambiguous across multiple series: stay standalone (Guard 7).
+                continue
+            }
+
+            // Rule B (Decision 2 + Guards 3-7): requires an online match OR parsed isSeriesMovie.
+            let hasOnline = group.items.contains(where: \.hasOnlineMatch)
+            let isSeriesMovie = group.items.contains(where: \.isSeriesMovie)
+            guard hasOnline || isSeriesMovie else { continue }
+
+            let effectiveFilmTitle: String = {
+                if let matched = filmMatchedTitle { return matched }
+                return filmTitle.displayTitle
+            }()
+            let filmYear = group.items.compactMap { $0.matchedYear ?? $0.year }.first ?? filmTitle.year
+            let filmFacts = group.items.compactMap(\.contentFacts).first
+
+            let titleMatches = seriesProfiles.filter { profile in
+                SeriesFilmRules.matchesSeriesByTitle(
+                    filmTitle: effectiveFilmTitle,
+                    filmYear: filmYear,
+                    filmFacts: filmFacts,
+                    seriesTitles: profile.knownTitles,
+                    seriesYear: profile.premiereYear,
+                    seriesFacts: profile.contentFacts
+                )
+            }
+            if titleMatches.count == 1 {
+                filmsBySeries[titleMatches[0].titleIndex, default: []].append(HomeMemberFilm(title: filmTitle, isManual: false, matchedTitle: filmMatchedTitle, matchedYear: filmMatchedYear))
+                absorbedIndices.insert(idx)
+            }
+        }
+
+        // Fold attached films onto their parent series tiles (Decision 9).
+        let profilesByIndex = Dictionary(uniqueKeysWithValues: seriesProfiles.map { ($0.titleIndex, $0) })
+        for (seriesIdx, films) in filmsBySeries {
+            var series = built[seriesIdx]
+            let orderedFilms = films.sorted { $0.title.lastPlayed > $1.title.lastPlayed }
+            series.memberFilms = orderedFilms
+            if let latestFilmPlay = orderedFilms.map(\.title.lastPlayed).max(), latestFilmPlay > series.lastPlayed {
+                series.lastPlayed = latestFilmPlay
+            }
+            let latestResumableMember = orderedFilms.filter(\.title.isUnfinished).max { $0.title.lastPlayed < $1.title.lastPlayed }
+            if let member = latestResumableMember, (!series.isUnfinished || member.title.lastPlayed > series.resumeItem.lastPlayed) {
+                let film = member.title
+                series.resumeItem = film.resumeItem
+                series.resumesMemberFilmKey = film.key
+                series.isUnfinished = true
+                series.isFinished = false
+                series.progress = film.progress
+                series.remainingSeconds = film.remainingSeconds
+                let captionTitle: String = {
+                    if let matched = member.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !matched.isEmpty {
+                        return matched
+                    }
+                    let knownSeriesTitles = profilesByIndex[seriesIdx]?.knownTitles ?? [series.displayTitle]
+                    let descriptor = SeriesFilmRules.parseFilmDescriptor(from: film.resumeItem.url, seriesTitles: knownSeriesTitles)
+                    if !descriptor.isEmpty {
+                        return descriptor.fallbackTitle(prefix: FL("剧场版"))
+                    }
+                    return film.displayTitle
+                }()
+                series.caption = .seriesFilm(title: captionTitle)
+                series.canReveal = film.canReveal
+            } else if !series.isUnfinished && !series.isFinished && orderedFilms.contains(where: { $0.title.isFinished }) {
+                series.isFinished = true
+                series.progress = 1
+            }
+            built[seriesIdx] = series
+        }
+
+        return built.enumerated().filter { !absorbedIndices.contains($0.offset) }.map(\.element)
+    }
+
     private static func title(from group: Group) -> HomeTitle {
         let items = group.items
         let isSeries = group.isSeries
@@ -332,12 +722,30 @@ public struct HomeModelBuilder: Sendable {
         let caption: HomeCaption
         if !isSeries {
             caption = year.map(HomeCaption.year) ?? .none
+        } else if unfinished, resume.season == 0 || (resume.season == nil && resumeEntry.isSpecial) {
+            let detail: String? = {
+                if let episodeTitle = resumeEntry.episodeTitle {
+                    let cleaned = FlayerDisplayText.sanitized(episodeTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty { return cleaned }
+                }
+                return resumeEntry.specialTag
+            }()
+            caption = .special(
+                episode: resume.episode,
+                fractionalEpisode: resume.episode == nil ? resumeEntry.fractionalEpisode : nil,
+                detail: (resume.episode == nil && resumeEntry.fractionalEpisode == nil) ? detail : nil
+            )
         } else if unfinished, resume.season != nil || resume.episode != nil {
             caption = .episode(season: resume.season, episode: resume.episode)
         } else {
             caption = .episodeCount(homeItems.count)
         }
-        return HomeTitle(key: group.key, memberKeys: group.members, displayTitle: items[0].title, kind: isSeries ? .series : .film,
+        // A manually placed film moved into a series as episode/special should not rename the series tile
+        // when it happens to be the most recently played item.
+        let titleSource = isSeries
+            ? (items.first { $0.row.placement == nil } ?? items[0])
+            : items[0]
+        return HomeTitle(key: group.key, memberKeys: group.members, displayTitle: titleSource.title, kind: isSeries ? .series : .film,
                          guess: items.map(\.guess).first { $0 != .unknown } ?? .unknown, year: year, items: homeItems, resumeItem: resume,
                          lastPlayed: homeItems[0].lastPlayed, progress: progress, isFinished: finished, isUnfinished: unfinished,
                          remainingSeconds: remaining, caption: caption, canReveal: resume.url.isFileURL)

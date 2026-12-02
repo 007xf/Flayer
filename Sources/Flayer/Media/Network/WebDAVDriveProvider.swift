@@ -176,6 +176,22 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
         }
     }
 
+    /// Passive resolution: resolves `source` only when already ready without launching helper processes or prompting.
+    public func resolveIfReady(_ source: MediaSource) async -> MediaSource? {
+        guard !Task.isCancelled, active(), availability == .ready, isReadyPassively(),
+              ownership(of: source.url) != nil else { return nil }
+        let client = self.client
+        guard let target = try? await client.resolve(source.url), !Task.isCancelled else { return nil }
+        var resolved = source
+        resolved.url = target.url
+        if resolved.title.isEmpty { resolved.title = source.displayTitle }
+        if target.sendsAuthorization,
+           let header = try? authorization(for: target.url, relativeTo: client.baseURL) {
+            resolved.headers["Authorization"] = header
+        }
+        return resolved
+    }
+
     /// The plain file URL: no header, no secret. Built without network I/O so browsing and playback share one identity.
     public func stableSource(for entry: NetworkShareEntry) -> MediaSource {
         var source = MediaSource(url: entry.url, kind: .url, title: entry.url.deletingPathExtension().lastPathComponent)

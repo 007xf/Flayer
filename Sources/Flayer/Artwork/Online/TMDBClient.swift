@@ -61,6 +61,42 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
 
     func detailCacheDataIsSafe(_ data: Data) -> Bool { data.range(of: Data(secret.reveal().utf8)) == nil }
 
+    /// Searches TMDB v3 with `query`, `language`, optional `page`, `include_adult=false`, and the v3 key confined to the API request.
+    func detailSearchJSON(path: String, query: String, language: String, page: Int = 1,
+                          maySend: @escaping @Sendable () async -> Bool) async throws -> [String: Any]? {
+        guard isAvailable else { throw ArtworkOnlineError.unavailable }
+        var items: [(String, String)] = [("query", query), ("language", language), ("include_adult", "false")]
+        if page > 1 { items.append(("page", String(page))) }
+        items.append(("api_key", secret.reveal()))
+        guard let url = ArtworkURL.make(
+            host: service.apiHost,
+            path: path,
+            query: items
+        ) else {
+            throw ArtworkOnlineError.badResponse
+        }
+        do {
+            let request = ArtworkHTTPRequest(service: service, url: url, headers: ["User-Agent": userAgent, "Accept": "application/json"],
+                                             followsRedirects: false)
+            let response = try await queue.send(request, maySend: maySend)
+            guard detailCacheDataIsSafe(response.body), let result = ArtworkJSON.root(response.body) as? [String: Any] else {
+                throw ArtworkOnlineError.badResponse
+            }
+            return result
+        } catch ArtworkOnlineError.http(404) {
+            return nil
+        } catch ArtworkOnlineError.unauthorized {
+            turnOff()
+            throw ArtworkOnlineError.unavailable
+        } catch let error as ArtworkOnlineError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ArtworkOnlineError.network
+        }
+    }
+
     /// The existing v3 key is confined to the exact TMDB API request. Errors from an injected transport may carry URLs,
     /// so callers of the detail service get only the artwork error vocabulary.
     func detailJSON(path: String, language: String, maySend: @escaping @Sendable () async -> Bool) async throws -> [String: Any]? {

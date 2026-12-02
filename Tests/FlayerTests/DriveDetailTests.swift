@@ -177,6 +177,81 @@ private func detailInput(_ entries: [NetworkShareEntry], clicked: Int, watch: [U
                                                    driveFacts: { _ in "400 MB · 24 分钟 · 修改于 11月18日" })
         #expect(matchedRows[0].caption == "400 MB · 24 分钟 · 修改于 11月18日")
     }
+
+    @Test func driveDetailLeavesFractionalRecapsAndOVAsUntouchedWithoutSpecialsTabOrSeasonZeroCrossMatch() throws {
+        func encodedEntry(_ name: String) -> NetworkShareEntry {
+            var comps = URLComponents(string: "https://drive.example")!
+            comps.path = "/dav/（2006）星环战记/S01/\(name)"
+            return NetworkShareEntry(url: comps.url!, name: name, kind: .media, size: 500_000_000, modified: nil)
+        }
+        let ep1 = encodedEntry("【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv")
+        let ep2 = encodedEntry("【S01】【02】【转折】【HEVC 3840×2160P FLAC】.mkv")
+        let recap = encodedEntry("【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv")
+        let ova = encodedEntry("【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv")
+        let entries = [ep1, ep2, recap, ova]
+
+        let output = try #require(DriveTitleDetailSource.make(detailInput(entries, clicked: 0, folders: ["（2006）星环战记", "S01"])))
+        let local = output.local
+        #expect(local.isDrive && local.kind == .series)
+        #expect(local.files.allSatisfy { !$0.isSpecial && $0.fractionalEpisode == nil && $0.specialTag == nil })
+        #expect(!local.seasons.contains { $0.id == .specials }, "drive detail does not create a .specials season tab")
+
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "8.5 面具之轨迹", overview: "总集篇", airDate: "2006-12-08", runtimeMinutes: 24, still: nil),
+        ])
+        for group in local.seasons {
+            let rows = TitleDetailEpisodes.rows(group: group, local: local, season: group.id == .unnumbered ? season0 : nil, tmdbReady: true, missing: [])
+            if group.id == .unnumbered {
+                #expect(rows.count == 2)
+                #expect(rows.allSatisfy { $0.overview == .none && $0.still == nil }, "drive unnumbered recap/OVA rows never cross-match TMDB Season 0")
+                #expect(rows.contains { $0.title.contains("08.5") } && rows.contains { $0.title.contains("OVA") })
+            }
+        }
+
+        // Directly exercise the `!local.isDrive` gate in `TitleDetailEpisodes.rows` with a `.specials` group
+        // whose files would otherwise match via Tier 2 (8.5), Tier 3 (星之梦境), and Tier 4 (sole unnamed OVA).
+        let still = try #require(TMDBDetailImage(kind: .still, path: "/drive_s0.jpg"))
+        let driveSpecialFiles = [
+            TitleDetailFile(id: -10, url: recap.url, title: recap.name, season: 0, episode: nil,
+                            episodeTitle: "面具 の 轨迹", isSpecial: true, fractionalEpisode: "8.5"),
+            TitleDetailFile(id: -11, url: ova.url, title: "【S01】【OVA】【星之梦境】.mkv", season: 0, episode: nil,
+                            episodeTitle: "星之梦境", isSpecial: true, specialTag: "OVA"),
+        ]
+        let driveSpecialLocal = TitleDetailLocal(
+            titleKey: "drive:star", displayTitle: "星环战记", year: 2006, kind: .series,
+            files: driveSpecialFiles, isDrive: true
+        )
+        let driveSpecialGroup = TitleDetailSeason(id: .specials, episodes: driveSpecialFiles)
+        let multiSeason0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "8.5 面具之轨迹", overview: "总集篇", airDate: "2006-12-08", runtimeMinutes: 24, still: still),
+            .init(number: 2, name: "星之梦境", overview: "梦境特别篇", airDate: "2007-05-01", runtimeMinutes: 25, still: still),
+        ])
+        let blockedMulti = TitleDetailEpisodes.rows(
+            group: driveSpecialGroup, local: driveSpecialLocal, season: multiSeason0, tmdbReady: true, missing: [],
+            tmdbSeasons: [TMDBSeasonSummary(seasonNumber: 0, episodeCount: 2)], tmdbTitles: ["星环战记"]
+        )
+        #expect(blockedMulti.count == 2)
+        #expect(blockedMulti.allSatisfy { $0.overview == .none && $0.still == nil },
+                "!local.isDrive blocks Tier 2 and Tier 3 matching on .specials")
+        #expect(blockedMulti[0].title != "第 8.5 集 · 面具之轨迹" && blockedMulti[1].title == "【S01】【OVA】【星之梦境】.mkv")
+
+        let soleDriveOVA = TitleDetailFile(id: -12, url: ova.url, title: ova.name, season: 0, isSpecial: true, specialTag: "OVA")
+        let soleDriveLocal = TitleDetailLocal(
+            titleKey: "drive:sky", displayTitle: "晴空物语", year: 2007, kind: .series,
+            files: [soleDriveOVA], isDrive: true
+        )
+        let soleDriveGroup = TitleDetailSeason(id: .specials, episodes: [soleDriveOVA])
+        let soleSeason0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "晴空物语 OVA", overview: "夏日特别篇", airDate: "2008-09-26", runtimeMinutes: 42, still: still),
+        ])
+        let blockedSole = TitleDetailEpisodes.rows(
+            group: soleDriveGroup, local: soleDriveLocal, season: soleSeason0, tmdbReady: true, missing: [],
+            tmdbSeasons: [TMDBSeasonSummary(seasonNumber: 0, episodeCount: 1)], tmdbTitles: ["晴空物语"]
+        )
+        #expect(blockedSole.count == 1)
+        #expect(blockedSole[0].title == ova.name && blockedSole[0].overview == .none && blockedSole[0].still == nil,
+                "!local.isDrive blocks Tier 4 matching on .specials")
+    }
 }
 
 @MainActor private func detailYieldUntil(_ condition: () -> Bool) async throws {

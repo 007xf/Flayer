@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Testing
 @testable import Flayer
 
@@ -794,5 +795,858 @@ struct TitleDetailPageModelTests {
         #expect(rows[5].status == .watched)
         #expect(rows[5].caption.contains(FL("另存于 \(verbatim: "Cloud Box")")))
         #expect(rows[5].badges.contains(FL("\(1) 条音轨")) && rows[5].badges.contains(FL("无字幕")))
+    }
+
+    // MARK: - Specials & Season 0 matching
+
+    private func parsedLocalFile(id: Int64, path: String, duration: Double = 0, watched: Bool = false) -> TitleDetailFile {
+        let url = URL(fileURLWithPath: path)
+        let parsed = MediaTitleParser.parse(url: url, maxYear: 2027)
+        let ext = url.pathExtension.lowercased()
+        return TitleDetailFile(
+            id: id,
+            url: url,
+            title: url.deletingPathExtension().lastPathComponent,
+            season: parsed.season,
+            seasonEnd: parsed.seasonEnd,
+            episode: parsed.episode,
+            episodeEnd: parsed.episodeEnd,
+            episodeTitle: parsed.episodeTitle,
+            isSpecial: parsed.kind == .special,
+            fractionalEpisode: parsed.fractionalEpisode,
+            specialTag: parsed.specialTag,
+            duration: duration,
+            watched: watched,
+            technical: .init(container: ext.isEmpty ? nil : ext)
+        )
+    }
+
+    @Test func seriesXEndToEndSpecialsMatchFortyFourTMDBEntriesAndLeaveUnnamedOVAUnmatched() throws {
+        let base = "/private/fixture/动漫/（2006）星环战记/S01"
+        var allFiles: [TitleDetailFile] = (1...25).map { ep in
+            parsedLocalFile(
+                id: Int64(ep),
+                path: String(format: "%@/【S01】【%02d】【起点%02d】【HEVC 3840×2160P FLAC】.mkv", base, ep, ep),
+                watched: ep == 1
+            )
+        }
+        let f85 = parsedLocalFile(id: 101, path: "\(base)/【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv")
+        let f175 = parsedLocalFile(id: 102, path: "\(base)/【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv")
+        let fOVAEmpty = parsedLocalFile(id: 103, path: "\(base)/【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv")
+        let fOVATitled = parsedLocalFile(id: 104, path: "\(base)/【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv")
+        allFiles.append(contentsOf: [f85, f175, fOVAEmpty, fOVATitled])
+
+        let local = TitleDetailLocal(titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+                                     files: allFiles, fileExists: { _ in true })
+        // Season 1 holds strictly episodes 1...25, and nextUp skips specials.
+        let s1 = try #require(local.seasons.first { $0.id == .numbered(1) })
+        #expect(s1.episodes.map(\.episode) == Array(1...25))
+        #expect(local.nextUp?.id == 2 && local.nextUp?.season == 1)
+
+        let specialsGroup = try #require(local.seasons.first { $0.id == .specials })
+        #expect(specialsGroup.episodes.count == 4)
+
+        let still1 = try #require(TMDBDetailImage(kind: .still, path: "/s0e01.jpg"))
+        let still3 = try #require(TMDBDetailImage(kind: .still, path: "/s0e03.jpg"))
+        let still7 = try #require(TMDBDetailImage(kind: .still, path: "/s0e07.jpg"))
+        let still32 = try #require(TMDBDetailImage(kind: .still, path: "/s0e32.jpg"))
+        var tmdbEpisodes: [TMDBEpisodeDetails] = []
+        for n in 1...44 {
+            switch n {
+            case 1:
+                tmdbEpisodes.append(.init(number: 1, name: "8.5 面具之轨迹", overview: "前半总集回顾", airDate: "2006-12-08", runtimeMinutes: 24, still: still1))
+            case 3:
+                tmdbEpisodes.append(.init(number: 3, name: "17.5 面具之真相", overview: "中段总集回顾", airDate: "2007-02-16", runtimeMinutes: 24, still: still3))
+            case 7:
+                tmdbEpisodes.append(.init(number: 7, name: "广播剧：Stage 8.75 泳池", overview: "泳池广播剧", airDate: "2007-03-01", runtimeMinutes: 6, still: still7))
+            case 32:
+                tmdbEpisodes.append(.init(number: 32, name: "星之梦境", overview: "梦境特别篇剧情", airDate: "2008-04-25", runtimeMinutes: 25, still: still32))
+            default:
+                tmdbEpisodes.append(.init(number: n, name: "花絮短片 \(n)", overview: "短片 \(n)", airDate: "2007-05-01", runtimeMinutes: 5, still: nil))
+            }
+        }
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: tmdbEpisodes)
+        let summaries = [
+            TMDBSeasonSummary(seasonNumber: 0, episodeCount: 44),
+            TMDBSeasonSummary(seasonNumber: 1, episodeCount: 25),
+        ]
+
+        let rows = FlayerL10n.$override.withValue(.zhHans) {
+            TitleDetailEpisodes.rows(
+                group: specialsGroup, local: local, season: season0, tmdbReady: true, missing: [],
+                tmdbSeasons: summaries, tmdbTitles: ["星环战记"], locale: Locale(identifier: "zh_CN")
+            )
+        }
+        #expect(rows.count == 4)
+
+        let row85 = try #require(rows.first { $0.id == 101 })
+        #expect(row85.title == "第 8.5 集 · 面具之轨迹")
+        #expect(row85.still == still1 && row85.overview == .text("前半总集回顾"))
+        #expect(row85.caption.contains("24 分钟") && row85.caption.contains("2006") && row85.badges.isEmpty)
+
+        let row175 = try #require(rows.first { $0.id == 102 })
+        #expect(row175.title == "第 17.5 集 · 面具之真相")
+        #expect(row175.still == still3 && row175.overview == .text("中段总集回顾") && row175.badges.isEmpty)
+
+        let rowDream = try #require(rows.first { $0.id == 104 })
+        #expect(rowDream.title == "星之梦境")
+        #expect(rowDream.still == still32 && rowDream.overview == .text("梦境特别篇剧情") && rowDream.badges.isEmpty)
+        FlayerL10n.$override.withValue(.zhHans) {
+            #expect(TitleDetailEpisodes.playLabel(for: rowDream) == "播放 星之梦境")
+        }
+
+        let rowOVA = try #require(rows.first { $0.id == 103 })
+        #expect(rowOVA.title == "OVA" && !rowOVA.title.contains("【"))
+        #expect(rowOVA.caption == "【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv")
+        #expect(rowOVA.badges == ["MKV"] && rowOVA.overview == .none && rowOVA.still == nil)
+    }
+
+    @Test func seriesYSoleUnnamedOVAMatchesViaTierFour() throws {
+        let base = "/private/fixture/动漫/（2007）晴空物语"
+        var files: [TitleDetailFile] = (1...24).map { ep in
+            parsedLocalFile(id: Int64(ep), path: String(format: "%@/【S01】【%02d】【第%02d章】【HEVC 3840×2160 FLAC】.mkv", base, ep, ep))
+        }
+        let ova = parsedLocalFile(id: 201, path: "\(base)/【S01】【OVA】【】【HEVC 3840×2160 FLAC】.mkv")
+        files.append(ova)
+
+        let local = TitleDetailLocal(titleKey: "晴空物语|2007", displayTitle: "晴空物语", year: 2007, kind: .series,
+                                     files: files, fileExists: { _ in true })
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        let still = try #require(TMDBDetailImage(kind: .still, path: "/y_ova.jpg"))
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "晴空物语 OVA", overview: "夏日特别篇", airDate: "2008-09-26", runtimeMinutes: 42, still: still),
+        ])
+        let rows = FlayerL10n.$override.withValue(.zhHans) {
+            TitleDetailEpisodes.rows(
+                group: specials, local: local, season: season0, tmdbReady: true, missing: [],
+                tmdbSeasons: [TMDBSeasonSummary(seasonNumber: 0, episodeCount: 1)],
+                tmdbTitles: ["晴空物语"], locale: Locale(identifier: "zh_CN")
+            )
+        }
+        #expect(rows.count == 1)
+        #expect(rows[0].title == "晴空物语 OVA")
+        #expect(rows[0].still == still && rows[0].overview == .text("夏日特别篇") && rows[0].badges.isEmpty)
+        #expect(rows[0].caption.contains("42 分钟") && rows[0].caption.contains("2008"))
+        FlayerL10n.$override.withValue(.zhHans) {
+            #expect(TitleDetailEpisodes.playLabel(for: rows[0]) == "播放 晴空物语 OVA")
+        }
+    }
+
+    @Test func specialMatcherAntiFalseMatchGuardsAndCustomTierExtensibility() {
+        func specialFile(_ id: Int64, ep: Int? = nil, end: Int? = nil, frac: String? = nil, title: String? = nil, tag: String? = nil) -> TitleDetailFile {
+            TitleDetailFile(id: id, url: URL(fileURLWithPath: "/private/fixture/Show/s\(id).mkv"), title: "s\(id)",
+                            season: 0, episode: ep, episodeEnd: end, episodeTitle: title, isSpecial: true,
+                            fractionalEpisode: frac, specialTag: tag)
+        }
+        func ep(_ n: Int, _ name: String) -> TMDBEpisodeDetails {
+            TMDBEpisodeDetails(number: n, name: name, overview: nil, airDate: nil, runtimeMinutes: nil, still: nil)
+        }
+
+        // Tier 1: exact wins over range; two identical unmerged files tie and claim nothing.
+        let t1Range = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, ep: 1), specialFile(2, ep: 1, end: 2)],
+            episodes: [ep(1, "SP 1")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(t1Range[1]?.number == 1 && t1Range[2] == nil)
+
+        let t1Tie = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, ep: 1), specialFile(2, ep: 1)],
+            episodes: [ep(1, "SP 1")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(t1Tie.isEmpty)
+
+        // Tier 2 boundaries: 8.5 never matches 8.75, 18.5, 85, 8, v1.8.5, 2006.8.5, 8.5.1, 2.0, 08.05.
+        let nonMatchingNames = [
+            "广播剧：Stage 8.75 泳池", "18.5 特别篇", "第 85 话", "第 8 话",
+            "v1.8.5 修订", "2006.8.5 广播", "8.5.1 补丁", "2.0 音轨版", "08.05 访谈",
+        ]
+        let boundaryEpisodes = nonMatchingNames.enumerated().map { ep($0.offset + 1, $0.element) }
+        let boundaryMatch = TitleDetailSpecialMatcher.match(
+            files: [specialFile(10, frac: "8.5")],
+            episodes: boundaryEpisodes, expectedSeasonCount: boundaryEpisodes.count, seriesTitles: ["Show"]
+        )
+        #expect(boundaryMatch.isEmpty, "strict numeric boundaries reject every near-miss")
+
+        // Full-width decimal token matches 8.5.
+        let fullWidthMatch = TitleDetailSpecialMatcher.match(
+            files: [specialFile(10, frac: "8.5")],
+            episodes: [ep(1, "８．５ 面具之轨迹")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(fullWidthMatch[10]?.number == 1)
+
+        // Tier 2 many-to-one tie vs title-disambiguated winner.
+        let t2Tie = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5"), specialFile(2, frac: "8.5")],
+            episodes: [ep(1, "8.5 面具之轨迹")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(t2Tie.isEmpty)
+
+        let t2Win = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5"), specialFile(2, frac: "8.5", title: "面具 の 轨迹")],
+            episodes: [ep(1, "8.5 面具之轨迹")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(t2Win[2]?.number == 1 && t2Win[1] == nil)
+
+        // Tier 2 one-to-many ambiguity vs disambiguation by episodeTitle.
+        let two85 = [ep(1, "8.5 第一章回忆"), ep(2, "8.5 第二章回忆")]
+        let t2Ambig = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5")], episodes: two85, expectedSeasonCount: 2, seriesTitles: ["Show"]
+        )
+        #expect(t2Ambig.isEmpty)
+        let t2Disambig = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5", title: "第一章回忆")], episodes: two85, expectedSeasonCount: 2, seriesTitles: ["Show"]
+        )
+        #expect(t2Disambig[1]?.number == 1)
+
+        // Fractional file with title must NOT match a different fractional episode via Tier 3.
+        let t3CrossFrac = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5", title: "泳池派对")],
+            episodes: [ep(7, "8.75 泳池派对")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        )
+        #expect(t3CrossFrac.isEmpty)
+
+        // Tier 3 guards: bare generic tags, installment markers, digits, short titles, Traditional/Simplified, の↔之.
+        for generic in ["OVA", "SP", "特别篇", "Recap", "123", "星", "abc"] {
+            let m = TitleDetailSpecialMatcher.match(
+                files: [specialFile(1, title: generic)],
+                episodes: [ep(1, generic), ep(2, "其他")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+            )
+            #expect(m.isEmpty, "generic/short title '\(generic)' must never match in Tier 3")
+        }
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "星之梦境 上")],
+            episodes: [ep(1, "星之梦境 下")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+        ).isEmpty)
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "星之梦境 前篇")],
+            episodes: [ep(1, "星之梦境 后篇")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+        ).isEmpty)
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "OVA 1")],
+            episodes: [ep(1, "OVA 2")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+        ).isEmpty)
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "Star Dream Part 1")],
+            episodes: [ep(1, "Star Dream Part 2")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+        ).isEmpty)
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "Star Dream I")],
+            episodes: [ep(1, "Star Dream II")], expectedSeasonCount: 2, seriesTitles: ["Show"]
+        ).isEmpty)
+
+        // Traditional/Simplified, Hanzi-bounded の↔之, prefix stripping, and segment match all succeed.
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "星之夢境"), specialFile(2, title: "面具 の 轨迹")],
+            episodes: [ep(10, "星环战记 OVA：星之梦境"), ep(11, "特典：面具之轨迹")],
+            expectedSeasonCount: 2, seriesTitles: ["星环战记"]
+        ).mapValues(\.number) == [1: 10, 2: 11])
+
+        // Tier 3 tie leaves both unmatched.
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "星之梦境"), specialFile(2, title: "星之梦境")],
+            episodes: [ep(1, "星之梦境")], expectedSeasonCount: 1, seriesTitles: ["Show"]
+        ).isEmpty)
+
+        // Real Tier 3 conflict (A exact on X and fuzzy on Y; B fuzzy on X only): A strictly wins X, B stays unmatched.
+        let strictWinnerOnly = TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "星环战记梦境篇"), specialFile(2, title: "星环战记梦境章")],
+            episodes: [ep(1, "星环战记梦境篇"), ep(2, "星环战记梦影篇")],
+            expectedSeasonCount: 2, seriesTitles: ["Show"]
+        )
+        #expect(strictWinnerOnly.mapValues(\.number) == [1: 1])
+
+        // Real Tier 3 conflict exercising `allowsReassignment`:
+        // File 1 is exact (1.0) on Ep #1; File 2 is segment-exact (0.95) on Ep #1 and fuzzy (6/7 ≈ 0.857) on Ep #2.
+        // Pass 1: both prefer Ep #1 (0.95 - 0.857 >= 0.05), File 1 strictly wins Ep #1 (1.0 - 0.95 >= 0.05).
+        // Pass 2 (only when allowsReassignment == true): File 2 reassigns to its remaining unclaimed Ep #2.
+        let conflictFiles = [specialFile(1, title: "总章：星环战记梦境篇"), specialFile(2, title: "星环战记梦境篇")]
+        let conflictEpisodes = [ep(1, "总章：星环战记梦境篇"), ep(2, "星环战记梦影篇")]
+        let reassign = TitleDetailSpecialMatcher.match(
+            files: conflictFiles,
+            episodes: conflictEpisodes,
+            expectedSeasonCount: 2, seriesTitles: ["Show"]
+        )
+        #expect(reassign.mapValues(\.number) == [1: 1, 2: 2])
+
+        var noReassignTier = TitleDetailSpecialMatcher.episodeTitleTier
+        noReassignTier.rule.allowsReassignment = false
+        let withoutReassign = TitleDetailSpecialMatcher.match(
+            files: conflictFiles,
+            episodes: conflictEpisodes,
+            expectedSeasonCount: 2, seriesTitles: ["Show"],
+            tiers: [noReassignTier]
+        )
+        #expect(withoutReassign.mapValues(\.number) == [1: 1], "disabling allowsReassignment leaves the displaced file unmatched")
+
+        // Tier 4 guards.
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, tag: "OVA"), specialFile(2, tag: "OVA")],
+            episodes: [ep(1, "晴空物语 OVA")], expectedSeasonCount: 1, seriesTitles: ["晴空物语"]
+        ).isEmpty, "2 unnamed OVAs vs 1 TMDB special -> neither matches")
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, title: "幕后花絮")],
+            episodes: [ep(1, "晴空物语 OVA")], expectedSeasonCount: 1, seriesTitles: ["晴空物语"]
+        ).isEmpty, "named special with non-matching title never force-matches in Tier 4")
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, frac: "8.5")],
+            episodes: [ep(1, "晴空物语 OVA")], expectedSeasonCount: 1, seriesTitles: ["晴空物语"]
+        ).isEmpty, "fractional file never force-matches unrelated sole special")
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, ep: 2)],
+            episodes: [ep(1, "晴空物语 OVA")], expectedSeasonCount: 1, seriesTitles: ["晴空物语"]
+        ).isEmpty, "explicit S00E02 never force-matches #1 in Tier 4")
+        #expect(TitleDetailSpecialMatcher.match(
+            files: [specialFile(1, tag: "OVA")],
+            episodes: [ep(1, "晴空物语 OVA")], expectedSeasonCount: 2, seriesTitles: ["晴空物语"]
+        ).isEmpty, "expectedSeasonCount > 1 blocks Tier 4")
+
+        // Extensibility: a 5th custom candidate-edge tier appends cleanly without mutating the matcher engine.
+        let customTier = TitleDetailSpecialMatcher.Tier(
+            rule: .init(perFileMargin: 0.1, perEpisodeMargin: 0.1),
+            candidates: { context, state in
+                guard let f = state.remainingFiles(from: context.files).first(where: { $0.id == 99 }),
+                      let e = state.unclaimedEpisodes(from: context.episodes).first(where: { $0.number == 7 }) else { return [] }
+                return [.init(fileID: f.id, episodeNumber: e.number, score: 1.0)]
+            }
+        )
+        let extended = TitleDetailSpecialMatcher.match(
+            files: [specialFile(99, tag: "OVA"), specialFile(100, tag: "OVA")],
+            episodes: [ep(7, "Extra A"), ep(8, "Extra B")],
+            expectedSeasonCount: 2, seriesTitles: ["Show"],
+            tiers: TitleDetailSpecialMatcher.defaultTiers + [customTier]
+        )
+        #expect(extended.mapValues(\.number) == [99: 7])
+    }
+
+    @Test func unmatchedSpecialFormattingLocalizationAndNoVerbatimCaptionDuplication() throws {
+        let driveURL = try #require(URL(string: "http://127.0.0.1:18688/Show/dream.mkv"))
+        struct FakeDrives: RemoteDriveResolving {
+            func owns(_ url: URL) -> Bool { url.host == "127.0.0.1" }
+            func driveID(of url: URL) -> String? { owns(url) ? "d1" : nil }
+            func displayName(of url: URL) -> String? { owns(url) ? "演示网盘" : nil }
+            func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+        }
+        let files = [
+            TitleDetailFile(id: 1, url: URL(fileURLWithPath: "/private/fixture/Show/【S01】【08.5】【面具 の 轨迹】.mkv"),
+                            title: "【S01】【08.5】【面具 の 轨迹】", season: 0, episodeTitle: "面具 の 轨迹",
+                            isSpecial: true, fractionalEpisode: "8.5", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 2, url: URL(fileURLWithPath: "/private/fixture/Show/09.5.mkv"),
+                            title: "09.5", season: 0, isSpecial: true, fractionalEpisode: "9.5", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 3, url: driveURL, title: "星之梦境", season: 0, episodeTitle: "星之梦境",
+                            isSpecial: true, specialTag: "OVA", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 4, url: URL(fileURLWithPath: "/private/fixture/Show/【S01】【OVA】【】.mkv"),
+                            title: "【S01】【OVA】【】", season: 0, isSpecial: true, specialTag: "OVA", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 5, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/a1b2c3d4e5f6.mkv"),
+                            title: "a1b2c3d4e5f6", season: 0, isSpecial: true, technical: .init(container: "mkv")),
+        ]
+        let local = TitleDetailLocal(titleKey: "show", displayTitle: "Show", kind: .series, files: files, fileExists: { _ in true })
+        let group = try #require(local.seasons.first { $0.id == .specials })
+
+        FlayerL10n.$override.withValue(.zhHans) {
+            let rows = TitleDetailEpisodes.rows(group: group, local: local, season: nil, tmdbReady: false, missing: [], drives: FakeDrives())
+            #expect(rows.first { $0.id == 1 }?.title == "第 8.5 集 · 面具 の 轨迹")
+            #expect(rows.first { $0.id == 2 }?.title == "第 9.5 集")
+            let dreamRow = rows.first { $0.id == 3 }
+            #expect(dreamRow?.title == "星之梦境")
+            #expect(dreamRow?.caption == "演示网盘", "omits displayFileName when verbatim equal to row.title")
+            #expect(rows.first { $0.id == 4 }?.title == "OVA")
+            #expect(rows.first { $0.id == 4 }?.caption == "【S01】【OVA】【】.mkv")
+            #expect(rows.first { $0.id == 5 }?.title == "特别篇")
+            #expect(rows.allSatisfy { $0.overview == .none })
+        }
+        FlayerL10n.$override.withValue(.en) {
+            let rows = TitleDetailEpisodes.rows(group: group, local: local, season: nil, tmdbReady: false, missing: [], drives: FakeDrives())
+            #expect(rows.first { $0.id == 1 }?.title == "Episode 8.5 · 面具 の 轨迹")
+            #expect(rows.first { $0.id == 2 }?.title == "Episode 9.5")
+            #expect(rows.first { $0.id == 5 }?.title == "Specials")
+        }
+    }
+
+    @Test func specialMatcherPropertyInvariants() {
+        struct SeededPRNG {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return state
+            }
+            mutating func int(in range: Range<Int>) -> Int {
+                range.lowerBound + Int(next() % UInt64(range.count))
+            }
+            mutating func shuffle<T>(_ array: [T]) -> [T] {
+                var copy = array
+                guard copy.count > 1 else { return copy }
+                for i in stride(from: copy.count - 1, through: 1, by: -1) {
+                    let j = int(in: 0..<(i + 1))
+                    copy.swapAt(i, j)
+                }
+                return copy
+            }
+        }
+
+        let defaultSeed: UInt64 = 0x5EED_0061
+        let seed = ProcessInfo.processInfo.environment["FLAYER_SPECIAL_MATCHER_SEED"].flatMap(UInt64.init) ?? defaultSeed
+        var rng = SeededPRNG(state: seed)
+
+        let titlePool = ["星之梦境", "面具之轨迹", "面具 の 轨迹", "面具之真相", "夏日泳池", "星之夢境", "幕后花絮", "Dream Epilogue", "Behind the Scenes", "OVA", "SP", "A"]
+        let fracPool = ["0.5", "4.5", "8.5", "8.75", "12.5", "17.5", "18.5"]
+
+        for trial in 0..<200 {
+            let fileCount = rng.int(in: 0..<21)
+            let epCount = rng.int(in: 0..<31)
+
+            var files: [TitleDetailFile] = []
+            for i in 0..<fileCount {
+                let kind = rng.int(in: 0..<5)
+                let epNum: Int? = kind == 0 ? rng.int(in: 1..<15) : nil
+                let frac: String? = kind == 1 ? fracPool[rng.int(in: 0..<fracPool.count)] : nil
+                let title: String? = (kind == 2 || (kind == 1 && rng.int(in: 0..<2) == 0)) ? titlePool[rng.int(in: 0..<titlePool.count)] : nil
+                let tag: String? = kind == 3 ? "OVA" : nil
+                files.append(TitleDetailFile(
+                    id: Int64(i + 1),
+                    url: URL(fileURLWithPath: "/private/fixture/Show/f\(i + 1).mkv"),
+                    title: "f\(i + 1)",
+                    season: 0,
+                    episode: epNum,
+                    episodeTitle: title,
+                    isSpecial: true,
+                    fractionalEpisode: frac,
+                    specialTag: tag
+                ))
+            }
+
+            var episodes: [TMDBEpisodeDetails] = []
+            for n in 1..<(epCount + 1) {
+                let style = rng.int(in: 0..<4)
+                let name: String
+                switch style {
+                case 0: name = "\(fracPool[rng.int(in: 0..<fracPool.count)]) \(titlePool[rng.int(in: 0..<titlePool.count)])"
+                case 1: name = "星环战记 OVA：\(titlePool[rng.int(in: 0..<titlePool.count)])"
+                case 2: name = titlePool[rng.int(in: 0..<titlePool.count)]
+                default: name = "Stage \(fracPool[rng.int(in: 0..<fracPool.count)]) 特典 \(n)"
+                }
+                episodes.append(TMDBEpisodeDetails(number: n, name: name, overview: nil, airDate: nil, runtimeMinutes: nil, still: nil))
+            }
+
+            let expected = epCount > 0 ? epCount : nil
+            let result = TitleDetailSpecialMatcher.match(files: files, episodes: episodes, expectedSeasonCount: expected, seriesTitles: ["星环战记"])
+            let mapNumbers = result.mapValues(\.number)
+
+            // 1. 1-to-1 injection: no TMDB episode number assigned to two distinct files.
+            #expect(Set(mapNumbers.values).count == mapNumbers.count, "seed \(seed) trial \(trial): 1-to-1 violated")
+
+            // 2. Permutation invariance: shuffling files and episodes gives the exact same assignment map.
+            let shuffledResult = TitleDetailSpecialMatcher.match(
+                files: rng.shuffle(files),
+                episodes: rng.shuffle(episodes),
+                expectedSeasonCount: expected,
+                seriesTitles: ["星环战记"]
+            ).mapValues(\.number)
+            #expect(shuffledResult == mapNumbers, "seed \(seed) trial \(trial): permutation invariance violated")
+
+            // 3. Boundary soundness: a Tier 2 match never pairs a.b with c.d where canonical(a.b) != canonical(c.d).
+            let tier2Only = TitleDetailSpecialMatcher.match(
+                files: files, episodes: episodes, expectedSeasonCount: expected, seriesTitles: ["星环战记"],
+                tiers: [TitleDetailSpecialMatcher.fractionalNumberTier]
+            )
+            let filesByID = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0) })
+            for (fileID, matchedEp) in tier2Only {
+                let frac = filesByID[fileID]?.fractionalEpisode
+                let epTokens = matchedEp.name.map(TitleDetailSpecialMatcher.extractFractionalTokens(from:)) ?? []
+                #expect(frac != nil && epTokens.contains(frac!), "seed \(seed) trial \(trial): Tier 2 boundary violated")
+            }
+            for (fileID, matchedEp) in result {
+                if let frac = filesByID[fileID]?.fractionalEpisode {
+                    let epTokens = matchedEp.name.map(TitleDetailSpecialMatcher.extractFractionalTokens(from:)) ?? []
+                    #expect(epTokens.isEmpty || epTokens.contains(frac), "seed \(seed) trial \(trial): fractional cross-match violated")
+                }
+            }
+        }
+
+        // 4. Drive isolation: local.isDrive == true never runs special matching.
+        let driveLocal = TitleDetailLocal(
+            titleKey: "drive:1", displayTitle: "晴空物语", year: 2007, kind: .series,
+            files: [TitleDetailFile(id: -1, url: URL(string: "https://drive.example/dav/ova.mkv")!, title: "【S01】【OVA】【】.mkv",
+                                    season: 0, isSpecial: false)],
+            isDrive: true
+        )
+        let driveGroup = TitleDetailSeason(id: .specials, episodes: driveLocal.files)
+        let soleSeason0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [.init(number: 1, name: "晴空物语 OVA", overview: "x", airDate: nil, runtimeMinutes: 24, still: nil)])
+        let driveRows = TitleDetailEpisodes.rows(group: driveGroup, local: driveLocal, season: soleSeason0, tmdbReady: true, missing: [])
+        #expect(driveRows.count == 1 && driveRows[0].title == "【S01】【OVA】【】.mkv" && driveRows[0].overview == .none)
+    }
+
+    @Test @MainActor func seasonZeroLoadsLazilyOnSelectionAndSkipsEagerStillPrefetch() async throws {
+        actor RecordingTransport: ArtworkTransport {
+            let responses: [String: ArtworkHTTPResponse]
+            private(set) var paths: [String] = []
+            private(set) var imagePaths: [String] = []
+            init(_ responses: [String: ArtworkHTTPResponse]) { self.responses = responses }
+            func send(_ request: ArtworkHTTPRequest) async throws -> ArtworkHTTPResponse {
+                paths.append(request.url.path)
+                if request.isImage { imagePaths.append(request.url.path) }
+                return responses[request.url.path] ?? ArtworkHTTPResponse(status: 404)
+            }
+        }
+
+        let rig = try HomeLibraryRig(label: "lazy-season-zero")
+        defer { rig.finish() }
+        let s01Dir = rig.root.appendingPathComponent("动漫/（2006）星环战记/S01", isDirectory: true)
+        try FileManager.default.createDirectory(at: s01Dir, withIntermediateDirectories: true)
+        let ep1Name = "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv"
+        let r85Name = "【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv"
+        try Data([0x00]).write(to: s01Dir.appendingPathComponent(ep1Name))
+        try Data([0x00]).write(to: s01Dir.appendingPathComponent(r85Name))
+
+        _ = try rig.insert(ep1Name, daysAgo: 1, duration: 1_440, position: 300, folder: s01Dir.path)
+        _ = try rig.insert(r85Name, daysAgo: 2, duration: 1_440, folder: s01Dir.path)
+
+        let artworkStore = try #require(rig.library.artworkStore)
+        let sampleArtwork = try ArtworkImageNormalizer.normalize(ArtworkTestSupport.jpeg(width: 300, height: 450))
+        try artworkStore.store(sampleArtwork, key: "星环战记|2006", source: .online, provider: "tmdb", providerID: "1234",
+                               contentFacts: PosterContentFacts(media: .tv, genreIDs: []))
+
+        let season0Episodes: [[String: Any]] = (1...12).map { n in
+            ["episode_number": n, "name": n == 1 ? "8.5 面具之轨迹" : "短片 \(n)", "overview": "简介", "air_date": "2006-12-08", "runtime": 24, "still_path": "/s0_\(n).jpg"]
+        }
+        let responses: [String: ArtworkHTTPResponse] = [
+            "/3/tv/1234": ArtworkHTTPResponse(status: 200, body: FakeArtworkTransport.json([
+                "id": 1234, "name": "星环战记", "original_language": "ja", "first_air_date": "2006-10-05",
+                "seasons": [["season_number": 0, "episode_count": 12], ["season_number": 1, "episode_count": 25]]
+            ])),
+            "/3/tv/1234/credits": ArtworkHTTPResponse(status: 200, body: FakeArtworkTransport.json(["cast": [], "crew": []])),
+            "/3/tv/1234/season/1": ArtworkHTTPResponse(status: 200, body: FakeArtworkTransport.json([
+                "season_number": 1, "episodes": [["episode_number": 1, "name": "起点", "overview": "第一集", "still_path": "/s1_1.jpg"]]
+            ])),
+            "/3/tv/1234/season/0": ArtworkHTTPResponse(status: 200, body: FakeArtworkTransport.json([
+                "season_number": 0, "episodes": season0Episodes
+            ])),
+        ]
+        let transport = RecordingTransport(responses)
+        let online = OnlineArtworkService(transport: transport, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
+                                          isSwitchOn: { true }, isolated: false, minimumInterval: 0)
+        let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
+        prefs.value.onlinePosterMatching = true
+        prefs.value.persistHistory = true
+
+        let home = FlayerHomeService(
+            library: rig.library, preferences: prefs, online: online,
+            builder: HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false }),
+            isPassive: false
+        )
+        await home.model.refreshAndWait()
+        let title = try #require(home.model.model.allTitles.first)
+
+        struct SeasonWaitTimeoutError: Error {}
+
+        func waitForSeason(_ number: Int, on model: TitleDetailModel, timeout: Duration = .seconds(5)) async throws {
+            if model.completedSeasonLoads.contains(number) { return }
+            var cancellable: AnyCancellable?
+            var timeoutTask: Task<Void, Never>?
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                var resumed = false
+                cancellable = model.$completedSeasonLoads.sink { loaded in
+                    guard !resumed, loaded.contains(number) else { return }
+                    resumed = true
+                    timeoutTask?.cancel()
+                    continuation.resume()
+                }
+                timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: timeout)
+                    guard !resumed else { return }
+                    resumed = true
+                    cancellable?.cancel()
+                    continuation.resume(throwing: SeasonWaitTimeoutError())
+                }
+            }
+            _ = cancellable
+            timeoutTask?.cancel()
+        }
+
+        // 1. Opening on Season 1 fetches Season 1 (and prefetches its still), NOT Season 0.
+        let model = TitleDetailModel(title: title, home: home)
+        await model.run()
+        try await waitForSeason(1, on: model)
+        #expect(model.selectedSeason == .numbered(1))
+        #expect(model.seasonData[1] != nil)
+        #expect(model.seasonData[0] == nil)
+        #expect(model.requestedImageEntries.contains { $0.path == "/s1_1.jpg" }, "Season 1 still prefetch remains active")
+        #expect(!model.requestedSeasonNumbers.contains(0), "Season 0 must stay lazy until selected")
+        let pathsBefore = await transport.paths
+        #expect(!pathsBefore.contains("/3/tv/1234/season/0"), "Season 0 must stay lazy until selected")
+
+        // 2. Selecting `.specials` fetches Season 0 lazily and does NOT eagerly prefetch its 12 stills.
+        model.select(season: .specials)
+        try await waitForSeason(0, on: model)
+        #expect(model.seasonData[0]?.episodes.count == 12)
+        #expect(!model.requestedImageEntries.contains { $0.path.hasPrefix("/s0_") },
+                "Season 0 must not eagerly prefetch all episode stills")
+        let imagePathsAfterSpecials = await transport.imagePaths
+        #expect(!imagePathsAfterSpecials.contains { $0.contains("/s0_") })
+        model.stop()
+
+        // 3. When `.specials` is the initially selected group (specials-only series), Season 0 loads automatically.
+        let rigOnly = try HomeLibraryRig(label: "initial-season-zero")
+        defer { rigOnly.finish() }
+        let onlyDir = rigOnly.root.appendingPathComponent("动漫/（2006）星环战记/S01", isDirectory: true)
+        try FileManager.default.createDirectory(at: onlyDir, withIntermediateDirectories: true)
+        try Data([0x00]).write(to: onlyDir.appendingPathComponent(r85Name))
+        _ = try rigOnly.insert(r85Name, daysAgo: 1, duration: 1_440, position: 300, folder: onlyDir.path)
+        let storeOnly = try #require(rigOnly.library.artworkStore)
+        try storeOnly.store(sampleArtwork, key: "星环战记|2006", source: .online, provider: "tmdb", providerID: "1234",
+                            contentFacts: PosterContentFacts(media: .tv, genreIDs: []))
+
+        let transportOnly = RecordingTransport(responses)
+        let onlineOnly = OnlineArtworkService(transport: transportOnly, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
+                                              isSwitchOn: { true }, isolated: false, minimumInterval: 0)
+        let prefsOnly = FlayerPreferencesStore(fileURL: rigOnly.root.appendingPathComponent("prefs.json"))
+        prefsOnly.value.onlinePosterMatching = true
+        prefsOnly.value.persistHistory = true
+        let homeOnly = FlayerHomeService(
+            library: rigOnly.library, preferences: prefsOnly, online: onlineOnly,
+            builder: HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false }),
+            isPassive: false
+        )
+        await homeOnly.model.refreshAndWait()
+        let onlyTitle = try #require(homeOnly.model.model.allTitles.first)
+        let onlyModel = TitleDetailModel(title: onlyTitle, home: homeOnly)
+        await onlyModel.run()
+        try await waitForSeason(0, on: onlyModel)
+        #expect(onlyModel.selectedSeason == .specials)
+        #expect(onlyModel.seasonData[0]?.episodes.count == 12)
+        #expect(onlyModel.requestedImageEntries.isEmpty, "initial Season 0 load also skips eager still prefetch")
+        #expect(await transportOnly.imagePaths.isEmpty)
+        onlyModel.stop()
+
+        // 4. When TMDB is ready and reports no Season 0, selecting `.specials` skips `/season/0`.
+        let rigNoS0 = try HomeLibraryRig(label: "no-season-zero")
+        defer { rigNoS0.finish() }
+        let noS0Dir = rigNoS0.root.appendingPathComponent("动漫/（2006）星环战记/S01", isDirectory: true)
+        try FileManager.default.createDirectory(at: noS0Dir, withIntermediateDirectories: true)
+        try Data([0x00]).write(to: noS0Dir.appendingPathComponent(ep1Name))
+        try Data([0x00]).write(to: noS0Dir.appendingPathComponent(r85Name))
+        _ = try rigNoS0.insert(ep1Name, daysAgo: 1, duration: 1_440, position: 300, folder: noS0Dir.path)
+        _ = try rigNoS0.insert(r85Name, daysAgo: 2, duration: 1_440, folder: noS0Dir.path)
+        let storeNoS0 = try #require(rigNoS0.library.artworkStore)
+        try storeNoS0.store(sampleArtwork, key: "星环战记|2006", source: .online, provider: "tmdb", providerID: "1234",
+                            contentFacts: PosterContentFacts(media: .tv, genreIDs: []))
+        var noS0Responses = responses
+        noS0Responses["/3/tv/1234"] = ArtworkHTTPResponse(status: 200, body: FakeArtworkTransport.json([
+            "id": 1234, "name": "星环战记", "original_language": "ja", "first_air_date": "2006-10-05",
+            "seasons": [["season_number": 1, "episode_count": 25]]
+        ]))
+        let transportNoS0 = RecordingTransport(noS0Responses)
+        let onlineNoS0 = OnlineArtworkService(transport: transportNoS0, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
+                                              isSwitchOn: { true }, isolated: false, minimumInterval: 0)
+        let prefsNoS0 = FlayerPreferencesStore(fileURL: rigNoS0.root.appendingPathComponent("prefs.json"))
+        prefsNoS0.value.onlinePosterMatching = true
+        prefsNoS0.value.persistHistory = true
+        let homeNoS0 = FlayerHomeService(
+            library: rigNoS0.library, preferences: prefsNoS0, online: onlineNoS0,
+            builder: HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false }),
+            isPassive: false
+        )
+        await homeNoS0.model.refreshAndWait()
+        let noS0Title = try #require(homeNoS0.model.model.allTitles.first)
+        let noS0Model = TitleDetailModel(title: noS0Title, home: homeNoS0)
+        await noS0Model.run()
+        try await waitForSeason(1, on: noS0Model)
+        noS0Model.select(season: .specials)
+        #expect(!noS0Model.requestedSeasonNumbers.contains(0), "skips /season/0 synchronously when TMDB reports no Season 0")
+        #expect(await !transportNoS0.paths.contains("/3/tv/1234/season/0"))
+        noS0Model.stop()
+    }
+
+    @Test @MainActor func specialMatchesMemoizeAcrossReadsAndInvalidateWhenInputsChange() throws {
+        let base = "/private/fixture/动漫/（2006）星环战记/S01"
+        let r85 = parsedLocalFile(id: 101, path: "\(base)/【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv")
+        let dream = parsedLocalFile(id: 102, path: "\(base)/【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv")
+        let local = TitleDetailLocal(
+            titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+            files: [r85, dream], fileExists: { _ in true }
+        )
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "8.5 面具之轨迹", overview: "前半总集", airDate: nil, runtimeMinutes: 24, still: nil),
+            .init(number: 32, name: "星之梦境", overview: "梦境特别篇", airDate: nil, runtimeMinutes: 25, still: nil),
+        ])
+        let tmdbDetails = TMDBTitleDetails(
+            title: "星环战记",
+            originalTitle: "星環戦記",
+            originalLanguage: "ja",
+            seasons: [TMDBSeasonSummary(seasonNumber: 0, episodeCount: 44)]
+        )
+        let homeTitle = HomeFixtures.title("【S01】【08.5】【面具 の 轨迹】【HEVC】.mkv")
+        let fixture = TitleDetailFixture(
+            local: local,
+            enrichment: .ready(tmdbDetails, freshness: .fresh),
+            seasons: [0: season0],
+            selectedSeason: .specials
+        )
+        let model = TitleDetailModel(title: homeTitle, home: nil, fixture: fixture)
+
+        // First call computes; repeated reads with the same specials group hit the cache.
+        let first = model.specialMatches(for: specials)
+        #expect(first.mapValues(\.number) == [101: 1, 102: 32])
+        #expect(model.specialMatchComputations == 1)
+
+        let second = model.specialMatches(for: specials)
+        #expect(second == first)
+        #expect(model.specialMatchComputations == 1, "repeated reads reuse memoized matches")
+
+        // Changing watch/resume state on the same files keeps the cache valid.
+        let watchedCopy = TitleDetailFile(
+            id: r85.id, url: r85.url, title: r85.title, season: r85.season, episode: r85.episode,
+            episodeTitle: r85.episodeTitle, isSpecial: r85.isSpecial, fractionalEpisode: r85.fractionalEpisode,
+            specialTag: r85.specialTag, duration: r85.duration, resumePosition: 120, watched: true
+        )
+        let sameIdentityGroup = TitleDetailSeason(id: .specials, episodes: [watchedCopy, dream])
+        #expect(model.specialMatches(for: sameIdentityGroup) == first)
+        #expect(model.specialMatchComputations == 1)
+
+        // Adding or changing a special file invalidates the cache and recomputes once.
+        let r175 = parsedLocalFile(id: 103, path: "\(base)/【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv")
+        let extendedGroup = TitleDetailSeason(id: .specials, episodes: [r85, dream, r175])
+        _ = model.specialMatches(for: extendedGroup)
+        #expect(model.specialMatchComputations == 2)
+        _ = model.specialMatches(for: extendedGroup)
+        #expect(model.specialMatchComputations == 2, "subsequent read of the updated group hits the refreshed cache")
+
+        // Non-specials group never populates or increments the matcher.
+        let s1Group = TitleDetailSeason(id: .numbered(1), episodes: [])
+        #expect(model.specialMatches(for: s1Group).isEmpty)
+        #expect(model.specialMatchComputations == 2)
+    }
+
+    @Test func stripLeadingFractionalHandlesPrefixesUnitsAndShowsLabelOnlyWhenEmpty() throws {
+        let cases: [(fractional: String, input: String, expected: String)] = [
+            ("8.5", "8.5 面具之轨迹", "面具之轨迹"),
+            ("8.5", "08.5：面具之轨迹", "面具之轨迹"),
+            ("8.5", "８．５ 面具之轨迹", "面具之轨迹"),
+            ("8.5", "第 8.5 集", ""),
+            ("8.5", "第8.5话 面具之轨迹", "面具之轨迹"),
+            ("8.5", "第 8.5 話：面具之轨迹", "面具之轨迹"),
+            ("8.5", "第8.5回面具之轨迹", "面具之轨迹"),
+            ("8.5", "Episode 8.5", ""),
+            ("8.5", "Episode 8.5: Mask Trails", "Mask Trails"),
+            ("8.5", "EP 8.5 - Recap", "Recap"),
+            ("8.5", "EP. 8.5 Recap", "Recap"),
+            ("8.5", "E8.5: Recap", "Recap"),
+            ("8.5", "E08.5", ""),
+            ("8.5", "8.75 泳池", "8.75 泳池"),
+            ("8.5", "面具之轨迹 (8.5)", "面具之轨迹 (8.5)"),
+            ("8.5", "Episode 8.5.1 Patch", "Episode 8.5.1 Patch"),
+        ]
+        for c in cases {
+            #expect(
+                TitleDetailSpecialMatcher.stripLeadingFractional(c.fractional, from: c.input) == c.expected,
+                "stripLeadingFractional(\(c.fractional), from: \(c.input))"
+            )
+        }
+
+        // End-to-end through TitleDetailEpisodes.rows():
+        // - `第 8.5 集` / `Episode 8.5` strip to empty and display the label only (no `第 8.5 集 · 第 8.5 集`).
+        // - `第8.5话 面具之轨迹` strips the prefix+unit and displays `第 8.5 集 · 面具之轨迹`.
+        let files = [
+            TitleDetailFile(id: 1, url: URL(fileURLWithPath: "/private/fixture/Show/08.5.mkv"),
+                            title: "08.5", season: 0, episodeTitle: "本地副标题", isSpecial: true, fractionalEpisode: "8.5"),
+            TitleDetailFile(id: 2, url: URL(fileURLWithPath: "/private/fixture/Show/12.5.mkv"),
+                            title: "12.5", season: 0, isSpecial: true, fractionalEpisode: "12.5"),
+            TitleDetailFile(id: 3, url: URL(fileURLWithPath: "/private/fixture/Show/17.5.mkv"),
+                            title: "17.5", season: 0, isSpecial: true, fractionalEpisode: "17.5"),
+        ]
+        let local = TitleDetailLocal(titleKey: "show", displayTitle: "Show", kind: .series, files: files, fileExists: { _ in true })
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "第 8.5 集", overview: "总集篇一", airDate: nil, runtimeMinutes: 24, still: nil),
+            .init(number: 2, name: "Episode 12.5", overview: "Recap 2", airDate: nil, runtimeMinutes: 24, still: nil),
+            .init(number: 3, name: "第17.5话 面具之真相", overview: "总集篇三", airDate: nil, runtimeMinutes: 24, still: nil),
+        ])
+        FlayerL10n.$override.withValue(.zhHans) {
+            let rows = TitleDetailEpisodes.rows(group: specials, local: local, season: season0, tmdbReady: true, missing: [])
+            #expect(rows.first { $0.id == 1 }?.title == "第 8.5 集", "empty stripped remote shows label only")
+            #expect(rows.first { $0.id == 2 }?.title == "第 12.5 集", "Episode 12.5 strips to empty and shows label only")
+            #expect(rows.first { $0.id == 3 }?.title == "第 17.5 集 · 面具之真相")
+        }
+        FlayerL10n.$override.withValue(.en) {
+            let rows = TitleDetailEpisodes.rows(group: specials, local: local, season: season0, tmdbReady: true, missing: [])
+            #expect(rows.first { $0.id == 1 }?.title == "Episode 8.5")
+            #expect(rows.first { $0.id == 2 }?.title == "Episode 12.5")
+            #expect(rows.first { $0.id == 3 }?.title == "Episode 17.5 · 面具之真相")
+        }
+    }
+
+    @Test func specialsRowsWithTMDBReadyAndNilSeasonStayLocalWithoutPlaceholders() throws {
+        let files = [
+            TitleDetailFile(id: 1, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/Show S00E01.mkv"),
+                            title: "Show S00E01", season: 0, episode: 1, isSpecial: true, technical: .init(container: "mkv")),
+            TitleDetailFile(id: 2, url: URL(fileURLWithPath: "/private/fixture/Show/S01/【S01】【08.5】【面具 の 轨迹】.mkv"),
+                            title: "08.5", season: 0, episodeTitle: "面具 の 轨迹", isSpecial: true, fractionalEpisode: "8.5", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 3, url: URL(fileURLWithPath: "/private/fixture/Show/S01/【S01】【OVA】【星之梦境】.mkv"),
+                            title: "OVA Dream", season: 0, episodeTitle: "星之梦境", isSpecial: true, specialTag: "OVA", technical: .init(container: "mkv")),
+            TitleDetailFile(id: 4, url: URL(fileURLWithPath: "/private/fixture/Show/S01/【S01】【OVA】【】.mkv"),
+                            title: "OVA Empty", season: 0, isSpecial: true, specialTag: "OVA", technical: .init(container: "mkv")),
+        ]
+        let local = TitleDetailLocal(titleKey: "show", displayTitle: "Show", kind: .series, files: files, fileExists: { _ in true })
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+
+        FlayerL10n.$override.withValue(.zhHans) {
+            let rows = TitleDetailEpisodes.rows(group: specials, local: local, season: nil, tmdbReady: true, missing: [])
+            #expect(rows.count == 4)
+            #expect(rows.first { $0.id == 1 }?.title == "第 1 集")
+            #expect(rows.first { $0.id == 2 }?.title == "第 8.5 集 · 面具 の 轨迹")
+            #expect(rows.first { $0.id == 3 }?.title == "星之梦境")
+            #expect(rows.first { $0.id == 4 }?.title == "OVA")
+            #expect(rows.allSatisfy { $0.overview == .none && $0.still == nil && $0.badges == ["MKV"] },
+                    "tmdbReady with nil season must not emit overview placeholders or stills")
+        }
+    }
+
+    @Test func specialsTierOneExplicitAndRangeRowsThroughTitleDetailEpisodes() throws {
+        let still1 = try #require(TMDBDetailImage(kind: .still, path: "/sp1.jpg"))
+        let still3 = try #require(TMDBDetailImage(kind: .still, path: "/sp3.jpg"))
+        let files = [
+            TitleDetailFile(id: 1, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/Show S00E01-E02.mkv"),
+                            title: "S00E01-E02", season: 0, episode: 1, episodeEnd: 2, isSpecial: true,
+                            duration: 2_880, technical: .init(container: "mkv")),
+            TitleDetailFile(id: 2, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/Show S00E03.mkv"),
+                            title: "S00E03", season: 0, episode: 3, isSpecial: true,
+                            duration: 1_500, technical: .init(container: "mkv")),
+            TitleDetailFile(id: 3, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/Show S00E04.mkv"),
+                            title: "S00E04", season: 0, episode: 4, isSpecial: true, technical: .init(container: "mkv")),
+            TitleDetailFile(id: 4, url: URL(fileURLWithPath: "/private/fixture/Show/Specials/Show S00E99.mkv"),
+                            title: "S00E99", season: 0, episode: 99, isSpecial: true, technical: .init(container: "mkv")),
+        ]
+        let local = TitleDetailLocal(titleKey: "show", displayTitle: "Show", kind: .series, files: files, fileExists: { _ in true })
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        let season0 = TMDBSeasonDetails(seasonNumber: 0, episodes: [
+            .init(number: 1, name: "前篇", overview: "双集前篇简介", airDate: "2007-01-01", runtimeMinutes: 24, still: still1),
+            .init(number: 2, name: "后篇", overview: "双集后篇简介", airDate: "2007-01-02", runtimeMinutes: 24, still: nil),
+            .init(number: 3, name: "星夜特典", overview: "第三特典简介", airDate: "2007-02-01", runtimeMinutes: 28, still: still3),
+            .init(number: 4, name: "无简介特典", overview: nil, airDate: "2007-03-01", runtimeMinutes: 15, still: nil),
+        ])
+
+        try FlayerL10n.$override.withValue(.zhHans) {
+            let rows = TitleDetailEpisodes.rows(group: specials, local: local, season: season0, tmdbReady: true, missing: [],
+                                                locale: Locale(identifier: "zh_CN"))
+            let rangeRow = try #require(rows.first { $0.id == 1 })
+            #expect(rangeRow.title == "第 1–2 集 · 前篇 / 后篇")
+            #expect(rangeRow.still == still1 && rangeRow.overview == .text("双集前篇简介"))
+            #expect(rangeRow.caption.contains("一个文件") && rangeRow.badges.isEmpty)
+
+            let singleRow = try #require(rows.first { $0.id == 2 })
+            #expect(singleRow.title == "第 3 集 · 星夜特典")
+            #expect(singleRow.still == still3 && singleRow.overview == .text("第三特典简介"))
+            #expect(singleRow.caption.contains("28 分钟") && singleRow.caption.contains("2007"))
+            #expect(singleRow.badges.isEmpty)
+
+            let emptyOverviewRow = try #require(rows.first { $0.id == 3 })
+            #expect(emptyOverviewRow.title == "第 4 集 · 无简介特典")
+            #expect(emptyOverviewRow.overview == .placeholder)
+
+            let unmatchedExplicitRow = try #require(rows.first { $0.id == 4 })
+            #expect(unmatchedExplicitRow.title == "第 99 集")
+            #expect(unmatchedExplicitRow.still == nil && unmatchedExplicitRow.overview == .placeholder)
+            #expect(unmatchedExplicitRow.badges == ["MKV"])
+        }
     }
 }

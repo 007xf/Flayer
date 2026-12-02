@@ -769,6 +769,311 @@ struct TitleDetailLocalTests {
         #expect(rig.library.item(for: localEp2URL)?.watched == false && rig.library.item(for: driveEp2URL)?.watched == false)
     }
 
+    @Test func specialsGroupNumericFractionalSortSeasonOneIsolationAndNextUpGuard() throws {
+        var files: [TitleDetailFile] = (1...25).map { ep in
+            TitleDetailFile(
+                id: Int64(ep),
+                url: URL(fileURLWithPath: String(format: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【%02d】【章%02d】【HEVC】.mkv", ep, ep)),
+                title: "Ep \(ep)", season: 1, episode: ep, watched: ep == 1
+            )
+        }
+        let s00e01 = TitleDetailFile(id: 100, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/Specials/01.mkv"),
+                                     title: "01", season: 0, episode: 1, isSpecial: true)
+        let f175 = TitleDetailFile(id: 101, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【17.5】【面具 の 真相】【HEVC】.mkv"),
+                                   title: "17.5", season: 0, episode: nil, episodeTitle: "面具 の 真相", isSpecial: true, fractionalEpisode: "17.5")
+        let f875 = TitleDetailFile(id: 102, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【8.75】【泳池】【HEVC】.mkv"),
+                                   title: "8.75", season: 0, episode: nil, episodeTitle: "泳池", isSpecial: true, fractionalEpisode: "8.75")
+        let f85 = TitleDetailFile(id: 103, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【08.5】【面具 の 轨迹】【HEVC】.mkv"),
+                                  title: "8.5", season: 0, episode: nil, episodeTitle: "面具 の 轨迹", isSpecial: true, fractionalEpisode: "8.5")
+        let ovaEmpty = TitleDetailFile(id: 104, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【OVA】【】【HEVC】.mkv"),
+                                       title: "OVA empty", season: 0, episode: nil, isSpecial: true, specialTag: "OVA")
+        let ovaTitled = TitleDetailFile(id: 105, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【OVA】【星之梦境】【HEVC】星之梦境.mkv"),
+                                        title: "OVA titled", season: 0, episode: nil, episodeTitle: "星之梦境", isSpecial: true, specialTag: "OVA")
+        files.append(contentsOf: [ovaTitled, f175, ovaEmpty, f875, f85, s00e01])
+
+        let local = TitleDetailLocal(titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+                                     files: files, fileExists: { _ in true })
+        #expect(local.seasons.map(\.id) == [.specials, .numbered(1)])
+        let s1 = try #require(local.seasons.first { $0.id == .numbered(1) })
+        #expect(s1.episodes.map(\.episode) == Array(1...25))
+
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        #expect(specials.episodes.map(\.id).prefix(4) == [100, 103, 102, 101], "integer first, then numeric fractional 8.5 < 8.75 < 17.5")
+        #expect(Set(specials.episodes.suffix(2).map(\.id)) == [104, 105], "unnumbered specials follow fractional entries")
+
+        // Next-up never lands on a special while a regular episode is unwatched.
+        #expect(local.nextUp?.id == 2 && local.nextUp?.season == 1 && local.nextUp?.episode == 2)
+    }
+
+    @Test func staleNameIdentityForFractionalRecapHealsEvenWhenPosterLockedWhileNfoStaysUntouched() async throws {
+        let rig = try HomeLibraryRig(label: "heal-fractional-special")
+        defer { rig.finish() }
+        let artworkStore = try #require(rig.library.artworkStore)
+        let folder = rig.root.appendingPathComponent("动漫/（2006）星环战记/S01", isDirectory: true).path
+
+        let ep1 = try rig.insert("【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 4, duration: 1_440, watched: true, folder: folder)
+        let recapName = try rig.insert("【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 3, duration: 1_440, folder: folder)
+        let recapNfo = try rig.insert("【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 2, duration: 1_440, folder: folder)
+
+        // Seed stale `.name` identity for 08.5 (kind = episode, season = 1, episode = nil).
+        var stale = ParsedMediaTitle(); stale.title = "星环战记"; stale.year = 2006; stale.season = 1; stale.episode = nil; stale.kind = .episode
+        var nameRec = MediaIdentityRecord(mediaID: recapName.id, parsed: stale, source: .name)
+        nameRec.seriesKey = "星环战记|2006"
+        try artworkStore.saveIdentity(nameRec)
+
+        // Seed `.nfo` identity for 17.5 (must NOT be overwritten).
+        var nfoRec = MediaIdentityRecord(mediaID: recapNfo.id, parsed: stale, source: .nfo)
+        nfoRec.seriesKey = "星环战记|2006"
+        try artworkStore.saveIdentity(nfoRec)
+
+        // Seed a poster-locked series with two stale `.name` recaps and an episode; only one recap will be passed
+        // through ArtworkResolver later, yet both must agree in 特别篇 before and after resolution while keeping the lock.
+        let lockedFolder = rig.root.appendingPathComponent("动漫/（2006）锁定剧集/S01", isDirectory: true).path
+        let lockedEp1 = try rig.insert("【S01】【01】【开端】【HEVC】.mkv", daysAgo: 3, duration: 1_440, watched: true, folder: lockedFolder)
+        let lockedRecap1 = try rig.insert("【S01】【08.5】【回顾上】【HEVC】.mkv", daysAgo: 1, duration: 1_440, position: 300, folder: lockedFolder)
+        let lockedRecap2 = try rig.insert("【S01】【17.5】【回顾下】【HEVC】.mkv", daysAgo: 2, duration: 1_440, folder: lockedFolder)
+        var lockedParsed = ParsedMediaTitle(); lockedParsed.title = "锁定剧集"; lockedParsed.year = 2006; lockedParsed.season = 1; lockedParsed.episode = nil; lockedParsed.kind = .episode
+        for id in [lockedRecap1.id, lockedRecap2.id] {
+            var lockedRec = MediaIdentityRecord(mediaID: id, parsed: lockedParsed, source: .name)
+            lockedRec.seriesKey = "锁定剧集|2006"
+            try artworkStore.saveIdentity(lockedRec)
+        }
+        try artworkStore.lockMatch(key: "锁定剧集|2006", provider: "tmdb", providerID: "999")
+
+        // Before ArtworkResolver runs: unlocked .name heals, .nfo stays untouched, and locked .name heals while keeping its locked key.
+        let rowsBefore = HomeLibraryReader(databaseURL: rig.library.databaseURL).rows()
+        let wallBefore = HomeFixtures.builder.build(rows: rowsBefore)
+
+        let seriesTitle = try #require(wallBefore.allTitles.first { $0.key == "星环战记|2006" })
+        let local = reader(rig).read(title: seriesTitle, posterFile: nil)
+        let healed = try #require(local.files.first { $0.id == recapName.id })
+        #expect(healed.season == 0 && healed.isSpecial && healed.fractionalEpisode == "8.5" && healed.episode == nil)
+        #expect(local.seasons.first { $0.id == .specials }?.episodes.contains { $0.id == recapName.id } == true)
+
+        let keptNfo = try #require(local.files.first { $0.id == recapNfo.id })
+        #expect(keptNfo.season == 1 && !keptNfo.isSpecial && keptNfo.fractionalEpisode == nil, ".nfo identity is never overwritten")
+        #expect(local.seasons.first { $0.id == .numbered(1) }?.episodes.contains { $0.id == ep1.id } == true)
+        #expect(local.seasons.first { $0.id == .numbered(1) }?.episodes.contains { $0.id == recapNfo.id } == true)
+
+        let lockedTitleBefore = try #require(wallBefore.allTitles.first { $0.key == "锁定剧集|2006" })
+        FlayerL10n.$override.withValue(.zhHans) { #expect(lockedTitleBefore.captionText == "特别篇 · 第 8.5 集") }
+        let lockedLocalBefore = reader(rig).read(title: lockedTitleBefore, posterFile: nil)
+        #expect(lockedLocalBefore.seasons.first { $0.id == .numbered(1) }?.episodes.map(\.id) == [lockedEp1.id])
+        #expect(lockedLocalBefore.seasons.first { $0.id == .specials }?.episodes.map(\.id) == [lockedRecap1.id, lockedRecap2.id])
+
+        // Run ArtworkResolver on only ONE of the locked title's recaps (simulating partial resolution after heal).
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        let outcome = await resolver.resolve(
+            seriesKey: "锁定剧集|2006",
+            items: [ArtworkItem(mediaID: lockedRecap1.id, url: lockedRecap1.url)],
+            onlineAllowed: false
+        )
+        #expect(outcome.reusedExisting)
+        #expect(artworkStore.record(forKey: "锁定剧集|2006")?.userLocked == true)
+        #expect(artworkStore.record(forKey: "锁定剧集|2006")?.providerID == "999")
+        #expect(artworkStore.identity(mediaID: lockedRecap1.id)?.kind == .special)
+        #expect(artworkStore.identity(mediaID: lockedRecap1.id)?.season == 0)
+        #expect(artworkStore.identity(mediaID: lockedRecap1.id)?.seriesKey == "锁定剧集|2006")
+        // lockedRecap2 was not resolved yet, so its DB row is still the stale season-1 `.name` row.
+        #expect(artworkStore.identity(mediaID: lockedRecap2.id)?.season == 1)
+
+        // After ArtworkResolver runs: HomeModel and Reader agree with remember() — both recaps stay together in 特别篇.
+        let rowsAfter = HomeLibraryReader(databaseURL: rig.library.databaseURL).rows()
+        let wallAfter = HomeFixtures.builder.build(rows: rowsAfter)
+        let lockedTitleAfter = try #require(wallAfter.allTitles.first { $0.key == "锁定剧集|2006" })
+        #expect(lockedTitleAfter.items.count == 3)
+        #expect(lockedTitleAfter.items.first { $0.id == lockedRecap1.id }?.season == 0)
+        #expect(lockedTitleAfter.items.first { $0.id == lockedRecap2.id }?.season == 0)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(lockedTitleAfter.captionText == "特别篇 · 第 8.5 集") }
+
+        let lockedLocalAfter = reader(rig).read(title: lockedTitleAfter, posterFile: nil)
+        #expect(lockedLocalAfter.seasons.first { $0.id == .numbered(1) }?.episodes.map(\.id) == [lockedEp1.id])
+        #expect(lockedLocalAfter.seasons.first { $0.id == .specials }?.episodes.map(\.id) == [lockedRecap1.id, lockedRecap2.id])
+    }
+
+    @Test func fractionalCopiesMergeOnlyWhenLabelAndNormalizedTitleAgreeAndUnnamedOVAsStaySeparate() throws {
+        let localRecapURL = URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【08.5】【面具 の 轨迹】【HEVC】.mkv")
+        let driveRecapURL = try #require(URL(string: "http://127.0.0.1:18688/S01/recap085.mkv"))
+        let otherRecapURL = URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S02/【S02】【08.5】【另一章】【HEVC】.mkv")
+        let ova1URL = URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【OVA】【】【HEVC】.mkv")
+        let ova2URL = URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S02/【S02】【OVA】【】【HEVC】.mkv")
+
+        let localRecap = TitleDetailFile(id: 1, url: localRecapURL, title: "Local 8.5", season: 0, episode: nil,
+                                         episodeTitle: "面具 の 轨迹", isSpecial: true, fractionalEpisode: "8.5", specialTag: "总集篇")
+        let driveRecap = TitleDetailFile(id: 2, url: driveRecapURL, title: "Drive 8.5", season: 0, episode: nil,
+                                         episodeTitle: "面具の轨迹", isSpecial: true, fractionalEpisode: "8.5")
+        let otherRecap = TitleDetailFile(id: 3, url: otherRecapURL, title: "S02 8.5", season: 0, episode: nil,
+                                         episodeTitle: "另一章", isSpecial: true, fractionalEpisode: "8.5")
+        let ova1 = TitleDetailFile(id: 4, url: ova1URL, title: "OVA 1", season: 0, episode: nil, isSpecial: true, specialTag: "OVA")
+        let ova2 = TitleDetailFile(id: 5, url: ova2URL, title: "OVA 2", season: 0, episode: nil, isSpecial: true, specialTag: "OVA")
+
+        let local = TitleDetailLocal(titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+                                     files: [localRecap, driveRecap, otherRecap, ova1, ova2],
+                                     fileExists: { $0.isFileURL })
+        let specials = try #require(local.seasons.first { $0.id == .specials })
+        #expect(specials.episodes.count == 4, "same 8.5 copies merge; different-title 8.5 and unnamed OVAs stay separate")
+        let merged = try #require(specials.episodes.first { $0.id == 1 })
+        #expect(merged.fractionalEpisode == "8.5" && merged.specialTag == "总集篇" && merged.alternateSources.map(\.url) == [driveRecapURL])
+        #expect(specials.episodes.contains { $0.id == 3 && $0.alternateSources.isEmpty })
+        #expect(specials.episodes.contains { $0.id == 4 && $0.alternateSources.isEmpty })
+        #expect(specials.episodes.contains { $0.id == 5 && $0.alternateSources.isEmpty })
+    }
+
+    @Test func specialsNumberedTagOriginAndUntitledFractionalMergeGuards() throws {
+        // 1. 【S01】【OVA 1】 and 【S01】【SP 1】 must NOT merge; 【S01】【SP 1】 and 【S02】【SP 1】 must NOT merge.
+        let s01OVA1 = TitleDetailFile(
+            id: 1, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【OVA 1】【1080P】.mkv"),
+            title: "OVA 1", season: 0, episode: 1, isSpecial: true, specialTag: "OVA"
+        )
+        let s01SP1 = TitleDetailFile(
+            id: 2, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【SP 1】【1080P】.mkv"),
+            title: "S01 SP 1", season: 0, episode: 1, isSpecial: true, specialTag: "SP"
+        )
+        let s02SP1 = TitleDetailFile(
+            id: 3, url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S02/【S02】【SP 1】【1080P】.mkv"),
+            title: "S02 SP 1", season: 0, episode: 1, isSpecial: true, specialTag: "SP"
+        )
+        let driveS01SP1URL = try #require(URL(string: "http://127.0.0.1:18688/S01/%E3%80%90S01%E3%80%91%E3%80%90SP%201%E3%80%91.mkv"))
+        let driveS01SP1 = TitleDetailFile(
+            id: 4, url: driveS01SP1URL, title: "Drive S01 SP 1", season: 0, episode: 1, isSpecial: true, specialTag: "SP"
+        )
+        let numberedLocal = TitleDetailLocal(
+            titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+            files: [s01OVA1, s01SP1, s02SP1, driveS01SP1], fileExists: { $0.isFileURL }
+        )
+        let numberedSpecials = try #require(numberedLocal.seasons.first { $0.id == .specials })
+        #expect(numberedSpecials.episodes.count == 3, "OVA 1, S01 SP 1 (+drive copy), and S02 SP 1 stay three distinct rows")
+        #expect(numberedSpecials.episodes.first { $0.id == 1 }?.alternateSources.isEmpty == true)
+        #expect(numberedSpecials.episodes.first { $0.id == 2 }?.alternateSources.map(\.url) == [driveS01SP1URL])
+        #expect(numberedSpecials.episodes.first { $0.id == 3 }?.alternateSources.isEmpty == true)
+
+        // 2. Empty-title fractional recaps: S01/08.5 and S02/08.5 (or two copies on the same source) do NOT merge;
+        //    same untitled 08.5 across different sources (local vs drive, or two different volumes) DOES merge.
+        let s01Empty = TitleDetailFile(
+            id: 10, url: URL(fileURLWithPath: "/Volumes/Archive/Show/S01/【S01】【08.5】【】.mkv"),
+            title: "S01 8.5", season: 0, episode: nil, episodeTitle: nil, isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let s02Empty = TitleDetailFile(
+            id: 11, url: URL(fileURLWithPath: "/Volumes/Archive/Show/S02/【S02】【08.5】【】.mkv"),
+            title: "S02 8.5", season: 0, episode: nil, episodeTitle: nil, isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let s01SameVolDup = TitleDetailFile(
+            id: 12, url: URL(fileURLWithPath: "/Volumes/Archive/Show/S01/08.5-copy.mkv"),
+            title: "S01 8.5 dup", season: 0, episode: nil, episodeTitle: nil, isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let sameSourceLocal = TitleDetailLocal(
+            titleKey: "show", displayTitle: "Show", kind: .series,
+            files: [s01Empty, s02Empty, s01SameVolDup], fileExists: { _ in true }
+        )
+        #expect(sameSourceLocal.seasons.first { $0.id == .specials }?.episodes.count == 3,
+                "empty-title fractional files on the same source never merge")
+
+        let otherVolEmpty = TitleDetailFile(
+            id: 13, url: URL(fileURLWithPath: "/Volumes/Backup/Show/S01/【S01】【08.5】【】.mkv"),
+            title: "Backup S01 8.5", season: 0, episode: nil, episodeTitle: nil, isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let driveEmptyURL = try #require(URL(string: "http://127.0.0.1:18688/Show/S01/08.5.mkv"))
+        let driveEmpty = TitleDetailFile(
+            id: 14, url: driveEmptyURL, title: "Drive S01 8.5", season: 0, episode: nil, episodeTitle: nil, isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let crossSourceLocal = TitleDetailLocal(
+            titleKey: "show", displayTitle: "Show", kind: .series,
+            files: [s01Empty, otherVolEmpty, driveEmpty], fileExists: { $0.isFileURL }
+        )
+        let crossSpecials = try #require(crossSourceLocal.seasons.first { $0.id == .specials })
+        #expect(crossSpecials.episodes.count == 1, "empty-title fractional copies on distinct sources merge into one row")
+        #expect(crossSpecials.episodes[0].alternateSources.count == 2)
+    }
+
+    @Test func provisionalDetailPopulatesSpecialFractionalAndTagFields() throws {
+        let s01 = "/private/fixture/动漫/（2006）星环战记/S01"
+        let model = HomeFixtures.model([
+            HomeFixtures.row(1, "【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 1, duration: 1_440, position: 300, folder: s01),
+            HomeFixtures.row(2, "【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 2, duration: 1_440, folder: s01),
+            HomeFixtures.row(3, "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 3, duration: 1_440, folder: s01),
+        ])
+        let title = try #require(model.allTitles.first)
+        let provisional = TitleDetailModel.provisional(title)
+        let specials = try #require(provisional.seasons.first { $0.id == .specials })
+        let f85 = try #require(specials.episodes.first { $0.id == 1 })
+        let fOVA = try #require(specials.episodes.first { $0.id == 2 })
+        #expect(f85.isSpecial && f85.fractionalEpisode == "8.5" && f85.episodeTitle == "面具 の 轨迹")
+        #expect(fOVA.isSpecial && fOVA.fractionalEpisode == nil && fOVA.specialTag == "OVA")
+    }
+
+    @Test func queueSeparatesSpecialsFromRegularSeasons() throws {
+        let s01Files: [TitleDetailFile] = (1...25).map { ep in
+            TitleDetailFile(
+                id: Int64(ep),
+                url: URL(fileURLWithPath: String(format: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【%02d】【章%02d】【HEVC】.mkv", ep, ep)),
+                title: "S01E\(ep)", season: 1, episode: ep
+            )
+        }
+        let s02Files: [TitleDetailFile] = (1...2).map { ep in
+            TitleDetailFile(
+                id: Int64(100 + ep),
+                url: URL(fileURLWithPath: String(format: "/private/fixture/动漫/（2006）星环战记/S02/【S02】【%02d】【章%02d】【HEVC】.mkv", ep, ep)),
+                title: "S02E\(ep)", season: 2, episode: ep
+            )
+        }
+        let recap85 = TitleDetailFile(
+            id: 201,
+            url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【08.5】【面具 の 轨迹】【HEVC】.mkv"),
+            title: "8.5", season: 0, episode: nil, episodeTitle: "面具 の 轨迹", isSpecial: true, fractionalEpisode: "8.5"
+        )
+        let recap175 = TitleDetailFile(
+            id: 202,
+            url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【17.5】【面具 の 真相】【HEVC】.mkv"),
+            title: "17.5", season: 0, episode: nil, episodeTitle: "面具 の 真相", isSpecial: true, fractionalEpisode: "17.5"
+        )
+        let ova = TitleDetailFile(
+            id: 203,
+            url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【OVA】【星之梦境】【HEVC】.mkv"),
+            title: "OVA", season: 0, episode: nil, episodeTitle: "星之梦境", isSpecial: true, specialTag: "OVA"
+        )
+
+        let local = TitleDetailLocal(
+            titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+            files: [ova, recap175, recap85] + s01Files + s02Files,
+            fileExists: { _ in true }
+        )
+
+        // Regular episode target: queue contains S01E01..S01E25 then S02E01..S02E02 and NO specials.
+        let ep1URL = s01Files[0].url
+        let ep8URL = s01Files[7].url
+        let ep9URL = s01Files[8].url
+        let ep25URL = s01Files[24].url
+        let s02e01URL = s02Files[0].url
+        let episodeQueue = TitleDetailQueueBuilder.sources(for: local, targetURL: ep8URL)
+        #expect(episodeQueue.count == 27)
+        #expect(episodeQueue.first?.url == ep1URL, "previous from E1 is none, not the last special")
+        let idx8 = try #require(episodeQueue.firstIndex { $0.url == ep8URL })
+        #expect(episodeQueue[idx8 + 1].url == ep9URL, "E8 -> E9")
+        let idx25 = try #require(episodeQueue.firstIndex { $0.url == ep25URL })
+        #expect(episodeQueue[idx25 + 1].url == s02e01URL, "E25 -> S02E01")
+        #expect(!episodeQueue.contains { [recap85.url, recap175.url, ova.url].contains($0.url) })
+
+        // Special target: queue contains ONLY specials in order; last special ends the queue without autoplaying S01E01.
+        let specialQueue = TitleDetailQueueBuilder.sources(for: local, targetURL: recap175.url)
+        #expect(specialQueue.map(\.url) == [recap85.url, recap175.url, ova.url])
+        let ovaIdx = try #require(specialQueue.firstIndex { $0.url == ova.url })
+        #expect(ovaIdx == specialQueue.count - 1, "last special -> end of queue")
+
+        // Default playback (targetURL == nil) respects playbackFile: a resumable special queues specials only.
+        let resumingSpecial = TitleDetailLocal(
+            titleKey: "星环战记|2006", displayTitle: "星环战记", year: 2006, kind: .series,
+            files: [
+                TitleDetailFile(id: 202, url: recap175.url, title: "17.5", season: 0, episode: nil,
+                                episodeTitle: "面具 の 真相", isSpecial: true, fractionalEpisode: "17.5",
+                                duration: 1_440, resumePosition: 300),
+                recap85, ova,
+            ] + s01Files,
+            preferredFileID: 202,
+            fileExists: { _ in true }
+        )
+        #expect(TitleDetailQueueBuilder.sources(for: resumingSpecial).map(\.url) == [recap85.url, recap175.url, ova.url])
+    }
+
     private func reader(_ rig: HomeLibraryRig) -> TitleDetailLocalReader {
         TitleDetailLocalReader(databaseURL: rig.library.databaseURL, fileExists: HomeFixtures.builder.fileExists,
                                acceptsRemote: HomeFixtures.builder.acceptsRemote)

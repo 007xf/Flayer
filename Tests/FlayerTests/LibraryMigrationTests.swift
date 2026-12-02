@@ -131,4 +131,44 @@ struct LibraryMigrationTests {
         library.deleteItem(url: file)
         #expect(store.identityCount == 0, "ON DELETE CASCADE")
     }
+
+    @Test func additivePlacementTableAndMatchedTitleColumnsKeepSchemaVersionThree() throws {
+        let folder = try ArtworkTestSupport.scratchFolder("migrate-additive")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("library.sqlite")
+        // Build an older version-3 database without media_placement or matched_title/matched_year.
+        let legacy = try SQLiteDatabase(path: url.path)
+        try legacy.execute(MediaLibrary.baseSchema)
+        try legacy.execute(MediaLibrary.v2Schema)
+        try legacy.execute(ArtworkSchema.statements)
+        legacy.userVersion = 3
+        try legacy.run("""
+            INSERT INTO artwork (title_key, source, provider, provider_id, file, file_size, width, height, source_stamp, fetched_at, user_locked, last_used_at)
+            VALUES ('star-ring|2006', 'online', 'tmdb', '42', 'poster.jpg', 100, 300, 450, 'on', 1000, 1, 1000)
+            """)
+        #expect(!legacy.tableExists("media_placement"))
+        #expect(!legacy.columnExists("matched_title", in: "artwork"))
+        #expect(!legacy.columnExists("matched_year", in: "artwork"))
+        legacy.close()
+
+        let library = MediaLibrary(databaseURL: url)
+        defer { library.close() }
+        let db = try #require(library.database)
+        #expect(MediaLibrary.schemaVersion == 3 && db.userVersion == 3)
+        #expect(db.tableExists("media_placement"))
+        let store = try #require(library.artworkStore)
+        #expect(db.columnExists("matched_title", in: "artwork") && db.columnExists("matched_year", in: "artwork"))
+        // Existing artwork row survives intact with nil matched_title / matched_year.
+        let existing = try #require(store.record(forKey: "star-ring|2006"))
+        #expect(existing.providerID == "42" && existing.userLocked && existing.matchedTitle == nil && existing.matchedYear == nil)
+        // New placement row writes and reads back cleanly, and reopening is idempotent.
+        try store.setPlacement(path: "/private/fixture/film1.mkv", role: .film, seriesKey: "star-ring|2006", tmdbRef: "9001")
+        #expect(store.placement(forPath: "/private/fixture/film1.mkv")?.tmdbRef == "9001")
+        library.close()
+
+        let reopened = MediaLibrary(databaseURL: url)
+        defer { reopened.close() }
+        #expect(try #require(reopened.database).userVersion == 3)
+        #expect(reopened.artworkStore?.placement(forPath: "/private/fixture/film1.mkv")?.seriesKey == "star-ring|2006")
+    }
 }

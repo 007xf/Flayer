@@ -221,10 +221,25 @@ public actor ArtworkResolver {
         guard let artwork = await Task.detached(priority: .utility, operation: { try? ArtworkImageNormalizer.normalize(fetched.data) }).value else { throw ArtworkChoiceError.unusablePicture }
         do {
             if store.record(forKey: key)?.source == .user { try store.revertUserChoice(key: key) }
-            try store.lockMatch(key: key, provider: candidate.service.rawValue, providerID: candidate.providerID)
+            try store.lockMatch(key: key, provider: candidate.service.rawValue, providerID: candidate.providerID,
+                                contentFacts: candidate.contentFacts, matchedTitle: candidate.title, matchedYear: candidate.year)
             return try store.store(artwork, key: key, source: .online, provider: candidate.service.rawValue, providerID: candidate.providerID,
-                                   expiresAt: fetched.expiresAt, sourceStamp: "on", contentFacts: fetched.contentFacts, ifGeneration: generation)
+                                   expiresAt: fetched.expiresAt, sourceStamp: "on",
+                                   contentFacts: fetched.contentFacts ?? candidate.contentFacts,
+                                   matchedTitle: fetched.title ?? candidate.title,
+                                   matchedYear: fetched.year ?? candidate.year,
+                                   ifGeneration: generation)
         } catch { throw ArtworkChoiceError.storeFailed }
+    }
+
+    /// Ensures every media row of a manually matched/linked title has a `media_identity` row pointing at `key`,
+    /// so `HomeLibraryReader`'s `LEFT JOIN artwork` finds the locked match even if `resolve` had not yet run.
+    public func ensureIdentities(for items: [ArtworkItem], key: String) async {
+        guard recordsHistory, !key.isEmpty, !HomeModelBuilder.isNetworkKey(key) else { return }
+        let generation = store.currentGeneration
+        guard let title = await ArtworkIdentifier.prepare(items: items, key: key) else { return }
+        guard recordsHistory, generation == store.currentGeneration else { return }
+        remember(title, generation: generation)
     }
 
     /// The user chose an image file for the title: it is validated like every other picture (type, size, dimensions), scaled and
@@ -317,7 +332,9 @@ public actor ArtworkResolver {
         do {
             let record = try store.store(production.artwork, key: key, source: production.source, provider: production.provider,
                                          providerID: production.providerID, expiresAt: production.expiresAt, sourceStamp: production.stamp,
-                                         contentFacts: production.contentFacts, ifGeneration: generation, ifFrameToken: frameToken)
+                                         contentFacts: production.contentFacts,
+                                         matchedTitle: production.matchedTitle, matchedYear: production.matchedYear,
+                                         ifGeneration: generation, ifFrameToken: frameToken)
             statistics.stored += 1
             storedSinceTrim += 1
             if storedSinceTrim >= 25 { storedSinceTrim = 0; store.trimCache() }

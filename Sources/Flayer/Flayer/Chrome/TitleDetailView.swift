@@ -57,7 +57,29 @@ struct TitleDetailScreen: View {
 
     private var loadKey: LoadKey { Self.loadKey(for: title, posters: posters, preferences: home.preferences.value) }
 
-    private var primary: TitleDetailCard.Primary { TitleDetailCard.primary(local: model.local, missing: model.missing) }
+    private var cardPresentation: TitleDetailCard.GroupPresentation? {
+        guard model.drive == nil else { return nil }
+        return TitleDetailCard.presentation(
+            local: model.local,
+            tmdb: model.tmdb,
+            enrichment: model.enrichment,
+            seasonData: model.seasonData,
+            selectedGroup: model.selectedSeason,
+            selectedFilm: model.selectedFilm,
+            filmMatch: model.selectedFilmMatch,
+            filmDetails: model.selectedFilmDetails,
+            missing: model.missing,
+            drives: model.drives
+        )
+    }
+
+    private var primary: TitleDetailCard.Primary {
+        cardPresentation?.primary ?? TitleDetailCard.primary(local: model.local, missing: model.missing)
+    }
+
+    private var canAddToSeries: Bool {
+        !model.isFixture && HomeTitleActions.canAddToSeries(title, home: home)
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -113,13 +135,31 @@ struct TitleDetailScreen: View {
 
     @ViewBuilder private var pageContent: some View {
         let inner = layout.innerWidth
+        let pres = cardPresentation
+        let standaloneFilmMenu = !model.isFixture && model.drive == nil && title.kind == .film
+        let hasUserPoster = home.posters.cachedUpdate(for: title, pixelWidth: FlayerMetrics.posterPixelWidth)?.source == .user
         // The card is not lazy: its button row reports where it is, which decides the sticky title and button of the top row.
         VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
             if let failure = session.openFailure { ErrorCard(error: failure, session: session) }
             TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
                                 toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
                                 primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
-                                play: { model.play($0, session: session) }, matchPoster: { HomeTitleActions(session: session).perform(.matchPoster, on: title) })
+                                play: { model.play($0, session: session) },
+                                matchPoster: { HomeTitleActions(session: session).perform(.matchPoster, on: title) },
+                                presentation: pres,
+                                matchFilm: {
+                                    if let film = model.selectedFilm {
+                                        TitleDetailFilmActions.presentMatch(for: film, model: model, session: session)
+                                    }
+                                },
+                                addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil)
+                .contextMenu {
+                    if standaloneFilmMenu {
+                        HomeTitleMenu(title: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries) {
+                            HomeTitleActions(session: session).perform($0, on: title)
+                        }
+                    }
+                }
             LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
                 TitleDetailSections(model: model, session: session, innerWidth: inner, compact: compact)
             }
@@ -129,19 +169,70 @@ struct TitleDetailScreen: View {
     private var topRow: some View {
         let page = from
         let showsSticky = sticky.value
-        let primary = self.primary
+        let pres = cardPresentation
+        let primary = pres?.primary ?? self.primary
+        let stickyTitle = TitleDetailCard.stickyTitle(presentation: pres, local: model.local)
+        let continueReq = pres?.continueRequest ?? model.local.continueRequest
         let bar = HomeTopRow.DetailBar(
             backTitle: page == .home ? FL("首页") : FL("最近播放"),
             backLabel: page == .home ? FL("返回首页") : FL("返回最近播放"),
             back: { withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() } },
-            stickyTitle: showsSticky ? model.local.displayTitle : nil,
+            stickyTitle: showsSticky ? stickyTitle : nil,
             play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) {
-                if let request = model.local.continueRequest { model.play(request, session: session) }
+                if let request = continueReq { model.play(request, session: session) }
             } : nil)
         return HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
                           openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
     }
+}
+
+/// Shared helper to open the film match sheet (`匹配…`) for a film inside a series' `剧场版` group.
+@MainActor
+enum TitleDetailFilmActions {
+    /// Initial query for `匹配…` on a member film: for a matched film, its matched TMDB title;
+    /// for an unmatched film, only the series' TMDB title (never text parsed from a file or folder name).
+    static func initialMatchTitle(for film: TitleDetailMemberFilm, model: TitleDetailModel) -> String {
+        if let match = model.filmMatches[film.id] {
+            if let t = model.filmDetails[match.tmdbMovieID]?.title, !t.isEmpty { return t }
+            if let t = match.candidate?.title, !t.isEmpty { return t }
+        }
+        return model.tmdb?.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? ""
+    }
+
+    /// Initial year for `匹配…` on a member film: only a year from a stored TMDB match
+    /// (loaded movie details, matched candidate, or stored `artwork.matched_year`), never a year parsed from a filename.
+    static func initialMatchYear(for film: TitleDetailMemberFilm, model: TitleDetailModel) -> Int? {
+        if let match = model.filmMatches[film.id] {
+            if let year = TitleDetailFormat.year(of: model.filmDetails[match.tmdbMovieID]?.releaseDate) { return year }
+            if let year = TitleDetailFormat.year(of: match.candidate?.releaseDate) { return year }
+        }
+        if film.lockedTMDBMovieID != nil {
+            return film.matchedYear
+        }
+        return nil
+    }
+
+    static func presentMatch(for film: TitleDetailMemberFilm, model: TitleDetailModel, session: FlayerSession) {
+        let initialTitle = initialMatchTitle(for: film, model: model)
+        let year = initialMatchYear(for: film, model: model)
+        Task { @MainActor in
+            await HomeMatchDialog.presentForFilm(
+                home: session.home,
+                initialTitle: initialTitle,
+                year: year,
+                window: NSApp.keyWindow ?? NSApp.mainWindow
+            ) { candidate in
+                guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
+                let ok = await model.chooseFilmMatch(candidate, for: film)
+                return ok ? .success(()) : .failure(.saveFailed)
+            }
+        }
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 // MARK: - Header card
@@ -157,6 +248,9 @@ struct TitleDetailCardView: View {
     let sticky: FlayerLocal<Bool>
     let play: (FlayerOpenRequest) -> Void
     let matchPoster: () -> Void
+    var presentation: TitleDetailCard.GroupPresentation? = nil
+    var matchFilm: (() -> Void)? = nil
+    var addToSeries: (() -> Void)? = nil
 
     @FocusState private var focus: Focus?
     @Bindable private var preferences = FlayerPreferencesStore.shared
@@ -167,31 +261,54 @@ struct TitleDetailCardView: View {
     private var local: TitleDetailLocal { model.local }
     private var tmdb: TMDBTitleDetails? { model.tmdb }
 
+    private var posterImage: NSImage? {
+        if let presentation {
+            if presentation.usesFilmPlaceholderWhenNoPoster {
+                return model.selectedFilm.flatMap { model.filmPosterImage(for: $0) }
+            }
+            if let remote = presentation.posterTMDB, let image = model.images[remote] {
+                return image
+            }
+        }
+        return model.poster ?? model.backdrop
+    }
+
     var body: some View {
         let pad = TitleDetailLayout.cardPadding(compact: compact)
-        let eyebrow = model.drive.map { TitleDetailCard.driveEyebrow(driveName: $0.driveName, local: local, tmdb: tmdb) } ?? TitleDetailCard.eyebrow(local: local, tmdb: tmdb)
-        let name = tmdb?.title?.isEmpty == false ? tmdb?.title ?? local.displayTitle : local.displayTitle
-        HStack(alignment: compact ? .top : .center, spacing: TitleDetailLayout.cardGap(compact: compact)) {
-            HomePosterFace(image: model.poster ?? model.backdrop, width: TitleDetailLayout.posterWidth(compact: compact), progress: nil, finished: false, shadow: .heroPoster)
-                .accessibilityHidden(true)
-            texts(name: name, eyebrow: eyebrow)
+        let eyebrow = presentation?.eyebrow
+            ?? model.drive.map { TitleDetailCard.driveEyebrow(driveName: $0.driveName, local: local, tmdb: tmdb) }
+            ?? TitleDetailCard.eyebrow(local: local, tmdb: tmdb)
+        let name = presentation?.fullTitle ?? (tmdb?.title?.isEmpty == false ? tmdb?.title ?? local.displayTitle : local.displayTitle)
+        let transitionKey = presentation?.transitionKey ?? "default"
+        let cardA11y = presentation?.accessibilityLabel ?? (eyebrow.isEmpty ? name : name + ", " + eyebrow)
+        ZStack(alignment: .leading) {
+            HStack(alignment: compact ? .top : .center, spacing: TitleDetailLayout.cardGap(compact: compact)) {
+                HomePosterFace(image: posterImage, width: TitleDetailLayout.posterWidth(compact: compact), progress: nil, finished: false, shadow: .heroPoster)
+                    .accessibilityHidden(true)
+                texts(name: name, eyebrow: eyebrow)
+            }
+            .id(transitionKey)
+            .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
         }
+        .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: transitionKey)
         .padding(pad)
         .frame(maxWidth: .infinity, minHeight: FlayerMetrics.detailCardMinHeight * max(textScale, 1), alignment: .leading)
         .background(TitleDetailGround(model: model, compact: compact))
         .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.hero, style: .continuous))
         .flayerFamilyRoot(.onVideo)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(eyebrow.isEmpty ? name : name + ", " + eyebrow)
+        .accessibilityLabel(cardA11y)
         .task { if primary.isEnabled { focus = .primary } }
     }
 
     private func texts(name: String, eyebrow: String) -> some View {
-        let meta = model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb, drives: model.drives)
-        let area = model.enrichment.map(TitleDetailCard.overviewArea) ?? .none
+        let meta = presentation?.metaLine ?? model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb, drives: model.drives)
+        let area = presentation?.overviewArea ?? (model.enrichment.map(TitleDetailCard.overviewArea) ?? .none)
+        let resume = presentation != nil ? presentation?.resume : TitleDetailCard.resume(local: local)
         return VStack(alignment: .leading, spacing: 0) {
             if !eyebrow.isEmpty { Text(eyebrow).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }
-            Text(name).flayerFont(.heroTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2).truncationMode(.tail)
+            titleText(fallbackName: name)
+                .flayerFont(.heroTitle).lineLimit(2).truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true).help(name)
                 .padding(.top, FlayerSpace.gap)
             if !meta.isEmpty {
@@ -206,6 +323,22 @@ struct TitleDetailCardView: View {
                 TitleDetailMissingNote().padding(.top, FlayerSpace.gap)
             }
             overviewArea(area).padding(.top, FlayerSpace.md)
+            if let fallbackChip = presentation?.fallbackChip {
+                let chipShape = RoundedRectangle(cornerRadius: FlayerMetrics.detailChipHeight / 2, style: .continuous)
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
+                    Image(systemName: "info.circle").font(.flayerGlyph(11)).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
+                    Text(fallbackChip).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+                        .lineLimit(2).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, FlayerSpace.control)
+                .padding(.vertical, 4)
+                .frame(minHeight: FlayerMetrics.detailChipHeight)
+                .background(chipShape.fill(Color.black.opacity(FlayerMetrics.detailChipFill)))
+                .overlay(chipShape.strokeBorder(FlayerPalette.OnImage.secondaryStroke, lineWidth: FlayerMetrics.outlineWidth))
+                .help(fallbackChip)
+                .padding(.top, FlayerSpace.md)
+            }
             if let chip = model.enrichment.flatMap(TitleDetailCard.freshnessChip) {
                 Text(chip).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
                     .padding(.horizontal, FlayerSpace.control).frame(height: FlayerMetrics.detailChipHeight)
@@ -213,7 +346,7 @@ struct TitleDetailCardView: View {
                     .overlay(Capsule().strokeBorder(FlayerPalette.OnImage.secondaryStroke, lineWidth: FlayerMetrics.outlineWidth))
                     .padding(.top, FlayerSpace.gap)
             }
-            if let resume = TitleDetailCard.resume(local: local) {
+            if let resume {
                 HStack(spacing: FlayerSpace.control) {
                     HomeProgressBar(progress: resume.fraction, width: compact ? FlayerMetrics.detailCompactBarWidth : FlayerMetrics.homeHeroBarWidth)
                     if !resume.caption.isEmpty {
@@ -227,6 +360,14 @@ struct TitleDetailCardView: View {
         .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
     }
 
+    private func titleText(fallbackName: String) -> Text {
+        if let presentation, let secondary = presentation.titleSecondary, !secondary.isEmpty {
+            return Text(presentation.titlePrimary).foregroundStyle(FlayerPalette.textPrimary)
+                + Text(" " + secondary).foregroundStyle(FlayerPalette.textSecondary)
+        }
+        return Text(presentation?.titlePrimary ?? fallbackName).foregroundStyle(FlayerPalette.textPrimary)
+    }
+
     @ViewBuilder private func overviewArea(_ area: TitleDetailCard.OverviewArea) -> some View {
         switch area {
         case .skeleton:
@@ -238,8 +379,14 @@ struct TitleDetailCardView: View {
                 Image(systemName: "info.circle").font(.flayerGlyph(13)).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
                 Text(hint.text).flayerFont(.callout).foregroundStyle(FlayerPalette.textSecondary).lineLimit(2)
                 if hint.offersMatch, model.drive == nil {
-                    Button(action: matchPoster) {
-                        Text(FL("匹配海报…")).flayerFont(.callout, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).underline()
+                    Button(action: {
+                        if presentation?.isUnmatchedFilm == true, let matchFilm {
+                            matchFilm()
+                        } else {
+                            matchPoster()
+                        }
+                    }) {
+                        Text(hint.matchButtonTitle ?? FL("匹配海报…")).flayerFont(.callout, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).underline()
                     }
                     .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.xxs))).focusEffectDisabled()
                 }
@@ -281,17 +428,40 @@ struct TitleDetailCardView: View {
                 }
                 .help(historyOn ? "" : DriveDetailText.historyOffHelp)
             }
-        } else {
-            HomeHeroButtons {
+        } else if let addToSeries {
+            let continueReq = presentation?.continueRequest ?? local.continueRequest
+            let startReq = presentation?.playFromStartRequest ?? local.playFromStartRequest
+            DriveHeroButtons {
                 FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
-                    if let request = local.continueRequest { play(request) }
+                    if let request = continueReq { play(request) }
                 }
                 .focused($focus, equals: .primary)
+                .accessibilityLabel(presentation?.primaryAccessibilityLabel ?? primary.title)
             } second: {
                 if primary.showsFromStart {
                     FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
-                        if let request = local.playFromStartRequest { play(request) }
+                        if let request = startReq { play(request) }
                     }
+                    .accessibilityLabel(presentation?.fromStartAccessibilityLabel ?? TitleDetailText.playFromStart)
+                }
+            } third: {
+                FlayerCapsuleButton(title: FL("加入剧集…"), style: .onImageSecondary, action: addToSeries)
+            }
+        } else {
+            let continueReq = presentation?.continueRequest ?? local.continueRequest
+            let startReq = presentation?.playFromStartRequest ?? local.playFromStartRequest
+            HomeHeroButtons {
+                FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
+                    if let request = continueReq { play(request) }
+                }
+                .focused($focus, equals: .primary)
+                .accessibilityLabel(presentation?.primaryAccessibilityLabel ?? primary.title)
+            } second: {
+                if primary.showsFromStart {
+                    FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
+                        if let request = startReq { play(request) }
+                    }
+                    .accessibilityLabel(presentation?.fromStartAccessibilityLabel ?? TitleDetailText.playFromStart)
                 }
             }
         }
@@ -419,7 +589,7 @@ struct TitleDetailGround: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let sharp = model.tmdbBackdrop ?? model.backdrop
+            let sharp = model.activeSharpBackdrop
             ZStack(alignment: .topLeading) {
                 FlayerPalette.OnImage.heroBase
                 if let graded = model.graded {

@@ -149,6 +149,9 @@ public final class MediaLibrary: ObservableObject {
         // An additive table keeps old media rows readable by either version. Missing rows mean the file
         // has not had a track probe, while NULL counts mean the probe could not read that track type.
         try database.execute(Self.trackCountsSchema)
+        // Per-file manual placement overrides (episode / special / film / standalone) and hand-chosen TMDB refs.
+        // Additive without a schema version bump so previous builds still open this database.
+        try database.execute(Self.mediaPlacementSchema)
         // A database written by a newer Flayer keeps its own version number.
         if database.userVersion < MediaLibrary.schemaVersion {
             database.userVersion = MediaLibrary.schemaVersion
@@ -259,6 +262,17 @@ public final class MediaLibrary: ObservableObject {
         audio_count INTEGER,
         subtitle_count INTEGER
     );
+    """
+
+    static let mediaPlacementSchema = """
+    CREATE TABLE IF NOT EXISTS media_placement (
+        path TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        series_key TEXT,
+        tmdb_ref TEXT,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_placement_series ON media_placement(series_key);
     """
 
     // MARK: Refresh
@@ -1255,6 +1269,14 @@ public final class MediaLibrary: ObservableObject {
 
     nonisolated static func playbackPath(for source: MediaSource) -> String {
         source.url.isFileURL ? source.url.standardizedFileURL.path : source.url.absoluteString
+    }
+
+    /// Canonical persistence key for `media_placement.path`, matching `media.path` for local files and drive files.
+    /// Returns nil for non-persistable URLs (live streams, credentialed URLs, unknown remote URLs).
+    nonisolated static func placementPath(for url: URL, drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String? {
+        if url.isFileURL { return url.standardizedFileURL.path }
+        guard let saved = MediaPersistence.source(forURL: url, drives: drives) else { return nil }
+        return playbackPath(for: saved)
     }
 
     nonisolated static func url(fromStored path: String) -> URL {

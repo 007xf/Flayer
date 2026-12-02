@@ -10,6 +10,7 @@ enum TitleDetailText {
     static var resume: String { FL("继续播放") }
     static var playFromStart: String { FL("从头播放") }
     static var nextUp: String { FL("接着看") }
+    static var films: String { FL("剧场版") }
     static var specials: String { FL("特别篇") }
     static var unnumbered: String { FL("未编号") }
 

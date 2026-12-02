@@ -139,6 +139,38 @@ public struct TMDBSeasonDetails: Codable, Equatable, Sendable {
     public var episodes: [TMDBEpisodeDetails] = []
 }
 
+/// One candidate theatrical film returned by a TMDB movie search for a series' matched title.
+public struct TMDBMovieCandidate: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var originalTitle: String?
+    public var overview: String?
+    public var releaseDate: String?
+    public var poster: TMDBDetailImage?
+    public var backdrop: TMDBDetailImage?
+    public var genreIDs: [Int] = []
+
+    public init(
+        id: String,
+        title: String,
+        originalTitle: String? = nil,
+        overview: String? = nil,
+        releaseDate: String? = nil,
+        poster: TMDBDetailImage? = nil,
+        backdrop: TMDBDetailImage? = nil,
+        genreIDs: [Int] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.originalTitle = originalTitle
+        self.overview = overview
+        self.releaseDate = releaseDate
+        self.poster = poster
+        self.backdrop = backdrop
+        self.genreIDs = genreIDs
+    }
+}
+
 public extension TMDBClient {
     static func validDetailProviderID(_ providerID: String) -> Bool {
         guard providerID.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(providerID), number > 0 else { return false }
@@ -175,6 +207,72 @@ public extension TMDBClient {
                                                       parse: { try TMDBDetailJSON.season($0, number: seasonNumber) },
                                                       needsTranslation: { $0.needsTranslation }) else { throw ArtworkOnlineError.http(404) }
         return result
+    }
+
+    /// Searches TMDB movies using ONLY the series' own matched title (and original title when distinct), never a file
+    /// or folder name. Fetches up to `maxPages` pages per query through the shared queue, merges hits by ID, and
+    /// filters results using Rule B's series-title matching guards (boundary, min length, year, animation consistency).
+    func searchSeriesMovies(
+        titles: [String],
+        language: String,
+        seriesYear: Int? = nil,
+        seriesFacts: PosterContentFacts? = nil,
+        maxPages: Int = 3,
+        isAllowed: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> [TMDBMovieCandidate] {
+        guard isAvailable else { throw ArtworkOnlineError.unavailable }
+        var queries: [String] = []
+        var seenQueries = Set<String>()
+        for raw in titles {
+            let cleaned = Self.cleanedTitle(raw)
+            guard !cleaned.isEmpty, SeriesFilmRules.meetsMinimumSeriesTitleLength(cleaned) else { continue }
+            let key = cleaned.lowercased()
+            if seenQueries.insert(key).inserted { queries.append(cleaned) }
+        }
+        guard !queries.isEmpty else { return [] }
+        let preferred = TMDBDetailLanguage.interfaceCode(language)
+        let pageCap = max(1, maxPages)
+        var byID: [String: TMDBMovieCandidate] = [:]
+        var order: [String] = []
+        for query in queries {
+            var lastPage = 1
+            for page in 1...pageCap {
+                guard page <= lastPage else { break }
+                guard await isAllowed() else { throw ArtworkOnlineError.disabled }
+                guard let root = try await detailSearchJSON(
+                    path: "/3/search/movie",
+                    query: query,
+                    language: preferred,
+                    page: page,
+                    maySend: isAllowed
+                ) else { break }
+                if page == 1, let totalPages = ArtworkJSON.int(root["total_pages"]), totalPages > 1 {
+                    lastPage = min(pageCap, totalPages)
+                }
+                let parsed = TMDBDetailJSON.movieCandidates(root)
+                if parsed.isEmpty { break }
+                let filtered = SeriesFilmMatcher.filterCandidates(
+                    parsed,
+                    seriesTitles: queries,
+                    seriesYear: seriesYear,
+                    seriesFacts: seriesFacts
+                )
+                for candidate in filtered {
+                    if var existing = byID[candidate.id] {
+                        if existing.overview == nil { existing.overview = candidate.overview }
+                        if existing.poster == nil { existing.poster = candidate.poster }
+                        if existing.backdrop == nil { existing.backdrop = candidate.backdrop }
+                        if existing.releaseDate == nil { existing.releaseDate = candidate.releaseDate }
+                        if existing.genreIDs.isEmpty { existing.genreIDs = candidate.genreIDs }
+                        byID[candidate.id] = existing
+                    } else {
+                        byID[candidate.id] = candidate
+                        order.append(candidate.id)
+                    }
+                }
+            }
+        }
+        return order.compactMap { byID[$0] }
     }
 
     func detailImage(_ image: TMDBDetailImage, isAllowed: (@Sendable () async -> Bool)? = nil) async throws -> NormalizedArtwork {
@@ -380,5 +478,24 @@ private enum TMDBDetailJSON {
         }.prefix(12)
         let directors = rows(root["crew"]).filter { text($0["job"]) == "Director" }.compactMap(person)
         return TMDBTitleCredits(cast: Array(cast), directors: directors)
+    }
+
+    fileprivate static func movieCandidates(_ root: [String: Any]) -> [TMDBMovieCandidate] {
+        rows(root["results"]).compactMap { row -> TMDBMovieCandidate? in
+            guard let id = positive(row["id"]), ArtworkJSON.bool(row["adult"]) != true else { return nil }
+            let title = text(row["title"])
+            let original = text(row["original_title"])
+            guard let shown = title ?? original else { return nil }
+            return TMDBMovieCandidate(
+                id: String(id),
+                title: shown,
+                originalTitle: original,
+                overview: text(row["overview"]),
+                releaseDate: text(row["release_date"]),
+                poster: image(row["poster_path"], .poster),
+                backdrop: image(row["backdrop_path"], .backdrop),
+                genreIDs: PosterContentFacts.genreIDs(from: row["genre_ids"])
+            )
+        }
     }
 }

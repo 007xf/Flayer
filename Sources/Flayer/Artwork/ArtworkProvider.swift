@@ -30,13 +30,20 @@ public struct ProviderPoster: Sendable {
     public var expiresAt: Date?
     /// What the provider's answer said about the title (TMDB: movie / tv flag and genre ids); nil for the others.
     public var contentFacts: PosterContentFacts?
+    /// Localized title as returned by the provider (stored on `artwork.matched_title`).
+    public var title: String?
+    /// Release or first-air year as returned by the provider (stored on `artwork.matched_year`).
+    public var year: Int?
 
-    public init(data: Data, provider: String, providerID: String, expiresAt: Date? = nil, contentFacts: PosterContentFacts? = nil) {
+    public init(data: Data, provider: String, providerID: String, expiresAt: Date? = nil,
+                contentFacts: PosterContentFacts? = nil, title: String? = nil, year: Int? = nil) {
         self.data = data
         self.provider = provider
         self.providerID = providerID
         self.expiresAt = expiresAt
         self.contentFacts = contentFacts
+        self.title = title
+        self.year = year
     }
 }
 

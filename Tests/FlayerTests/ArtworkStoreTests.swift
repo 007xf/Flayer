@@ -393,4 +393,87 @@ struct ArtworkStoreTests {
         while FileManager.default.fileExists(atPath: leftover.path), waited < 100 { Thread.sleep(forTimeInterval: 0.02); waited += 1 }
         #expect(!FileManager.default.fileExists(atPath: leftover.path))
     }
+
+    // MARK: Matched title/year & media_placement
+
+    @Test func matchedTitleAndYearPersistAcrossRefreshAndCacheClears() throws {
+        let f = try fixture()
+        defer { finish(f) }
+        try f.store.lockMatch(key: "untitled-abc123", provider: "tmdb", providerID: "9001",
+                              contentFacts: PosterContentFacts(media: .movie, genreIDs: [16, 878]),
+                              matchedTitle: "星环战记 Ⅰ 起源", matchedYear: 2017)
+        let locked = try #require(f.store.record(forKey: "untitled-abc123"))
+        #expect(locked.matchedTitle == "星环战记 Ⅰ 起源" && locked.matchedYear == 2017 && locked.userLocked)
+        // Refreshing the same provider id without repeating matchedTitle/matchedYear preserves them.
+        let stored = try f.store.store(try picture(), key: "untitled-abc123", source: .online, provider: "tmdb", providerID: "9001",
+                                       expiresAt: f.clock.now.addingTimeInterval(ArtworkExpiry.tmdb))
+        #expect(stored.matchedTitle == "星环战记 Ⅰ 起源" && stored.matchedYear == 2017 && stored.contentFacts?.media == .movie)
+        // clearCache and clearOnlineArtwork drop cache files, keeping locked match metadata intact.
+        f.store.clearCache()
+        let afterCache = try #require(f.store.record(forKey: "untitled-abc123"))
+        #expect(afterCache.matchedTitle == "星环战记 Ⅰ 起源" && afterCache.matchedYear == 2017 && afterCache.fileName.isEmpty)
+        try f.store.store(try picture(seed: 2), key: "untitled-abc123", source: .online, provider: "tmdb", providerID: "9001")
+        f.store.clearOnlineArtwork()
+        let afterOnline = try #require(f.store.record(forKey: "untitled-abc123"))
+        #expect(afterOnline.matchedTitle == "星环战记 Ⅰ 起源" && afterOnline.matchedYear == 2017 && afterOnline.fileName.isEmpty)
+        // Automatic online match also stores matchedTitle / matchedYear.
+        let auto = try f.store.store(try picture(seed: 3), key: "star-ring|2006", source: .online, provider: "tmdb", providerID: "700",
+                                     matchedTitle: "星环战记", matchedYear: 2006)
+        #expect(auto.matchedTitle == "星环战记" && auto.matchedYear == 2006 && !auto.userLocked)
+        // clearAutomatic removes non-user artwork rows (including matched_title).
+        try f.store.clearAutomatic()
+        #expect(f.store.record(forKey: "untitled-abc123") == nil && f.store.record(forKey: "star-ring|2006") == nil)
+    }
+
+    @Test func mediaPlacementCRUDPrecedenceClearAndHistoryOff() throws {
+        let f = try fixture()
+        defer { finish(f) }
+        let p1 = "/private/fixture/星环战记/剧场版合集/film1.mkv"
+        let p2 = "/private/fixture/星环战记/S01/special.mkv"
+        let p3 = "/private/fixture/standalone/film2.mkv"
+        // Writes refused when persistHistory is false.
+        #expect(throws: ArtworkStoreError.historyOff) {
+            try f.store.setPlacement(path: p1, role: .film, seriesKey: "星环战记|2006", tmdbRef: "9001", persistHistory: false)
+        }
+        #expect(throws: ArtworkStoreError.historyOff) {
+            try f.store.setPlacements(paths: [p1, p3], role: .film, seriesKey: "星环战记|2006", persistHistory: false)
+        }
+        #expect(f.store.placementCount == 0)
+
+        // Normal writes & reads.
+        try f.store.setPlacement(path: p1, role: .film, seriesKey: "星环战记|2006", tmdbRef: "9001")
+        try f.store.setPlacement(path: p2, role: .special, seriesKey: "星环战记|2006", tmdbRef: "3")
+        try f.store.setPlacement(path: p3, role: .standalone)
+        #expect(f.store.placementCount == 3)
+        #expect(f.store.placement(forPath: p1)?.role == .film)
+        #expect(f.store.placement(forPath: p1)?.seriesKey == "星环战记|2006")
+        #expect(f.store.placement(forPath: p1)?.tmdbRef == "9001")
+        #expect(f.store.placement(forPath: p2)?.role == .special && f.store.placement(forPath: p2)?.tmdbRef == "3")
+        #expect(f.store.placement(forPath: p3)?.role == .standalone && f.store.placement(forPath: p3)?.seriesKey == nil)
+        #expect(f.store.placements(forSeriesKeys: ["星环战记|2006"]).count == 2)
+        #expect(f.store.placements(forPaths: [p1, p3, "/private/fixture/missing.mkv"]).count == 2)
+
+        // Multi-path update preserving tmdb_ref when switching to standalone ("从剧集中移出").
+        try f.store.setPlacements(paths: [p1], role: .standalone, seriesKey: nil, preserveExistingTMDBRef: true)
+        #expect(f.store.placement(forPath: p1)?.role == .standalone && f.store.placement(forPath: p1)?.tmdbRef == "9001")
+
+        // Survives clearAutomatic (清除播放历史), clearCache, clearOnlineArtwork, and forget.
+        try f.store.clearAutomatic()
+        f.store.clearCache()
+        f.store.clearOnlineArtwork()
+        f.store.forget(mediaIDs: [1], titleKeys: ["星环战记|2006"])
+        #expect(f.store.placementCount == 3)
+        #expect(f.store.placement(forPath: p2)?.tmdbRef == "3")
+
+        // Deletion succeeds even while persistHistory is false (clearing stored state never records new history),
+        // while writes are still refused.
+        try f.store.removePlacement(forPath: p1, persistHistory: false)
+        #expect(f.store.placementCount == 2 && f.store.placement(forPath: p1) == nil)
+        try f.store.removePlacements(forPaths: [p2], persistHistory: false)
+        #expect(f.store.placementCount == 1 && f.store.placement(forPath: p3)?.role == .standalone)
+
+        // clearAllPlacements removes every remaining row.
+        let cleared = try f.store.clearAllPlacements()
+        #expect(cleared == 1 && f.store.placementCount == 0)
+    }
 }

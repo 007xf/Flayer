@@ -503,4 +503,214 @@ struct MediaTitleParserTests {
         #expect(MediaTitleParser.seasonNumber(ofFolderName: "特典映像") == nil)
         #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外篇") == nil)
     }
+
+    @Test func bracketedFractionalRecapsAndOVASpecialsParseToSeasonZero() {
+        let shape1a = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv", maxYear: 2027)
+        #expect(shape1a.title == "星环战记" && shape1a.year == 2006 && shape1a.titleKey == "星环战记|2006")
+        #expect(shape1a.season == 0 && shape1a.episode == nil && shape1a.fractionalEpisode == "8.5" && shape1a.specialTag == nil)
+        #expect(shape1a.episodeTitle == "面具 の 轨迹" && shape1a.kind == .special)
+
+        let shape1b = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv", maxYear: 2027)
+        #expect(shape1b.title == "星环战记" && shape1b.year == 2006 && shape1b.titleKey == "星环战记|2006")
+        #expect(shape1b.season == 0 && shape1b.episode == nil && shape1b.fractionalEpisode == "17.5" && shape1b.specialTag == nil)
+        #expect(shape1b.episodeTitle == "面具 の 真相" && shape1b.kind == .special)
+
+        let shape2 = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv", maxYear: 2027)
+        #expect(shape2.title == "星环战记" && shape2.year == 2006 && shape2.titleKey == "星环战记|2006")
+        #expect(shape2.season == 0 && shape2.episode == nil && shape2.fractionalEpisode == nil && shape2.specialTag == "OVA")
+        #expect(shape2.episodeTitle == nil && shape2.kind == .special)
+
+        let shape3 = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv", maxYear: 2027)
+        #expect(shape3.title == "星环战记" && shape3.year == 2006 && shape3.titleKey == "星环战记|2006")
+        #expect(shape3.season == 0 && shape3.episode == nil && shape3.fractionalEpisode == nil && shape3.specialTag == "OVA")
+        #expect(shape3.episodeTitle == "星之梦境" && shape3.kind == .special)
+
+        let shape4 = MediaTitleParser.parse(path: "动漫/（2007）晴空物语/【S01】【OVA】【】【HEVC 3840×2160 FLAC】.mkv", maxYear: 2027)
+        #expect(shape4.title == "晴空物语" && shape4.year == 2007 && shape4.titleKey == "晴空物语|2007")
+        #expect(shape4.season == 0 && shape4.episode == nil && shape4.fractionalEpisode == nil && shape4.specialTag == "OVA")
+        #expect(shape4.episodeTitle == nil && shape4.kind == .special)
+
+        // File URL overload matches path parsing.
+        let urlParsed = MediaTitleParser.parse(url: URL(fileURLWithPath: "/private/fixture/动漫/（2006）星环战记/S01/【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv"), maxYear: 2027)
+        #expect(urlParsed == shape1a)
+    }
+
+    @Test func additionalFractionalAndSpecialShapes() {
+        // Fractional recap directly under series folder (no S01/ subfolder).
+        let directRecap = MediaTitleParser.parse(path: "动漫/（2006）星环战记/【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv", maxYear: 2027)
+        #expect(directRecap.title == "星环战记" && directRecap.year == 2006 && directRecap.season == 0 && directRecap.episode == nil)
+        #expect(directRecap.fractionalEpisode == "8.5" && directRecap.episodeTitle == "面具 の 轨迹" && directRecap.kind == .special)
+
+        // Empty title brackets + trailing unbracketed episode title.
+        let trailingOnly = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA】【】【HEVC 3840×2160P FLAC】星之梦境.mkv", maxYear: 2027)
+        #expect(trailingOnly.title == "星环战记" && trailingOnly.season == 0 && trailingOnly.specialTag == "OVA" && trailingOnly.episodeTitle == "星之梦境" && trailingOnly.kind == .special)
+
+        // Trailing episode title directly after special or fractional slot (no extra bracket group after the slot).
+        let directTrailingOVA = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA】星之梦境.mkv", maxYear: 2027)
+        #expect(directTrailingOVA.title == "星环战记" && directTrailingOVA.year == 2006 && directTrailingOVA.season == 0 && directTrailingOVA.episode == nil)
+        #expect(directTrailingOVA.specialTag == "OVA" && directTrailingOVA.episodeTitle == "星之梦境" && directTrailingOVA.kind == .special)
+
+        let directTrailingFrac = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【08.5】面具之轨迹.mkv", maxYear: 2027)
+        #expect(directTrailingFrac.title == "星环战记" && directTrailingFrac.year == 2006 && directTrailingFrac.season == 0 && directTrailingFrac.episode == nil)
+        #expect(directTrailingFrac.fractionalEpisode == "8.5" && directTrailingFrac.episodeTitle == "面具之轨迹" && directTrailingFrac.kind == .special)
+
+        // Bracketed SP, numbered OVA, slot-1 OVA, Chinese bracketed special & fractional forms.
+        let sp = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【SP】【幕后】【1080P】.mkv", maxYear: 2027)
+        #expect(sp.title == "星环战记" && sp.season == 0 && sp.episode == nil && sp.specialTag == "SP" && sp.episodeTitle == "幕后" && sp.kind == .special)
+
+        let ovaNum = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA01】【星之梦境】【1080P】.mkv", maxYear: 2027)
+        #expect(ovaNum.season == 0 && ovaNum.episode == 1 && ovaNum.specialTag == "OVA" && ovaNum.episodeTitle == "星之梦境" && ovaNum.kind == .special)
+
+        let ovaSpaced = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【OVA 02】【1080P】.mkv", maxYear: 2027)
+        #expect(ovaSpaced.season == 0 && ovaSpaced.episode == 2 && ovaSpaced.specialTag == "OVA" && ovaSpaced.kind == .special)
+
+        let slot1OVA = MediaTitleParser.parse(path: "动漫/（2006）星环战记/【OVA】【星之梦境】【1080P】.mkv", maxYear: 2027)
+        #expect(slot1OVA.title == "星环战记" && slot1OVA.season == 0 && slot1OVA.specialTag == "OVA" && slot1OVA.episodeTitle == "星之梦境" && slot1OVA.kind == .special)
+
+        let bracketSEFrac = MediaTitleParser.parse(path: "动漫/（2006）星环战记/【S01E08.5】【面具 の 轨迹】【1080P】.mkv", maxYear: 2027)
+        #expect(bracketSEFrac.title == "星环战记" && bracketSEFrac.season == 0 && bracketSEFrac.episode == nil && bracketSEFrac.fractionalEpisode == "8.5" && bracketSEFrac.episodeTitle == "面具 の 轨迹" && bracketSEFrac.kind == .special)
+
+        let bracketEFrac = MediaTitleParser.parse(path: "动漫/（2006）星环战记/【S01】【E08.5】【面具 の 轨迹】【1080P】.mkv", maxYear: 2027)
+        #expect(bracketEFrac.fractionalEpisode == "8.5" && bracketEFrac.season == 0 && bracketEFrac.episode == nil && bracketEFrac.kind == .special)
+
+        let bracketCNFrac = MediaTitleParser.parse(path: "动漫/（2006）星环战记/【S01】【第8.5话】【面具 の 轨迹】【1080P】.mkv", maxYear: 2027)
+        #expect(bracketCNFrac.fractionalEpisode == "8.5" && bracketCNFrac.season == 0 && bracketCNFrac.episode == nil && bracketCNFrac.kind == .special)
+
+        let bracketRecap = MediaTitleParser.parse(path: "动漫/（2006）星环战记/S01/【S01】【总集篇】【回忆录】【1080P】.mkv", maxYear: 2027)
+        #expect(bracketRecap.season == 0 && bracketRecap.specialTag == "总集篇" && bracketRecap.episodeTitle == "回忆录" && bracketRecap.kind == .special)
+
+        // Non-bracketed parity.
+        let s01eFrac = MediaTitleParser.parse(path: "Show S01E08.5 Recap.mkv", maxYear: 2027)
+        #expect(s01eFrac.title == "Show" && s01eFrac.season == 0 && s01eFrac.episode == nil && s01eFrac.fractionalEpisode == "8.5" && s01eFrac.episodeTitle == "Recap" && s01eFrac.kind == .special)
+
+        let dashFrac = MediaTitleParser.parse(path: "Show - 12.5 [1080p].mkv", maxYear: 2027)
+        #expect(dashFrac.title == "Show" && dashFrac.season == 0 && dashFrac.episode == nil && dashFrac.fractionalEpisode == "12.5" && dashFrac.kind == .special)
+
+        let epFrac = MediaTitleParser.parse(path: "Show EP08.5.mkv", maxYear: 2027)
+        #expect(epFrac.title == "Show" && epFrac.season == 0 && epFrac.episode == nil && epFrac.fractionalEpisode == "8.5" && epFrac.kind == .special)
+
+        let cnFrac = MediaTitleParser.parse(path: "星环战记 第17.5话.mkv", maxYear: 2027)
+        #expect(cnFrac.title == "星环战记" && cnFrac.season == 0 && cnFrac.episode == nil && cnFrac.fractionalEpisode == "17.5" && cnFrac.kind == .special)
+
+        let bareFrac = MediaTitleParser.parse(path: "Show/S01/08.5.mkv", maxYear: 2027)
+        #expect(bareFrac.title == "Show" && bareFrac.season == 0 && bareFrac.episode == nil && bareFrac.fractionalEpisode == "8.5" && bareFrac.kind == .special)
+
+        let ovaTitled = MediaTitleParser.parse(path: "Show OVA - 星之梦境 [1080p].mkv", maxYear: 2027)
+        #expect(ovaTitled.title == "Show" && ovaTitled.season == 0 && ovaTitled.episode == nil && ovaTitled.specialTag == "OVA" && ovaTitled.episodeTitle == "星之梦境" && ovaTitled.kind == .special)
+    }
+
+    @Test func fractionalAndSpecialBoundaryAndNegativeCases() {
+        // Canonicalization and two-digit fractions.
+        let p875 = MediaTitleParser.parse(path: "Show/S01/【S01】【8.75】【泳池】【1080P】.mkv", maxYear: 2027)
+        #expect(p875.fractionalEpisode == "8.75" && p875.episode == nil && p875.season == 0 && p875.kind == .special)
+
+        let p825 = MediaTitleParser.parse(path: "Show/S01/【S01】【8.25】【前传】【1080P】.mkv", maxYear: 2027)
+        #expect(p825.fractionalEpisode == "8.25" && p825.episode == nil && p825.season == 0 && p825.kind == .special)
+
+        let p0850 = MediaTitleParser.parse(path: "Show/S01/【S01】【08.50】【1080P】.mkv", maxYear: 2027)
+        #expect(p0850.fractionalEpisode == "8.5" && p0850.episode == nil && p0850.season == 0 && p0850.kind == .special)
+
+        let p05 = MediaTitleParser.parse(path: "Show/S01/【S01】【0.5】【序章】【1080P】.mkv", maxYear: 2027)
+        #expect(p05.fractionalEpisode == "0.5" && p05.episode == nil && p05.season == 0 && p05.kind == .special)
+
+        // Bare stems in a season folder accept only `.5`; dates, aspect ratios, frame rates, and other bare decimals stay ordinary files.
+        let bare125 = MediaTitleParser.parse(path: "Show/S01/12.5.mkv", maxYear: 2027)
+        #expect(bare125.fractionalEpisode == "12.5" && bare125.season == 0 && bare125.kind == .special)
+        for ordinaryInSeason in ["Show/S01/03.15.mkv", "Show/S01/12.25.mkv", "Show/S01/1.2.mkv"] {
+            let parsed = MediaTitleParser.parse(path: ordinaryInSeason, maxYear: 2027)
+            #expect(parsed.fractionalEpisode == nil && parsed.season == 1 && parsed.kind == .episode, "\(ordinaryInSeason) must stay an ordinary season-1 file")
+        }
+        let aspectBracket = MediaTitleParser.parse(path: "[Group] Silent Harbor [1.85].mkv", maxYear: 2027)
+        #expect(aspectBracket.title == "Silent Harbor" && aspectBracket.fractionalEpisode == nil && aspectBracket.season == nil && aspectBracket.episode == nil && aspectBracket.kind == .movie)
+        let aspectGeneric = MediaTitleParser.parse(path: "[Group] Film [1.85].mkv", maxYear: 2027)
+        #expect(aspectGeneric.fractionalEpisode == nil && aspectGeneric.season == nil && aspectGeneric.episode == nil && aspectGeneric.kind != .special)
+        for fpsName in ["Show - 29.97.mkv", "Show - 59.94.mkv", "Show/S01/【S01】【29.97】【1080P】.mkv", "Show/S01/【S01】【59.94】【1080P】.mkv", "Show 29.97.mkv", "Show 59.94.mkv"] {
+            let parsed = MediaTitleParser.parse(path: fpsName, maxYear: 2027)
+            #expect(parsed.fractionalEpisode == nil, "\(fpsName) must not become a fractional episode")
+        }
+
+        // Audio channels (.0 and 5.1) never produce fractionalEpisode.
+        for name in [
+            "Silent.Harbor.2014.1080p.WEB-DL.DDP5.1.H264.mkv",
+            "Silent.Harbor.2014.1080p.AAC2.0.mkv",
+            "Show/S01/【S01】【01】【AAC 5.1】.mkv",
+            "Show/S01/【S01】【01】【AAC 2.0】.mkv",
+            "Show/Season 1/【5.1】【HEVC】.mkv",
+            "Show/S01/【S01】【08.0】【1080P】.mkv",
+            "Show.S01E08.5.1.AAC.mkv",
+            "Movie - 5.1 [1080p].mkv",
+        ] {
+            let parsed = MediaTitleParser.parse(path: name, maxYear: 2027)
+            #expect(parsed.fractionalEpisode == nil, "\(name) must not parse as fractionalEpisode")
+        }
+        // S01E08.5.1.AAC must keep episode 8 (not steal 5 from 5.1 audio).
+        let ep8Audio = MediaTitleParser.parse(path: "Show.S01E08.5.1.AAC.mkv", maxYear: 2027)
+        #expect(ep8Audio.season == 1 && ep8Audio.episode == 8 && ep8Audio.fractionalEpisode == nil)
+
+        // Non-fractional dotted tokens stay split / untouched.
+        let p14 = MediaTitleParser.parse(path: "Show.14.720p.mkv", maxYear: 2027)
+        #expect(p14.fractionalEpisode == nil && p14.title == "Show 14")
+        let p404 = MediaTitleParser.parse(path: "404.2019.720p.mkv", maxYear: 2027)
+        #expect(p404.fractionalEpisode == nil && p404.title == "404" && p404.year == 2019)
+        let pFps = MediaTitleParser.parse(path: "Show.12.50fps.mkv", maxYear: 2027)
+        #expect(pFps.fractionalEpisode == nil)
+        let pVer = MediaTitleParser.parse(path: "Show 1.2.3.mkv", maxYear: 2027)
+        #expect(pVer.fractionalEpisode == nil)
+
+        // `[S01E05] Night Shift.mkv` does not drop the series title as trailing episode text.
+        let bracketedPrefixTitle = MediaTitleParser.parse(path: "[S01E05] Night Shift.mkv", maxYear: 2027)
+        #expect(bracketedPrefixTitle.title == "Night Shift" && bracketedPrefixTitle.episodeTitle == nil)
+
+        // `[SP][Some Show][01][1080p].mkv` still parses as fansub release group + show + ep 1.
+        let spGroup = MediaTitleParser.parse(path: "[SP][Some Show][01][1080p].mkv", maxYear: 2027)
+        #expect(spGroup.title == "Some Show" && spGroup.episode == 1 && spGroup.kind == .episode && spGroup.specialTag == nil)
+
+        // `isSeasonEpisodeOrTechnicalBracketGroup` stays unchanged.
+        #expect(MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("S01"))
+        #expect(MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("E01"))
+        #expect(MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("HEVC 3840×2160P FLAC"))
+        #expect(!MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("08.5"))
+        #expect(!MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("OVA"))
+        #expect(!MediaTitleParser.isSeasonEpisodeOrTechnicalBracketGroup("星之梦境"))
+    }
+
+    @Test func dashAndBracketFractionsRequireHalfQuarterOrSeriesContext() {
+        // Without series context, arbitrary single-digit fractions on dash or bracket slots do not become specials.
+        for nonSpecial in [
+            "Movie - 1.2.mkv",
+            "Title - 2.4.mkv",
+            "Movie - 1.2 [1080p].mkv",
+            "[Group] Movie [1.2].mkv",
+            "[Group] Title [2.4][1080p].mkv",
+        ] {
+            let parsed = MediaTitleParser.parse(path: nonSpecial, maxYear: 2027)
+            #expect(parsed.fractionalEpisode == nil && parsed.kind != .special, "\(nonSpecial) must not become a fractional special")
+        }
+
+        // Half and quarter fractions (.5, .25, .75) still work without explicit series context.
+        for (name, expectedFrac) in [
+            ("Show - 12.5 [1080p].mkv", "12.5"),
+            ("Show - 8.25 [1080p].mkv", "8.25"),
+            ("Show - 8.75 [1080p].mkv", "8.75"),
+            ("[Group] Show [12.5][1080p].mkv", "12.5"),
+            ("[Group] Show [8.25][1080p].mkv", "8.25"),
+        ] {
+            let parsed = MediaTitleParser.parse(path: name, maxYear: 2027)
+            #expect(parsed.title == "Show" && parsed.season == 0 && parsed.fractionalEpisode == expectedFrac && parsed.kind == .special,
+                    "\(name) should parse as fractional special \(expectedFrac)")
+        }
+
+        // With series context (season folder, season marker, or episode word), other single-digit fractions work.
+        let inSeasonFolder = MediaTitleParser.parse(path: "Show/S01/Show - 2.4.mkv", maxYear: 2027)
+        #expect(inSeasonFolder.title == "Show" && inSeasonFolder.season == 0 && inSeasonFolder.fractionalEpisode == "2.4" && inSeasonFolder.kind == .special)
+
+        let bracketInSeasonFolder = MediaTitleParser.parse(path: "Show/S01/[Group] Show [1.2].mkv", maxYear: 2027)
+        #expect(bracketInSeasonFolder.title == "Show" && bracketInSeasonFolder.season == 0 && bracketInSeasonFolder.fractionalEpisode == "1.2" && bracketInSeasonFolder.kind == .special)
+
+        let withSeasonMarker = MediaTitleParser.parse(path: "Show S01 - 2.4.mkv", maxYear: 2027)
+        #expect(withSeasonMarker.title == "Show" && withSeasonMarker.season == 0 && withSeasonMarker.fractionalEpisode == "2.4" && withSeasonMarker.kind == .special)
+
+        let withEpisodeWord = MediaTitleParser.parse(path: "Show Episode 2.4.mkv", maxYear: 2027)
+        #expect(withEpisodeWord.title == "Show" && withEpisodeWord.season == 0 && withEpisodeWord.fractionalEpisode == "2.4" && withEpisodeWord.kind == .special)
+    }
 }

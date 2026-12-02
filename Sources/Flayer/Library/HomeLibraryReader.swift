@@ -3,6 +3,7 @@ import Foundation
 /// What `media_identity` knows about one media row (written by the poster resolver).
 public struct HomeIdentity: Equatable, Sendable {
     public var title: String
+    public var alternateTitle: String
     public var year: Int?
     public var season: Int?
     public var episode: Int?
@@ -13,16 +14,36 @@ public struct HomeIdentity: Equatable, Sendable {
     public var source: String
     /// True when the `artwork` row for `seriesKey` has `user_locked = 1`.
     public var userLocked: Bool
+    /// Provider title stored on `artwork.matched_title` (for both manual and automatic online matches).
+    public var matchedTitle: String?
+    /// Provider year stored on `artwork.matched_year`.
+    public var matchedYear: Int?
+    /// Source of the `artwork` row (`online`, `user`, `generated`, etc.).
+    public var artworkSource: ArtworkSource?
+    /// Online provider id stored on `artwork` (`tmdb`, `bangumi`, ...).
+    public var provider: String
+    public var providerID: String
+    /// TMDB movie / tv flag and genre ids stored on `artwork`.
+    public var contentFacts: PosterContentFacts?
 
-    public init(title: String, year: Int? = nil, season: Int? = nil, episode: Int? = nil, kind: MediaTitleKind = .unknown,
-                guess: MediaKindGuess = .unknown, seriesKey: String = "", source: IdentitySource = .name, userLocked: Bool = false) {
-        self.init(title: title, year: year, season: season, episode: episode, kind: kind, guess: guess, seriesKey: seriesKey,
-                  sourceRaw: source.rawValue, userLocked: userLocked)
+    public init(title: String, alternateTitle: String = "", year: Int? = nil, season: Int? = nil, episode: Int? = nil,
+                kind: MediaTitleKind = .unknown, guess: MediaKindGuess = .unknown, seriesKey: String = "",
+                source: IdentitySource = .name, userLocked: Bool = false,
+                matchedTitle: String? = nil, matchedYear: Int? = nil, artworkSource: ArtworkSource? = nil,
+                provider: String = "", providerID: String = "", contentFacts: PosterContentFacts? = nil) {
+        self.init(title: title, alternateTitle: alternateTitle, year: year, season: season, episode: episode, kind: kind,
+                  guess: guess, seriesKey: seriesKey, sourceRaw: source.rawValue, userLocked: userLocked,
+                  matchedTitle: matchedTitle, matchedYear: matchedYear, artworkSource: artworkSource,
+                  provider: provider, providerID: providerID, contentFacts: contentFacts)
     }
 
-    init(title: String, year: Int? = nil, season: Int? = nil, episode: Int? = nil, kind: MediaTitleKind = .unknown,
-         guess: MediaKindGuess = .unknown, seriesKey: String = "", sourceRaw: String, userLocked: Bool = false) {
+    init(title: String, alternateTitle: String = "", year: Int? = nil, season: Int? = nil, episode: Int? = nil,
+         kind: MediaTitleKind = .unknown, guess: MediaKindGuess = .unknown, seriesKey: String = "",
+         sourceRaw: String, userLocked: Bool = false,
+         matchedTitle: String? = nil, matchedYear: Int? = nil, artworkSource: ArtworkSource? = nil,
+         provider: String = "", providerID: String = "", contentFacts: PosterContentFacts? = nil) {
         self.title = title
+        self.alternateTitle = alternateTitle
         self.year = year
         self.season = season
         self.episode = episode
@@ -31,6 +52,12 @@ public struct HomeIdentity: Equatable, Sendable {
         self.seriesKey = seriesKey
         self.source = sourceRaw
         self.userLocked = userLocked
+        self.matchedTitle = matchedTitle
+        self.matchedYear = matchedYear
+        self.artworkSource = artworkSource
+        self.provider = provider
+        self.providerID = providerID
+        self.contentFacts = contentFacts
     }
 }
 
@@ -46,9 +73,11 @@ public struct HomeMediaRow: Equatable, Sendable {
     public var resumePosition: Double
     public var watched: Bool
     public var identity: HomeIdentity?
+    /// Per-file manual placement override from `media_placement`, if any.
+    public var placement: MediaPlacementRecord?
 
     public init(mediaID: Int64, url: URL, libraryTitle: String = "", duration: Double = 0, lastPlayed: Date, resumePosition: Double = 0,
-                watched: Bool = false, identity: HomeIdentity? = nil) {
+                watched: Bool = false, identity: HomeIdentity? = nil, placement: MediaPlacementRecord? = nil) {
         self.mediaID = mediaID
         self.url = url
         self.libraryTitle = libraryTitle
@@ -57,6 +86,7 @@ public struct HomeMediaRow: Equatable, Sendable {
         self.resumePosition = resumePosition
         self.watched = watched
         self.identity = identity
+        self.placement = placement
     }
 }
 
@@ -70,6 +100,9 @@ public final class HomeLibraryReader: @unchecked Sendable {
     private let databaseURL: URL
     private let lock = NSLock()
     private var database: SQLiteDatabase?
+    private var hasContentColumns = false
+    private var hasMatchedTitleColumns = false
+    private var hasPlacementTable = false
     private var statements = 0
     private var mainThreadStatements = 0
 
@@ -86,24 +119,53 @@ public final class HomeLibraryReader: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         database?.close()
         database = nil
+        hasContentColumns = false
+        hasMatchedTitleColumns = false
+        hasPlacementTable = false
     }
 
     /// Played rows, most recent first. An unreadable library gives an empty list.
     public func rows(limit: Int = HomeLibraryReader.defaultRowLimit) -> [HomeMediaRow] {
         lock.lock(); defer { lock.unlock() }
-        if database == nil { database = try? SQLiteDatabase(path: databaseURL.path) }
+        if database == nil {
+            database = try? SQLiteDatabase(path: databaseURL.path)
+            if let database {
+                hasContentColumns = database.columnExists("content_media", in: "artwork")
+                    && database.columnExists("content_genres", in: "artwork")
+                hasMatchedTitleColumns = database.columnExists("matched_title", in: "artwork")
+                    && database.columnExists("matched_year", in: "artwork")
+                hasPlacementTable = database.tableExists("media_placement")
+            }
+        }
         guard let database else { return [] }
+        // Re-check lazily if the artwork store added the additive columns after the reader first opened.
+        if !hasMatchedTitleColumns {
+            hasMatchedTitleColumns = database.columnExists("matched_title", in: "artwork")
+                && database.columnExists("matched_year", in: "artwork")
+        }
+        if !hasContentColumns {
+            hasContentColumns = database.columnExists("content_media", in: "artwork")
+                && database.columnExists("content_genres", in: "artwork")
+        }
+        if !hasPlacementTable {
+            hasPlacementTable = database.tableExists("media_placement")
+        }
         statements += 1
         if Thread.isMainThread { mainThreadStatements += 1 }
+        let contentFields = hasContentColumns ? ", a.content_media AS a_content_media, a.content_genres AS a_content_genres" : ""
+        let matchedFields = hasMatchedTitleColumns ? ", a.matched_title AS a_matched_title, a.matched_year AS a_matched_year" : ""
+        let placementFields = hasPlacementTable ? ", p.role AS p_role, p.series_key AS p_series_key, p.tmdb_ref AS p_tmdb_ref, p.updated_at AS p_updated_at" : ""
+        let placementJoin = hasPlacementTable ? "LEFT JOIN media_placement p ON p.path = m.path" : ""
         let result = try? database.query("""
             SELECT m.id AS id, m.path AS path, m.title AS title, m.duration AS duration, m.last_played AS last_played,
                    m.resume_position AS resume_position, m.watched AS watched,
-                   i.title AS i_title, i.year AS i_year, i.season AS i_season, i.episode AS i_episode,
+                   i.title AS i_title, i.alt_title AS i_alt_title, i.year AS i_year, i.season AS i_season, i.episode AS i_episode,
                    i.kind AS i_kind, i.guess AS i_guess, i.series_key AS i_series_key, i.source AS i_source,
-                   a.user_locked AS a_user_locked
+                   a.user_locked AS a_user_locked, a.source AS a_source, a.provider AS a_provider, a.provider_id AS a_provider_id\(contentFields)\(matchedFields)\(placementFields)
             FROM media m
             LEFT JOIN media_identity i ON i.media_id = m.id
             LEFT JOIN artwork a ON a.title_key = i.series_key AND i.series_key != ''
+            \(placementJoin)
             WHERE m.last_played IS NOT NULL
             ORDER BY m.last_played DESC, m.id DESC LIMIT ?
             """, [.integer(Int64(max(1, limit)))])
@@ -119,15 +181,51 @@ public final class HomeLibraryReader: @unchecked Sendable {
         if !identityTitle.isEmpty || !identityKey.isEmpty {
             let sourceRaw = values["i_source"]?.stringValue ?? IdentitySource.name.rawValue
             let userLocked = (values["a_user_locked"]?.intValue ?? 0) != 0
-            identity = HomeIdentity(title: identityTitle, year: values["i_year"]?.intValue.map(Int.init), season: values["i_season"]?.intValue.map(Int.init),
+            let matchedTitle = values["a_matched_title"]?.stringValue.flatMap { value -> String? in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            let matchedYear = values["a_matched_year"].flatMap { value -> Int? in
+                if case .null = value { return nil }
+                return value.intValue.map(Int.init)
+            }
+            let artworkSource = values["a_source"]?.stringValue.flatMap(ArtworkSource.init(rawValue:))
+            let contentFacts = PosterContentFacts.fromColumns(
+                media: values["a_content_media"]?.stringValue,
+                genres: values["a_content_genres"]?.stringValue
+            )
+            identity = HomeIdentity(title: identityTitle,
+                                    alternateTitle: values["i_alt_title"]?.stringValue ?? "",
+                                    year: values["i_year"]?.intValue.map(Int.init),
+                                    season: values["i_season"]?.intValue.map(Int.init),
                                     episode: values["i_episode"]?.intValue.map(Int.init),
                                     kind: values["i_kind"]?.stringValue.flatMap(MediaTitleKind.init(rawValue:)) ?? .unknown,
                                     guess: values["i_guess"]?.stringValue.flatMap(MediaKindGuess.init(rawValue:)) ?? .unknown,
-                                    seriesKey: identityKey, sourceRaw: sourceRaw, userLocked: userLocked)
+                                    seriesKey: identityKey, sourceRaw: sourceRaw, userLocked: userLocked,
+                                    matchedTitle: matchedTitle, matchedYear: matchedYear,
+                                    artworkSource: artworkSource,
+                                    provider: values["a_provider"]?.stringValue ?? "",
+                                    providerID: values["a_provider_id"]?.stringValue ?? "",
+                                    contentFacts: contentFacts)
+        }
+        var placement: MediaPlacementRecord?
+        if let rawRole = values["p_role"]?.stringValue, let role = MediaPlacementRole(rawValue: rawRole) {
+            let seriesKey = values["p_series_key"]?.stringValue.flatMap { value -> String? in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            let tmdbRef = values["p_tmdb_ref"]?.stringValue.flatMap { value -> String? in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            placement = MediaPlacementRecord(
+                path: path, role: role, seriesKey: seriesKey, tmdbRef: tmdbRef,
+                updatedAt: Date(timeIntervalSince1970: values["p_updated_at"]?.doubleValue ?? 0)
+            )
         }
         return HomeMediaRow(mediaID: id, url: MediaLibrary.url(fromStored: path), libraryTitle: values["title"]?.stringValue ?? "",
                             duration: values["duration"]?.doubleValue ?? 0, lastPlayed: Date(timeIntervalSince1970: played),
                             resumePosition: values["resume_position"]?.doubleValue ?? 0, watched: (values["watched"]?.intValue ?? 0) != 0,
-                            identity: identity)
+                            identity: identity, placement: placement)
     }
 }

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// What the home screen can do with one title, as the context menu of a tile, the hero and the 接着看 posters lists it. Items that
 /// do not apply to a title are left out, not disabled.
 enum HomeTitleAction: String, CaseIterable, Identifiable {
-    case play, playFromStart, matchPoster, chooseImage, restoreAutomatic, reveal, remove
+    case play, playFromStart, matchPoster, chooseImage, restoreAutomatic, addToSeries, reveal, remove
 
     var id: String { rawValue }
 
@@ -16,20 +16,22 @@ enum HomeTitleAction: String, CaseIterable, Identifiable {
         case .matchPoster: return FL("匹配海报…")
         case .chooseImage: return FL("选择图片…")
         case .restoreAutomatic: return FL("恢复自动海报")
+        case .addToSeries: return FL("加入剧集…")
         case .reveal: return FL("在访达中显示")
         case .remove: return FL("从最近播放中移除")
         }
     }
 
     /// The menu's groups in order, each without the actions that do not apply. 从头播放 only exists for a title with something to
-    /// resume (otherwise 播放 already starts at the beginning), 恢复自动海报 only while the poster is one the user chose, and
-    /// 在访达中显示 only for files on this Mac.
-    static func groups(for title: HomeTitle, hasUserPoster: Bool) -> [[HomeTitleAction]] {
+    /// resume (otherwise 播放 already starts at the beginning), 恢复自动海报 only while the poster is one the user chose,
+    /// 加入剧集… only for a standalone film when Home has at least one series and history is on, and 在访达中显示 only for files on this Mac.
+    static func groups(for title: HomeTitle, hasUserPoster: Bool, canAddToSeries: Bool = false) -> [[HomeTitleAction]] {
         var play: [HomeTitleAction] = [.play]
         if title.isUnfinished { play.append(.playFromStart) }
         var poster: [HomeTitleAction] = [.matchPoster, .chooseImage]
         if hasUserPoster { poster.append(.restoreAutomatic) }
         var groups = [play, poster]
+        if canAddToSeries && title.kind == .film { groups.append([.addToSeries]) }
         if title.canReveal { groups.append([.reveal]) }
         groups.append([.remove])
         return groups
@@ -43,6 +45,11 @@ struct HomeTitleActions {
 
     private var home: FlayerHomeService { session.home }
 
+    static func canAddToSeries(_ title: HomeTitle, home: FlayerHomeService) -> Bool {
+        guard title.kind == .film, home.preferences.value.persistHistory else { return false }
+        return home.model.model.allTitles.contains { $0.kind == .series }
+    }
+
     func perform(_ action: HomeTitleAction, on title: HomeTitle) {
         switch action {
         case .play: home.play(title)
@@ -50,6 +57,18 @@ struct HomeTitleActions {
         case .matchPoster: Task { await HomeMatchDialog.present(home: home, title: title, window: NSApp.keyWindow ?? NSApp.mainWindow) }
         case .chooseImage: chooseImage(for: title)
         case .restoreAutomatic: Task { report(await home.restoreAutomaticPoster(for: title)) }
+        case .addToSeries:
+            Task {
+                guard let chosenSeriesKey = await HomeSeriesPickerDialog.present(
+                    home: home,
+                    film: title,
+                    window: NSApp.keyWindow ?? NSApp.mainWindow
+                ) else { return }
+                await home.model.refreshAndWait()
+                if session.ui.navigation.route.titleKey == title.key {
+                    session.ui.navigation.openTitle(key: chosenSeriesKey)
+                }
+            }
         case .reveal: home.reveal(title)
         case .remove: home.removeFromRecent(title)
         }
@@ -77,10 +96,11 @@ struct HomeTitleActions {
 struct HomeTitleMenu: View {
     let title: HomeTitle
     let hasUserPoster: Bool
+    var canAddToSeries = false
     let perform: (HomeTitleAction) -> Void
 
     var body: some View {
-        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster)
+        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries)
         ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
             if index > 0 { Divider() }
             ForEach(group) { action in
@@ -90,33 +110,70 @@ struct HomeTitleMenu: View {
     }
 }
 
-/// Where a tile is on screen, so that the menu key can open the same menu there. The view is found once the tile is in a window.
+/// Where a tile or row is on screen, so that the menu key or `⋯` button can open the same menu there.
 @MainActor
 final class HomeMenuAnchor: ObservableObject {
     fileprivate weak var view: NSView?
 
+    struct MenuItem {
+        var title: String
+        var isEnabled: Bool = true
+        var isChecked: Bool = false
+        var submenu: [MenuItem]? = nil
+        var run: (() -> Void)? = nil
+    }
+
     /// Pops the title's menu up at the tile's centre. Does nothing before the tile has a window.
-    func popUp(_ title: HomeTitle, hasUserPoster: Bool, perform: @escaping (HomeTitleAction) -> Void) {
-        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster)
+    func popUp(_ title: HomeTitle, hasUserPoster: Bool, canAddToSeries: Bool = false, perform: @escaping (HomeTitleAction) -> Void) {
+        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries)
         popUp(groups: groups.map { group in group.map { action in (title: action.title, run: { perform(action) }) } })
     }
 
     /// Pops a menu of grouped entries up at the anchor's centre (a separator between groups): the menu key on a row of the detail page.
     func popUp(groups: [[(title: String, run: () -> Void)]]) {
+        popUp(sections: groups.map { group in group.map { MenuItem(title: $0.title, run: $0.run) } })
+    }
+
+    /// Pops a rich AppKit menu supporting submenus, checkmarks, and disabled items.
+    func popUp(sections: [[MenuItem]], atTrailingEdge: Bool = false) {
         guard let view, view.window != nil else { return }
+        let nonEmpty = sections.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        for (index, group) in groups.enumerated() {
+        for (index, section) in nonEmpty.enumerated() {
             if index > 0 { menu.addItem(.separator()) }
-            for entry in group {
-                let item = NSMenuItem(title: entry.title, action: #selector(HomeMenuTarget.fire), keyEquivalent: "")
-                let target = HomeMenuTarget(entry.run)
-                item.target = target
-                item.representedObject = target
-                menu.addItem(item)
+            for entry in section {
+                menu.addItem(makeNSMenuItem(entry))
             }
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: view.bounds.midX, y: view.bounds.midY), in: view)
+        let point = atTrailingEdge
+            ? NSPoint(x: view.bounds.maxX - 16, y: view.bounds.midY)
+            : NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
+
+    private func makeNSMenuItem(_ entry: MenuItem) -> NSMenuItem {
+        if let children = entry.submenu {
+            let parent = NSMenuItem(title: entry.title, action: nil, keyEquivalent: "")
+            parent.isEnabled = entry.isEnabled
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+            for child in children {
+                sub.addItem(makeNSMenuItem(child))
+            }
+            parent.submenu = sub
+            return parent
+        }
+        let item = NSMenuItem(title: entry.title, action: entry.run != nil ? #selector(HomeMenuTarget.fire) : nil, keyEquivalent: "")
+        item.isEnabled = entry.isEnabled
+        item.state = entry.isChecked ? .on : .off
+        if let run = entry.run {
+            let target = HomeMenuTarget(run)
+            item.target = target
+            item.representedObject = target
+        }
+        return item
     }
 }
 

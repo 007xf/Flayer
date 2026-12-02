@@ -65,7 +65,10 @@ struct HomeHero: View {
         }
         .accessibilityLabel(title.displayTitle)
         .accessibilityActions { Button(FL("继续播放")) { clicks.resolver.playNow() } }
-        .contextMenu { HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster) { perform($0, title) } }
+        .contextMenu {
+            HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster,
+                          canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
+        }
     }
 
     private var texts: some View {
@@ -108,7 +111,10 @@ struct HomeHero: View {
                         .help(next.displayTitle)
                         .accessibilityLabel(next.displayTitle)
                         .accessibilityValue(FlayerPosterTile.spokenValue(caption: next.captionText, progress: next.progress, isFinished: false))
-                        .contextMenu { HomeTitleMenu(title: next, hasUserPoster: art.hasUserPoster) { perform($0, next) } }
+                        .contextMenu {
+                            HomeTitleMenu(title: next, hasUserPoster: art.hasUserPoster,
+                                          canAddToSeries: HomeTitleActions.canAddToSeries(next, home: home)) { perform($0, next) }
+                        }
                     }
                 }
             }

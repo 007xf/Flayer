@@ -119,7 +119,7 @@ extension FlayerSettingsPane {
         case .subtitles: return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles")
         case .translation: return FL("deeplx apple 翻译 双语 排版 词汇表 术语表 令牌 token")
         case .live: return FL("画质 清晰度 网页视频 youtube 线路 弹幕 字号 密度 屏蔽 屏蔽词 正则 弹幕文件 xml ass 不透明度 登录 浏览器 直播间 cookie 解析 组件 ffmpeg yt-dlp streamlink 版本 deno 检查更新 回退")
-        case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索")
+        case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索") + " " + FL("手动归类 归类 剧场版 特别篇")
         case .capture: return FL("截图 录制 格式 文件夹 剪贴板")
         case .network: return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache")
         case .input: return FL("快捷键 键位 经典 手势 触控板")

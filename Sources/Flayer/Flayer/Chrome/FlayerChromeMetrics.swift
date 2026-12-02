@@ -190,6 +190,11 @@ extension FlayerMetrics {
     static let detailCastFade: CGFloat = 60
     static let detailStill = CGSize(width: 160, height: 90)
     static let detailStillCompact = CGSize(width: 112, height: 63)
+    static let detailFilmPoster = CGSize(width: 60, height: 90)
+    static let detailFilmPosterCompact = CGSize(width: 42, height: 63)
+    static let detailFilmPosterBadge: CGFloat = 16
+    static let detailFilmPosterBadgeGlyph: CGFloat = 8
+    static let detailFilmPosterBadgeInset: CGFloat = 4
     static let detailEpisodeRowPadding: CGFloat = 12
     static let detailEpisodeRowGap: CGFloat = 2
     static let detailEpisodeStatusWidth: CGFloat = 132

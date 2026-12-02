@@ -356,6 +356,64 @@ extension PosterFrameSampler {
         return outcome
     }
 
+    /// Reads only the media duration (in seconds) of a local file or an already-ready drive file.
+    /// Uses passive drive resolution (`resolveIfReady`) so it never launches helper processes (such as QuarkFS)
+    /// and never prompts. Bounded to a small range budget and short timeout; returns `nil` on any failure or cancellation.
+    static func probeDuration(
+        for url: URL,
+        drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+        tools: EmbeddedCoverTools = .locate(),
+        timeout: TimeInterval = 6.0,
+        hostScheduler: RemoteCacheHostScheduler? = nil
+    ) async -> Double? {
+        guard !Task.isCancelled, let ffprobe = tools.ffprobe else { return nil }
+        if url.isFileURL {
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let info = await probe(url, ffprobe: ffprobe)
+            guard !Task.isCancelled, let duration = info?.duration, duration.isFinite, duration > 0 else { return nil }
+            return duration
+        }
+        guard drives.owns(url) else { return nil }
+        let source = MediaPersistence.source(forURL: url, drives: drives) ?? MediaSource(url: url, kind: .url)
+        guard !source.isLiveStream, let playable = await drives.resolveIfReady(source), !Task.isCancelled else { return nil }
+        let driveID = drives.driveID(of: url)
+        let requiresRequestAuth = drives.requiresRequestAuthorization(for: url)
+        let readState = RemotePosterReadState(stickyTimedOut: true, onBytesReceived: nil)
+        guard let bytes = RemotePosterByteSource(
+            source: playable,
+            byteLimit: 2 * 1024 * 1024,
+            requestLimit: 16,
+            authorize: { candidate in
+                try drives.reauthorize(candidate, for: source, driveID: driveID, required: requiresRequestAuth)
+            },
+            allowMetered: false,
+            requestTimeout: timeout,
+            stallTimeout: min(timeout, 4.0),
+            stopAfterTimeout: true,
+            remainingTimeout: nil,
+            firstByteNoDataTimeout: nil,
+            hostScheduler: hostScheduler ?? legacyHostScheduler(isIsolated: ArtworkOnlineEnvironment.isIsolated),
+            clock: { Date() },
+            sleep: { try await Task.sleep(for: $0) },
+            readState: readState
+        ) else { return nil }
+        guard let relay = RemotePosterRelay(bytes: bytes, requestLimit: 24) else {
+            await bytes.close()
+            return nil
+        }
+        guard let port = await relay.start(), !Task.isCancelled else {
+            await relay.stop()
+            return nil
+        }
+        let rwMicros = Int(max(0.5, timeout) * 1_000_000)
+        let arguments = remoteProbeArguments(address: relay.address(port: port), rwTimeoutMicroseconds: rwMicros)
+        let result = try? await BackendProcess.run(executable: ffprobe, arguments: arguments, timeout: timeout, outputLimit: 256 * 1024)
+        await relay.stop()
+        guard !Task.isCancelled, let result, result.status == 0,
+              let info = parseProbe(result.stdout), info.duration.isFinite, info.duration > 0 else { return nil }
+        return info.duration
+    }
+
     private static func unmeteredPath() async -> Bool {
         let monitor = NWPathMonitor()
         let (stream, continuation) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))

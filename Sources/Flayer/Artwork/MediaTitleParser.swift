@@ -24,6 +24,10 @@ public struct ParsedMediaTitle: Equatable, Sendable {
     public var seasonEnd: Int?
     public var episode: Int?
     public var episodeEnd: Int?
+    /// Canonical decimal episode label ("8.5", "17.5", "8.75", "0.5"); `episode` stays nil for fractional episodes.
+    public var fractionalEpisode: String?
+    /// Normalized special category tag extracted from the file name ("OVA", "OAD", "SP", "总集篇", "特别篇", "番外", "特典").
+    public var specialTag: String?
     /// `YYYY-MM-DD` for daily shows.
     public var airDate: String?
     public var part: Int?
@@ -105,6 +109,11 @@ public enum MediaTitleParser {
         if !isFolder, parentHasSeriesOrSeason, let bareEpisode = bareNumericEpisode(from: name, maxYear: maxYear) {
             result = ParsedMediaTitle()
             result.episode = bareEpisode
+        } else if !isFolder, parentHasSeriesOrSeason, let bareFraction = bareFractionalEpisode(from: name) {
+            result = ParsedMediaTitle()
+            result.season = 0
+            result.fractionalEpisode = bareFraction
+            result.kind = .special
         } else {
             result = parseLeaf(name, isFolder: isFolder, parentHasSeason: parentHasSeriesOrSeason, maxYear: maxYear)
             // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
@@ -125,6 +134,7 @@ public enum MediaTitleParser {
     }
 
     private static func isSeriesOrSeasonFolder(_ folderName: String, maxYear: Int) -> Bool {
+        if SeriesFilmRules.isFilmsFolderName(folderName) { return false }
         if specialsFolderRegex.firstMatch(in: folderName, range: NSRange(folderName.startIndex..., in: folderName)) != nil {
             return true
         }
@@ -143,12 +153,125 @@ public enum MediaTitleParser {
         return value
     }
 
+    /// Canonical decimal episode label: strips leading zeros on the whole part and trailing zeros on the fractional
+    /// part, rejecting `.0` and `.0x` forms, and allowing two-digit fractions only for `.25` and `.75` (single-digit
+    /// fractions `.1`–`.9` are allowed).
+    static func canonicalFractionalEpisode(whole: String, fraction: String) -> String? {
+        guard (1...3).contains(whole.count), whole.allSatisfy({ $0.isASCII && $0.isNumber }),
+              (1...2).contains(fraction.count), fraction.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let firstFrac = fraction.first, firstFrac >= "1", firstFrac <= "9" else { return nil }
+        let trimmedWhole = whole.drop(while: { $0 == "0" })
+        let normalizedWhole = trimmedWhole.isEmpty ? "0" : String(trimmedWhole)
+        var normalizedFraction = fraction
+        while normalizedFraction.last == "0" { normalizedFraction.removeLast() }
+        guard !normalizedFraction.isEmpty else { return nil }
+        if normalizedFraction.count == 2, normalizedFraction != "25", normalizedFraction != "75" {
+            return nil
+        }
+        return "\(normalizedWhole).\(normalizedFraction)"
+    }
+
+    private static func bareFractionalEpisode(from rawName: String) -> String? {
+        let stem = stripMediaExtension(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let canonical = fractionalEpisodeToken(stem), canonical.hasSuffix(".5") else { return nil }
+        return canonical
+    }
+
+    private static func isHalfOrQuarterFraction(_ canonical: String) -> Bool {
+        canonical.hasSuffix(".5") || canonical.hasSuffix(".25") || canonical.hasSuffix(".75")
+    }
+
+    private static func tokensHaveSeriesContext(_ tokens: [Token]) -> Bool {
+        for (i, token) in tokens.enumerated() {
+            let text = token.text
+            let lower = text.lowercased()
+            let range = NSRange(text.startIndex..., in: text)
+            let lowerRange = NSRange(lower.startIndex..., in: lower)
+            if seasonEpisodeRegex.firstMatch(in: text, range: range) != nil
+                || seasonFractionalEpisodeRegex.firstMatch(in: text, range: range) != nil
+                || seasonOnlyRegex.firstMatch(in: lower, range: lowerRange) != nil
+                || seasonRangeRegex.firstMatch(in: lower, range: lowerRange) != nil
+                || chineseSeasonRegex.firstMatch(in: text, range: range) != nil
+                || episodeOnlyRegex.firstMatch(in: text, range: range) != nil
+                || episodeFractionalOnlyRegex.firstMatch(in: text, range: range) != nil
+                || chineseEpisodeRegex.firstMatch(in: text, range: range) != nil
+                || chineseFractionalEpisodeRegex.firstMatch(in: text, range: range) != nil {
+                return true
+            }
+            if token.bracket == nil, i + 1 < tokens.count, tokens[i + 1].bracket == nil {
+                let nextText = tokens[i + 1].text
+                let nextRange = NSRange(nextText.startIndex..., in: nextText)
+                if ["season", "series"].contains(lower),
+                   rangeNumberRegex.firstMatch(in: nextText, range: nextRange) != nil {
+                    return true
+                }
+                if ["ep", "e", "episode"].contains(lower),
+                   rangeNumberRegex.firstMatch(in: nextText, range: nextRange) != nil || fractionalEpisodeToken(nextText) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func fractionalEpisodeToken(_ text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = bareFractionalEpisodeRegex.firstMatch(in: text, range: range),
+              let whole = group(match, 1, text), let frac = group(match, 2, text) else { return nil }
+        return canonicalFractionalEpisode(whole: whole, fraction: frac)
+    }
+
     /// The season a folder name stands for ("Season 02", "S2", "第二季", "Specials" -> 0), or nil when the
     /// folder is not a bare season folder (a show folder such as "Night Shift S02 Complete" is not).
     public static func seasonNumber(ofFolderName name: String, maxYear: Int = defaultMaxYear()) -> Int? {
         if specialsFolderRegex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil { return 0 }
         let parsed = parseLeaf(name, isFolder: true, maxYear: maxYear)
         return parsed.title.isEmpty ? parsed.season : nil
+    }
+
+    /// Returns a positive season number (`>= 1`) implied by a special's filename prefix (e.g. `【S01】【SP 1】`)
+    /// or nearest parent folder (`S01/`, `Season 2/`), or `nil` when none is present (e.g. `Specials/01.mkv`, `S00E01.mkv`).
+    static func specialOriginSeason(of url: URL) -> Int? {
+        let parts = url.isFileURL
+            ? url.standardizedFileURL.pathComponents.filter { $0 != "/" }
+            : url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let leaf = parts.last else { return nil }
+        let text = normalise(stripMediaExtension(leaf))
+        let tokens = tokenise(text)
+        if let first = tokens.first, first.bracket == "[" {
+            let firstGroup = Array(tokens.prefix { $0.group == first.group })
+            if let parsedSeason = parseBracketSeasonGroup(firstGroup), parsedSeason.season > 0 {
+                return parsedSeason.season
+            }
+            if firstGroup.count == 1 {
+                let tokenText = firstGroup[0].text
+                let range = NSRange(tokenText.startIndex..., in: tokenText)
+                if let match = seasonFractionalEpisodeRegex.firstMatch(in: tokenText, range: range),
+                   let s = group(match, 1, tokenText).flatMap(Int.init), s > 0 {
+                    return s
+                }
+            }
+        }
+        for token in tokens where token.bracket == nil {
+            let range = NSRange(token.text.startIndex..., in: token.text)
+            if let match = seasonFractionalEpisodeRegex.firstMatch(in: token.text, range: range),
+               let s = group(match, 1, token.text).flatMap(Int.init), s > 0 {
+                return s
+            }
+            if let match = seasonEpisodeRegex.firstMatch(in: token.text, range: range),
+               let s = group(match, 1, token.text).flatMap(Int.init), s > 0 {
+                return s
+            }
+            let lower = token.text.lowercased()
+            if let match = seasonOnlyRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               let s = group(match, 1, lower).flatMap(Int.init), s > 0 {
+                return s
+            }
+        }
+        if parts.count >= 2, let folderSeason = seasonNumber(ofFolderName: parts[parts.count - 2]), folderSeason > 0 {
+            return folderSeason
+        }
+        return nil
     }
 
     /// Normalised grouping key: Unicode compatibility folded, case and diacritics folded, everything but
@@ -274,7 +397,11 @@ public enum MediaTitleParser {
         var collecting = false
         var index = 0
 
-        func markerAt(_ i: Int) -> Marker? { classify(tokens, i, titleEmpty: titleTokens.isEmpty, isFolder: isFolder, hasGroup: work.result.hasReleaseGroup, maxYear: maxYear) }
+        let hasSeriesContext = parentHasSeason || tokensHaveSeriesContext(tokens)
+        func markerAt(_ i: Int) -> Marker? {
+            classify(tokens, i, titleEmpty: titleTokens.isEmpty, isFolder: isFolder, hasGroup: work.result.hasReleaseGroup,
+                     hasSeriesContext: hasSeriesContext || work.result.season != nil, maxYear: maxYear)
+        }
         func tagLike(_ i: Int) -> Bool {
             guard i < tokens.count else { return false }
             return noiseLevel(tokens[i].text) != .none || markerAt(i) != nil
@@ -403,7 +530,7 @@ public enum MediaTitleParser {
         var result = work.result
         if isExtra { result.kind = .extra }
         if work.pack, result.episode == nil { result.kind = isFolder ? .seriesFolder : result.kind }
-        if work.recap || (result.season == 0) { if result.kind != .extra { result.kind = .special } }
+        if work.recap || (result.season == 0) || result.fractionalEpisode != nil { if result.kind != .extra { result.kind = .special } }
         if result.hasReleaseGroup, result.episode != nil || result.kind == .special || result.kind == .extra { result.animeHint = true }
         result.animeNumbered = work.viaDash
         return result
@@ -533,12 +660,107 @@ public enum MediaTitleParser {
         return nil
     }
 
-    /// Parses a leaf name composed solely of bracket groups starting with `[season][episode]`, `[S01E01]`,
-    /// or `[episode]` (bare numbers only when the nearest parent folder is a recognised season folder).
+    private static func parseBracketSeasonFractionalEpisodeGroup(_ group: [Token]) -> String? {
+        guard group.count == 1 else { return nil }
+        let text = group[0].text
+        let range = NSRange(text.startIndex..., in: text)
+        guard let m = seasonFractionalEpisodeRegex.firstMatch(in: text, range: range),
+              let whole = self.group(m, 2, text), let frac = self.group(m, 3, text) else { return nil }
+        return canonicalFractionalEpisode(whole: whole, fraction: frac)
+    }
+
+    private static func parseBracketFractionalEpisodeGroup(_ group: [Token], allowBareNumber: Bool, excludeBareChannel: Bool = false) -> String? {
+        if group.count == 1 {
+            let text = group[0].text
+            let range = NSRange(text.startIndex..., in: text)
+            if let m = episodeFractionalOnlyRegex.firstMatch(in: text, range: range),
+               let whole = self.group(m, 1, text), let frac = self.group(m, 2, text),
+               let canonical = canonicalFractionalEpisode(whole: whole, fraction: frac) {
+                return canonical
+            }
+            if let m = chineseFractionalEpisodeRegex.firstMatch(in: text, range: range),
+               let whole = self.group(m, 1, text), let frac = self.group(m, 2, text),
+               let canonical = canonicalFractionalEpisode(whole: whole, fraction: frac) {
+                return canonical
+            }
+            if allowBareNumber {
+                if excludeBareChannel, ["2.1", "5.1", "7.1"].contains(text) { return nil }
+                if let canonical = fractionalEpisodeToken(text) { return canonical }
+            }
+        } else if group.count == 2 {
+            let firstLower = group[0].text.lowercased()
+            if ["ep", "e", "episode"].contains(firstLower),
+               let canonical = fractionalEpisodeToken(group[1].text) {
+                return canonical
+            }
+        }
+        let compact = group.map(\.text).joined()
+        if let m = chineseFractionalEpisodeRegex.firstMatch(in: compact, range: NSRange(compact.startIndex..., in: compact)),
+           let whole = self.group(m, 1, compact), let frac = self.group(m, 2, compact) {
+            return canonicalFractionalEpisode(whole: whole, fraction: frac)
+        }
+        return nil
+    }
+
+    private static func normalizedSpecialTag(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "ova", "ovas": return "OVA"
+        case "oad": return "OAD"
+        case "sp": return "SP"
+        case "特别篇", "特別篇": return "特别篇"  // l10n-ignore: file name vocabulary, matched against names
+        case "总集篇", "總集篇": return "总集篇"  // l10n-ignore: file name vocabulary, matched against names
+        case "番外", "番外篇": return "番外"  // l10n-ignore: file name vocabulary, matched against names
+        case "特典": return "特典"  // l10n-ignore: file name vocabulary, matched against names
+        default: return raw.uppercased()
+        }
+    }
+
+    private static func parseBracketSpecialGroup(_ group: [Token]) -> (tag: String, episode: Int?, animeHint: Bool)? {
+        if group.count == 1 {
+            let text = group[0].text
+            let lower = text.lowercased()
+            if let m = specialRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               let rawTag = self.group(m, 1, lower) {
+                let episode = self.group(m, 2, lower).flatMap(Int.init)
+                let tag = normalizedSpecialTag(rawTag)
+                return (tag, episode, tag == "OVA" || tag == "OAD")
+            }
+            if let m = chineseSpecialGroupRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let rawTag = self.group(m, 1, text) {
+                let episode = self.group(m, 2, text).flatMap(Int.init)
+                return (normalizedSpecialTag(rawTag), episode, false)
+            }
+        } else if group.count == 2 {
+            let first = group[0].text
+            let firstLower = first.lowercased()
+            let second = group[1].text
+            if let m = bracketExplicitSpecialNumberRegex.firstMatch(in: second, range: NSRange(second.startIndex..., in: second)),
+               let num = self.group(m, 1, second).flatMap(Int.init) {
+                if ["ova", "ovas", "oad", "sp"].contains(firstLower) {
+                    let tag = normalizedSpecialTag(firstLower)
+                    return (tag, num, tag == "OVA" || tag == "OAD")
+                }
+                if chineseSpecialKeywords.contains(first) {
+                    return (normalizedSpecialTag(first), num, false)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Parses a leaf name composed of leading bracket groups (optionally followed by trailing unbracketed text when
+    /// at least one bracket group follows the season/episode/special slot) starting with `[season][episode]`,
+    /// `[season][fraction]`, `[season][special]`, `[S01E01]`, `[S01E08.5]`, `[episode]`, `[fraction]`, or `[special]`.
     private static func parseBracketedEpisode(_ tokens: [Token], parentHasSeason: Bool, maxYear: Int) -> ParsedMediaTitle? {
-        guard !tokens.isEmpty, tokens.allSatisfy({ $0.bracket != nil }) else { return nil }
+        guard !tokens.isEmpty, tokens.first?.bracket == "[" else { return nil }
+        let trailingStart = tokens.firstIndex { $0.bracket == nil } ?? tokens.count
+        let bracketTokens = tokens[..<trailingStart]
+        let trailingTokens = tokens[trailingStart...]
+        // Reject mixed shapes like `[Group] Title [1080p]` where brackets reappear after plain words.
+        guard trailingTokens.allSatisfy({ $0.bracket == nil }) else { return nil }
+
         var groups: [[Token]] = []
-        for token in tokens {
+        for token in bracketTokens {
             if let last = groups.last?.last, last.group == token.group {
                 groups[groups.count - 1].append(token)
             } else {
@@ -558,16 +780,57 @@ public enum MediaTitleParser {
             result.episode = episode.episode
             result.episodeEnd = episode.episodeEnd
             nextIndex = 2
+        } else if groups.count >= 2, groups[1].first?.bracket == "[",
+                  parseBracketSeasonGroup(firstGroup) != nil,
+                  let fractional = parseBracketFractionalEpisodeGroup(groups[1], allowBareNumber: true) {
+            result.season = 0
+            result.fractionalEpisode = fractional
+            result.kind = .special
+            nextIndex = 2
+        } else if groups.count >= 2, groups[1].first?.bracket == "[",
+                  parseBracketSeasonGroup(firstGroup) != nil,
+                  let special = parseBracketSpecialGroup(groups[1]) {
+            result.season = 0
+            result.episode = special.episode
+            result.specialTag = special.tag
+            result.kind = .special
+            result.animeHint = special.animeHint
+            nextIndex = 2
         } else if let se = parseBracketSeasonEpisodeGroup(firstGroup) {
             result.season = se.season
             result.episode = se.episode
             result.episodeEnd = se.episodeEnd
             nextIndex = 1
+        } else if let fractional = parseBracketSeasonFractionalEpisodeGroup(firstGroup) {
+            result.season = 0
+            result.fractionalEpisode = fractional
+            result.kind = .special
+            nextIndex = 1
         } else if let episode = parseBracketEpisodeGroup(firstGroup, allowBareNumber: parentHasSeason) {
             result.episode = episode.episode
             result.episodeEnd = episode.episodeEnd
             nextIndex = 1
+        } else if let fractional = parseBracketFractionalEpisodeGroup(firstGroup, allowBareNumber: parentHasSeason, excludeBareChannel: true) {
+            result.season = 0
+            result.fractionalEpisode = fractional
+            result.kind = .special
+            nextIndex = 1
+        } else if (groups.count >= 2 || parentHasSeason),
+                  let special = parseBracketSpecialGroup(firstGroup),
+                  !(groups.count >= 3 && titleLike(groups[1].map(\.text)) && parseBracketEpisodeGroup(groups[2], allowBareNumber: true) != nil) {
+            result.season = 0
+            result.episode = special.episode
+            result.specialTag = special.tag
+            result.kind = .special
+            result.animeHint = special.animeHint
+            nextIndex = 1
         } else {
+            return nil
+        }
+
+        // Only accept trailing unbracketed text when at least one bracket group follows the slot, or the slot itself
+        // is a season-0 special/decimal (prevents misparsing `[S01E05] Night Shift.mkv` while allowing `【S01】【OVA】星之梦境.mkv`).
+        if !trailingTokens.isEmpty, groups.count <= nextIndex, result.season != 0 {
             return nil
         }
 
@@ -586,6 +849,15 @@ public enum MediaTitleParser {
                 if !candidate.isEmpty, candidate.contains(where: { $0.isLetter || $0.isNumber }) {
                     result.episodeTitle = candidate
                 }
+            }
+        }
+
+        if result.episodeTitle == nil, !trailingTokens.isEmpty {
+            let words = trailingTokens.map(\.text).filter { !isBracketTechnicalWord($0, maxYear: maxYear) && bareYear($0, maxYear: maxYear) == nil }
+            let candidate = restorePlaceholders(words.joined(separator: " "))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -:"))
+            if !candidate.isEmpty, candidate.contains(where: { $0.isLetter || $0.isNumber }) {
+                result.episodeTitle = candidate
             }
         }
 
@@ -686,6 +958,8 @@ public enum MediaTitleParser {
                 let rightSingle = !(i + 2 < chars.count && chars[i + 2].isASCII && chars[i + 2].isNumber)
                 if let before, let after, before.isASCII, after.isASCII, before.isNumber, after.isNumber, leftSingle, rightSingle, !current.isEmpty {
                     current.append(c)
+                } else if shouldKeepFractionalDot(current: current, chars: chars, dotIndex: i) {
+                    current.append(c)
                 } else {
                     flush()
                     pendingDot = true
@@ -697,6 +971,33 @@ public enum MediaTitleParser {
         }
         flush()
         return pieces
+    }
+
+    private static func shouldKeepFractionalDot(current: String, chars: [Character], dotIndex i: Int) -> Bool {
+        guard !current.isEmpty, i + 1 < chars.count else { return false }
+        let d1 = chars[i + 1]
+        guard d1.isASCII, d1 >= "1", d1 <= "9" else { return false }
+        var end = i + 2
+        if end < chars.count, chars[end].isASCII, chars[end].isNumber {
+            let d2 = chars[end]
+            let validTwoDigit = (d2 == "0") || (d1 == "2" && d2 == "5") || (d1 == "7" && d2 == "5")
+            guard validTwoDigit else { return false }
+            end += 1
+        }
+        if end < chars.count {
+            let next = chars[end]
+            if next == "." || (next.isASCII && (next.isNumber || next.isLetter)) {
+                return false
+            }
+        }
+        if (1...3).contains(current.count), current.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return true
+        }
+        let range = NSRange(current.startIndex..., in: current)
+        if fractionalLeftPrefixRegex.firstMatch(in: current, range: range) != nil {
+            return true
+        }
+        return chineseFractionalLeftPrefixRegex.firstMatch(in: current, range: range) != nil
     }
 
     private static func tokenise(_ text: String) -> [Token] {
@@ -879,7 +1180,8 @@ public enum MediaTitleParser {
         return digitsRegex.matches(in: text, range: range).compactMap { Range($0.range, in: text).flatMap { Int(text[$0]) } }
     }
 
-    private static func classify(_ tokens: [Token], _ i: Int, titleEmpty: Bool, isFolder: Bool, hasGroup: Bool, maxYear: Int) -> Marker? {
+    private static func classify(_ tokens: [Token], _ i: Int, titleEmpty: Bool, isFolder: Bool, hasGroup: Bool,
+                                 hasSeriesContext: Bool, maxYear: Int) -> Marker? {
         let token = tokens[i]
         let text = token.text
         let lower = text.lowercased()
@@ -898,9 +1200,31 @@ public enum MediaTitleParser {
                     work.viaDash = true
                 }
             }
+            if let next, nextIsPlain, noiseLevel(next.text) == .none, let frac = fractionalEpisodeToken(next.text),
+               isHalfOrQuarterFraction(frac) || hasSeriesContext {
+                return Marker(consumed: 2, episodic: true) { work in
+                    work.result.season = 0
+                    work.result.episode = nil
+                    work.result.fractionalEpisode = frac
+                    work.result.kind = .special
+                    work.viaDash = true
+                    work.sawSeasonZeroMarker = true
+                }
+            }
             return nil
         }
 
+        if let m = seasonFractionalEpisodeRegex.firstMatch(in: text, range: range),
+           let whole = group(m, 2, text), let fracPart = group(m, 3, text),
+           let frac = canonicalFractionalEpisode(whole: whole, fraction: fracPart) {
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.season = 0
+                work.result.episode = nil
+                work.result.fractionalEpisode = frac
+                work.result.kind = .special
+                work.sawSeasonZeroMarker = true
+            }
+        }
         if let m = seasonEpisodeRegex.firstMatch(in: text, range: range), let season = group(m, 1, text).flatMap(Int.init), let episode = group(m, 2, text).flatMap(Int.init) {
             let tail = group(m, 3, text).map { ints(in: $0) } ?? []
             return Marker(consumed: 1, episodic: true) { work in
@@ -910,6 +1234,18 @@ public enum MediaTitleParser {
             }
         }
         if let m = seasonOnlyRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)), let season = group(m, 1, lower).flatMap(Int.init) {
+            if let next, nextIsPlain,
+               let e = episodeFractionalOnlyRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
+               let whole = group(e, 1, next.text), let fracPart = group(e, 2, next.text),
+               let frac = canonicalFractionalEpisode(whole: whole, fraction: fracPart) {
+                return Marker(consumed: 2, episodic: true) { work in
+                    work.result.season = 0
+                    work.result.episode = nil
+                    work.result.fractionalEpisode = frac
+                    work.result.kind = .special
+                    work.sawSeasonZeroMarker = true
+                }
+            }
             if let next, nextIsPlain, let e = episodeOnlyRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
                let episode = group(e, 1, next.text).flatMap(Int.init) {
                 let tail = group(e, 2, next.text).flatMap(Int.init)
@@ -934,6 +1270,17 @@ public enum MediaTitleParser {
                 if let end, end != episode { work.result.episodeEnd = end }
             }
         }
+        if let m = episodeFractionalOnlyRegex.firstMatch(in: text, range: range),
+           let whole = group(m, 1, text), let fracPart = group(m, 2, text),
+           let frac = canonicalFractionalEpisode(whole: whole, fraction: fracPart) {
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.season = 0
+                work.result.episode = nil
+                work.result.fractionalEpisode = frac
+                work.result.kind = .special
+                work.sawSeasonZeroMarker = true
+            }
+        }
         if let m = episodeOnlyRegex.firstMatch(in: text, range: range), let episode = group(m, 1, text).flatMap(Int.init) {
             let end = group(m, 2, text).flatMap(Int.init)
             return Marker(consumed: 1, episodic: true) { work in
@@ -941,13 +1288,23 @@ public enum MediaTitleParser {
                 if let end, end != episode { work.result.episodeEnd = end }
             }
         }
-        if token.bracket == nil, ["ep", "e", "episode"].contains(lower), let next, nextIsPlain,
-           let m = rangeNumberRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
-           let first = group(m, 1, next.text).flatMap(Int.init) {
-            let last = group(m, 2, next.text).flatMap(Int.init)
-            return Marker(consumed: 2, episodic: true) { work in
-                work.result.episode = first
-                if let last, last != first { work.result.episodeEnd = last }
+        if token.bracket == nil, ["ep", "e", "episode"].contains(lower), let next, nextIsPlain {
+            if let frac = fractionalEpisodeToken(next.text) {
+                return Marker(consumed: 2, episodic: true) { work in
+                    work.result.season = 0
+                    work.result.episode = nil
+                    work.result.fractionalEpisode = frac
+                    work.result.kind = .special
+                    work.sawSeasonZeroMarker = true
+                }
+            }
+            if let m = rangeNumberRegex.firstMatch(in: next.text, range: NSRange(next.text.startIndex..., in: next.text)),
+               let first = group(m, 1, next.text).flatMap(Int.init) {
+                let last = group(m, 2, next.text).flatMap(Int.init)
+                return Marker(consumed: 2, episodic: true) { work in
+                    work.result.episode = first
+                    if let last, last != first { work.result.episodeEnd = last }
+                }
             }
         }
         if token.bracket == nil, ["season", "series"].contains(lower), let next, nextIsPlain,
@@ -957,6 +1314,17 @@ public enum MediaTitleParser {
             return Marker(consumed: 2) { work in
                 work.result.season = first
                 if let last, last != first { work.result.seasonEnd = last }
+            }
+        }
+        if let m = chineseFractionalEpisodeRegex.firstMatch(in: text, range: range),
+           let whole = group(m, 1, text), let fracPart = group(m, 2, text),
+           let frac = canonicalFractionalEpisode(whole: whole, fraction: fracPart) {
+            return Marker(consumed: 1, episodic: true) { work in
+                work.result.season = 0
+                work.result.episode = nil
+                work.result.fractionalEpisode = frac
+                work.result.kind = .special
+                work.sawSeasonZeroMarker = true
             }
         }
         if let m = chineseEpisodeRegex.firstMatch(in: text, range: range), let first = group(m, 1, text).flatMap(number) {
@@ -970,20 +1338,23 @@ public enum MediaTitleParser {
             return Marker(consumed: 1) { work in work.result.season = season }
         }
         if let m = specialRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) {
+            let rawTag = group(m, 1, lower) ?? ""
             let glued = group(m, 2, lower).flatMap(Int.init)
             var value = glued
             var consumed = 1
             if value == nil, let next, nextIsPlain, next.text.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil,
-               ["ova", "oad", "ovas"].contains(group(m, 1, lower) ?? "") {
+               ["ova", "oad", "ovas"].contains(rawTag) {
                 value = Int(next.text)
                 consumed = 2
             }
-            let isOVA = group(m, 1, lower) != "sp"
-            if !(group(m, 1, lower) == "sp") || value != nil {
+            let isOVA = rawTag != "sp"
+            if rawTag != "sp" || value != nil {
                 let numberValue = value
-                return Marker(consumed: consumed) { work in
+                let normalizedTag = normalizedSpecialTag(rawTag)
+                return Marker(consumed: consumed, episodic: true) { work in
                     work.result.season = 0
                     work.result.episode = numberValue
+                    work.result.specialTag = work.result.specialTag ?? normalizedTag
                     work.result.animeHint = isOVA || work.result.animeHint
                     work.sawSeasonZeroMarker = true
                 }
@@ -1001,10 +1372,23 @@ public enum MediaTitleParser {
             return Marker(consumed: 2) { work in work.result.part = part }
         }
         if token.bracket == "[", hasGroup, !titleEmpty,
-           (i + 1 >= tokens.count || tokens[i + 1].group != token.group), (i == 0 || tokens[i - 1].group != token.group),
-           text.range(of: #"^\d{1,3}(v\d)?$"#, options: .regularExpression) != nil, let value = Int(text.prefix { $0.isNumber }) {
-            return Marker(consumed: 1) { work in
-                if work.result.episode == nil { work.result.episode = value; work.viaDash = true }
+           (i + 1 >= tokens.count || tokens[i + 1].group != token.group), (i == 0 || tokens[i - 1].group != token.group) {
+            if text.range(of: #"^\d{1,3}(v\d)?$"#, options: .regularExpression) != nil, let value = Int(text.prefix { $0.isNumber }) {
+                return Marker(consumed: 1) { work in
+                    if work.result.episode == nil { work.result.episode = value; work.viaDash = true }
+                }
+            }
+            if noiseLevel(text) == .none, let frac = fractionalEpisodeToken(text),
+               isHalfOrQuarterFraction(frac) || hasSeriesContext {
+                return Marker(consumed: 1) { work in
+                    if work.result.episode == nil && work.result.fractionalEpisode == nil {
+                        work.result.season = 0
+                        work.result.fractionalEpisode = frac
+                        work.result.kind = .special
+                        work.viaDash = true
+                        work.sawSeasonZeroMarker = true
+                    }
+                }
             }
         }
         if token.bracket == nil {
@@ -1021,7 +1405,11 @@ public enum MediaTitleParser {
                 return Marker(consumed: 1) { work in work.result.isSeriesMovie = true; work.result.animeHint = true }
             }
             if text == "总集篇" || text == "總集篇" {  // l10n-ignore: file name vocabulary, matched against names, never shown
-                return Marker(consumed: 1) { work in work.recap = true }
+                return Marker(consumed: 1, episodic: true) { work in
+                    work.recap = true
+                    work.result.season = 0
+                    work.result.specialTag = work.result.specialTag ?? "总集篇"  // l10n-ignore: file name vocabulary, matched against names
+                }
             }
             if text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
                 return Marker(consumed: 1, episodic: false) { work in work.result.airDate = text }
@@ -1173,7 +1561,7 @@ public enum MediaTitleParser {
         default: break
         }
         if result.kind == .special { return }
-        if result.season == 0 { result.kind = .special; return }
+        if result.season == 0 || result.fractionalEpisode != nil { result.kind = .special; return }
         if result.episode != nil || result.airDate != nil || (result.season != nil && !isFolder) {
             result.kind = .episode
         } else if result.season != nil, isFolder {
@@ -1202,6 +1590,15 @@ public enum MediaTitleParser {
     private static let hexChecksumRegex = rx(#"^[0-9a-f]{8}$"#)
     private static let bracketBareEpisodeRegex = rx(#"^(\d{1,3})(?:v\d)?(?:-(\d{1,3}))?$"#)
     private static let bracketExplicitEpisodeNumberRegex = rx(#"^(\d{1,4})(?:v\d)?(?:-(\d{1,4}))?$"#)
+    private static let bracketExplicitSpecialNumberRegex = rx(#"^(\d{1,3})(?:v\d)?$"#)
+    private static let bareFractionalEpisodeRegex = rx(#"^(\d{1,3})\.([1-9]\d?)(?:v\d)?$"#)
+    private static let fractionalLeftPrefixRegex = rx(#"^(?:s\d{1,2}e\d{1,3}|e(?:p(?:isode)?)?\d{1,3})$"#)
+    private static let chineseFractionalLeftPrefixRegex = rx(#"第\d{1,3}$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let seasonFractionalEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,3})\.([1-9]\d?)(?:v\d)?$"#)
+    private static let episodeFractionalOnlyRegex = rx(#"^e(?:p(?:isode)?)?(\d{1,3})\.([1-9]\d?)(?:v\d)?$"#)
+    private static let chineseFractionalEpisodeRegex = rx(#"^第(\d{1,3})\.([1-9]\d?)[集话話期回]$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseSpecialKeywords: Set<String> = ["特别篇", "特別篇", "总集篇", "總集篇", "番外", "番外篇", "特典"]  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseSpecialGroupRegex = rx(#"^(特别篇|特別篇|总集篇|總集篇|番外篇|番外|特典)(\d{1,3})?$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let codecRegex = rx(#"^(?:[hx]26[45]|hevc|10bit|8bit)$"#)
     private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
     private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
@@ -1215,7 +1612,7 @@ public enum MediaTitleParser {
     private static let chineseNum = "0-9零〇一二三四五六七八九十百两"  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseEpisodeRegex = rx("^第([\(chineseNum)]+)(?:[-~到至]([\(chineseNum)]+))?[集话話期回]$")  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseSeasonRegex = rx("^第([\(chineseNum)]+)季$")  // l10n-ignore: file name vocabulary, matched against names, never shown
-    private static let chineseGluedRegex = rx("第[\(chineseNum)]+(?:[-~到至][\(chineseNum)]+)?[集话話期回季]")  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseGluedRegex = rx("第(?:\\d{1,3}\\.[1-9]\\d?[集话話期回]|[\(chineseNum)]+(?:[-~到至][\(chineseNum)]+)?[集话話期回季])")  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let specialRegex = rx(#"^(ova|oad|ovas|sp)(\d{1,3})?$"#)
     private static let creditlessRegex = rx(#"^(?:ncop|nced)\d{0,2}(?:v\d)?$"#)
     private static let partGluedRegex = rx(#"^(cd|disc|disk|part|pt)(\d{1,2})$"#)

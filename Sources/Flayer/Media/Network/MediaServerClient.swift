@@ -30,7 +30,7 @@ public struct MediaServerKeychainStore: MediaServerTokenStoring {
 /// header, never in a URL. Errors carry no URL or response text.
 public actor MediaServerClient {
     public static let clientName = "Flayer"
-    public static let clientVersion = "0.6.0"
+    public static let clientVersion = "0.6.1"
     public static let deviceName = "Mac"
     static let jsonLimit = 8 * 1024 * 1024
     static let imageLimit = 4 * 1024 * 1024

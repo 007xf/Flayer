@@ -654,6 +654,10 @@ struct LibrarySettingsPane: View {
                 LabeledContent(FL("缩略图缓存")) {
                     SettingsButton(FL("清除缩略图缓存")) { session.home.clearThumbnailCaches(); note.value = FL("缩略图缓存已清除") }
                 }
+                LabeledContent(FL("手动归类")) {
+                    SettingsButton(FL("清除手动归类…")) { clearManualPlacements() }
+                }
+                SettingsNote(text: FL("清除播放历史时会保留手动归类记录；清除手动归类会删除全部手动归类并恢复自动判断。"))
                 if let text = note.value { SettingsNote(text: text) }
             }
         }
@@ -668,6 +672,21 @@ struct LibrarySettingsPane: View {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         session.home.clearPlayHistory()
         note.value = FL("播放历史已清除")
+    }
+
+    private func clearManualPlacements() {
+        let alert = NSAlert()
+        alert.messageText = FL("清除全部手动归类？")
+        alert.informativeText = FL("所有手动归类以及手动匹配的特别篇与电影记录都会被删除，并将恢复自动判断。此操作无法撤销。")
+        alert.addButton(withTitle: FL("清除")); alert.addButton(withTitle: FL("取消"))
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        switch session.home.clearManualPlacements() {
+        case .success(let removed):
+            note.value = removed == 0 ? FL("没有手动归类记录") : FL("手动归类已清除")
+        case .failure:
+            note.value = FL("无法清除手动归类")
+        }
     }
 }
 

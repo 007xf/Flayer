@@ -530,6 +530,8 @@ struct FlayerSegmentItem<Value: Hashable>: Identifiable {
     var symbol: String? = nil
     /// A segment that cannot be chosen now: drawn dimmed, and disabled in the pop-up form too.
     var isEnabled = true
+    /// Optional VoiceOver label overriding `title` (e.g. `剧场版，5 部`).
+    var accessibilityLabel: String? = nil
     var id: Value { value }
 }
 
@@ -537,6 +539,8 @@ struct FlayerSegmented<Value: Hashable>: View {
     @Binding var selection: Value
     let items: [FlayerSegmentItem<Value>]
     var compact: Bool = false
+    /// Segment briefly outlined in the accent colour (e.g. after moving a row into that group).
+    var pulsingValue: Value? = nil
     @Namespace private var namespace
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
@@ -544,6 +548,7 @@ struct FlayerSegmented<Value: Hashable>: View {
         HStack(spacing: FlayerSpace.xxs) {
             ForEach(items) { item in
                 let selected = item.value == selection
+                let pulsing = pulsingValue == item.value
                 Button {
                     withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { selection = item.value }
                 } label: {
@@ -565,13 +570,20 @@ struct FlayerSegmented<Value: Hashable>: View {
                                 .matchedGeometryEffect(id: reduceMotion ? AnyHashable(item.value) : AnyHashable("segment"), in: namespace)
                         }
                     }
+                    .overlay {
+                        if pulsing {
+                            RoundedRectangle(cornerRadius: FlayerRadius.segmentThumb, style: .continuous)
+                                .strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.segmentThumb))).focusEffectDisabled()
                 .disabled(!item.isEnabled)
                 .opacity(item.isEnabled ? 1 : 0.4)
                 .help(item.title)
-                .accessibilityLabel(item.title)
+                .accessibilityLabel(item.accessibilityLabel ?? item.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }

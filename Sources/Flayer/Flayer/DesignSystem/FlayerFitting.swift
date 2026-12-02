@@ -303,6 +303,8 @@ struct FlayerSegmentPopup<Value: Hashable>: View {
     var form: FlayerFittingMenuForm = .fullWidth
     /// Items that are shown but cannot be chosen now.
     var disabled: Set<Value> = []
+    /// Highlights the pop-up capsule briefly when a row was moved to another group.
+    var isPulsing: Bool = false
     @Environment(\.flayerTextScale) private var textScale
 
     private var current: String { items.first { $0.0 == selection }?.1 ?? "\(selection)" }
@@ -319,7 +321,8 @@ struct FlayerSegmentPopup<Value: Hashable>: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in Button(item.1) { selection = item.0 }.disabled(disabled.contains(item.0)) }
             } label: {
                 FlayerSegmentPopupLabel(text: current, fillsWidth: fills,
-                                        minimumWidth: fills ? 0 : FlayerFit.popupNaturalWidth(titles: items.map(\.1), scale: textScale))
+                                        minimumWidth: fills ? 0 : FlayerFit.popupNaturalWidth(titles: items.map(\.1), scale: textScale),
+                                        isPulsing: isPulsing)
             }
             // The button style, not the borderless one: that one flattens a custom label to an image and a title and drops the plate.
             .menuStyle(.button).menuIndicator(.hidden)
@@ -337,6 +340,7 @@ private struct FlayerSegmentPopupLabel: View {
     let text: String
     let fillsWidth: Bool
     let minimumWidth: CGFloat
+    var isPulsing: Bool = false
 
     var body: some View {
         HStack(spacing: FlayerSpace.sm) {
@@ -350,6 +354,13 @@ private struct FlayerSegmentPopupLabel: View {
         .padding(.horizontal, FlayerSpace.md)
         .frame(minWidth: minimumWidth, maxWidth: fillsWidth ? .infinity : nil, minHeight: FlayerFit.segmentedTrackHeight, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.fillSubtle))
+        .overlay {
+            if isPulsing {
+                RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
+                    .strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
     }
 }
@@ -367,20 +378,22 @@ struct FlayerFittingSegmented<Value: Hashable>: View {
     let items: [FlayerSegmentItem<Value>]
     var compact: Bool = false
     var menuForm: FlayerFittingMenuForm = .fullWidth
+    var pulsingValue: Value? = nil
     @Environment(\.flayerTextScale) private var textScale
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
             segmented
             FlayerSegmentPopup(label: label, selection: $selection, items: items.map { ($0.value, $0.title) }, form: menuForm,
-                               disabled: Set(items.filter { !$0.isEnabled }.map(\.value)))
+                               disabled: Set(items.filter { !$0.isEnabled }.map(\.value)),
+                               isPulsing: pulsingValue != nil)
                 .frame(maxWidth: .infinity, alignment: menuForm == .fullWidth ? .center : .leading)
         }
     }
 
     /// The segmented form at no less than its natural width.
     var segmented: some View {
-        FlayerSegmented(selection: $selection, items: items, compact: compact)
+        FlayerSegmented(selection: $selection, items: items, compact: compact, pulsingValue: pulsingValue)
             .frame(minWidth: FlayerFit.segmentedNaturalWidth(titles: items.map(\.title), symbols: items.map(\.symbol), style: .caption,
                                                             scale: textScale, compact: compact))
             .accessibilityElement(children: .contain)

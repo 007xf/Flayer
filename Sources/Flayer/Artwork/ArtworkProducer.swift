@@ -148,6 +148,8 @@ public struct PosterProduction: Sendable {
     public var stamp: String
     public var expiresAt: Date?
     public var contentFacts: PosterContentFacts? = nil
+    public var matchedTitle: String? = nil
+    public var matchedYear: Int? = nil
 }
 
 /// What the producer did and found, for reports, the headless command and tests.
@@ -310,7 +312,8 @@ public struct ArtworkProducer: Sendable {
                     report.httpRequests = tally.total
                     report.httpRequestsByService = Dictionary(uniqueKeysWithValues: tally.byService.map { ($0.key.rawValue, $0.value) })
                     return PosterProducerResult(kept: nil, production: PosterProduction(artwork: artwork, source: .online, provider: poster.provider, providerID: poster.providerID,
-                                                                                       stamp: "on", expiresAt: poster.expiresAt, contentFacts: poster.contentFacts), report: report)
+                                                                                       stamp: "on", expiresAt: poster.expiresAt, contentFacts: poster.contentFacts,
+                                                                                       matchedTitle: poster.title, matchedYear: poster.year), report: report)
                 } catch is CancellationError {
                     break
                 } catch let error as ArtworkOnlineError where error == .unavailable || error == .disabled {

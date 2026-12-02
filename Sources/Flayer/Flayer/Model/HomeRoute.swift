@@ -93,7 +93,7 @@ struct HomeNavigation: Equatable, Sendable {
     mutating func playForSecondClick(clickCount: Int, urls: Set<URL>? = nil) -> HomeTitle? {
         defer { armedDoubleClick = nil }
         guard clickCount >= 2, let title = armedDoubleClick, route.titleKey == title.key else { return nil }
-        playbackStartedFromDetail(key: title.key, urls: urls ?? Set(title.items.map(\.url)))
+        playbackStartedFromDetail(key: title.key, urls: urls ?? Set(title.items.map(\.url) + [title.resumeItem.url]))
         return title
     }
     /// Back button, Escape, ⌘[, swipe, mouse button 4: to the page the title page was opened from. Returns false outside a title page.

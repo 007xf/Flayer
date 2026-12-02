@@ -296,6 +296,67 @@ struct HomeModelTitleTests {
         #expect(remoteTitle.displayTitle == "晴空物语" && remoteTitle.year == 2007 && remoteTitle.kind == .series)
         #expect(remoteTitle.items.map(\.episode) == [2, 1])
     }
+
+    @Test func seasonZeroHomeCaptionsNeverShowSeasonZeroAndIncludeSpecialDetails() throws {
+        // Direct HomeCaption checks across zh-Hans and en.
+        FlayerL10n.$override.withValue(.zhHans) {
+            #expect(HomeCaption.episode(season: 0, episode: nil).text == "特别篇")
+            #expect(HomeCaption.episode(season: 0, episode: 3).text == "特别篇 · 第 3 集")
+            #expect(!HomeCaption.episode(season: 0, episode: nil).text.contains("0"))
+            #expect(!HomeCaption.episode(season: 0, episode: 3).text.contains("第 0 季"))
+            #expect(HomeCaption.special(fractionalEpisode: "8.5").text == "特别篇 · 第 8.5 集")
+            #expect(HomeCaption.special(detail: "星之梦境").text == "特别篇 · 星之梦境")
+            #expect(HomeCaption.special(detail: "OVA").text == "特别篇 · OVA")
+            #expect(HomeCaption.special(detail: "特别篇").text == "特别篇")
+            #expect(HomeCaption.special().text == "特别篇")
+        }
+        FlayerL10n.$override.withValue(.en) {
+            #expect(HomeCaption.episode(season: 0, episode: nil).text == "Specials")
+            #expect(HomeCaption.episode(season: 0, episode: 3).text == "Specials · Episode 3")
+            #expect(HomeCaption.episode(season: 0, episode: 3).compactText == "Specials · Episode 3")
+            #expect(HomeCaption.special(fractionalEpisode: "8.5").text == "Specials · Episode 8.5")
+            #expect(HomeCaption.special(detail: "星之梦境").text == "Specials · 星之梦境")
+            #expect(HomeCaption.special(detail: "OVA").text == "Specials · OVA")
+            #expect(HomeCaption.special(detail: "特别篇").text == "Specials")
+            #expect(HomeCaption.special().text == "Specials")
+        }
+
+        // End-to-end HomeModelBuilder captions for resumed season-0 items.
+        let s01 = "/private/fixture/动漫/（2006）星环战记/S01"
+        let recapTitle = try #require(F.model([
+            F.row(1, "【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 1, duration: 1_440, position: 600, folder: s01),
+            F.row(2, "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 2, duration: 1_440, watched: true, folder: s01),
+        ]).allTitles.first)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(recapTitle.captionText == "特别篇 · 第 8.5 集") }
+        FlayerL10n.$override.withValue(.en) { #expect(recapTitle.captionText == "Specials · Episode 8.5") }
+
+        let titledOVATitle = try #require(F.model([
+            F.row(1, "【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv", daysAgo: 1, duration: 1_440, position: 600, folder: s01),
+            F.row(2, "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 2, duration: 1_440, watched: true, folder: s01),
+        ]).allTitles.first)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(titledOVATitle.captionText == "特别篇 · 星之梦境") }
+        FlayerL10n.$override.withValue(.en) { #expect(titledOVATitle.captionText == "Specials · 星之梦境") }
+
+        let unnamedOVATitle = try #require(F.model([
+            F.row(1, "【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 1, duration: 1_440, position: 600, folder: s01),
+            F.row(2, "【S01】【01】【起点】【HEVC 3840×2160P FLAC】.mkv", daysAgo: 2, duration: 1_440, watched: true, folder: s01),
+        ]).allTitles.first)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(unnamedOVATitle.captionText == "特别篇 · OVA") }
+        FlayerL10n.$override.withValue(.en) { #expect(unnamedOVATitle.captionText == "Specials · OVA") }
+
+        let numberedSpecial = try #require(F.model([
+            F.row(1, "Night Shift S00E03 Making Of.mkv", daysAgo: 1, duration: 1_440, position: 600),
+        ]).allTitles.first)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(numberedSpecial.captionText == "特别篇 · 第 3 集") }
+        FlayerL10n.$override.withValue(.en) { #expect(numberedSpecial.captionText == "Specials · Episode 3") }
+
+        let plainSpecialIdentity = HomeIdentity(title: "Night Shift", season: 0, episode: nil, kind: .special, guess: .series, seriesKey: "nightshift", source: .nfo)
+        let plainSpecial = try #require(F.model([
+            F.row(1, "a1b2c3d4e5f6.mkv", daysAgo: 1, duration: 1_440, position: 600, identity: plainSpecialIdentity),
+        ]).allTitles.first)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(plainSpecial.captionText == "特别篇") }
+        FlayerL10n.$override.withValue(.en) { #expect(plainSpecial.captionText == "Specials") }
+    }
 }
 
 @MainActor
@@ -600,6 +661,92 @@ struct HomeModelStoreTests {
         for _ in 0..<10 { store.refresh() }
         await store.refreshAndWait()
         #expect(store.builds <= 2 && store.model.allTitles.count == 1)
+    }
+
+    @Test func seriesWithEpisodesRecapsAndOVAsStaysOneHomeTitleBeforeAndAfterHealing() async throws {
+        let rig = try HomeLibraryRig(label: "series-specials-one-title")
+        defer { rig.finish() }
+        let s01Dir = rig.root.appendingPathComponent("动漫/（2006）星环战记/S01", isDirectory: true)
+        try FileManager.default.createDirectory(at: s01Dir, withIntermediateDirectories: true)
+
+        var inserted: [(id: Int64, url: URL)] = []
+        for ep in 1...25 {
+            let name = String(format: "【S01】【%02d】【第%02d章】【HEVC 3840×2160P FLAC】.mkv", ep, ep)
+            try Data([0x00]).write(to: s01Dir.appendingPathComponent(name))
+            let row = try rig.insert(name, daysAgo: Double(30 - ep), duration: 1_440, watched: true, folder: s01Dir.path)
+            inserted.append(row)
+        }
+        let recap85Name = "【S01】【08.5】【面具 の 轨迹】【HEVC 3840×2160P FLAC】.mkv"
+        let recap175Name = "【S01】【17.5】【面具 の 真相】【HEVC 3840×2160P FLAC】.mkv"
+        let ovaEmptyName = "【S01】【OVA】【】【HEVC 3840×2160P FLAC】.mkv"
+        let ovaTitledName = "【S01】【OVA】【星之梦境】【HEVC 3840×2160P FLAC】星之梦境.mkv"
+        for name in [recap85Name, recap175Name, ovaEmptyName, ovaTitledName] {
+            try Data([0x00]).write(to: s01Dir.appendingPathComponent(name))
+        }
+        let recap85 = try rig.insert(recap85Name, daysAgo: 1, duration: 1_440, position: 600, folder: s01Dir.path)
+        let recap175 = try rig.insert(recap175Name, daysAgo: 2, duration: 1_440, watched: true, folder: s01Dir.path)
+        let ovaEmpty = try rig.insert(ovaEmptyName, daysAgo: 3, duration: 1_440, watched: true, folder: s01Dir.path)
+        let ovaTitled = try rig.insert(ovaTitledName, daysAgo: 4, duration: 1_440, watched: true, folder: s01Dir.path)
+        inserted.append(contentsOf: [recap85, recap175, ovaEmpty, ovaTitled])
+
+        let builder = HomeModelBuilder(fileExists: { FileManager.default.fileExists(atPath: $0.path) }, acceptsRemote: { _ in false })
+        let homeStore = FlayerHomeModelStore(library: rig.library, builder: builder)
+        defer { homeStore.reader.close() }
+
+        // 1. Fresh parse: exactly one Home title with one key and all 29 items.
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.count == 1)
+        let freshTitle = try #require(homeStore.model.allTitles.first)
+        #expect(freshTitle.key == "星环战记|2006" && freshTitle.items.count == 29 && freshTitle.kind == .series)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(freshTitle.captionText == "特别篇 · 第 8.5 集") }
+
+        // 2. Seed stale `.name` identities for BOTH recaps and BOTH OVAs (kind = episode, season = 1, episode = nil).
+        let artworkStore = try #require(rig.library.artworkStore)
+        let staleSpecs: [(Int64, String?)] = [
+            (recap85.id, "面具 の 轨迹"),
+            (recap175.id, "面具 の 真相"),
+            (ovaEmpty.id, nil),
+            (ovaTitled.id, "星之梦境"),
+        ]
+        for (id, epTitle) in staleSpecs {
+            var staleParsed = ParsedMediaTitle()
+            staleParsed.title = "星环战记"
+            staleParsed.year = 2006
+            staleParsed.season = 1
+            staleParsed.episode = nil
+            staleParsed.episodeTitle = epTitle
+            staleParsed.kind = .episode
+            var record = MediaIdentityRecord(mediaID: id, parsed: staleParsed, source: .name)
+            record.seriesKey = "星环战记|2006"
+            try artworkStore.saveIdentity(record)
+        }
+
+        // Before resolver rewrites DB rows: Home heals recaps and OVAs in-memory and keeps one title with one key.
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.count == 1)
+        let beforeHeal = try #require(homeStore.model.allTitles.first)
+        #expect(beforeHeal.key == "星环战记|2006" && beforeHeal.items.count == 29)
+        #expect(beforeHeal.resumeItem.id == recap85.id && beforeHeal.resumeItem.season == 0)
+        for specialID in [recap85.id, recap175.id, ovaEmpty.id, ovaTitled.id] {
+            #expect(beforeHeal.items.first { $0.id == specialID }?.season == 0, "stale special \(specialID) heals to season 0")
+        }
+        FlayerL10n.$override.withValue(.zhHans) { #expect(beforeHeal.captionText == "特别篇 · 第 8.5 集") }
+
+        // 3. After ArtworkResolver persists refreshed identities: still one title with one key.
+        let resolver = ArtworkResolver(store: artworkStore, producer: ArtworkProducer(sampleFrames: false))
+        let itemsToResolve = [recap85, recap175, ovaEmpty, ovaTitled].map { ArtworkItem(mediaID: $0.id, url: $0.url) }
+        _ = await resolver.resolve(seriesKey: beforeHeal.key, items: itemsToResolve, onlineAllowed: false)
+        for specialID in [recap85.id, recap175.id, ovaEmpty.id, ovaTitled.id] {
+            #expect(artworkStore.identity(mediaID: specialID)?.kind == .special)
+            #expect(artworkStore.identity(mediaID: specialID)?.season == 0)
+            #expect(artworkStore.identity(mediaID: specialID)?.seriesKey == "星环战记|2006")
+        }
+
+        await homeStore.refreshAndWait()
+        #expect(homeStore.model.allTitles.count == 1)
+        let afterHeal = try #require(homeStore.model.allTitles.first)
+        #expect(afterHeal.key == "星环战记|2006" && afterHeal.items.count == 29)
+        FlayerL10n.$override.withValue(.zhHans) { #expect(afterHeal.captionText == "特别篇 · 第 8.5 集") }
     }
 }
 
