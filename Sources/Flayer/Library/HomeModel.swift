@@ -267,6 +267,8 @@ public struct HomeModelBuilder: Sendable {
         var matchedTitle: String? = nil
         var matchedYear: Int? = nil
         var contentFacts: PosterContentFacts? = nil
+        /// Anchor series key when an A2 numeric unit (`2/`, `II/`) resolved to season N of the anchor.
+        var anchorAliasKey: String? = nil
     }
 
     private struct Group {
@@ -369,10 +371,29 @@ public struct HomeModelBuilder: Sendable {
         return storedKind != .special || storedSeason != parsed.season
     }
 
+    /// True when a `.name`-sourced `media_identity` row written by 0.6.1 had `episode == nil` while the updated
+    /// parser now extracts an episode number (D4.3). Heals episode/season fields without altering locked keys.
+    static func shouldHealStoredEpisodeNumber(sourceRaw: String, storedEpisode: Int?, parsed: ParsedMediaTitle) -> Bool {
+        sourceRaw == IdentitySource.name.rawValue && storedEpisode == nil && parsed.episode != nil
+    }
+
+    /// Parses `"season:<N>"` persisted by the unit resolver when a numeric unit resolved to season N of its anchor (A2).
+    static func anchorSeasonNumber(from unitRole: String?) -> Int? {
+        guard let unitRole, unitRole.hasPrefix("season:") else { return nil }
+        let suffix = unitRole.dropFirst("season:".count)
+        guard let n = Int(suffix), n >= 1 else { return nil }
+        return n
+    }
+
     private static func prepare(_ row: HomeMediaRow) -> Prepared {
         let fallbackTitle = row.libraryTitle.isEmpty ? row.url.deletingPathExtension().lastPathComponent : row.libraryTitle
         let parsed = row.url.isFileURL ? MediaTitleParser.parse(url: row.url) : MediaTitleParser.parse(path: row.url.path)
         let manualRole = row.placement?.role
+        let isFilmUnitRole = row.unitRole == "film"
+        let anchorSeason = Self.anchorSeasonNumber(from: row.unitRole)
+        let anchorAliasKey: String? = (manualRole == nil && anchorSeason != nil)
+            ? row.unitAnchorKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
         if let identity = row.identity,
            !shouldHealStoredIdentity(storedKey: identity.seriesKey, sourceRaw: identity.source, userLocked: identity.userLocked, parsed: parsed) {
             let lockedTitle = identity.userLocked ? identity.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
@@ -386,11 +407,24 @@ public struct HomeModelBuilder: Sendable {
                 sourceRaw: identity.source, storedEpisode: identity.episode,
                 storedKind: identity.kind, storedSeason: identity.season, parsed: parsed
             )
-            let kind = healSpecial ? parsed.kind : identity.kind
-            var season = healSpecial ? parsed.season : identity.season
-            let episode = healSpecial ? parsed.episode : identity.episode
-            var isSeries = [.episode, .special, .seriesFolder].contains(kind)
+            let healEpisode = !healSpecial && shouldHealStoredEpisodeNumber(
+                sourceRaw: identity.source, storedEpisode: identity.episode, parsed: parsed
+            )
+            let kind: MediaTitleKind = healSpecial ? parsed.kind : (healEpisode && identity.kind == .unknown ? parsed.kind : identity.kind)
+            var season = healSpecial ? parsed.season : (healEpisode ? (parsed.season ?? identity.season) : identity.season)
+            let episode = healSpecial ? parsed.episode : (healEpisode ? parsed.episode : identity.episode)
+            // D3.1 + N3 + B1 + S3: an identity whose matched media is `.tv` (from `artwork` or `online_match_cache`)
+            // is a series unless `media_placement` says film/standalone OR the series-page unit resolver explicitly
+            // persisted `unit_role == "film"` (which also overrides `.episode` kind for weak-unit single films).
+            let effectiveMedia = identity.contentFacts?.media ?? row.unitContentMedia
+            var isSeries = ([.episode, .special, .seriesFolder].contains(kind) || effectiveMedia == .tv) && !isFilmUnitRole
             var isSpecial = kind == .special || season == 0
+            var effectiveAlias: String? = nil
+            if !identity.userLocked, let anchorSeason, let anchorAliasKey, !anchorAliasKey.isEmpty {
+                isSeries = true
+                if season == nil { season = anchorSeason }
+                effectiveAlias = anchorAliasKey
+            }
             if let manualRole {
                 switch manualRole {
                 case .film, .standalone:
@@ -427,14 +461,24 @@ public struct HomeModelBuilder: Sendable {
                             hasOnlineMatch: identity.artworkSource == .online,
                             matchedTitle: identity.matchedTitle,
                             matchedYear: identity.matchedYear,
-                            contentFacts: identity.contentFacts)
+                            contentFacts: identity.contentFacts,
+                            anchorAliasKey: effectiveAlias)
         }
-        let title = parsed.title.isEmpty ? fallbackTitle : parsed.title
+        let epFallback = parsed.episodeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = parsed.title.isEmpty
+            ? ((epFallback?.isEmpty == false) ? epFallback! : fallbackTitle)
+            : parsed.title
         var key = parsed.titleKey
-        if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: title) }
+        if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: fallbackTitle) }
         var season = parsed.season
-        var isSeries = [.episode, .special, .seriesFolder].contains(parsed.kind)
+        var isSeries = ([.episode, .special, .seriesFolder].contains(parsed.kind) || row.unitContentMedia == .tv) && !isFilmUnitRole
         var isSpecial = parsed.kind == .special || parsed.season == 0
+        var effectiveAlias: String? = nil
+        if let anchorSeason, let anchorAliasKey, !anchorAliasKey.isEmpty {
+            isSeries = true
+            if season == nil { season = anchorSeason }
+            effectiveAlias = anchorAliasKey
+        }
         if let manualRole {
             switch manualRole {
             case .film, .standalone:
@@ -458,12 +502,13 @@ public struct HomeModelBuilder: Sendable {
                         specialTag: parsed.specialTag,
                         episodeTitle: parsed.episodeTitle,
                         isSpecial: isSpecial,
-                        isSeriesMovie: parsed.isSeriesMovie)
+                        isSeriesMovie: parsed.isSeriesMovie,
+                        anchorAliasKey: effectiveAlias)
     }
 
     /// Keys of the same series that differ only by a year that some files carry and others lack are one title: the files
     /// without a year join the group that has one. Only when exactly one year occurs for that series (two different years
-    /// may be two series), and only for groups of episodes.
+    /// may be two series), and only for groups of episodes. Also folds A2 numeric-unit season aliases into their anchor series.
     private static func merged(_ groups: [Group]) -> [Group] {
         func base(_ key: String) -> String { String(key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "") }
         var byBase: [String: [Int]] = [:]
@@ -476,6 +521,26 @@ public struct HomeModelBuilder: Sendable {
             guard dated.count == 1, let target = dated.first, plain.count == 1, let source = plain.first else { continue }
             result[target].items = (result[target].items + groups[source].items).sorted(by: newestFirst)
             result[target].members.append(name)
+            absorbed.insert(source)
+        }
+        // A2: fold composite numeric-unit keys (`2/`, `II/`) that resolved to season N of an anchor series into the anchor group.
+        for source in result.indices where !absorbed.contains(source) && result[source].isSeries {
+            guard let aliasKey = result[source].items.compactMap(\.anchorAliasKey).first, !aliasKey.isEmpty else { continue }
+            let target = result.indices.first(where: { idx in
+                guard idx != source, !absorbed.contains(idx), result[idx].isSeries else { return false }
+                return result[idx].key == aliasKey || result[idx].members.contains(aliasKey)
+            })
+            guard let target else { continue }
+            let anchorTitle = result[target].items.first?.title
+            let foldedItems = result[source].items.map { item -> Prepared in
+                var copy = item
+                if let anchorTitle, !anchorTitle.isEmpty { copy.title = anchorTitle }
+                return copy
+            }
+            result[target].items = (result[target].items + foldedItems).sorted(by: newestFirst)
+            for memberKey in result[source].members where !result[target].members.contains(memberKey) {
+                result[target].members.append(memberKey)
+            }
             absorbed.insert(source)
         }
         return result.enumerated().filter { !absorbed.contains($0.offset) }.map(\.element)
@@ -523,9 +588,19 @@ public struct HomeModelBuilder: Sendable {
             }
             addTitle(built[idx].displayTitle)
             for item in group.items {
+                let itemParsed = MediaTitleParser.parse(url: item.row.url)
                 if let root = SeriesFilmRules.seriesRootDirectory(forEpisodeURL: item.row.url, seriesBaseKeys: baseKeys) {
                     let key = SeriesFilmRules.directoryKey(for: root)
-                    rootKeys.insert(key)
+                    // When D1.6 promoted a cross-script folder above a season folder (`alternateTitle != nil`),
+                    // keep 0.6.1's unique-occupant candidate check so a shared non-generic shelf never swallows
+                    // sibling series' movies, while leaving verified same-script roots untouched (N5).
+                    if itemParsed.alternateTitle != nil,
+                       let candidate = SeriesFilmRules.candidateSeasonParentRoot(forEpisodeURL: item.row.url),
+                       SeriesFilmRules.directoryKey(for: candidate) == key {
+                        candidateRoots.insert(key)
+                    } else {
+                        rootKeys.insert(key)
+                    }
                     seriesDirectoryOccupants[key, default: []].insert(idx)
                 } else if let candidate = SeriesFilmRules.candidateSeasonParentRoot(forEpisodeURL: item.row.url) {
                     let key = SeriesFilmRules.directoryKey(for: candidate)
@@ -533,11 +608,18 @@ public struct HomeModelBuilder: Sendable {
                     seriesDirectoryOccupants[key, default: []].insert(idx)
                 }
                 // Record ancestor folders (parent, grandparent, and season-parent's parent) so a shared
-                // non-generic folder holding multiple series is never treated as a single series' root.
+                // non-generic folder holding multiple unrelated series is never treated as a single series' root.
+                // A child unit subfolder whose `enclosingSeriesTitle` names the grandparent (e.g. ` 0/` inside
+                // `（2011）时轨之门/`) belongs to that parent series and does not contest it.
+                let enclosingBase = itemParsed.enclosingSeriesTitle.map { SeriesFilmRules.baseKey(of: MediaTitleParser.titleKey(title: $0, year: nil)) } ?? ""
                 if let parent = SeriesFilmRules.parentDirectory(of: item.row.url) {
                     seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: parent), default: []].insert(idx)
                     if let grand = SeriesFilmRules.parentDirectory(of: parent) {
-                        seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: grand), default: []].insert(idx)
+                        let grandBase = SeriesFilmRules.baseKey(of: MediaTitleParser.parse(name: grand.lastPathComponent, isFolder: true).titleKey)
+                        let isChildUnitOfGrand = !enclosingBase.isEmpty && enclosingBase == grandBase
+                        if !isChildUnitOfGrand {
+                            seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: grand), default: []].insert(idx)
+                        }
                         if MediaTitleParser.seasonNumber(ofFolderName: parent.lastPathComponent) != nil,
                            let great = SeriesFilmRules.parentDirectory(of: grand) {
                             seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: great), default: []].insert(idx)
@@ -616,9 +698,21 @@ public struct HomeModelBuilder: Sendable {
                 }
             }
 
-            // Rule A (Decision 1): file directly inside a films folder directly inside a unique series root.
+            // Guard 6b (D3.2 + N3 + B1): a TV match is never automatically folded into another series as a film,
+            // EXCEPT when the unified unit resolver explicitly classified that unit as film-like (`unit_role == "film"`).
+            let isFilmLikeUnit = group.items.contains(where: { $0.row.unitRole == "film" })
+            if !isFilmLikeUnit, group.items.contains(where: { ($0.contentFacts?.media ?? $0.row.unitContentMedia) == .tv }) {
+                continue
+            }
+
+            // Rule A (Decision 1 + D2.5 extended Rule A + S3): file directly inside a films folder, a named
+            // subfolder, or a weak unit folder explicitly classified `unit_role == "film"`, directly inside a unique verified series root.
             let folderMatches = seriesProfiles.filter { profile in
-                group.items.contains { SeriesFilmRules.isFileDirectlyInFilmsFolder(fileURL: $0.row.url, seriesRootKeys: profile.rootKeys) }
+                group.items.contains {
+                    SeriesFilmRules.isFileDirectlyInFilmsFolder(fileURL: $0.row.url, seriesRootKeys: profile.rootKeys)
+                        || SeriesFilmRules.isFileDirectlyInNamedSubfolder(fileURL: $0.row.url, seriesRootKeys: profile.rootKeys)
+                        || (isFilmLikeUnit && SeriesFilmRules.isFileDirectlyInWeakUnitSubfolder(fileURL: $0.row.url, seriesRootKeys: profile.rootKeys))
+                }
             }
             if folderMatches.count == 1 {
                 filmsBySeries[folderMatches[0].titleIndex, default: []].append(HomeMemberFilm(title: filmTitle, isManual: false, matchedTitle: filmMatchedTitle, matchedYear: filmMatchedYear))

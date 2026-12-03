@@ -72,6 +72,19 @@ struct LiveDriveListing: DriveBrowserListing {
         }
     }
 
+    /// Lists `folder` only when the remote drive or mounted share is already connected (never starts QuarkFS, S3).
+    func listIfReady(_ folder: DriveFolderRef) async -> [NetworkShareEntry]? {
+        guard !Task.isCancelled else { return nil }
+        switch folder.source {
+        case .remote(let id):
+            guard let provider = drives().first(where: { $0.id == id }) else { return nil }
+            return await provider.listIfReady(folder.remoteFolder)
+        case .share, .volume:
+            guard FileManager.default.fileExists(atPath: folder.url.path) else { return nil }
+            return try? await NetworkShareBrowser.list(folder.url)
+        }
+    }
+
     func stableSource(for entry: NetworkShareEntry, in folder: DriveFolderRef) -> MediaSource? {
         guard entry.kind == .media else { return nil }
         switch folder.source {

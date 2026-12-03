@@ -46,7 +46,56 @@ struct DriveDetailScreen: View {
     private var margin: CGFloat { host == .page ? FlayerMetrics.homeMargin : FlayerSpace.lg }
     private var innerWidth: CGFloat { host == .page ? (home?.layout.innerWidth ?? max(size.width - margin * 2, 1)) : max(size.width - margin * 2, 1) }
     private var compact: Bool { TitleDetailLayout.isCompact(innerWidth: innerWidth) }
-    private var primary: TitleDetailCard.Primary { TitleDetailCard.drivePrimary(local: model.local) }
+    struct HeaderState {
+        var presentation: TitleDetailCard.GroupPresentation?
+        var primary: TitleDetailCard.Primary
+        var stickyTitle: String
+        var continueRequest: FlayerOpenRequest?
+        var playFromStartRequest: FlayerOpenRequest?
+        var targetFile: TitleDetailFile?
+    }
+
+    static func headerState(for model: TitleDetailModel) -> HeaderState {
+        let hasUnits = !model.local.relatedSeries.isEmpty || !model.local.films.isEmpty
+        let targetsClickedFile = TitleDetailCard.driveActiveGroupContainsPlaybackFile(
+            local: model.local,
+            selectedGroup: model.selectedSeason,
+            selectedFilm: model.selectedFilm
+        )
+        // S5: when the active group contains the clicked file (`local.playbackFile`), keep the drive header
+        // and sticky bar identical to a drive page without units (title, play, from start, mark all target it).
+        let presentation: TitleDetailCard.GroupPresentation? = (hasUnits && !targetsClickedFile)
+            ? TitleDetailCard.presentation(
+                local: model.local,
+                tmdb: model.tmdb,
+                enrichment: model.enrichment,
+                seasonData: model.seasonData,
+                selectedGroup: model.selectedSeason,
+                selectedFilm: model.selectedFilm,
+                filmMatch: model.selectedFilmMatch,
+                filmDetails: model.selectedFilmDetails,
+                relatedDetails: model.relatedDetails,
+                relatedEnrichments: model.relatedEnrichments,
+                relatedSeasonData: model.relatedSeasonData,
+                missing: model.missing,
+                drives: model.drives
+            )
+            : nil
+        let primary = presentation?.primary ?? TitleDetailCard.drivePrimary(local: model.local)
+        let stickyTitle = TitleDetailCard.stickyTitle(presentation: presentation, local: model.local)
+        return HeaderState(
+            presentation: presentation,
+            primary: primary,
+            stickyTitle: stickyTitle,
+            continueRequest: presentation?.continueRequest ?? model.local.continueRequest,
+            playFromStartRequest: presentation?.playFromStartRequest ?? model.local.playFromStartRequest,
+            targetFile: presentation?.targetFile ?? model.local.playbackFile
+        )
+    }
+
+    private var cardPresentation: TitleDetailCard.GroupPresentation? { Self.headerState(for: model).presentation }
+
+    private var primary: TitleDetailCard.Primary { Self.headerState(for: model).primary }
     private var folderTitle: String { level.binding.folderTitle }
 
     /// What restarts the lookup: the language and the preferences that decide whether the online service is asked at all.
@@ -147,7 +196,8 @@ struct DriveDetailScreen: View {
             TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
                                 toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
                                 primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
-                                play: { model.play($0, session: session) }, matchPoster: {})
+                                play: { model.play($0, session: session) }, matchPoster: {},
+                                presentation: cardPresentation)
             LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
                 TitleDetailSections(model: model, session: session, innerWidth: innerWidth, compact: compact, isOverlay: host == .overlay)
             }
@@ -182,14 +232,16 @@ struct DriveDetailScreen: View {
 
     @ViewBuilder private var topBar: some View {
         let showsSticky = sticky.value
-        let primary = self.primary
+        let header = Self.headerState(for: model)
+        let primary = header.primary
+        let stickyTitle = header.stickyTitle
         switch host {
         case .page:
             if let home {
                 let bar = HomeTopRow.DetailBar(
                     backTitle: folderTitle, backLabel: FL("返回 \(verbatim: folderTitle)"),
                     back: { withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { state.closeDetail() } },
-                    stickyTitle: showsSticky ? model.local.displayTitle : nil,
+                    stickyTitle: showsSticky ? stickyTitle : nil,
                     play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) { playPinned() } : nil)
                 HomeTopRow(compact: home.layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: home.page, selectPage: home.selectPage,
                            openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
@@ -200,7 +252,7 @@ struct DriveDetailScreen: View {
                 FlayerPillButton(title: folderTitle, symbol: "chevron.left", style: .secondary, size: .compact) { state.closeDetail() }
                     .accessibilityLabel(FL("返回 \(verbatim: folderTitle)"))
                 if showsSticky {
-                    Text(model.local.displayTitle).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                    Text(stickyTitle).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
                 if showsSticky {
@@ -216,7 +268,7 @@ struct DriveDetailScreen: View {
     }
 
     private func playPinned() {
-        if let request = model.local.continueRequest { model.play(request, session: session) }
+        if let request = Self.headerState(for: model).continueRequest { model.play(request, session: session) }
     }
 
     /// ⌘[ and ⌘↑ go up one level, to the folder (spec 1.2). Backspace is handled on the focusable detail content so it never steals from a text field.

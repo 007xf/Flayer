@@ -11,6 +11,14 @@ public struct ArtworkMatch: Equatable, Sendable {
     public var similarity: Double
     /// TMDB only: the movie / tv flag and genre ids of the answer row (already in the response; nothing extra is requested).
     public var contentFacts: PosterContentFacts? = nil
+    /// TMDB poster path (e.g. `"/abc.jpg"`), or nil for non-TMDB providers (which use `imageURL`).
+    public var posterPath: String? = nil
+    /// TMDB backdrop path (e.g. `"/wide.jpg"`) already present in `/search` results (D5.5).
+    public var backdropPath: String? = nil
+    /// Overview already present in `/search` results (D5.5).
+    public var overview: String? = nil
+    /// Original language code already present in `/search` results.
+    public var originalLanguage: String? = nil
 }
 
 /// The part the three services share: a lookup that ends in a match, and the picture download that follows it. Every
@@ -34,7 +42,10 @@ public extension OnlineArtworkClient {
         do { data = try await fetchImage(at: match.imageURL) } catch ArtworkOnlineError.http(404) { return nil }
         return ProviderPoster(data: data, provider: identifier, providerID: match.providerID,
                               expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb),
-                              contentFacts: match.contentFacts, title: match.title, year: match.year)
+                              contentFacts: match.contentFacts, title: match.title, year: match.year,
+                              posterPath: match.posterPath ?? match.imageURL.absoluteString,
+                              backdropPath: match.backdropPath, overview: match.overview,
+                              originalLanguage: match.originalLanguage)
     }
 
     /// The picture of a listed candidate (the same download as after an automatic match). Only the address the service gave is

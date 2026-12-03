@@ -1,6 +1,6 @@
 {
   "description": "The Homebrew components of exactly one release of Flayer (bottle tag arm64_sequoia, one bottle per formula with its published SHA-256 and storage address, except the components listed under \"sourceBuilt\"): the version of each, the revision of Homebrew/homebrew-core whose formula is the one the bottle was built from (every bottle carries a copy in .brew/<formula>.rb; for rubberband that copy differs from the recorded revision only by the name of a build tool and a compiler exclusion), the upstream source and the patches the formula applies. scripts/package-flayer.py checks it against the libraries it bundles; scripts/generate-sources-table.py renders it into docs/SOURCES.md. \"buildOnly\" lists formulae that are needed to configure libmpv and are not bundled; their tap revision is the tap head of the formula API when the bottle was looked up. \"runtimeRoots\" are the files libmpv and the ffmpeg helpers load directly; the bundle is their dependency closure. \"sourceBuilt\" lists the components the project builds itself from a pinned source archive with scripts/build-ffmpeg.py (FFmpeg, with libmysofa linked in statically): the recipe is the Homebrew formula named under \"recipeBasis\" plus the changes listed there, and the result is installed into the runtime prefix by the second stage of scripts/fetch-runtime-libraries.py.",
-  "release": "0.6.1",
+  "release": "0.6.2",
   "tap": "https://github.com/Homebrew/homebrew-core",
   "runtimeRoots": [
     "opt/ffmpeg/bin/ffmpeg",

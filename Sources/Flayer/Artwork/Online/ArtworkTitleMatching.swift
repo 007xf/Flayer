@@ -284,7 +284,29 @@ enum ArtworkTitleMatcher {
     }
 
     /// The accepted candidate with the highest similarity, or nil.
+    /// When `query.composite` is set, enforces the strict D2.4 composite acceptance rule instead of similarity ratios (D3.5).
     static func best(for query: ArtworkQuery, among candidates: [ArtworkCandidate]) -> (candidate: ArtworkCandidate, similarity: Double)? {
+        if let composite = query.composite {
+            var chosen: (candidate: ArtworkCandidate, quality: CompositeTitleRule.MatchQuality, distance: Int)?
+            for candidate in candidates {
+                guard candidate.kindMatches else { continue }
+                guard let quality = CompositeTitleRule.evaluate(
+                    anchorTitles: composite.anchorTitles,
+                    anchorYear: composite.anchorYear,
+                    unitTitle: composite.unitTitle,
+                    candidateNames: candidate.names,
+                    candidateYear: candidate.year
+                ) else { continue }
+                let distance = query.year.flatMap { y in candidate.year.map { abs(y - $0) } } ?? Int.max
+                if let current = chosen {
+                    let better = quality > current.quality || (quality == current.quality && distance < current.distance)
+                    if better { chosen = (candidate, quality, distance) }
+                } else {
+                    chosen = (candidate, quality, distance)
+                }
+            }
+            return chosen.map { ($0.candidate, $0.quality == .exact ? 1.0 : 0.95) }
+        }
         let asked = query.titles.map(form(of:))
         var chosen: (candidate: ArtworkCandidate, comparison: Comparison, distance: Int)?
         for candidate in candidates {

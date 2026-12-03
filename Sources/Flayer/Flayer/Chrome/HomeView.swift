@@ -137,7 +137,9 @@ struct HomeView: View {
 
     @ViewBuilder private func content(layout: HomeLayout.Frame, height: CGFloat) -> some View {
         let model = store.model
-        let detailTitle = route.titleKey.flatMap { model.title(forKey: $0) }
+        let detailTitle = route.titleKey.flatMap { key in
+            model.title(forKey: key) ?? (session.ui.navigation.transientTitle?.key == key ? session.ui.navigation.transientTitle : nil)
+        }
         ZStack(alignment: .top) {
             if let detailTitle {
                 TitleDetailScreen(session: session, title: detailTitle, layout: layout, height: height, fixture: detailFixture, selectPage: { select($0) })

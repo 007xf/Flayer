@@ -56,6 +56,7 @@ final class FlayerHomeService {
     private let remoteCacheClearer: @MainActor () -> Void
 
     private var started = false
+    private var migrationTask: Task<Void, Never>?
     private var applying: Task<Void, Never>?
     private var preferenceTask: Task<Void, Never>?
     /// Running tile-play queue widening task (kept so a new tile play cancels it and tests can await it).
@@ -91,6 +92,11 @@ final class FlayerHomeService {
         self.resolver = library.artworkResolver
         self.model = FlayerHomeModelStore(library: library, builder: builder)
         let artworkStore = library.artworkStore
+        if let artworkStore {
+            online?.attachConfigStore(artworkStore, canWrite: {
+                artworkStore.frameWorkToken != nil
+            })
+        }
         let posters = FlayerPosterStore(artworkStore: artworkStore, resolver: library.artworkResolver,
                                         byteLimit: posterByteLimit ?? FlayerPosterStore.defaultByteLimit, isPassive: isPassive)
         self.posters = posters
@@ -122,17 +128,43 @@ final class FlayerHomeService {
     }
 
     deinit {
+        migrationTask?.cancel()
+        pendingConfigRefreshTask?.cancel()
         preferenceTask?.cancel()
         queueWideningTask?.cancel()
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
     }
 
+    /// Optional test hook invoked immediately before `migrate061Identities` runs during `start()` (N1).
+    var onBeforeMigration: (@Sendable () async -> Void)?
+    private var migrationCompleted = false
+    private var pendingConfigRefreshTask: Task<Void, Never>?
+
     /// Starts following the library, the preferences and the online configuration, and builds the first model. Safe to call again.
     func start() {
         guard !started else { return }
         started = true
-        model.start()
-        model.refresh()
+        // B1: finish the one-pass 0.6.1 migration off the main actor BEFORE Home starts building/producing posters,
+        // so Home can never race ahead and write an unlocked row at a migrated composite key first.
+        if preferences.value.persistHistory, let artworkStore = library.artworkStore {
+            let beforeMigration = onBeforeMigration
+            migrationTask = Task { @MainActor [weak self] in
+                if let beforeMigration {
+                    await beforeMigration()
+                }
+                _ = await Task.detached(priority: .utility) {
+                    artworkStore.migrate061Identities(persistHistory: true)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.migrationCompleted = true
+                self.model.start()
+                self.model.refresh()
+            }
+        } else {
+            migrationCompleted = true
+            model.start()
+            model.refresh()
+        }
         // Apply, then wait for the next change: a change made before this task first runs is not missed.
         preferenceTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -175,12 +207,28 @@ final class FlayerHomeService {
         return preferences
     }
 
-    /// Returns when the last `applyPreferences()` has reached the resolver (for tests and for code that asks right after).
-    func settled() async { await applying?.value }
+    /// Returns when the last `applyPreferences()` and startup migration have settled (for tests and callers right after).
+    func settled() async {
+        await migrationTask?.value
+        await pendingConfigRefreshTask?.value
+        await applying?.value
+    }
 
     private func onlineConfigurationChanged() {
         applyPreferences()
         posters.invalidateAll()
+        // N1: never trigger a Home refresh before the startup 0.6.1 identity migration completes.
+        if let migrationTask, !migrationCompleted {
+            pendingConfigRefreshTask?.cancel()
+            pendingConfigRefreshTask = Task { @MainActor [weak self] in
+                await migrationTask.value
+                guard !Task.isCancelled, let self else { return }
+                self.pendingConfigRefreshTask = nil
+                self.posters.invalidateAll()
+                self.model.refresh()
+            }
+            return
+        }
         model.refresh()
     }
 

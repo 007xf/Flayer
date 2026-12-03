@@ -511,15 +511,24 @@ public struct TitleDetailLocalReader: Sendable {
             let art = ([filmTitle.key] + filmTitle.memberKeys).lazy.compactMap { artworkByKey[$0] }.first
             let placement = MediaLibrary.placementPath(for: primary.url, drives: drives).flatMap { placementsByPath[$0] }
             let placementTMDB = placement?.tmdbRef.flatMap { TMDBClient.validDetailProviderID($0) ? $0 : nil }
-            let artworkTMDB: String? = {
+            let artworkTMDBMovie: String? = {
                 guard let art, art.source == ArtworkSource.online.rawValue,
                       art.provider == ArtworkService.tmdb.rawValue,
                       let pid = art.providerID, TMDBClient.validDetailProviderID(pid),
                       art.contentMedia != "tv" else { return nil }
                 return pid
             }()
-            let lockedID = placementTMDB ?? artworkTMDB
-            let isUserLocked = placementTMDB != nil || (art?.userLocked == true && artworkTMDB != nil)
+            // D3.3: never strip a user-locked (or stored) TV match into unmatched movie guessing.
+            let artworkTMDBTV: String? = {
+                guard let art, art.source == ArtworkSource.online.rawValue,
+                      art.provider == ArtworkService.tmdb.rawValue,
+                      let pid = art.providerID, TMDBClient.validDetailProviderID(pid),
+                      art.contentMedia == "tv" else { return nil }
+                return pid
+            }()
+            let lockedID = placementTMDB ?? artworkTMDBMovie
+            let lockedTVID = placementTMDB == nil ? artworkTMDBTV : nil
+            let isUserLocked = placementTMDB != nil || (art?.userLocked == true && (artworkTMDBMovie != nil || artworkTMDBTV != nil))
             let matchedTitle: String? = {
                 if let explicit = art?.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                     return explicit
@@ -531,7 +540,10 @@ public struct TitleDetailLocalReader: Sendable {
             let note: TitleDetailPlacementNote? = member.isManual ? .manual : nil
             let posterFile = filmPosterFiles[filmTitle.key]
             let descriptor = SeriesFilmRules.parseFilmDescriptor(from: primary.url, seriesTitles: seriesTitles)
-            let fallbackMatchedTitle = matchedTitle ?? (descriptor.isEmpty ? filmTitle.displayTitle : nil)
+            let primaryParsed = Self.parse(primary.url)
+            let unitFolderName = primaryParsed.subfolderTitle.flatMap { MediaTitleParser.weakUnitFolderLabel($0) == nil ? $0 : nil }
+            let unitCompositeKey = unitFolderName != nil ? primaryParsed.titleKey : nil
+            let fallbackMatchedTitle = matchedTitle ?? (descriptor.isEmpty ? (unitFolderName ?? filmTitle.displayTitle) : nil)
             let updatedPrimary = primary.updating(placementNote: .some(note), manualPlacement: .some(placement))
             let updatedFiles = filmFiles.map { $0.id == updatedPrimary.id ? updatedPrimary : $0 }
             result.append(TitleDetailMemberFilm(
@@ -541,13 +553,16 @@ public struct TitleDetailLocalReader: Sendable {
                 file: updatedPrimary,
                 files: updatedFiles,
                 lockedTMDBMovieID: lockedID,
+                lockedTMDBTVSeriesID: lockedTVID,
                 isUserLocked: isUserLocked,
                 matchedTitle: fallbackMatchedTitle,
                 matchedYear: matchedYear,
                 posterFile: posterFile,
                 manualPlacement: placement,
                 placementNote: note,
-                descriptor: descriptor
+                descriptor: descriptor,
+                unitFolderName: unitFolderName,
+                unitCompositeKey: unitCompositeKey
             ))
         }
         return result
@@ -655,6 +670,7 @@ public struct TitleDetailLocalReader: Sendable {
         let contentMedia: String?
 
         func belongsTo(isSeries: Bool) -> Bool {
+            if contentMedia == "tv" { return isSeries }
             switch kind {
             case .episode, .special, .seriesFolder: return isSeries
             case .movie, .homeVideo, .recording: return !isSeries
@@ -685,8 +701,10 @@ public struct TitleDetailLocalReader: Sendable {
             let healSpecial = useStoredIdentity && HomeModelBuilder.shouldHealStoredSpecialClassification(
                 sourceRaw: identitySource, storedEpisode: storedEpisode,
                 storedKind: storedKind, storedSeason: storedSeason, parsed: parsed)
+            let healEpisode = useStoredIdentity && !healSpecial && HomeModelBuilder.shouldHealStoredEpisodeNumber(
+                sourceRaw: identitySource, storedEpisode: storedEpisode, parsed: parsed)
             let keepStored = useStoredIdentity && !healSpecial
-            kind = keepStored ? storedKind : parsed.kind
+            kind = keepStored ? (healEpisode && storedKind == .unknown ? parsed.kind : storedKind) : parsed.kind
             key = useStoredIdentity ? (storedKey.isEmpty ? parsed.titleKey : storedKey) : parsed.titleKey
             let width = row["width"]?.intValue ?? 0
             let height = row["height"]?.intValue ?? 0
@@ -708,10 +726,10 @@ public struct TitleDetailLocalReader: Sendable {
             let lastPlayed = row["last_played"]?.doubleValue.flatMap { seconds -> Date? in
                 seconds.isFinite && seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
             }
-            let season = keepStored ? storedSeason : parsed.season
-            let seasonEnd = keepStored ? row["season_end"]?.intValue.map(Int.init) : parsed.seasonEnd
-            let episode = keepStored ? storedEpisode : parsed.episode
-            let episodeEnd = keepStored ? row["episode_end"]?.intValue.map(Int.init) : parsed.episodeEnd
+            let season = keepStored ? (healEpisode ? (parsed.season ?? storedSeason) : storedSeason) : parsed.season
+            let seasonEnd = keepStored ? (healEpisode ? (parsed.seasonEnd ?? row["season_end"]?.intValue.map(Int.init)) : row["season_end"]?.intValue.map(Int.init)) : parsed.seasonEnd
+            let episode = keepStored ? (healEpisode ? parsed.episode : storedEpisode) : parsed.episode
+            let episodeEnd = keepStored ? (healEpisode ? parsed.episodeEnd : row["episode_end"]?.intValue.map(Int.init)) : parsed.episodeEnd
             let useParsedSpecialFields = !keepStored || kind == .special || season == 0
             file = TitleDetailFile(id: id, url: url,
                                    title: TitleDetailLocalReader.text(row["title"]?.stringValue) ?? url.deletingPathExtension().lastPathComponent,

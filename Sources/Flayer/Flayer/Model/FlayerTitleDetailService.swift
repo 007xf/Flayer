@@ -172,7 +172,8 @@ final class FlayerTitleDetailService {
                     guard !Task.isCancelled, !discovered.isEmpty else { return nil as TitleDetailLocal? }
                     var placements = rawRead.placementsByPath
                     if isSeries {
-                        let discoveredPaths = (discovered.episodeFiles + discovered.filmFiles)
+                        let unitFiles = discovered.units.flatMap(\.files)
+                        let discoveredPaths = (discovered.episodeFiles + discovered.filmFiles + unitFiles)
                             .compactMap { MediaLibrary.placementPath(for: $0.url, drives: drives) }
                         if !discoveredPaths.isEmpty {
                             let extra = reader.readPlacements(paths: discoveredPaths)
@@ -185,6 +186,7 @@ final class FlayerTitleDetailService {
                         rawFilms: rawRead.rawFilms,
                         discoveredEpisodes: discovered.episodeFiles,
                         discoveredFilms: discovered.filmFiles,
+                        discoveredUnits: discovered.units,
                         placementsByPath: placements,
                         seriesKeys: rawRead.seriesKeys,
                         seriesTitles: rawRead.seriesTitles,
@@ -260,6 +262,7 @@ final class FlayerTitleDetailService {
         rawFilms: [TitleDetailMemberFilm],
         discoveredEpisodes: [TitleDetailFile],
         discoveredFilms: [TitleDetailFile],
+        discoveredUnits: [TitleDetailDiscoveredUnit] = [],
         placementsByPath: [String: MediaPlacementRecord],
         seriesKeys: Set<String>,
         seriesTitles: [String],
@@ -294,6 +297,7 @@ final class FlayerTitleDetailService {
             matchedTitle: initial.matchedTitle,
             films: applied.films,
             initialFilmKey: initial.initialFilmKey,
+            discoveredUnits: initial.kind == .series && !initial.isDrive ? discoveredUnits : [],
             fileExists: fileExists
         )
     }
@@ -358,7 +362,9 @@ final class FlayerTitleDetailService {
     func titleDetails(for title: HomeTitle, language: String = FlayerL10n.current.rawValue)
         -> AsyncStream<TitleDetailEnrichment<TMDBTitleDetails>> {
         updates(for: title, language: language, loads: titles, cacheKey: { $0.titleKey }) { context, client in
-            try await self.fetchTitle(in: context, client: client)
+            try await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await self.fetchTitle(in: context, client: client)
+            }
         }
     }
 
@@ -379,9 +385,11 @@ final class FlayerTitleDetailService {
                 lang = details?.originalLanguage
             }
             guard self.isCurrent(context) else { throw ArtworkOnlineError.disabled }
-            return try await client.seasonDetails(providerID: context.match.id, seasonNumber: seasonNumber,
-                                                  language: context.language, originalLanguage: lang,
-                                                  isAllowed: { await self.isCurrent(context) })
+            return try await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await client.seasonDetails(providerID: context.match.id, seasonNumber: seasonNumber,
+                                               language: context.language, originalLanguage: lang,
+                                               isAllowed: { await self.isCurrent(context) })
+            }
         }
     }
 
@@ -398,13 +406,15 @@ final class FlayerTitleDetailService {
             guard context.match.media == .tv else { return nil }
             return "series-movies/\(context.match.id)/\(context.language)"
         }) { context, client in
-            try await client.searchSeriesMovies(
-                titles: seriesTitles,
-                language: context.language,
-                seriesYear: seriesYear,
-                seriesFacts: seriesFacts,
-                isAllowed: { await self.isCurrent(context) }
-            )
+            try await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await client.searchSeriesMovies(
+                    titles: seriesTitles,
+                    language: context.language,
+                    seriesYear: seriesYear,
+                    seriesFacts: seriesFacts,
+                    isAllowed: { await self.isCurrent(context) }
+                )
+            }
         }
     }
 
@@ -443,12 +453,14 @@ final class FlayerTitleDetailService {
                 }
                 continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
                 let result = await self.loadByGeneration(key: key, generation: generation, loads: self.titles) { client in
-                    let value = try await client.titleDetails(
-                        media: .movie,
-                        providerID: movieID,
-                        language: code,
-                        isAllowed: { await self.isMovieCurrent(generation: generation) }
-                    )
+                    let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
+                        try await client.titleDetails(
+                            media: .movie,
+                            providerID: movieID,
+                            language: code,
+                            isAllowed: { await self.isMovieCurrent(generation: generation) }
+                        )
+                    }
                     guard self.isMovieCurrent(generation: generation) else { return nil }
                     let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
                     guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
@@ -468,47 +480,356 @@ final class FlayerTitleDetailService {
         }
     }
 
-    /// Pass an image returned in the TMDB payload. Uses the bounded artwork downloader and the shared poster decoder.
+    /// Fetches TMDB TV series details by TV ID (used for `.related` groups and short web-series film units).
+    /// Shares the `tv/<id>/<language>` cache entries in `TitleDetailCache` with standalone Home pages and Drive Browser.
+    func tvDetails(
+        tvID: String,
+        language: String = FlayerL10n.current.rawValue
+    ) -> AsyncStream<TitleDetailEnrichment<TMDBTitleDetails>> {
+        if let reason = unavailableReason {
+            return AsyncStream { continuation in
+                continuation.yield(.none(reason))
+                continuation.finish()
+            }
+        }
+        guard TMDBClient.validDetailProviderID(tvID), let generation = store?.currentGeneration else {
+            return AsyncStream { continuation in
+                continuation.yield(.none(.noMatch))
+                continuation.finish()
+            }
+        }
+        let code = TMDBDetailLanguage.interfaceCode(language)
+        let key = "tv/\(tvID)/\(code)"
+        return AsyncStream { continuation in
+            let task = Task {
+                defer { continuation.finish() }
+                let entry = await self.cachedByGeneration(TMDBTitleDetails.self, key: key, generation: generation)
+                guard !Task.isCancelled else { return }
+                guard self.isMovieCurrent(generation: generation) else {
+                    continuation.yield(self.changedState())
+                    return
+                }
+                if let entry, entry.expiresAt > self.now() {
+                    continuation.yield(.ready(entry.value, freshness: .fresh))
+                    return
+                }
+                continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
+                let result = await self.loadByGeneration(key: key, generation: generation, loads: self.titles) { client in
+                    let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
+                        try await client.titleDetails(
+                            media: .tv,
+                            providerID: tvID,
+                            language: code,
+                            isAllowed: { await self.isMovieCurrent(generation: generation) }
+                        )
+                    }
+                    guard self.isMovieCurrent(generation: generation) else { return nil }
+                    let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
+                    guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
+                    self.store?.detailCache.write(data, key: key, extension: "json", generation: generation)
+                    return value
+                }
+                guard !Task.isCancelled else { return }
+                if !self.isMovieCurrent(generation: generation) {
+                    continuation.yield(self.changedState())
+                } else if let result {
+                    continuation.yield(.ready(result, freshness: .fresh))
+                } else {
+                    continuation.yield(entry.map { .ready($0.value, freshness: .stale) } ?? .unavailable)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Fetches TMDB TV season episodes by TV ID (called lazily when a `.related` group is selected).
+    /// Shares the `tv/<id>/<language>/season/<n>` cache entries in `TitleDetailCache`.
+    func tvSeasonDetails(
+        tvID: String,
+        seasonNumber: Int,
+        originalLanguage: String? = nil,
+        language: String = FlayerL10n.current.rawValue
+    ) -> AsyncStream<TitleDetailEnrichment<TMDBSeasonDetails>> {
+        if let reason = unavailableReason {
+            return AsyncStream { continuation in
+                continuation.yield(.none(reason))
+                continuation.finish()
+            }
+        }
+        guard TMDBClient.validDetailProviderID(tvID), seasonNumber >= 0, let generation = store?.currentGeneration else {
+            return AsyncStream { continuation in
+                continuation.yield(.none(.noMatch))
+                continuation.finish()
+            }
+        }
+        let code = TMDBDetailLanguage.interfaceCode(language)
+        let key = "tv/\(tvID)/\(code)/season/\(seasonNumber)"
+        return AsyncStream { continuation in
+            let task = Task {
+                defer { continuation.finish() }
+                let entry = await self.cachedByGeneration(TMDBSeasonDetails.self, key: key, generation: generation)
+                guard !Task.isCancelled else { return }
+                guard self.isMovieCurrent(generation: generation) else {
+                    continuation.yield(self.changedState())
+                    return
+                }
+                if let entry, entry.expiresAt > self.now() {
+                    continuation.yield(.ready(entry.value, freshness: .fresh))
+                    return
+                }
+                continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
+                let result = await self.loadByGeneration(key: key, generation: generation, loads: self.seasons) { client in
+                    let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
+                        try await client.seasonDetails(
+                            providerID: tvID,
+                            seasonNumber: seasonNumber,
+                            language: code,
+                            originalLanguage: originalLanguage,
+                            isAllowed: { await self.isMovieCurrent(generation: generation) }
+                        )
+                    }
+                    guard self.isMovieCurrent(generation: generation) else { return nil }
+                    let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
+                    guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
+                    self.store?.detailCache.write(data, key: key, extension: "json", generation: generation)
+                    return value
+                }
+                guard !Task.isCancelled else { return }
+                if !self.isMovieCurrent(generation: generation) {
+                    continuation.yield(self.changedState())
+                } else if let result {
+                    continuation.yield(.ready(result, freshness: .fresh))
+                } else {
+                    continuation.yield(entry.map { .ready($0.value, freshness: .stale) } ?? .unavailable)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Snapshot of local placements, artwork rows, shared match-cache rows, poster files, and parent anchor facts
+    /// read once per load off the main actor (S6).
+    struct UnitOfflineState: Sendable {
+        var placements: [String: MediaPlacementRecord] = [:]
+        var artwork: [String: ArtworkRecord] = [:]
+        var cache: [String: OnlineMatchCacheRecord] = [:]
+        var posterFiles: [String: URL] = [:]
+        var anchorProvider: String? = nil
+        var anchorProviderID: String? = nil
+        var anchorGenreIDs: [Int] = []
+    }
+
+    /// Reads local placements, artwork records, and shared `online_match_cache` rows for discovered subfolder units
+    /// OFF the main actor (S6: never blocks the main actor during recomputes; 0 network requests).
+    func loadUnitOfflineState(
+        for units: [TitleDetailDiscoveredUnit],
+        anchorKey: String = ""
+    ) async -> UnitOfflineState {
+        let store = self.store
+        let drives = self.drives
+        guard let store, (!units.isEmpty || !anchorKey.isEmpty) else { return UnitOfflineState() }
+        return await Task.detached(priority: .utility) {
+            Self.readUnitOfflineStateSync(store: store, drives: drives, units: units, anchorKey: anchorKey)
+        }.value
+    }
+
+    private nonisolated static func readUnitOfflineStateSync(
+        store: ArtworkStore,
+        drives: any RemoteDriveResolving,
+        units: [TitleDetailDiscoveredUnit],
+        anchorKey: String
+    ) -> UnitOfflineState {
+        var state = UnitOfflineState()
+        if !anchorKey.isEmpty {
+            if let art = store.record(forKey: anchorKey), art.userLocked || art.source == .online, !art.providerID.isEmpty {
+                state.anchorProvider = art.provider
+                state.anchorProviderID = art.providerID
+                state.anchorGenreIDs = art.contentFacts?.genreIDs ?? []
+            } else if let cached = store.onlineMatch(forKey: anchorKey, kind: "series") ?? store.onlineMatch(forKey: anchorKey, kind: "film"),
+                      !cached.isMiss, !cached.providerID.isEmpty {
+                state.anchorProvider = cached.provider
+                state.anchorProviderID = cached.providerID
+                state.anchorGenreIDs = cached.contentFacts?.genreIDs ?? []
+            }
+        }
+        guard !units.isEmpty else { return state }
+        let paths = units.flatMap { unit in
+            unit.files.flatMap { $0.allURLs.compactMap { MediaLibrary.placementPath(for: $0, drives: drives) } }
+        }
+        state.placements = store.placements(forPaths: paths)
+        let keys = Array(Set(units.map(\.compositeKey).filter { !$0.isEmpty }))
+        state.artwork = store.records(forKeys: keys)
+        for unit in units where !unit.compositeKey.isEmpty {
+            let cacheKind = unit.classification == .episodeLike ? "series" : "film"
+            if let hit = store.onlineMatch(forKey: unit.compositeKey, kind: cacheKind) {
+                state.cache[unit.compositeKey] = hit
+            } else if unit.classification == .filmLike, let fallbackHit = store.onlineMatch(forKey: unit.compositeKey, kind: "series") {
+                state.cache[unit.compositeKey] = fallbackHit
+            } else if unit.classification == .episodeLike, let fallbackHit = store.onlineMatch(forKey: unit.compositeKey, kind: "film") {
+                state.cache[unit.compositeKey] = fallbackHit
+            }
+            if case .ready(_, let url) = store.lookup(key: unit.compositeKey) {
+                state.posterFiles[unit.compositeKey] = url
+            }
+        }
+        return state
+    }
+
+    /// Persists known folder classifications (`unit_role = "film"` / `"series"`) onto existing shared match-cache rows
+    /// when the series page lists a folder that Home/Drive previously cached with `unit_role = nil` (B1, N5).
+    func persistKnownUnitRoles(_ records: [OnlineMatchCacheRecord]) async -> Bool {
+        guard !isPassive, recordsHistory(), allowsMatching(), let store, !records.isEmpty else { return false }
+        let generation = store.currentGeneration
+        return await Task.detached(priority: .utility) {
+            var wrote = false
+            for record in records {
+                guard store.currentGeneration == generation else { return false }
+                do {
+                    try store.saveOnlineMatch(record, ifGeneration: generation)
+                    wrote = true
+                } catch {
+                    return wrote
+                }
+            }
+            return wrote
+        }.value
+    }
+
+    /// Runs unified online unit resolution (D2.3.4, S2, S3, N4, A1–A4) with injected fetchers and a single per-page budget.
+    func resolveUnitsOnline(
+        offline: SeriesUnitResolver.OfflineResolutionOutput,
+        anchor: SeriesUnitResolver.AnchorContext,
+        movieCandidates: [TMDBMovieCandidate] = [],
+        movieDetails: [String: TMDBTitleDetails] = [:],
+        preloadedBangumiRelations: [BangumiRelatedSubject]? = nil,
+        budget: UnitResolutionBudget = UnitResolutionBudget(),
+        language: String = FlayerL10n.current.rawValue
+    ) async -> SeriesUnitResolver.OnlineResolutionOutput {
+        guard unavailableReason == nil,
+              !offline.needsCompositeSearch.isEmpty,
+              let generation = store?.currentGeneration else {
+            return SeriesUnitResolver.OnlineResolutionOutput()
+        }
+        let tmdb = online?.tmdbClient()
+        let bangumi = online?.bangumiClient()
+        guard (tmdb?.isAvailable == true) || (bangumi?.isAvailable == true) else {
+            return SeriesUnitResolver.OnlineResolutionOutput()
+        }
+        let persist = recordsHistory()
+        let fetchers = UnitResolverFetchers.live(
+            tmdb: tmdb,
+            bangumi: bangumi,
+            store: store,
+            language: language,
+            generation: generation,
+            persistHistory: persist,
+            isAllowed: { await self.isMovieCurrent(generation: generation) },
+            now: now
+        )
+        return await ArtworkRequestLane.$current.withValue(.interactive) {
+            await SeriesUnitResolver.resolveOnline(
+                offline: offline,
+                anchor: anchor,
+                movieCandidates: movieCandidates,
+                movieDetails: movieDetails,
+                preloadedBangumiRelations: preloadedBangumiRelations,
+                fetchers: fetchers,
+                budget: budget
+            )
+        }
+    }
+
+    /// Downloads and caches a non-TMDB remote poster (e.g. Bangumi fallback cover in A3) through the shared queue & image cache.
+    func remotePosterImage(url: URL, provider: String, pixelWidth: Int) async -> NSImage? {
+        guard unavailableReason == nil,
+              let service = ArtworkService(rawValue: provider),
+              let cache = store?.detailCache,
+              let generation = store?.currentGeneration,
+              let online, !online.isolated,
+              ArtworkNetworkPolicy.permits(url, service: service, isImage: true) else { return nil }
+        let cacheKey = LiveDriveOnlineLookup.sharedImageCacheKey(service: service, url: url)
+        let existing = await Task.detached(priority: .utility) {
+            cache.imageFile(key: cacheKey, generation: generation)
+        }.value
+        guard isMovieCurrent(generation: generation), !Task.isCancelled else { return nil }
+        let file: URL?
+        if let existing {
+            file = existing
+        } else {
+            let client: (any OnlineArtworkClient)? = online.providers().compactMap { $0 as? any OnlineArtworkClient }.first { $0.service == service }
+            guard let client, client.isAvailable else { return nil }
+            let fetched: Data? = try? await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await client.fetchImage(at: url, maySend: { await self.isMovieCurrent(generation: generation) })
+            }
+            guard let fetched, isMovieCurrent(generation: generation), !Task.isCancelled,
+                  let normalized = try? ArtworkImageNormalizer.normalize(fetched) else { return nil }
+            if recordsHistory() {
+                file = cache.write(normalized.data, key: cacheKey, extension: normalized.fileExtension, generation: generation)
+            } else {
+                return NSImage(data: normalized.data)
+            }
+        }
+        guard let file, isMovieCurrent(generation: generation), !Task.isCancelled else { return nil }
+        let decoded = await posters.image(at: file, pixelWidth: pixelWidth, cacheGeneration: generation)
+        return isMovieCurrent(generation: generation) && !Task.isCancelled ? decoded : nil
+    }
+
+    /// Pass an image returned in the TMDB payload. Uses the bounded artwork downloader, unified image cache key
+    /// shared with Drive Browser (D5.5), and the shared poster decoder.
     func onlineImage(_ image: TMDBDetailImage, for title: HomeTitle, pixelWidth: Int,
-                     language: String = FlayerL10n.current.rawValue) async -> NSImage? {
+                     language: String = FlayerL10n.current.rawValue,
+                     priority: ArtworkRequestPriority = .background) async -> NSImage? {
         guard unavailableReason == nil, let cache = store?.detailCache, let address = image.url else { return nil }
+        let unifiedKey = LiveDriveOnlineLookup.sharedImageCacheKey(service: .tmdb, url: address)
         if let context = context(for: title, language: language) {
-            let key = context.titleKey + "/image/" + address.absoluteString
-            let existing = await Task.detached(priority: .utility) { cache.imageFile(key: key, generation: context.generation) }.value
+            let legacyKey = context.titleKey + "/image/" + address.absoluteString
+            let existing = await Task.detached(priority: .utility) {
+                cache.imageFile(key: unifiedKey, generation: context.generation)
+                    ?? cache.imageFile(key: legacyKey, generation: context.generation)
+            }.value
             guard isCurrent(context), !Task.isCancelled else { return nil }
             let file: URL?
             if let existing {
                 file = existing
             } else {
-                file = await load(key: key, context: context, loads: images) { client in
-                    let normalized = try await client.detailImage(image, isAllowed: { await self.isCurrent(context) })
+                file = await load(key: unifiedKey, context: context, loads: images) { client in
+                    let normalized = try await ArtworkRequestLane.$current.withValue(priority) {
+                        try await client.detailImage(image, isAllowed: { await self.isCurrent(context) })
+                    }
                     guard self.isCurrent(context), client.detailCacheDataIsSafe(normalized.data) else { return nil }
-                    return cache.write(normalized.data, key: key, extension: normalized.fileExtension, generation: context.generation)
+                    return cache.write(normalized.data, key: unifiedKey, extension: normalized.fileExtension, generation: context.generation)
                 }
             }
             guard let file, isCurrent(context), !Task.isCancelled else { return nil }
             let decoded = await posters.image(at: file, pixelWidth: pixelWidth, cacheGeneration: context.generation)
             return isCurrent(context) && !Task.isCancelled ? decoded : nil
         }
-        // Fallback for a member film whose own TMDB movie ID is matched even if the parent series has no TMDB match.
-        return await onlineImageByGeneration(image, pixelWidth: pixelWidth, language: language)
+        // Fallback for a member film or related series whose own TMDB ID is matched even if the parent series has no TMDB match.
+        return await onlineImageByGeneration(image, pixelWidth: pixelWidth, language: language, priority: priority)
     }
 
-    private func onlineImageByGeneration(_ image: TMDBDetailImage, pixelWidth: Int, language: String) async -> NSImage? {
+    private func onlineImageByGeneration(_ image: TMDBDetailImage, pixelWidth: Int, language: String,
+                                         priority: ArtworkRequestPriority = .background) async -> NSImage? {
         guard unavailableReason == nil, let generation = store?.currentGeneration,
               let cache = store?.detailCache, let address = image.url else { return nil }
         let code = TMDBDetailLanguage.interfaceCode(language)
-        let key = "detail-image/\(code)/" + address.absoluteString
-        let existing = await Task.detached(priority: .utility) { cache.imageFile(key: key, generation: generation) }.value
+        let unifiedKey = LiveDriveOnlineLookup.sharedImageCacheKey(service: .tmdb, url: address)
+        let legacyKey = "detail-image/\(code)/" + address.absoluteString
+        let existing = await Task.detached(priority: .utility) {
+            cache.imageFile(key: unifiedKey, generation: generation)
+                ?? cache.imageFile(key: legacyKey, generation: generation)
+        }.value
         guard isMovieCurrent(generation: generation), !Task.isCancelled else { return nil }
         let file: URL?
         if let existing {
             file = existing
         } else {
-            file = await loadByGeneration(key: key, generation: generation, loads: images) { client in
-                let normalized = try await client.detailImage(image, isAllowed: { await self.isMovieCurrent(generation: generation) })
+            file = await loadByGeneration(key: unifiedKey, generation: generation, loads: images) { client in
+                let normalized = try await ArtworkRequestLane.$current.withValue(priority) {
+                    try await client.detailImage(image, isAllowed: { await self.isMovieCurrent(generation: generation) })
+                }
                 guard self.isMovieCurrent(generation: generation), client.detailCacheDataIsSafe(normalized.data) else { return nil }
-                return cache.write(normalized.data, key: key, extension: normalized.fileExtension, generation: generation)
+                return cache.write(normalized.data, key: unifiedKey, extension: normalized.fileExtension, generation: generation)
             }
         }
         guard let file, isMovieCurrent(generation: generation), !Task.isCancelled else { return nil }
@@ -535,8 +856,19 @@ final class FlayerTitleDetailService {
             return matched(canonical)
         }
         let aliasMatches = memberKeys.compactMap { records[$0].flatMap(matched) }
-        guard let first = aliasMatches.first, aliasMatches.allSatisfy({ $0 == first }) else { return nil }
-        return first
+        if let first = aliasMatches.first, aliasMatches.allSatisfy({ $0 == first }) {
+            return first
+        }
+        // D5.2: also consult shared `online_match_cache` (e.g. matched earlier in Drive Browser).
+        let cacheKind = fallback == .tv ? "series" : "film"
+        for candidateKey in [key] + memberKeys {
+            if let cached = store.onlineMatch(forKey: candidateKey, kind: cacheKind),
+               !cached.isMiss, cached.provider == ArtworkService.tmdb.rawValue,
+               TMDBClient.validDetailProviderID(cached.providerID) {
+                return Match(id: cached.providerID, media: cached.contentFacts?.media ?? fallback)
+            }
+        }
+        return nil
     }
 
     private func context(for title: HomeTitle, language: String) -> Context? {

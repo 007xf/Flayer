@@ -532,6 +532,8 @@ struct FlayerSegmentItem<Value: Hashable>: Identifiable {
     var isEnabled = true
     /// Optional VoiceOver label overriding `title` (e.g. `剧场版，5 部`).
     var accessibilityLabel: String? = nil
+    /// When true, `FlayerSegmentPopup` inserts a menu `Divider()` before this item (segmented form ignores it; UI spec §0).
+    var startsSection: Bool = false
     var id: Value { value }
 }
 

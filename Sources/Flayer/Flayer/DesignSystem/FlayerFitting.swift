@@ -303,6 +303,8 @@ struct FlayerSegmentPopup<Value: Hashable>: View {
     var form: FlayerFittingMenuForm = .fullWidth
     /// Items that are shown but cannot be chosen now.
     var disabled: Set<Value> = []
+    /// Items preceded by a `Divider()` in the pop-up menu (segmented form ignores it; UI spec §0).
+    var sectionStarts: Set<Value> = []
     /// Highlights the pop-up capsule briefly when a row was moved to another group.
     var isPulsing: Bool = false
     @Environment(\.flayerTextScale) private var textScale
@@ -318,17 +320,20 @@ struct FlayerSegmentPopup<Value: Hashable>: View {
                 .accessibilityValue(current)
         } else {
             Menu {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in Button(item.1) { selection = item.0 }.disabled(disabled.contains(item.0)) }
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    if index > 0 && sectionStarts.contains(item.0) { Divider() }
+                    Button(item.1) { selection = item.0 }.disabled(disabled.contains(item.0))
+                }
             } label: {
                 FlayerSegmentPopupLabel(text: current, fillsWidth: fills,
-                                        minimumWidth: fills ? 0 : FlayerFit.popupNaturalWidth(titles: items.map(\.1), scale: textScale),
+                                        minimumWidth: 0,
                                         isPulsing: isPulsing)
             }
             // The button style, not the borderless one: that one flattens a custom label to an image and a title and drops the plate.
             .menuStyle(.button).menuIndicator(.hidden)
             .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-            .fixedSize(horizontal: !fills, vertical: true)
-            .frame(maxWidth: fills ? .infinity : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: fills ? .infinity : FlayerFit.popupNaturalWidth(titles: [current], scale: textScale), alignment: .leading)
             .help(current)
             .accessibilityLabel(label)
             .accessibilityValue(current)
@@ -378,6 +383,7 @@ struct FlayerFittingSegmented<Value: Hashable>: View {
     let items: [FlayerSegmentItem<Value>]
     var compact: Bool = false
     var menuForm: FlayerFittingMenuForm = .fullWidth
+    var menuAlignment: Alignment? = nil
     var pulsingValue: Value? = nil
     @Environment(\.flayerTextScale) private var textScale
 
@@ -386,8 +392,9 @@ struct FlayerFittingSegmented<Value: Hashable>: View {
             segmented
             FlayerSegmentPopup(label: label, selection: $selection, items: items.map { ($0.value, $0.title) }, form: menuForm,
                                disabled: Set(items.filter { !$0.isEnabled }.map(\.value)),
+                               sectionStarts: Set(items.filter(\.startsSection).map(\.value)),
                                isPulsing: pulsingValue != nil)
-                .frame(maxWidth: .infinity, alignment: menuForm == .fullWidth ? .center : .leading)
+                .frame(maxWidth: .infinity, alignment: menuAlignment ?? (menuForm == .fullWidth ? .center : .leading))
         }
     }
 

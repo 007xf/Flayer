@@ -10,16 +10,22 @@ public enum MediaKindGuess: String, Sendable, Equatable {
     case film, series, anime, unknown
 }
 
-/// Result of `MediaTitleParser`. Everything is derived from the name (and up to two parent folder names);
+/// Result of `MediaTitleParser`. Everything is derived from the name (and up to four parent folder names);
 /// nothing is looked up. `season` / `episode` are nil when the name does not say; the consumer decides what
 /// a missing season means (rule R6). `episodeEnd` / `seasonEnd` are set for ranges (rule R7).
 public struct ParsedMediaTitle: Equatable, Sendable {
     public var title: String = ""
-    /// Second title of a dual-title name ("中文名 / English Name", "A AKA B").
+    /// Second title of a dual-title name ("中文名 / English Name", "A AKA B"), or a cross-script leaf title inside a season folder.
     public var alternateTitle: String?
     public var year: Int?
     /// A trailing number that looks like a year but is kept in the title (low confidence).
     public var yearCandidate: Int?
+    /// Enclosing series folder's cleaned title when a weak leaf sits inside a weak unit or named subfolder under a series root.
+    public var enclosingSeriesTitle: String?
+    /// Enclosing series folder's release year when known (used only as a plausibility floor: candidate year >= enclosingSeriesYear - 1).
+    public var enclosingSeriesYear: Int?
+    /// Cleaned unit/subfolder name when a composite title (`"<enclosing> <subfolder>"`) was formed from a subfolder.
+    public var subfolderTitle: String?
     public var season: Int?
     public var seasonEnd: Int?
     public var episode: Int?
@@ -46,8 +52,8 @@ public struct ParsedMediaTitle: Equatable, Sendable {
     public var providerIDs: [String: String] = [:]
     /// `YYYY-MM-DD` read from a camera or screen recording name.
     public var recordedDate: String?
-    fileprivate var animeHint = false
-    fileprivate var animeNumbered = false
+    var animeHint = false
+    var animeNumbered = false
 
     public var kindGuess: MediaKindGuess {
         switch kind {
@@ -83,27 +89,69 @@ public struct ParsedMediaTitle: Equatable, Sendable {
 public enum MediaTitleParser {
     // MARK: Public entry points
 
+    /// Maximum number of ancestor folders inspected above a file or folder.
+    public static let maximumParentDepth = 4
+
     /// `path` is split at "/"; the last component is the file (or the folder when the path ends with "/").
-    /// Up to two components before it are used as context.
+    /// Up to four components before it are used as context.
     public static func parse(path: String, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
         let isFolder = path.hasSuffix("/")
         let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let leaf = parts.last else { return ParsedMediaTitle() }
-        return parse(name: leaf, isFolder: isFolder, parents: Array(parts.dropLast().suffix(2)), maxYear: maxYear)
+        if !isFolder, isAudioFileName(leaf) {
+            return MediaTitleParserAudio061.parse(path: path, maxYear: maxYear)
+        }
+        let parents = sanitizedParents(from: Array(parts.dropLast()), stripHomeOrVolumeRoot: path.hasPrefix("/"))
+        return parse(name: leaf, isFolder: isFolder, parents: parents, maxYear: maxYear)
     }
 
-    /// For a local file: the file name and the names of its two parent folders.
+    /// For a local or remote URL: the file name and up to four parent folders.
     public static func parse(url: URL, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
-        let parts = url.standardizedFileURL.pathComponents.filter { $0 != "/" }
-        guard let leaf = parts.last else { return ParsedMediaTitle() }
-        return parse(name: leaf, isFolder: false, parents: Array(parts.dropLast().suffix(2)), maxYear: maxYear)
+        if url.isFileURL {
+            let parts = url.standardizedFileURL.pathComponents.filter { $0 != "/" }
+            guard let leaf = parts.last else { return ParsedMediaTitle() }
+            if isAudioFileName(leaf) {
+                return MediaTitleParserAudio061.parse(url: url, maxYear: maxYear)
+            }
+            let parents = sanitizedParents(from: Array(parts.dropLast()), stripHomeOrVolumeRoot: true)
+            return parse(name: leaf, isFolder: false, parents: parents, maxYear: maxYear)
+        }
+        return parse(path: url.path, maxYear: maxYear)
+    }
+
+    /// Strips a home-folder root (`Users` plus the account folder) and a volume root (`Volumes` plus the volume name)
+    /// from absolute paths, and caps to the nearest 4 ancestors.
+    private static func sanitizedParents(from components: [String], stripHomeOrVolumeRoot: Bool) -> [String] {
+        var trimmed = components
+        if stripHomeOrVolumeRoot, trimmed.count >= 2 {
+            let root = trimmed[0].lowercased()
+            if root == "users" || root == "volumes" {
+                trimmed = Array(trimmed.dropFirst(2))
+            }
+        }
+        return Array(trimmed.suffix(maximumParentDepth))
     }
 
     /// `parents` is ordered from the farthest to the nearest folder.
     public static func parse(name: String, isFolder: Bool = false, parents: [String] = [], maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
+        if !isFolder, isAudioFileName(name) {
+            return MediaTitleParserAudio061.parse(name: name, isFolder: false, parents: Array(parents.suffix(2)), maxYear: maxYear)
+        }
+        let effectiveParents = sanitizedParents(from: parents, stripHomeOrVolumeRoot: true)
         let parentHasSeriesOrSeason: Bool = {
-            guard !isFolder, let nearest = parents.last else { return false }
-            return isSeriesOrSeasonFolder(nearest, maxYear: maxYear)
+            guard !isFolder else { return false }
+            for rawFolder in effectiveParents.reversed() {
+                let folder = trimFolderName(rawFolder)
+                if folder.isEmpty || folder == "/" { return false }
+                if SeriesFilmRules.isFilmsFolderName(folder) { return false }
+                if isSeriesOrSeasonFolder(folder, maxYear: maxYear) { return true }
+                if SeriesFilmRules.isAncillarySeriesSubfolderName(folder) { return false }
+                if SeriesFilmRules.isStopContainerFolderName(folder) { return false }
+                if weakUnitFolderLabel(folder) != nil { return false }
+                if isQualityOrReleaseOnlyFolder(folder, maxYear: maxYear) { continue }
+                return false
+            }
+            return false
         }()
         var result: ParsedMediaTitle
         if !isFolder, parentHasSeriesOrSeason, let bareEpisode = bareNumericEpisode(from: name, maxYear: maxYear) {
@@ -119,10 +167,259 @@ public enum MediaTitleParser {
             // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
             if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) { result.title = ""; result.alternateTitle = nil }
         }
-        applyContext(to: &result, leafName: name, parents: parents, maxYear: maxYear)
+        applyContext(to: &result, leafName: name, isFolder: isFolder, parents: effectiveParents, maxYear: maxYear)
         finalizeKind(&result, isFolder: isFolder)
         return result
     }
+
+    private static let audioFileExtensions: Set<String> = [
+        "mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape", "wv", "alac"
+    ]
+
+    /// True when `rawName` carries a known audio extension; audio files never inherit a folder title (S8).
+    public static func isAudioFileName(_ rawName: String) -> Bool {
+        guard let dot = rawName.lastIndex(of: ".") else { return false }
+        let ext = rawName[rawName.index(after: dot)...].lowercased()
+        return audioFileExtensions.contains(ext)
+    }
+
+    /// Single source of truth for a subfolder unit's cleaned unit title, composite title, and composite key (D1.1, S1, A1).
+    public struct UnitCompositeIdentity: Equatable, Sendable {
+        public let unitTitle: String
+        public let compositeTitle: String
+        public let compositeKey: String
+        public let isWeakUnit: Bool
+        public let roleWord: UnitRoleWord?
+        public let subfolderYear: Int?
+        public let isComposite: Bool
+    }
+
+    /// Computes a unit subfolder's cleaned name, composite title, and composite key using the exact same rules
+    /// across `MediaTitleParser`, `TitleDetailFolderDiscoverer`, Home, and Drive Browser (S1, A1).
+    public static func unitCompositeIdentity(
+        enclosingTitle: String,
+        enclosingYear: Int?,
+        subfolderName: String,
+        maxYear: Int = defaultMaxYear()
+    ) -> UnitCompositeIdentity? {
+        let trimmedAnchor = enclosingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSub = trimFolderName(subfolderName)
+        guard !trimmedSub.isEmpty else { return nil }
+
+        if let weak = weakUnitFolderLabel(trimmedSub) {
+            let compositeTitle = trimmedAnchor.isEmpty ? weak : "\(trimmedAnchor) \(weak)"
+            let compositeKey = titleKey(title: compositeTitle, year: nil)
+            return UnitCompositeIdentity(
+                unitTitle: weak,
+                compositeTitle: compositeTitle,
+                compositeKey: compositeKey,
+                isWeakUnit: true,
+                roleWord: nil,
+                subfolderYear: nil,
+                isComposite: !trimmedAnchor.isEmpty
+            )
+        }
+
+        if let role = UnitRoleWord.classify(trimmedSub) {
+            let compositeTitle = trimmedAnchor.isEmpty ? trimmedSub : "\(trimmedAnchor) \(trimmedSub)"
+            let compositeKey = titleKey(title: compositeTitle, year: nil)
+            return UnitCompositeIdentity(
+                unitTitle: trimmedSub,
+                compositeTitle: compositeTitle,
+                compositeKey: compositeKey,
+                isWeakUnit: false,
+                roleWord: role,
+                subfolderYear: nil,
+                isComposite: !trimmedAnchor.isEmpty
+            )
+        }
+
+        let parsedSub = parseLeaf(trimmedSub, isFolder: true, maxYear: maxYear)
+        let subTitle = parsedSub.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !subTitle.isEmpty else { return nil }
+
+        if let subYear = parsedSub.year {
+            return UnitCompositeIdentity(
+                unitTitle: subTitle,
+                compositeTitle: subTitle,
+                compositeKey: titleKey(title: subTitle, year: subYear),
+                isWeakUnit: false,
+                roleWord: nil,
+                subfolderYear: subYear,
+                isComposite: false
+            )
+        }
+
+        if enclosingYear != nil, !trimmedAnchor.isEmpty {
+            let anchorKey = titleKey(title: trimmedAnchor, year: nil)
+            let subKey = titleKey(title: subTitle, year: nil)
+            let compositeTitle = (!anchorKey.isEmpty && subKey.hasPrefix(anchorKey))
+                ? subTitle
+                : "\(trimmedAnchor) \(subTitle)"
+            return UnitCompositeIdentity(
+                unitTitle: subTitle,
+                compositeTitle: compositeTitle,
+                compositeKey: titleKey(title: compositeTitle, year: nil),
+                isWeakUnit: false,
+                roleWord: nil,
+                subfolderYear: nil,
+                isComposite: true
+            )
+        }
+
+        return UnitCompositeIdentity(
+            unitTitle: subTitle,
+            compositeTitle: subTitle,
+            compositeKey: titleKey(title: subTitle, year: nil),
+            isWeakUnit: false,
+            roleWord: nil,
+            subfolderYear: nil,
+            isComposite: false
+        )
+    }
+
+    /// Collapses whitespace runs (ASCII and ideographic), trims ends, and folds full-width characters for natural sorting.
+    public static func collapsedWidthFoldedName(_ raw: String) -> String {
+        let folded = raw.precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "\u{3000}", with: " ")  // l10n-ignore: ideographic space normalization, never shown
+        return folded.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// Trims ASCII and ideographic spaces (`\u{3000}`) from a folder name.
+    static func trimFolderName(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\u{3000}", with: " ")  // l10n-ignore: ideographic space normalization, never shown
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Trims ASCII/ideographic whitespace and folds full-width forms for folder classification rules (` 0` -> `0`).
+    static func trimAndFoldFolderName(_ raw: String) -> String {
+        raw.precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "\u{3000}", with: " ")  // l10n-ignore: ideographic space normalization, never shown
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Weak unit folder label when a trimmed, width-folded folder name is `0`–`99`, full-width digits,
+    /// ASCII Roman numeral `II`–`XII`, or Unicode Roman numeral `Ⅱ`–`Ⅻ` (`ⅱ`–`ⅻ`).
+    public static func weakUnitFolderLabel(_ rawName: String) -> String? {
+        let trimmedRaw = trimFolderName(rawName)
+        if trimmedRaw.count == 1, let mapped = unicodeRomanNumeralLabels[trimmedRaw] {
+            return mapped
+        }
+        let folded = trimAndFoldFolderName(rawName)
+        guard !folded.isEmpty else { return nil }
+        if (1...2).contains(folded.count), folded.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let val = Int(folded), (0...99).contains(val) {
+            return folded == "00" ? "00" : String(val)
+        }
+        let upper = folded.uppercased()
+        if weakUnitRomanNumerals.contains(upper) {
+            return upper
+        }
+        return nil
+    }
+
+    /// Numeric value for a weak unit folder (`0`–`99` or Roman `II`–`XII` / `Ⅱ`–`Ⅻ` -> `2`–`12`), or nil.
+    public static func weakUnitNumericValue(_ rawName: String) -> Int? {
+        guard let label = weakUnitFolderLabel(rawName) else { return nil }
+        if let n = Int(label) { return n }
+        return weakUnitRomanValues[label]
+    }
+
+    /// Roman numeral string for `2...12` (`II`...`XII`), or nil outside that range.
+    public static func romanNumeral(for number: Int) -> String? {
+        weakUnitRomanByValue[number]
+    }
+
+    private static let unicodeRomanNumeralLabels: [String: String] = [
+        "\u{2161}": "II", "\u{2162}": "III", "\u{2163}": "IV", "\u{2164}": "V",
+        "\u{2165}": "VI", "\u{2166}": "VII", "\u{2167}": "VIII", "\u{2168}": "IX",
+        "\u{2169}": "X", "\u{216A}": "XI", "\u{216B}": "XII",
+        "\u{2171}": "II", "\u{2172}": "III", "\u{2173}": "IV", "\u{2174}": "V",
+        "\u{2175}": "VI", "\u{2176}": "VII", "\u{2177}": "VIII", "\u{2178}": "IX",
+        "\u{2179}": "X", "\u{217A}": "XI", "\u{217B}": "XII"
+    ]
+
+    private static let weakUnitRomanNumerals: Set<String> = [
+        "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"
+    ]
+
+    private static let weakUnitRomanValues: [String: Int] = [
+        "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7,
+        "VIII": 8, "IX": 9, "X": 10, "XI": 11, "XII": 12
+    ]
+
+    private static let weakUnitRomanByValue: [Int: String] = [
+        2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI", 7: "VII",
+        8: "VIII", 9: "IX", 10: "X", 11: "XI", 12: "XII"
+    ]
+
+    /// True when a folder carries only quality, disc, or release-group tags and no title (`2160p`, `[HEVC 2160p FLAC]`, `BDMV`, `Disc 1`).
+    public static func isQualityOrReleaseOnlyFolder(_ rawName: String, maxYear: Int = defaultMaxYear()) -> Bool {
+        let folded = trimAndFoldFolderName(rawName)
+        guard !folded.isEmpty, folded != "/" else { return false }
+        if seasonNumber(ofFolderName: folded, maxYear: maxYear) != nil { return false }
+        if SeriesFilmRules.isFilmsFolderName(folded) || SeriesFilmRules.isAncillarySeriesSubfolderName(folded) { return false }
+        if SeriesFilmRules.isStopContainerFolderName(folded) { return false }
+        if weakUnitFolderLabel(folded) != nil { return false }
+
+        let text = normalise(folded)
+        let tokens = tokenise(text)
+        guard !tokens.isEmpty else { return true }
+        let plain = tokens.filter { $0.bracket == nil }
+        if plain.isEmpty {
+            // Entire folder name is wrapped in brackets: transparent if all tokens are technical tags,
+            // or a single ASCII release-group tag without spaces/CJK (e.g. `[VCB-Studio]`).
+            var groups: [[Token]] = []
+            for tok in tokens {
+                if let last = groups.last?.last, last.group == tok.group {
+                    groups[groups.count - 1].append(tok)
+                } else {
+                    groups.append([tok])
+                }
+            }
+            for grp in groups {
+                let words = grp.map(\.text)
+                if words.allSatisfy({ isBracketTechnicalWord($0, maxYear: maxYear) }) { continue }
+                if grp.count == 1, grp[0].bracket == "[",
+                   !containsCJK(words[0]),
+                   bareYear(words[0], maxYear: maxYear) == nil,
+                   words[0].allSatisfy({ $0.isASCII }) {
+                    continue
+                }
+                return false
+            }
+            return true
+        }
+
+        // Check whether every unbracketed token is a technical/quality/disc tag.
+        var i = 0
+        while i < plain.count {
+            let word = plain[i].text
+            let lower = word.lowercased()
+            if word.allSatisfy({ "-/+&|._:".contains($0) }) { i += 1; continue }
+            if isBracketTechnicalWord(word, maxYear: maxYear) || qualityFolderExtraWords.contains(lower) {
+                i += 1; continue
+            }
+            if partGluedRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil
+                || discGluedRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+                i += 1; continue
+            }
+            if ["disc", "disk", "cd", "dvd", "bd", "vol", "volume", "part", "pt"].contains(lower) {
+                if i + 1 < plain.count, plain[i + 1].text.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil {
+                    i += 2; continue
+                }
+                i += 1; continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private static let qualityFolderExtraWords: Set<String> = [
+        "stream", "video_ts", "audio_ts", "certificate", "raws", "rips", "encode", "encodes",
+        "bdbox", "bd-box", "box", "dvdbox", "remuxes", "1080p", "2160p", "720p", "4k", "8k"
+    ]
+    private static let discGluedRegex = rx(#"^(?:bd|dvd|vol|volume|d)\d{1,2}$"#)
 
     private static func stripMediaExtension(_ rawName: String) -> String {
         var name = String(rawName.prefix(512))
@@ -134,11 +431,11 @@ public enum MediaTitleParser {
     }
 
     private static func isSeriesOrSeasonFolder(_ folderName: String, maxYear: Int) -> Bool {
-        if SeriesFilmRules.isFilmsFolderName(folderName) { return false }
-        if specialsFolderRegex.firstMatch(in: folderName, range: NSRange(folderName.startIndex..., in: folderName)) != nil {
-            return true
-        }
-        let parsed = parseLeaf(folderName, isFolder: true, maxYear: maxYear)
+        let trimmed = trimFolderName(folderName)
+        guard !trimmed.isEmpty else { return false }
+        if SeriesFilmRules.isFilmsFolderName(trimmed) { return false }
+        if seasonNumber(ofFolderName: trimmed, maxYear: maxYear) != nil { return true }
+        let parsed = parseLeaf(trimmed, isFolder: true, maxYear: maxYear)
         return parsed.season != nil || parsed.kind == .seriesFolder || parsed.episodeCount != nil
     }
 
@@ -210,6 +507,10 @@ public enum MediaTitleParser {
                     return true
                 }
             }
+            if token.bracket == nil, text == "第", i + 2 < tokens.count, tokens[i + 1].bracket == nil, tokens[i + 2].bracket == nil,  // l10n-ignore: file name vocabulary
+               tokens[i + 2].text == "季", let season = number(tokens[i + 1].text), (0...99).contains(season) {  // l10n-ignore: file name vocabulary
+                return true
+            }
         }
         return false
     }
@@ -221,12 +522,24 @@ public enum MediaTitleParser {
         return canonicalFractionalEpisode(whole: whole, fraction: frac)
     }
 
-    /// The season a folder name stands for ("Season 02", "S2", "第二季", "Specials" -> 0), or nil when the
+    /// The season a folder name stands for ("Season 02", "S2", "第二季", "第 2 季", "Specials" -> 0), or nil when the
     /// folder is not a bare season folder (a show folder such as "Night Shift S02 Complete" is not).
     public static func seasonNumber(ofFolderName name: String, maxYear: Int = defaultMaxYear()) -> Int? {
-        if specialsFolderRegex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil { return 0 }
-        let parsed = parseLeaf(name, isFolder: true, maxYear: maxYear)
-        return parsed.title.isEmpty ? parsed.season : nil
+        let folded = trimAndFoldFolderName(name)
+        guard !folded.isEmpty else { return nil }
+        if let role = UnitRoleWord.classify(folded), role != .specials {
+            return nil
+        }
+        if specialsFolderRegex.firstMatch(in: folded, range: NSRange(folded.startIndex..., in: folded)) != nil { return 0 }
+        let range = NSRange(folded.startIndex..., in: folded)
+        if let m = chineseSeasonSpacedRegex.firstMatch(in: folded, range: range),
+           let numText = group(m, 1, folded),
+           let season = number(numText), (0...99).contains(season) {
+            return season
+        }
+        let parsed = parseLeaf(folded, isFolder: true, maxYear: maxYear)
+        guard parsed.title.isEmpty, let season = parsed.season, (0...99).contains(season) else { return nil }
+        return season
     }
 
     /// Returns a positive season number (`>= 1`) implied by a special's filename prefix (e.g. `【S01】【SP 1】`)
@@ -268,8 +581,11 @@ public enum MediaTitleParser {
                 return s
             }
         }
-        if parts.count >= 2, let folderSeason = seasonNumber(ofFolderName: parts[parts.count - 2]), folderSeason > 0 {
-            return folderSeason
+        for folder in parts.dropLast().reversed().prefix(maximumParentDepth) {
+            if let folderSeason = seasonNumber(ofFolderName: folder) {
+                return folderSeason > 0 ? folderSeason : nil
+            }
+            if !isQualityOrReleaseOnlyFolder(folder) { break }
         }
         return nil
     }
@@ -323,6 +639,11 @@ public enum MediaTitleParser {
     private static func parseLeaf(_ rawName: String, isFolder: Bool, parentHasSeason: Bool = false, maxYear: Int) -> ParsedMediaTitle {
         // File names are at most 255 bytes; anything longer is not a name worth reading in full.
         var name = String(rawName.prefix(512))
+        if isFolder, let role = UnitRoleWord.classify(name), role != .specials {
+            var roleResult = ParsedMediaTitle()
+            roleResult.title = trimFolderName(name)
+            return roleResult
+        }
         if !isFolder, let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].count <= 5,
            mediaExtensions.contains(name[name.index(after: dot)...].lowercased()) {
             name = String(name[..<dot])
@@ -374,7 +695,10 @@ public enum MediaTitleParser {
         // Leading release group, leading year forms.
         if let first = tokens.first, first.bracket == "[" || first.bracket == "{" {
             let group = tokens.prefix { $0.group == first.group }
-            if !(group.count == 1 && bareYear(first.text, maxYear: maxYear) != nil) && tokens.count > group.count {
+            let isLeadingBareEpisode = group.count == 1 && tokens.count > group.count
+                && tokens[group.count].bracket != nil
+                && parseBracketEpisodeGroup(Array(group), allowBareNumber: true) != nil
+            if !isLeadingBareEpisode && !(group.count == 1 && bareYear(first.text, maxYear: maxYear) != nil) && tokens.count > group.count {
                 tokens.removeFirst(group.count)
                 work.result.hasReleaseGroup = true
                 // "[Group][Title][05]": the second bracket is the title when more brackets follow.
@@ -585,7 +909,7 @@ public enum MediaTitleParser {
                 return (first, last == first ? nil : last)
             }
             if let m = chineseSeasonRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let season = self.group(m, 1, text).flatMap(number) {
+               let season = self.group(m, 1, text).flatMap(number), (0...99).contains(season) {
                 return (season, nil)
             }
         } else if group.count == 2 {
@@ -599,11 +923,13 @@ public enum MediaTitleParser {
         }
         let compact = group.map(\.text).joined()
         if let m = chineseSeasonRegex.firstMatch(in: compact, range: NSRange(compact.startIndex..., in: compact)),
-           let season = self.group(m, 1, compact).flatMap(number) {
+           let season = self.group(m, 1, compact).flatMap(number), (0...99).contains(season) {
             return (season, nil)
         }
         return nil
     }
+
+    private static let excludedResolutionNumbers: Set<Int> = [360, 480, 540, 576, 720, 1080, 1440, 2160]
 
     private static func parseBracketEpisodeGroup(_ group: [Token], allowBareNumber: Bool) -> (episode: Int, episodeEnd: Int?)? {
         if group.count == 1 {
@@ -623,8 +949,9 @@ public enum MediaTitleParser {
                let m = bracketBareEpisodeRegex.firstMatch(in: text, range: range),
                let headText = self.group(m, 1, text),
                bareYear(headText, maxYear: 2099) == nil,
-               let first = Int(headText) {
+               let first = Int(headText), !excludedResolutionNumbers.contains(first) {
                 let last = self.group(m, 2, text).flatMap(Int.init)
+                if let last, excludedResolutionNumbers.contains(last) { return nil }
                 return (first, last == first ? nil : last)
             }
         } else if group.count == 2 {
@@ -806,7 +1133,10 @@ public enum MediaTitleParser {
             result.fractionalEpisode = fractional
             result.kind = .special
             nextIndex = 1
-        } else if let episode = parseBracketEpisodeGroup(firstGroup, allowBareNumber: parentHasSeason) {
+        } else if let episode = parseBracketEpisodeGroup(
+            firstGroup,
+            allowBareNumber: parentHasSeason || (groups.count >= 2 && groups[1].first?.bracket == "[")
+        ) {
             result.episode = episode.episode
             result.episodeEnd = episode.episodeEnd
             nextIndex = 1
@@ -1058,7 +1388,9 @@ public enum MediaTitleParser {
     private static let strongTags: Set<String> = [
         "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "bdmv", "web-dl", "webdl", "webrip", "web-rip", "hdtv", "pdtv", "tvrip",
         "dvdrip", "dvdscr", "hdrip", "hdcam", "camrip", "remux", "uhd", "fhd", "hevc", "avc", "xvid", "divx", "av1", "vc1", "vc-1",
-        "10bit", "8bit", "10-bit", "hi10p", "hi10", "hdr10", "hdr10+", "hdr10plus", "dovi", "hlg", "eac3", "ac3", "dts", "dts-hd", "dtshd",
+        "10bit", "8bit", "12bit", "10-bit", "8-bit", "12-bit", "hi10p", "hi10", "hi444pp", "hi444p", "hi444",
+        "ma10p", "ma8p", "ma10", "ma8", "main10", "main10p", "yuv420p10le", "yuv444p10", "yuv444p10le",
+        "hdr10", "hdr10+", "hdr10plus", "dovi", "hlg", "eac3", "ac3", "dts", "dts-hd", "dtshd",
         "dts-x", "truehd", "flac", "aac", "opus", "lpcm", "atmos", "hevc-10bit"
     ]
     private static let weakTags: Set<String> = ["hd", "3d", "hdr", "sdr", "sbs", "hsbs", "fsbs", "htab", "hou", "imax", "remastered", "extended",
@@ -1156,23 +1488,53 @@ public enum MediaTitleParser {
     }
 
     private static func chineseNumber(_ text: String) -> Int? {
-        let digits: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]  // l10n-ignore: file name vocabulary, matched against names, never shown
+        let digits: [Character: Int] = [
+            "零": 0, "〇": 0, "一": 1, "壹": 1, "二": 2, "两": 2, "兩": 2, "貳": 2,  // l10n-ignore: file name vocabulary
+            "三": 3, "參": 3, "四": 4, "肆": 4, "五": 5, "伍": 5, "六": 6, "陸": 6,  // l10n-ignore: file name vocabulary
+            "七": 7, "柒": 7, "八": 8, "捌": 8, "九": 9, "玖": 9  // l10n-ignore: file name vocabulary
+        ]
         guard !text.isEmpty else { return nil }
-        if text.allSatisfy({ digits[$0] != nil }) && !text.contains("十") {  // l10n-ignore: file name vocabulary, matched against names, never shown
-            // positional: 二三 -> 23
+        let hasUnit = text.contains(where: { $0 == "十" || $0 == "拾" || $0 == "百" || $0 == "佰" })  // l10n-ignore: file name vocabulary
+        if !hasUnit {
+            guard text.count <= 4, text.allSatisfy({ digits[$0] != nil }) else { return nil }
             var value = 0
             for c in text { value = value * 10 + digits[c]! }
             return value
         }
         var total = 0
-        var current = 0
+        var pendingDigit: Int?
+        var sawHundred = false
+        var sawTen = false
+        var sawZero = false
         for c in text {
-            if let d = digits[c] { current = d }
-            else if c == "十" { total += (current == 0 ? 1 : current) * 10; current = 0 }  // l10n-ignore: file name vocabulary, matched against names, never shown
-            else if c == "百" { total += (current == 0 ? 1 : current) * 100; current = 0 }  // l10n-ignore: file name vocabulary, matched against names, never shown
-            else { return nil }
+            if c == "百" || c == "佰" {  // l10n-ignore: file name vocabulary
+                guard !sawHundred, !sawTen, !sawZero else { return nil }
+                if let d = pendingDigit, d == 0 { return nil }
+                total += (pendingDigit ?? 1) * 100
+                pendingDigit = nil
+                sawHundred = true
+            } else if c == "十" || c == "拾" {  // l10n-ignore: file name vocabulary
+                guard !sawTen, !sawZero else { return nil }
+                if let d = pendingDigit, d == 0 { return nil }
+                if sawHundred, pendingDigit == nil { return nil }
+                total += (pendingDigit ?? 1) * 10
+                pendingDigit = nil
+                sawTen = true
+            } else if let d = digits[c] {
+                if d == 0 {
+                    guard (sawHundred || sawTen), pendingDigit == nil, !sawZero else { return nil }
+                    sawZero = true
+                } else {
+                    guard pendingDigit == nil else { return nil }
+                    pendingDigit = d
+                    sawZero = false
+                }
+            } else {
+                return nil
+            }
         }
-        return total + current
+        guard !sawZero else { return nil }
+        return total + (pendingDigit ?? 0)
     }
 
     private static func ints(in text: String) -> [Int] {
@@ -1334,8 +1696,12 @@ public enum MediaTitleParser {
                 if let last, last != first { work.result.episodeEnd = last }
             }
         }
-        if let m = chineseSeasonRegex.firstMatch(in: text, range: range), let season = group(m, 1, text).flatMap(number) {
+        if let m = chineseSeasonRegex.firstMatch(in: text, range: range), let season = group(m, 1, text).flatMap(number), (0...99).contains(season) {
             return Marker(consumed: 1) { work in work.result.season = season }
+        }
+        if token.bracket == nil, text == "第", i + 2 < tokens.count, tokens[i + 1].bracket == nil, tokens[i + 2].bracket == nil,  // l10n-ignore: file name vocabulary
+           tokens[i + 2].text == "季", let season = number(tokens[i + 1].text), (0...99).contains(season) {  // l10n-ignore: file name vocabulary
+            return Marker(consumed: 3) { work in work.result.season = season }
         }
         if let m = specialRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) {
             let rawTag = group(m, 1, lower) ?? ""
@@ -1371,11 +1737,21 @@ public enum MediaTitleParser {
            let part = Int(next.text) {
             return Marker(consumed: 2) { work in work.result.part = part }
         }
-        if token.bracket == "[", hasGroup, !titleEmpty,
+        if token.bracket == "[", (hasGroup || hasSeriesContext), !titleEmpty,
            (i + 1 >= tokens.count || tokens[i + 1].group != token.group), (i == 0 || tokens[i - 1].group != token.group) {
-            if text.range(of: #"^\d{1,3}(v\d)?$"#, options: .regularExpression) != nil, let value = Int(text.prefix { $0.isNumber }) {
-                return Marker(consumed: 1) { work in
-                    if work.result.episode == nil { work.result.episode = value; work.viaDash = true }
+            if let m = bracketBareEpisodeRegex.firstMatch(in: text, range: range),
+               let headText = group(m, 1, text),
+               bareYear(headText, maxYear: 2099) == nil,
+               let first = Int(headText), !excludedResolutionNumbers.contains(first) {
+                let last = group(m, 2, text).flatMap(Int.init)
+                if last == nil || !excludedResolutionNumbers.contains(last!) {
+                    return Marker(consumed: 1) { work in
+                        if work.result.episode == nil {
+                            work.result.episode = first
+                            if let last, last != first { work.result.episodeEnd = last }
+                            if hasGroup { work.viaDash = true }
+                        }
+                    }
                 }
             }
             if noiseLevel(text) == .none, let frac = fractionalEpisodeToken(text),
@@ -1507,51 +1883,304 @@ public enum MediaTitleParser {
         return lower.range(of: #"^(video|movie|film|main|index|untitled|output|clip|file)$"#, options: .regularExpression) != nil
     }
 
-    private static func applyContext(to result: inout ParsedMediaTitle, leafName: String, parents: [String], maxYear: Int) {
+    private static func isOpaqueLeafTitle(_ title: String, maxYear: Int) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if isUnusableStem(trimmed) { return true }
+        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return bareYear(trimmed, maxYear: maxYear) == nil
+        }
+        if trimmed.contains(where: \.isNumber), !PreparedTitle.looksLikeATitle(trimmed) {
+            return true
+        }
+        return false
+    }
+
+    private enum ScriptFamily { case cjk, latin, other }
+
+    private static func scriptFamily(_ text: String) -> ScriptFamily {
+        let hasCJK = containsCJK(text)
+        let hasLatin = text.contains { $0.isASCII && $0.isLetter }
+        if hasCJK && !hasLatin { return .cjk }
+        if hasLatin && !hasCJK { return .latin }
+        return .other
+    }
+
+    private static func isDifferentScript(_ a: String, _ b: String) -> Bool {
+        let sa = scriptFamily(a), sb = scriptFamily(b)
+        return (sa == .cjk && sb == .latin) || (sa == .latin && sb == .cjk)
+    }
+
+    private enum ContentNode {
+        case weakUnit(String)
+        case titled(ParsedMediaTitle)
+    }
+
+    private static func classifyAncestorFolder(_ rawFolder: String, maxYear: Int) -> FolderClass {
+        let trimmed = trimFolderName(rawFolder)
+        guard !trimmed.isEmpty, trimmed != "/" else { return .stop }
+        let folded = trimAndFoldFolderName(rawFolder)
+        if let role = UnitRoleWord.classify(folded), role != .specials {
+            var roleParsed = ParsedMediaTitle()
+            roleParsed.title = trimmed
+            return .titled(roleParsed)
+        }
+        if specialsFolderRegex.firstMatch(in: folded, range: NSRange(folded.startIndex..., in: folded)) != nil {
+            return .specials
+        }
+        if let season = seasonNumber(ofFolderName: folded, maxYear: maxYear) {
+            return season == 0 ? .specials : .season(season)
+        }
+        if SeriesFilmRules.isFilmsFolderName(folded) { return .films }
+        if SeriesFilmRules.isAncillarySeriesSubfolderName(folded) { return .ancillary }
+        if SeriesFilmRules.isStopContainerFolderName(folded) { return .stop }
+        if let unit = weakUnitFolderLabel(folded) { return .weakUnit(unit) }
+        if isQualityOrReleaseOnlyFolder(folded, maxYear: maxYear) { return .qualityOnly }
+        let parsed = parseLeaf(trimmed, isFolder: true, maxYear: maxYear)
+        if parsed.title.isEmpty {
+            if let season = parsed.season, (0...99).contains(season) {
+                return season == 0 ? .specials : .season(season)
+            }
+            return .qualityOnly
+        }
+        return .titled(parsed)
+    }
+
+    private enum FolderClass {
+        case stop
+        case season(Int)
+        case specials
+        case films
+        case ancillary
+        case qualityOnly
+        case weakUnit(String)
+        case titled(ParsedMediaTitle)
+    }
+
+    private static func applyContext(to result: inout ParsedMediaTitle, leafName: String, isFolder: Bool, parents: [String], maxYear: Int) {
         guard result.kind != .homeVideo, result.kind != .recording else { return }
-        let nearest = parents.last
-        let farther = parents.count >= 2 ? parents[parents.count - 2] : nil
-        let nearestParsed = nearest.map { parseLeaf($0, isFolder: true, maxYear: maxYear) }
-        let isSpecialsFolder = nearest.map { specialsFolderRegex.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil } ?? false
-        let nearestIsSeasonFolder = (nearestParsed.map { $0.title.isEmpty && $0.season != nil } ?? false) || isSpecialsFolder
-        var seriesFolder: ParsedMediaTitle?
+
+        // Walk upward from nearest folder to farthest (at most 4 levels), stopping at generic/root containers.
         var folderSeason: Int?
-        if nearestIsSeasonFolder {
-            folderSeason = isSpecialsFolder ? 0 : nearestParsed?.season
-            seriesFolder = farther.map { parseLeaf($0, isFolder: true, maxYear: maxYear) }
-        } else if let nearestParsed, !nearestParsed.title.isEmpty {
-            let leafNeedsSeries = result.episode != nil || result.season != nil || (result.title.isEmpty && nearestParsed.year != nil)
-            if leafNeedsSeries {
-                seriesFolder = nearestParsed
-                if nearestParsed.season != nil { folderSeason = nearestParsed.season }
-            } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: nearestParsed.title, year: nil) {
-                result.year = nearestParsed.year
+        var seasonBeforeFirstContent = false
+        var filmsBeforeFirstContent = false
+        var firstFilmsFolder: String?
+        var firstContent: ContentNode?
+        var firstContentRawFolder: String?
+        var firstContentFromStop = false
+        var secondContent: ParsedMediaTitle?
+
+        walk: for idx in stride(from: parents.count - 1, through: 0, by: -1) {
+            if idx > 0 {
+                let above = trimAndFoldFolderName(parents[idx - 1]).lowercased()
+                if above == "users" || above == "volumes" { break walk }
+            }
+            switch classifyAncestorFolder(parents[idx], maxYear: maxYear) {
+            case .stop:
+                // S8: a generic-named folder directly above a season folder (e.g. `TV/Show/Season 02/E05.mkv`)
+                // still supplies the series name for weak/empty leaves, while remaining a stop beyond it.
+                if seasonBeforeFirstContent, firstContent == nil {
+                    let parsedStop = parseLeaf(trimFolderName(parents[idx]), isFolder: true, maxYear: maxYear)
+                    if !parsedStop.title.isEmpty {
+                        firstContent = .titled(parsedStop)
+                        firstContentRawFolder = parents[idx]
+                        firstContentFromStop = true
+                    }
+                }
+                break walk
+            case .specials:
+                if folderSeason == nil { folderSeason = 0 }
+                if firstContent == nil { seasonBeforeFirstContent = true }
+            case .season(let s):
+                if folderSeason == nil { folderSeason = s }
+                if firstContent == nil { seasonBeforeFirstContent = true }
+            case .films:
+                if firstContent == nil {
+                    filmsBeforeFirstContent = true
+                    if firstFilmsFolder == nil { firstFilmsFolder = parents[idx] }
+                }
+            case .ancillary, .qualityOnly:
+                break
+            case .weakUnit(let unit):
+                if firstContent == nil {
+                    firstContent = .weakUnit(unit)
+                    firstContentRawFolder = parents[idx]
+                }
+            case .titled(let parsedFolder):
+                if firstContent == nil {
+                    firstContent = .titled(parsedFolder)
+                    firstContentRawFolder = parents[idx]
+                } else if secondContent == nil {
+                    secondContent = parsedFolder
+                    break walk
+                }
             }
         }
 
-        if let folderSeason {
+        func applyUnitComposite(_ identity: UnitCompositeIdentity, enclosing: ParsedMediaTitle) {
+            result.title = identity.compositeTitle
+            result.year = identity.subfolderYear
+            result.alternateTitle = nil
+            result.enclosingSeriesTitle = enclosing.title
+            result.enclosingSeriesYear = enclosing.year
+            result.subfolderTitle = identity.unitTitle
+            if result.providerIDs.isEmpty { result.providerIDs = enclosing.providerIDs }
+            if enclosing.hasReleaseGroup { result.animeHint = result.animeHint || enclosing.animeHint }
+        }
+
+        // Folder itself (e.g. `DriveTitleDetailSource` / `identifyFolder` / `parse(path: ".../ 0/")`).
+        if isFolder {
+            let trimmedLeaf = trimAndFoldFolderName(leafName)
+            if weakUnitFolderLabel(trimmedLeaf) != nil {
+                if case .titled(let enclosing)? = firstContent,
+                   let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: leafName, maxYear: maxYear) {
+                    applyUnitComposite(identity, enclosing: enclosing)
+                } else {
+                    result.title = ""
+                }
+                return
+            }
+            if seasonNumber(ofFolderName: trimmedLeaf, maxYear: maxYear) != nil {
+                if let s = seasonNumber(ofFolderName: trimmedLeaf, maxYear: maxYear) {
+                    result.season = s
+                    if s == 0 { result.kind = .special }
+                }
+                if case .titled(let enclosing)? = firstContent {
+                    result.title = enclosing.title
+                    result.year = enclosing.year
+                    result.alternateTitle = enclosing.alternateTitle
+                    if result.providerIDs.isEmpty { result.providerIDs = enclosing.providerIDs }
+                }
+                return
+            }
+            let isNonSpecialRole = UnitRoleWord.classify(trimmedLeaf).map { $0 != .specials } ?? false
+            if !result.title.isEmpty, result.year == nil, result.season == nil,
+               isNonSpecialRole || (!SeriesFilmRules.isGenericContainerFolderName(trimmedLeaf)
+                && !SeriesFilmRules.isFilmsFolderName(trimmedLeaf)
+                && !SeriesFilmRules.isAncillarySeriesSubfolderName(trimmedLeaf)),
+               case .titled(let enclosing)? = firstContent,
+               (enclosing.year != nil || isNonSpecialRole),
+               let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: leafName, maxYear: maxYear),
+               identity.isComposite {
+                applyUnitComposite(identity, enclosing: enclosing)
+            }
+            return
+        }
+
+        let leafHasStandaloneYearOnly = result.title.isEmpty && result.year != nil && result.episode == nil && result.season == nil && result.fractionalEpisode == nil
+        let leafIsWeak = (result.title.isEmpty && !leafHasStandaloneYearOnly)
+            || (result.year == nil && isOpaqueLeafTitle(result.title, maxYear: maxYear))
+
+        // Case A: File inside a season or specials folder (possibly via a transparent quality folder).
+        if seasonBeforeFirstContent, let folderSeason {
             if result.season == nil { result.season = folderSeason }
-            // A file name with no episode number in a season folder names the episode (a bare 1 to 4 digit name
-            // inside a recognised series or season folder was already read as an episode unless it is a plausible
-            // year; five or more digits and plausible years stay text).
             if result.episode == nil, result.airDate == nil, !result.title.isEmpty, result.kind == .movie || result.kind == .unknown {
                 if result.episodeTitle == nil { result.episodeTitle = result.title }
                 result.title = ""
                 result.alternateTitle = nil
             }
             if folderSeason == 0 { result.kind = .special }
-        }
-        if let seriesFolder, !seriesFolder.title.isEmpty {
-            if result.title.isEmpty {
-                result.title = seriesFolder.title
-                result.alternateTitle = result.alternateTitle ?? seriesFolder.alternateTitle
-                if result.year == nil { result.year = seriesFolder.year }
-                if result.providerIDs.isEmpty { result.providerIDs = seriesFolder.providerIDs }
-                if seriesFolder.hasReleaseGroup { result.animeHint = result.animeHint || seriesFolder.animeHint }
-            } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: seriesFolder.title, year: nil) {
-                result.year = seriesFolder.year
+
+            switch firstContent {
+            case .weakUnit(let unit):
+                if let enclosing = secondContent, (result.title.isEmpty || leafIsWeak),
+                   let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: firstContentRawFolder ?? unit, maxYear: maxYear) {
+                    applyUnitComposite(identity, enclosing: enclosing)
+                }
+            case .titled(let seriesFolder):
+                if result.title.isEmpty || leafIsWeak {
+                    result.title = seriesFolder.title
+                    result.alternateTitle = result.alternateTitle ?? seriesFolder.alternateTitle
+                    if result.year == nil { result.year = seriesFolder.year }
+                    if result.providerIDs.isEmpty { result.providerIDs = seriesFolder.providerIDs }
+                    if seriesFolder.hasReleaseGroup { result.animeHint = result.animeHint || seriesFolder.animeHint }
+                } else if !firstContentFromStop, isDifferentScript(result.title, seriesFolder.title) {
+                    // D1.6: cross-script leaf in a season folder keeps folder title as primary and leaf as alternateTitle.
+                    let leafTitle = result.title
+                    result.title = seriesFolder.title
+                    result.year = result.year ?? seriesFolder.year
+                    result.alternateTitle = leafTitle
+                    if result.providerIDs.isEmpty { result.providerIDs = seriesFolder.providerIDs }
+                } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: seriesFolder.title, year: nil) {
+                    result.year = seriesFolder.year
+                }
+            case nil:
+                break
             }
+            return
         }
+
+        // Case B: File sitting directly inside a films folder (e.g. `剧场版合集/【Ⅰ 起源】【01】.mkv`):
+        // preserve distinct leaf identity so multiple films in one films folder never collapse onto the series key.
+        // When there is no enclosing series folder above a dated folder whose name matches a films word
+        // (e.g. `Movies/Film (2014)/Film.mkv`), restore the 0.6.1 title+year from that dated folder (S8).
+        if filmsBeforeFirstContent {
+            if case .titled(let enclosing)? = firstContent {
+                result.enclosingSeriesTitle = enclosing.title
+                result.enclosingSeriesYear = enclosing.year
+                if result.year == nil, !result.title.isEmpty,
+                   titleKey(title: result.title, year: nil) == titleKey(title: enclosing.title, year: nil) {
+                    result.year = enclosing.year
+                }
+            } else if result.title.isEmpty, let filmsFolder = firstFilmsFolder {
+                let parsedFilms = parseLeaf(trimFolderName(filmsFolder), isFolder: true, maxYear: maxYear)
+                if !parsedFilms.title.isEmpty, parsedFilms.year != nil {
+                    result.title = parsedFilms.title
+                    result.year = result.year ?? parsedFilms.year
+                }
+            }
+            return
+        }
+
+        // Case C: Weak unit folder (` 0`, `2`, `II`, `Ⅱ`, …) directly above the file (D1.4, A2, B1).
+        if case .weakUnit(let unit)? = firstContent {
+            if let enclosing = secondContent, leafIsWeak,
+               let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: firstContentRawFolder ?? unit, maxYear: maxYear) {
+                if result.episode == nil, result.fractionalEpisode == nil,
+                   let bareEp = bareWeakUnitEpisode(from: leafName) {
+                    result.episode = bareEp
+                }
+                applyUnitComposite(identity, enclosing: enclosing)
+            }
+            return
+        }
+
+        // Case D: Titled folder above the file (season pack, dated folder, role-word folder, or named subfolder — D1.5, S1, A3).
+        guard case .titled(let nearestFolder)? = firstContent else { return }
+        if let nearestSeason = nearestFolder.season, (0...99).contains(nearestSeason) {
+            if result.season == nil { result.season = nearestSeason }
+            if nearestSeason == 0 { result.kind = .special }
+        }
+        if leafIsWeak {
+            let rawSub = firstContentRawFolder ?? nearestFolder.title
+            let isNonSpecialRole = UnitRoleWord.classify(rawSub).map { $0 != .specials } ?? false
+            if nearestFolder.year == nil, nearestFolder.season == nil, let enclosing = secondContent,
+               (enclosing.year != nil || isNonSpecialRole),
+               let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: rawSub, maxYear: maxYear),
+               identity.isComposite {
+                // D1.5 / S1 / A3: named subfolder (no year) under a dated enclosing folder (or role-word folder) -> composite title.
+                applyUnitComposite(identity, enclosing: enclosing)
+            } else {
+                // Subfolder with its own year, or enclosing folder has no year: take subfolder title alone.
+                result.title = nearestFolder.title
+                result.alternateTitle = result.alternateTitle ?? nearestFolder.alternateTitle
+                if result.year == nil { result.year = nearestFolder.year }
+                if result.providerIDs.isEmpty { result.providerIDs = nearestFolder.providerIDs }
+                if nearestFolder.hasReleaseGroup { result.animeHint = result.animeHint || nearestFolder.animeHint }
+            }
+        } else if result.year == nil, titleKey(title: result.title, year: nil) == titleKey(title: nearestFolder.title, year: nil) {
+            result.year = nearestFolder.year
+        }
+    }
+
+    /// A bare 1–3 digit leaf (`01.mkv`, `2.mkv`, `105.mkv`, excluding 0) inside a weak unit folder gets that number
+    /// as its episode, matching `TitleDetailFolderDiscoverer.bareDigitIndex` (B1).
+    private static func bareWeakUnitEpisode(from rawName: String) -> Int? {
+        let stem = stripMediaExtension(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...3).contains(stem.count),
+              stem.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(stem), (1...999).contains(value) else { return nil }
+        return value
     }
 
     private static func finalizeKind(_ result: inout ParsedMediaTitle, isFolder: Bool) {
@@ -1609,9 +2238,10 @@ public enum MediaTitleParser {
     private static let crossRegex = rx(#"^(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?$"#)
     private static let episodeOnlyRegex = rx(#"^e(?:p(?:isode)?)?(\d{1,4})(?:v\d)?(?:-e?(\d{1,4}))?$"#)
     private static let rangeNumberRegex = rx(#"^(\d{1,4})(?:-(\d{1,4}))?$"#)
-    private static let chineseNum = "0-9零〇一二三四五六七八九十百两"  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseNum = "0-9零〇一二三四五六七八九十百两兩壹貳參肆伍陸柒捌玖拾佰"  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseEpisodeRegex = rx("^第([\(chineseNum)]+)(?:[-~到至]([\(chineseNum)]+))?[集话話期回]$")  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseSeasonRegex = rx("^第([\(chineseNum)]+)季$")  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let chineseSeasonSpacedRegex = rx("^第\\s*([\(chineseNum)]+)\\s*季$")  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseGluedRegex = rx("第(?:\\d{1,3}\\.[1-9]\\d?[集话話期回]|[\(chineseNum)]+(?:[-~到至][\(chineseNum)]+)?[集话話期回季])")  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let specialRegex = rx(#"^(ova|oad|ovas|sp)(\d{1,3})?$"#)
     private static let creditlessRegex = rx(#"^(?:ncop|nced)\d{0,2}(?:v\d)?$"#)
@@ -1627,5 +2257,5 @@ public enum MediaTitleParser {
                                                       "multi", "dual", "vostfr", "truefrench", "hindi", "thai", "swedish", "danish", "norwegian",
                                                       "dutch", "polish", "turkish", "portuguese", "cantonese", "mandarin"]
     private static let screenRecordingRegex = rx(#"^(?:screen ?recording|屏幕录制|录屏|screen_recording)[ _-]*(\d{4}-\d{2}-\d{2})?"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
-    private static let specialsFolderRegex = rx(#"^(?:specials?|sps?|特别篇|特典|番外)$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
+    private static let specialsFolderRegex = rx(#"^(?:specials?|sps?|ovas?|oads?|特别篇|特別篇|特典|番外篇?)$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
 }

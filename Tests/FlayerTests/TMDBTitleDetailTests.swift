@@ -90,10 +90,12 @@ import Testing
     }
 
     @Test func fallbackPreservesInterfaceTextThenFillsFromEnglishAndOriginal() async throws {
+        // D5.5: translation fallbacks run only when title or overview is missing (not tagline/genres/cast character),
+        // and season fallback runs only when empty or more than half the episodes lack an overview.
         let titlePath = "/3/tv/57", creditsPath = titlePath + "/credits", seasonPath = titlePath + "/season/4"
         let transport = DetailTransport([
             .init(titlePath, "zh-TW"): .json(["name": "夜班", "original_language": "ja", "overview": " "]),
-            .init(titlePath, "en-US"): .json(["name": "Night Shift", "overview": "An overnight job."]),
+            .init(titlePath, "en-US"): .json(["name": "Night Shift", "overview": " "]),
             .init(titlePath, "ja-JP"): .json(["name": "夜勤", "original_name": "夜勤", "overview": "夜の勤務。", "tagline": "夜は長い。",
                                                 "genres": [["id": 18, "name": "ドラマ"]]]),
             .init(creditsPath, "zh-TW"): .json(["cast": [["id": 1, "name": "小川"]]]),
@@ -105,18 +107,46 @@ import Testing
         let client = client(transport)
         let title = try await client.titleDetails(media: .tv, providerID: "57", language: "zh-Hant")
         #expect(title.title == "夜班" && title.originalTitle == "夜勤")
-        #expect(title.overview == "An overnight job." && title.tagline == "夜は長い。")
+        #expect(title.overview == "夜の勤務。" && title.tagline == "夜は長い。")
         #expect(title.genres.map(\.name) == ["ドラマ"])
-        #expect(title.cast.map(\.name) == ["小川"] && title.cast.map(\.character) == ["The guard"])
+        // Cast already present in zh-TW -> no extra credits fallback just for missing character name.
+        #expect(title.cast.map(\.name) == ["小川"] && title.cast.map(\.character) == [nil])
         let season = try await client.seasonDetails(providerID: "57", seasonNumber: 4, language: "zh-Hant", originalLanguage: title.originalLanguage)
         #expect(season.name == "第四季" && season.overview == "The final shift.")
         #expect(season.episodes.first?.name == "交班" && season.episodes.first?.overview == "交代の時間。")
         let exchanges = await transport.exchanges
         #expect(exchanges.map(\.route) == [
             .init(titlePath, "zh-TW"), .init(titlePath, "en-US"), .init(titlePath, "ja-JP"),
-            .init(creditsPath, "zh-TW"), .init(creditsPath, "en-US"),
+            .init(creditsPath, "zh-TW"),
             .init(seasonPath, "zh-TW"), .init(seasonPath, "en-US"), .init(seasonPath, "ja-JP")
         ])
+        let onlyExpectedAPIData = exchanges.allSatisfy { $0.onlyExpectedAPIData }
+        #expect(onlyExpectedAPIData)
+    }
+
+    @Test func embeddedCreditsAndTightenedFallbacksEliminateExtraRequests() async throws {
+        // D5.5: append_to_response=credits eliminates /credits; no fallback for missing tagline or <= half missing episode overviews.
+        let titlePath = "/3/tv/61", seasonPath = titlePath + "/season/1"
+        let transport = DetailTransport([
+            .init(titlePath, "zh-CN"): .json([
+                "id": 61, "name": "时轨之门", "original_language": "ja", "overview": "关于时间线的故事。",
+                "credits": ["cast": [["id": 1, "order": 0, "name": "林澈"]], "crew": []]
+            ]),
+            .init(seasonPath, "zh-CN"): .json([
+                "season_number": 1, "name": "第一季",
+                "episodes": [
+                    ["episode_number": 1, "name": "起点", "overview": "第一集简介。"],
+                    ["episode_number": 2, "name": "分歧"]
+                ]
+            ])
+        ])
+        let c = client(transport)
+        let title = try await c.titleDetails(media: .tv, providerID: "61", language: "zh")
+        #expect(title.title == "时轨之门" && title.cast.map(\.name) == ["林澈"])
+        let season = try await c.seasonDetails(providerID: "61", seasonNumber: 1, language: "zh", originalLanguage: "ja")
+        #expect(season.episodes.count == 2)
+        let exchanges = await transport.exchanges
+        #expect(exchanges.map(\.route) == [.init(titlePath, "zh-CN"), .init(seasonPath, "zh-CN")])
         let onlyExpectedAPIData = exchanges.allSatisfy { $0.onlyExpectedAPIData }
         #expect(onlyExpectedAPIData)
     }
@@ -242,8 +272,12 @@ private actor DetailTransport: ArtworkTransport {
         let route = Route(request.url.path, query.first { $0.name == "language" }?.value)
         let clean = request.method == "GET" && request.body == nil && components?.scheme == "https" && components?.fragment == nil
             && request.headers.keys.allSatisfy { $0 == "Accept" || $0 == "User-Agent" }
+        let queryNames = query.map(\.name).sorted()
+        let allowedQuery = queryNames == ["api_key", "language"]
+            || (queryNames == ["api_key", "append_to_response", "language"]
+                && query.first { $0.name == "append_to_response" }?.value == "credits")
         let onlyExpectedAPIData = clean && !request.isImage && !request.followsRedirects && components?.host == ArtworkService.tmdb.apiHost
-            && query.map(\.name).sorted() == ["api_key", "language"] && query.first { $0.name == "api_key" }?.value == OnlineFixtures.key
+            && allowedQuery && query.first { $0.name == "api_key" }?.value == OnlineFixtures.key
         let onlyExpectedImageData = clean && request.isImage && components?.host == ArtworkService.tmdb.imageHost && query.isEmpty
         exchanges.append(Exchange(route: route, onlyExpectedAPIData: onlyExpectedAPIData, onlyExpectedImageData: onlyExpectedImageData))
         if route == failingRoute {

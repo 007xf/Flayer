@@ -2014,7 +2014,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
     private func fetchOnlinePicture(query: DriveLookupQuery, request: DrivePictureRequest,
                                     policy: DrivePicturePolicy, lookup: any DriveOnlineLookup) async -> DrivePicture? {
-        guard case .matched(let match) = await lookup.lookup(query, policy: policy) else { return nil }
+        guard case .matched(let match) = await lookup.lookup(query, policy: policy, includeDetails: false) else { return nil }
         let ref: DriveArtworkRef?
         let kind: DrivePictureKind
         switch query.kind {
@@ -2198,11 +2198,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
         cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
+        broadcast(statusBroadcast)
         for sub in subs {
             sub.continuation.yield(finalState)
             sub.continuation.finish()
         }
-        broadcast(statusBroadcast)
     }
 
     /// Memory-only lifetime for timed-out remote and local reads (10 minutes, never persisted 24 h on disk).
@@ -2292,6 +2292,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
         cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
+        broadcast(statusBroadcast)
         for sub in subs {
             sub.continuation.yield(finalState)
             sub.continuation.finish()
@@ -2303,7 +2304,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 sub.continuation.finish()
             }
         }
-        broadcast(statusBroadcast)
     }
 
     private final class LocalDeadlineCallState: @unchecked Sendable {

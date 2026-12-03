@@ -388,8 +388,8 @@ enum TitleDetailCard {
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// Complete header card state following the active group (season, 特别篇, 未编号, or selected 剧场版 film)
-    /// on a Home series page (Decision 11; UI spec: Header card follows the group).
+    /// Complete header card state following the active group (season, 特别篇, 关联剧集, 未匹配关联组, 未编号, or selected 剧场版 film)
+    /// on a Home series page (Decision 11; UI spec §§0–3).
     struct GroupPresentation {
         var transitionKey: String
         var eyebrow: String
@@ -404,20 +404,65 @@ enum TitleDetailCard {
         var fallbackChip: String?
         var posterTMDB: TMDBDetailImage?
         var usesFilmPlaceholderWhenNoPoster: Bool
+        var usesOwnPosterOnly: Bool = false
+        var relatedPosterKey: String? = nil
         var resume: Resume?
         var primary: Primary
         var primaryAccessibilityLabel: String
         var fromStartAccessibilityLabel: String
         var continueRequest: FlayerOpenRequest?
         var playFromStartRequest: FlayerOpenRequest?
+        var targetFile: TitleDetailFile? = nil
         var accessibilityLabel: String
         var isUnmatchedFilm: Bool
+        var isUnmatchedRelated: Bool = false
+        var relatedUnitKey: String? = nil
+        var openStandaloneTitle: String? = nil
+        var openStandaloneAccessibilityLabel: String? = nil
     }
 
     /// Title shown in the scrolled sticky top bar: the active group presentation's title when a group card is shown,
     /// otherwise the local library display title (keeping pages without a picker identical to before).
     static func stickyTitle(presentation: GroupPresentation?, local: TitleDetailLocal) -> String {
         presentation?.fullTitle ?? local.displayTitle
+    }
+
+    /// True on a drive page when the active group contains the clicked file (`local.playbackFile`), so the header
+    /// card (title, play, from start, mark) and sticky bar must keep targeting the clicked file exactly as on a
+    /// drive page without units (S5). Always returns false on Home series pages.
+    static func driveActiveGroupContainsPlaybackFile(
+        local: TitleDetailLocal,
+        selectedGroup: TitleDetailSeason.ID?,
+        selectedFilm: TitleDetailMemberFilm?
+    ) -> Bool {
+        guard local.isDrive, let playbackID = local.playbackFile?.id else { return false }
+        let resolvedGroupID = selectedGroup ?? TitleDetailEpisodes.initialSeason(local)
+        if resolvedGroupID == .films {
+            return selectedFilm?.files.contains(where: { $0.id == playbackID }) == true
+        }
+        guard let group = resolvedGroupID.flatMap({ id in local.seasons.first { $0.id == id } }) ?? local.seasons.first else {
+            return false
+        }
+        return group.episodes.contains(where: { $0.id == playbackID })
+    }
+
+    /// Resolves the action targets for a drive detail header's Play, From Start, and Mark buttons (S5):
+    /// targets `local.playbackFile` whenever the active group contains the clicked file, and uses
+    /// `presentation`'s group targets only when viewing another group (such as a related series or film unit).
+    static func driveButtonTarget(
+        local: TitleDetailLocal,
+        presentation: GroupPresentation?,
+        selectedGroup: TitleDetailSeason.ID?,
+        selectedFilm: TitleDetailMemberFilm?
+    ) -> (continueRequest: FlayerOpenRequest?, playFromStartRequest: FlayerOpenRequest?, targetFile: TitleDetailFile?, usesGroupTarget: Bool) {
+        let usesGroupTarget = presentation != nil
+            && !driveActiveGroupContainsPlaybackFile(local: local, selectedGroup: selectedGroup, selectedFilm: selectedFilm)
+        return (
+            continueRequest: (usesGroupTarget ? presentation?.continueRequest : nil) ?? local.continueRequest,
+            playFromStartRequest: (usesGroupTarget ? presentation?.playFromStartRequest : nil) ?? local.playFromStartRequest,
+            targetFile: (usesGroupTarget ? presentation?.targetFile : nil) ?? local.playbackFile,
+            usesGroupTarget: usesGroupTarget
+        )
     }
 
     /// Builds the group-aware header card presentation for a Home series page (`!local.isDrive && local.kind == .series`).
@@ -433,26 +478,31 @@ enum TitleDetailCard {
         selectedFilm: TitleDetailMemberFilm?,
         filmMatch: SeriesFilmMatcher.FilmMatchResult?,
         filmDetails: TMDBTitleDetails?,
+        relatedDetails: [String: TMDBTitleDetails] = [:],
+        relatedEnrichments: [String: TitleDetailEnrichment<TMDBTitleDetails>] = [:],
+        relatedSeasonData: [String: [Int: TMDBSeasonDetails]] = [:],
         missing: Set<Int64>,
         drives: any RemoteDriveResolving = RemoteDriveRegistry.live
     ) -> GroupPresentation? {
-        guard !local.isDrive, local.kind == .series else { return nil }
+        guard local.kind == .series, (!local.isDrive || !local.relatedSeries.isEmpty || !local.films.isEmpty) else { return nil }
         let resolvedGroupID = selectedGroup ?? TitleDetailEpisodes.initialSeason(local)
-        guard TitleDetailEpisodes.options(local).count > 1 || resolvedGroupID == .films else { return nil }
+        guard TitleDetailEpisodes.options(local, relatedDetails: relatedDetails).count > 1 || resolvedGroupID == .films else { return nil }
 
         let seriesName = nonEmpty(tmdb?.title) ?? local.displayTitle
         let seriesMeta = metaLine(local: local, tmdb: tmdb, drives: drives)
         let seriesOverviewArea = enrichment.map(overviewArea) ?? .none
 
-        // 1. 剧场版: header card shows the selected film (Decision 11; UI spec).
+        // 1. 剧场版: header card shows the selected film (including multi-part folder film units, UI spec §3).
         if resolvedGroupID == .films, let film = selectedFilm {
             let filmTitle = nonEmpty(filmDetails?.title)
                 ?? nonEmpty(filmMatch?.candidate?.title)
                 ?? nonEmpty(film.matchedTitle)
+                ?? nonEmpty(film.unitFolderName)
                 ?? film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+            let metrics = TitleDetailFilms.multiPartMetrics(for: film, missing: missing)
             let year = TitleDetailFormat.year(of: filmDetails?.releaseDate ?? filmMatch?.candidate?.releaseDate) ?? film.matchedYear
             let runtimeText = filmDetails?.runtimeMinutes.flatMap(TitleDetailFormat.duration(minutes:))
-                ?? TitleDetailFormat.duration(seconds: film.file.duration)
+                ?? TitleDetailFormat.duration(seconds: metrics.totalDuration > 0 ? metrics.totalDuration : film.file.duration)
             let eyebrow: String = {
                 if let year, let runtimeText {
                     return FL("剧场版 · \(verbatim: String(year)) · \(verbatim: runtimeText)")
@@ -462,14 +512,18 @@ enum TitleDetailCard {
             let filmMeta: String = {
                 if let details = filmDetails {
                     var parts = details.genres.prefix(3).map(\.name).filter { !$0.isEmpty }
-                    if let director = details.directors.first?.name, !director.isEmpty {
-                        parts.append(FL("导演 \(verbatim: director)"))
+                    if let maker = (details.directors.first ?? details.creators.first)?.name, !maker.isEmpty {
+                        parts.append(film.lockedTMDBTVSeriesID != nil ? FL("主创 \(verbatim: maker)") : FL("导演 \(verbatim: maker)"))
                     }
                     if !parts.isEmpty { return parts.joined(separator: " · ") }
                 }
-                return fileLocalFacts(film.file, drives: drives)
+                return fileLocalFacts(
+                    metrics.currentPart,
+                    extraFacts: film.files.count > 1 ? [FL("\(film.files.count) 部分")] : [],
+                    drives: drives
+                )
             }()
-            let isUnmatched = filmMatch == nil
+            let isUnmatched = filmMatch == nil && film.lockedTMDBTVSeriesID == nil
             let area: OverviewArea = {
                 if let text = nonEmpty(filmDetails?.overview) ?? nonEmpty(filmMatch?.candidate?.overview) {
                     return .overview(text)
@@ -480,14 +534,24 @@ enum TitleDetailCard {
                 return .none
             }()
             let resume: Resume? = {
+                if film.files.count > 1 {
+                    guard metrics.hasProgress else { return nil }
+                    let partNumber = metrics.currentPartIndex + 1
+                    let caption: String = if let rem = metrics.remainingText {
+                        FL("第 \(partNumber) 部分 · \(verbatim: rem)")
+                    } else {
+                        FL("第 \(partNumber) 部分")
+                    }
+                    return Resume(fraction: metrics.fraction ?? 0, caption: caption)
+                }
                 guard film.file.isResumable else { return nil }
                 let caption = TitleDetailFormat.remaining(of: film.file) ?? ""
                 guard !caption.isEmpty || film.file.duration > 0 else { return nil }
                 let fraction = film.file.duration > 0 ? min(film.file.resumePosition / film.file.duration, 1) : 0
                 return Resume(fraction: fraction, caption: caption)
             }()
-            let isMissing = missing.contains(film.file.id)
-            let resumable = film.file.isResumable
+            let isMissing = metrics.isDisabledMissing
+            let resumable = film.files.count > 1 ? metrics.hasProgress : film.file.isResumable
             let primary = Primary(
                 title: resumable ? TitleDetailText.resume : FL("播放"),
                 symbol: "play.fill",
@@ -513,18 +577,19 @@ enum TitleDetailCard {
                 primary: primary,
                 primaryAccessibilityLabel: a11yPrimary,
                 fromStartAccessibilityLabel: a11yFromStart,
-                continueRequest: film.file.continueRequest,
-                playFromStartRequest: film.file.playFromStartRequest,
+                continueRequest: film.files.count > 1 ? metrics.currentPart.continueRequest : film.file.continueRequest,
+                playFromStartRequest: film.files.first?.playFromStartRequest ?? film.file.playFromStartRequest,
+                targetFile: film.files.count > 1 ? metrics.currentPart : film.file,
                 accessibilityLabel: cardA11y,
                 isUnmatchedFilm: isUnmatched
             )
         }
 
-        // 2. Episode groups: numbered season, 特别篇, or 未编号.
+        // 2. Episode groups: numbered season, 特别篇, related series, unmatched related group, or 未编号.
         let group = resolvedGroupID.flatMap { id in local.seasons.first { $0.id == id } } ?? local.seasons.first
 
-        func scopedPlayback(in episodes: [TitleDetailFile], scopeLabel: String)
-            -> (resume: Resume?, primary: Primary, a11yPrimary: String, a11yFromStart: String, continueReq: FlayerOpenRequest?, startReq: FlayerOpenRequest?) {
+        func scopedPlayback(in episodes: [TitleDetailFile], scopeLabel: String, showsSeasonInResume: Bool = true)
+            -> (resume: Resume?, primary: Primary, a11yPrimary: String, a11yFromStart: String, continueReq: FlayerOpenRequest?, startReq: FlayerOpenRequest?, target: TitleDetailFile?) {
             let resumable: TitleDetailFile? = {
                 if let pb = local.playbackFile, pb.isResumable, episodes.contains(where: { $0.id == pb.id }) {
                     return pb
@@ -545,10 +610,12 @@ enum TitleDetailCard {
             let resume: Resume? = {
                 guard let file = resumable else { return nil }
                 var parts: [String] = []
-                if let season = file.season, season > 0 {
-                    parts.append(TitleDetailText.season(season))
-                } else if file.isSpecialGroupMember {
-                    parts.append(TitleDetailText.specials)
+                if showsSeasonInResume {
+                    if let season = file.season, season > 0 {
+                        parts.append(TitleDetailText.season(season))
+                    } else if file.isSpecialGroupMember {
+                        parts.append(TitleDetailText.specials)
+                    }
                 }
                 if let label = TitleDetailFormat.episodeLabel(file) { parts.append(label) }
                 if let remaining = TitleDetailFormat.remaining(of: file) { parts.append(remaining) }
@@ -559,7 +626,122 @@ enum TitleDetailCard {
             let sep = FL("，")
             let a11yPrimary = scopeLabel.isEmpty ? primary.title : primary.title + sep + scopeLabel
             let a11yFromStart = scopeLabel.isEmpty ? TitleDetailText.playFromStart : TitleDetailText.playFromStart + sep + scopeLabel
-            return (resume, primary, a11yPrimary, a11yFromStart, target?.continueRequest, firstEpisode?.playFromStartRequest)
+            return (resume, primary, a11yPrimary, a11yFromStart, target?.continueRequest, firstEpisode?.playFromStartRequest, target)
+        }
+
+        // 2a. Related series (`.related(key:)`, UI spec §1).
+        if let group, case .related(let key) = group.id, let rel = local.relatedGroup(for: key) {
+            let relTMDB = relatedDetails[key]
+            let relEnrichment = relatedEnrichments[key]
+            let relatedName = rel.displayTitle(parentTitle: seriesName, tmdbTitle: relTMDB?.title)
+            let year = TitleDetailFormat.year(of: relTMDB?.releaseDate) ?? rel.matchedYear
+            let tmdbEpTotal: Int = {
+                let regularSeasons = (relTMDB?.seasons ?? []).filter { $0.seasonNumber > 0 }
+                let sum = regularSeasons.compactMap(\.episodeCount).reduce(0, +)
+                if sum > 0 { return sum }
+                let loadedCount = (relatedSeasonData[key] ?? [:]).values.reduce(0) { $0 + $1.episodes.count }
+                return loadedCount
+            }()
+            let totalCount = max(tmdbEpTotal, group.episodes.count)
+            let eyebrow: String = {
+                if let year, totalCount > 0 {
+                    return FL("关联剧集 · \(verbatim: String(year)) · \(totalCount) 集")
+                }
+                return [FL("关联剧集"), year.map(String.init), totalCount > 0 ? TitleDetailFormat.count(totalCount) : nil]
+                    .compactMap { $0 }.joined(separator: " · ")
+            }()
+            let relMeta: String = {
+                if let relTMDB {
+                    var parts = relTMDB.genres.prefix(3).map(\.name).filter { !$0.isEmpty }
+                    if let creator = relTMDB.creators.first?.name, !creator.isEmpty {
+                        parts.append(FL("主创 \(verbatim: creator)"))
+                    }
+                    let countries = relTMDB.productionCountries.compactMap { $0.name?.isEmpty == false ? $0.name : $0.code }.filter { !$0.isEmpty }
+                    if let country = countries.first { parts.append(country) }
+                    if !parts.isEmpty { return parts.joined(separator: " · ") }
+                }
+                return group.episodes.first.map { fileLocalFacts($0, drives: drives) } ?? ""
+            }()
+            let area: OverviewArea = {
+                if let text = nonEmpty(relTMDB?.overview) {
+                    return .overview(text)
+                }
+                switch relEnrichment {
+                case .loading?:
+                    return .skeleton
+                case .unavailable?, .none(_)?:
+                    return .hint(Hint(text: TitleDetailText.unavailable, offersMatch: false))
+                case .ready?, nil:
+                    return .none
+                }
+            }()
+            let distinctSeasons = Set(group.episodes.compactMap(\.season).filter { $0 > 0 })
+            let multiSeason = distinctSeasons.count > 1
+            let playback = scopedPlayback(in: group.episodes, scopeLabel: relatedName, showsSeasonInResume: multiSeason)
+            return GroupPresentation(
+                transitionKey: "related:\(key)",
+                eyebrow: eyebrow,
+                titlePrimary: relatedName,
+                titleSecondary: nil,
+                metaLine: relMeta,
+                overviewArea: area,
+                fallbackChip: nil,
+                posterTMDB: relTMDB?.poster,
+                usesFilmPlaceholderWhenNoPoster: false,
+                usesOwnPosterOnly: true,
+                relatedPosterKey: key,
+                resume: playback.resume,
+                primary: playback.primary,
+                primaryAccessibilityLabel: playback.a11yPrimary,
+                fromStartAccessibilityLabel: playback.a11yFromStart,
+                continueRequest: playback.continueReq,
+                playFromStartRequest: playback.startReq,
+                targetFile: playback.target,
+                accessibilityLabel: eyebrow.isEmpty ? relatedName : relatedName + FL("，") + eyebrow,
+                isUnmatchedFilm: false,
+                isUnmatchedRelated: false,
+                relatedUnitKey: key,
+                openStandaloneTitle: local.isDrive ? nil : FL("打开单独页面"),
+                openStandaloneAccessibilityLabel: local.isDrive ? nil : FL("打开单独页面，\(verbatim: relatedName)")
+            )
+        }
+
+        // 2b. Unmatched related group (`.relatedUnmatched(key:)`, UI spec §2).
+        if let group, case .relatedUnmatched(let key) = group.id, let rel = local.relatedGroup(for: key) {
+            let folderLabel = rel.folderName
+            let totalCount = group.episodes.count
+            let eyebrow = [FL("剧集", context: "series"), folderLabel, totalCount > 0 ? TitleDetailFormat.count(totalCount) : nil]
+                .compactMap { $0 }.joined(separator: " · ")
+            let area = OverviewArea.hint(Hint(
+                text: FL("还没有「\(verbatim: folderLabel)」的在线资料。"),
+                offersMatch: !local.isDrive,
+                matchButtonTitle: FL("匹配…")
+            ))
+            let distinctSeasons = Set(group.episodes.compactMap(\.season).filter { $0 > 0 })
+            let playback = scopedPlayback(in: group.episodes, scopeLabel: folderLabel, showsSeasonInResume: distinctSeasons.count > 1)
+            let fullTitle = "\(seriesName) \(folderLabel)"
+            return GroupPresentation(
+                transitionKey: "relatedUnmatched:\(key)",
+                eyebrow: eyebrow,
+                titlePrimary: seriesName,
+                titleSecondary: folderLabel,
+                metaLine: seriesMeta,
+                overviewArea: area,
+                fallbackChip: FL("这一组没有单独的海报，显示的是剧集的"),
+                posterTMDB: nil,
+                usesFilmPlaceholderWhenNoPoster: false,
+                resume: playback.resume,
+                primary: playback.primary,
+                primaryAccessibilityLabel: playback.a11yPrimary,
+                fromStartAccessibilityLabel: playback.a11yFromStart,
+                continueRequest: playback.continueReq,
+                playFromStartRequest: playback.startReq,
+                targetFile: playback.target,
+                accessibilityLabel: fullTitle + FL("，") + eyebrow,
+                isUnmatchedFilm: false,
+                isUnmatchedRelated: true,
+                relatedUnitKey: key
+            )
         }
 
         if let group, case .numbered(let number) = group.id {
@@ -599,6 +781,7 @@ enum TitleDetailCard {
                 fromStartAccessibilityLabel: playback.a11yFromStart,
                 continueRequest: playback.continueReq,
                 playFromStartRequest: playback.startReq,
+                targetFile: playback.target,
                 accessibilityLabel: fullTitle + FL("，") + eyebrow,
                 isUnmatchedFilm: false
             )
@@ -640,6 +823,7 @@ enum TitleDetailCard {
                 fromStartAccessibilityLabel: playback.a11yFromStart,
                 continueRequest: playback.continueReq,
                 playFromStartRequest: playback.startReq,
+                targetFile: playback.target,
                 accessibilityLabel: fullTitle + FL("，") + eyebrow,
                 isUnmatchedFilm: false
             )
@@ -669,11 +853,12 @@ enum TitleDetailCard {
         )
     }
 
-    static func fileLocalFacts(_ file: TitleDetailFile, drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String {
+    static func fileLocalFacts(_ file: TitleDetailFile, extraFacts: [String] = [], drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> String {
         var parts: [String] = []
         if let text = TitleDetailFormat.resolution(file.technical) { parts.append(text) }
         if let codec = file.technical.videoCodec, !codec.isEmpty { parts.append(codec) }
         if let codec = file.technical.audioCodec, !codec.isEmpty { parts.append(codec) }
+        for extra in extraFacts where !extra.isEmpty { parts.append(extra) }
         if let folder = TitleDetailFormat.folder(of: file.url) {
             parts.append(FL("位于 \(verbatim: folder)"))
         } else if let driveName = drives.displayName(of: file.url), !driveName.isEmpty {
@@ -887,7 +1072,7 @@ enum TitleDetailRowMenu {
         var offersRestoreAutomatic: Bool
 
         static func forEpisodeRow(groupID: TitleDetailSeason.ID, hasManualPlacement: Bool, isDrive: Bool) -> PlacementSection? {
-            guard !isDrive else { return nil }
+            guard !isDrive, !groupID.isRelatedGroup else { return nil }
             let role: MediaPlacementRole = groupID == .specials ? .special : .episode
             return PlacementSection(
                 currentRole: role,
@@ -928,6 +1113,7 @@ enum TitleDetailEpisodes {
         var id: TitleDetailSeason.ID
         var title: String
         var count: Int = 0
+        var startsSection: Bool = false
 
         var accessibilityLabel: String {
             guard count > 0 else { return title }
@@ -1041,37 +1227,74 @@ enum TitleDetailEpisodes {
         return .unnumbered
     }
 
-    static func title(for id: TitleDetailSeason.ID) -> String {
+    static func title(
+        for id: TitleDetailSeason.ID,
+        local: TitleDetailLocal? = nil,
+        relatedDetails: [String: TMDBTitleDetails] = [:]
+    ) -> String {
         switch id {
         case .films: return TitleDetailText.films
         case .specials: return TitleDetailText.specials
         case .numbered(let number): return TitleDetailText.season(number)
+        case .related(let key):
+            if let rel = local?.relatedGroup(for: key) {
+                return rel.displayTitle(parentTitle: local?.displayTitle ?? "", tmdbTitle: relatedDetails[key]?.title)
+            }
+            if let t = relatedDetails[key]?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                return t
+            }
+            return key
+        case .relatedUnmatched(let key):
+            if let rel = local?.relatedGroup(for: key) {
+                return rel.folderName
+            }
+            return key
         case .unnumbered: return TitleDetailText.unnumbered
         }
     }
 
-    /// The picker's segments, in the page's own order (剧场版, 特别篇, numbered seasons, 未编号).
-    /// Empty when there is one group or none. Drive pages never include `.films` (Decision 14).
-    static func options(_ local: TitleDetailLocal) -> [SeasonOption] {
+    /// The picker's segments in UI spec §0 order: `剧场版`, `特别篇`, `第 1 季 … 第 n 季`, related series,
+    /// unmatched related groups, `未编号`. Inserts `startsSection = true` before the first related/unmatched-related
+    /// item and before `未编号` (for pop-up menu dividers only). Empty when there is one group or none.
+    static func options(_ local: TitleDetailLocal, relatedDetails: [String: TMDBTitleDetails] = [:]) -> [SeasonOption] {
         var result: [SeasonOption] = []
-        if !local.isDrive && !local.films.isEmpty {
+        if !local.films.isEmpty {
             result.append(SeasonOption(id: .films, title: title(for: .films), count: local.films.count))
         }
-        result.append(contentsOf: local.seasons.map { SeasonOption(id: $0.id, title: title(for: $0.id), count: $0.episodes.count) })
+        var addedRelatedDivider = false
+        for season in local.seasons {
+            let starts: Bool
+            if season.id.isRelatedGroup {
+                starts = !addedRelatedDivider && !result.isEmpty
+                addedRelatedDivider = true
+            } else if season.id == .unnumbered {
+                starts = !result.isEmpty
+            } else {
+                starts = false
+            }
+            result.append(SeasonOption(
+                id: season.id,
+                title: title(for: season.id, local: local, relatedDetails: relatedDetails),
+                count: season.episodes.count,
+                startsSection: starts
+            ))
+        }
         return result.count > 1 ? result : []
     }
 
     /// The group initially selected when opening the page: `.films` when resuming a member film (Decision 9),
     /// else the season of the playback file, else of the next-up file, else the first numbered season,
-    /// else the first episode group, else `.films` when only films exist.
+    /// else the first non-related episode group, else the first episode group, else `.films` when only films exist.
+    /// Never picks a related group unless the playback/next-up file lies in it (UI spec §0).
     static func initialSeason(_ local: TitleDetailLocal) -> TitleDetailSeason.ID? {
-        if !local.isDrive, local.initialFilmKey != nil, !local.films.isEmpty { return .films }
+        if local.initialFilmKey != nil, !local.films.isEmpty { return .films }
         let ids = Set(local.seasons.map(\.id))
         if let file = local.playbackFile, ids.contains(seasonID(of: file)) { return seasonID(of: file) }
         if let file = local.nextUp, ids.contains(seasonID(of: file)) { return seasonID(of: file) }
         if let numbered = local.seasons.first(where: { if case .numbered = $0.id { return true } else { return false } }) { return numbered.id }
+        if let own = local.seasons.first(where: { !$0.id.isRelatedGroup }) { return own.id }
         if let first = local.seasons.first?.id { return first }
-        if !local.isDrive && !local.films.isEmpty { return .films }
+        if !local.films.isEmpty { return .films }
         return nil
     }
 
@@ -1090,10 +1313,16 @@ enum TitleDetailEpisodes {
         return mostRecent?.id ?? films.first?.id
     }
 
-    /// The summary line under the header: `第 1 季 · 10 集 · 已看 3 集 · 2019`.
-    static func summary(group: TitleDetailSeason, local: TitleDetailLocal, tmdbSeason: TMDBTitleDetails.SeasonCount?, showsSeasonName: Bool) -> String {
+    /// The summary line under the header: `第 1 季 · 10 集 · 已看 3 集 · 2019` or `时轨之门 0 · 24 集 · 已看 3 集 · 2018`.
+    static func summary(
+        group: TitleDetailSeason,
+        local: TitleDetailLocal,
+        tmdbSeason: TMDBTitleDetails.SeasonCount?,
+        showsSeasonName: Bool,
+        relatedDetails: [String: TMDBTitleDetails] = [:]
+    ) -> String {
         var parts: [String] = []
-        if showsSeasonName { parts.append(title(for: group.id)) }
+        if showsSeasonName { parts.append(title(for: group.id, local: local, relatedDetails: relatedDetails)) }
         let total = max(tmdbSeason?.episodes ?? 0, group.episodes.count)
         parts.append(TitleDetailFormat.count(total))
         let watched = group.episodes.filter { $0.watched }.count
@@ -1135,10 +1364,14 @@ enum TitleDetailEpisodes {
                      unnumberedSeasons: [Int: TMDBSeasonDetails] = [:], tmdbSeasons: [TMDBSeasonSummary] = [],
                      tmdbTitles: [String] = [],
                      specialMatches precomputedSpecialMatches: [Int64: TMDBEpisodeDetails]? = nil,
+                     relatedSeasonsByNumber: [Int: TMDBSeasonDetails] = [:],
                      locale: Locale = FlayerL10n.locale, driveFacts: (Int64) -> String? = { _ in nil },
                      drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
                      volumeName: (URL) -> String? = TitleDetailFormat.defaultVolumeName) -> [Row] {
         let numberedGroup = group.seasonNumber != nil
+        let isRelatedMatched: Bool = if case .related = group.id { true } else { false }
+        let distinctRelatedSeasons = group.id.isRelatedGroup ? Set(group.episodes.compactMap(\.season).filter { $0 > 0 }) : []
+        let multiSeasonRelated = distinctRelatedSeasons.count > 1
         let unnumberedJoin = group.id == .unnumbered && !tmdbSeasons.isEmpty
         let isHomeSpecials = !local.isDrive && group.id == .specials
         let specialMatches: [Int64: TMDBEpisodeDetails]
@@ -1159,22 +1392,32 @@ enum TitleDetailEpisodes {
             specialMatches = [:]
         }
         /// The TMDB season data an episode number of this group is looked up in, and its number there.
-        func place(_ number: Int) -> (data: TMDBSeasonDetails?, episode: Int)? {
+        func place(_ number: Int, fileSeason: Int?) -> (data: TMDBSeasonDetails?, episode: Int)? {
             if numberedGroup { return (season, number) }
+            if isRelatedMatched {
+                let targetSeason = fileSeason ?? 1
+                let data = relatedSeasonsByNumber[targetSeason] ?? season
+                return (data, number)
+            }
             guard unnumberedJoin, let position = tmdbPosition(ofUnnumbered: number, seasons: tmdbSeasons) else { return nil }
             return (unnumberedSeasons[position.season], position.episode)
         }
-        func lookup(_ number: Int) -> TMDBEpisodeDetails? {
-            guard let place = place(number) else { return nil }
+        func lookup(_ number: Int, fileSeason: Int?) -> TMDBEpisodeDetails? {
+            guard let place = place(number, fileSeason: fileSeason) else { return nil }
             return place.data?.episodes.first { $0.number == place.episode }
         }
         return group.episodes.enumerated().map { index, file in
-            let remote: TMDBEpisodeDetails? = isHomeSpecials ? specialMatches[file.id] : file.episode.flatMap(lookup)
+            let remote: TMDBEpisodeDetails? = isHomeSpecials ? specialMatches[file.id] : file.episode.flatMap { lookup($0, fileSeason: file.season) }
             let hasSeasonData: Bool = isHomeSpecials
                 ? (season != nil && (file.episode != nil || remote != nil))
-                : (file.episode.flatMap(place)?.data != nil)
+                : (file.episode.flatMap { place($0, fileSeason: file.season) }?.data != nil)
             let isMissing = missing.contains(file.id)
-            let label = TitleDetailFormat.episodeLabel(file)
+            let label: String? = {
+                if multiSeasonRelated, let s = file.season, s > 0, let ep = file.episode {
+                    return FL("第 \(s) 季 · 第 \(ep) 集")
+                }
+                return TitleDetailFormat.episodeLabel(file)
+            }()
             let range = TitleDetailFormat.isRange(file)
             let driveName = (!local.isDrive && !file.url.isFileURL) ? drives.displayName(of: file.url).flatMap { $0.isEmpty ? nil : $0 } : nil
             let alternates: [TitleDetailRowMenu.Alternate] = local.isDrive ? [] : file.alternateSources.map { alt in
@@ -1201,7 +1444,7 @@ enum TitleDetailEpisodes {
                         remoteNames = [displayRemote]
                     }
                 }
-                if range, let last = file.episodeEnd, let end = lookup(last),
+                if range, let last = file.episodeEnd, let end = lookup(last, fileSeason: file.season),
                    let name = end.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, !remoteNames.contains(name) {
                     remoteNames.append(name)
                 }
@@ -1315,6 +1558,7 @@ enum TitleDetailEpisodes {
         tmdbTitles: [String] = [],
         specialMatches precomputedSpecialMatches: [Int64: TMDBEpisodeDetails]? = nil,
         season0Details: TMDBSeasonDetails? = nil,
+        relatedSeasonsByNumber: [Int: TMDBSeasonDetails] = [:],
         locale: Locale = FlayerL10n.locale,
         driveFacts: (Int64) -> String? = { _ in nil },
         drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
@@ -1330,6 +1574,7 @@ enum TitleDetailEpisodes {
             tmdbSeasons: tmdbSeasons,
             tmdbTitles: tmdbTitles,
             specialMatches: group.id == .specials ? precomputedSpecialMatches : nil,
+            relatedSeasonsByNumber: relatedSeasonsByNumber,
             locale: locale,
             driveFacts: driveFacts,
             drives: drives,
@@ -1480,6 +1725,77 @@ enum TitleDetailEpisodes {
 // MARK: - Films
 
 enum TitleDetailFilms {
+    struct PartItem: Identifiable, Equatable {
+        var id: Int64
+        var index: Int
+        var title: String
+        var isMissing: Bool
+    }
+
+    struct MultiPartMetrics: Equatable {
+        var totalDuration: Double
+        var currentPartIndex: Int
+        var currentPart: TitleDetailFile
+        var hasProgress: Bool
+        var fraction: Double?
+        var remainingText: String?
+        var isAllWatched: Bool
+        var partialMissingCount: Int
+        var isDisabledMissing: Bool
+    }
+
+    /// Computes combined duration, progress, watched, and partial-missing state for single-file and multi-part folder film units (UI spec §3).
+    static func multiPartMetrics(for film: TitleDetailMemberFilm, missing: Set<Int64>) -> MultiPartMetrics {
+        let files = film.files.isEmpty ? [film.file] : film.files
+        if files.count <= 1 {
+            let file = files[0]
+            let isMiss = missing.contains(file.id)
+            let rem = TitleDetailFormat.remaining(of: file)
+            let frac: Double? = (file.isResumable && file.duration > 0) ? min(file.resumePosition / file.duration, 1) : nil
+            return MultiPartMetrics(
+                totalDuration: max(file.duration, 0),
+                currentPartIndex: 0,
+                currentPart: file,
+                hasProgress: file.isResumable,
+                fraction: frac,
+                remainingText: rem,
+                isAllWatched: file.watched && !file.isResumable,
+                partialMissingCount: 0,
+                isDisabledMissing: isMiss
+            )
+        }
+        let totalDuration = files.reduce(0.0) { $0 + max($1.duration, 0) }
+        let missingCount = files.filter { missing.contains($0.id) }.count
+        let last = files[files.count - 1]
+        let isAllWatched = last.watched && !last.isResumable
+        let currentIndex: Int = {
+            if let resumableIdx = files.firstIndex(where: \.isResumable) { return resumableIdx }
+            if let unwatchedIdx = files.firstIndex(where: { !$0.watched }) { return unwatchedIdx }
+            return 0
+        }()
+        let currentPart = files[currentIndex]
+        let elapsedBefore = files.prefix(currentIndex).reduce(0.0) { $0 + max($1.duration, 0) }
+        let currentPos = currentPart.isResumable ? currentPart.resumePosition : 0
+        let hasProgress = !isAllWatched && (currentIndex > 0 || currentPart.isResumable)
+        let fraction: Double? = (hasProgress && totalDuration > 0) ? min((elapsedBefore + currentPos) / totalDuration, 1) : nil
+        let remainingSec = hasProgress ? max(totalDuration - (elapsedBefore + currentPos), 0) : 0
+        let remainingText = (hasProgress && remainingSec > 0) ? HomeRules.remainingText(seconds: remainingSec) : nil
+        let currentIsMissing = missing.contains(currentPart.id)
+        let isDisabledMissing = (missingCount == files.count) || (missingCount > 0 && currentIsMissing)
+        let partialMissingCount = (!isDisabledMissing && missingCount > 0) ? missingCount : 0
+        return MultiPartMetrics(
+            totalDuration: totalDuration,
+            currentPartIndex: currentIndex,
+            currentPart: currentPart,
+            hasProgress: hasProgress,
+            fraction: fraction,
+            remainingText: remainingText,
+            isAllWatched: isAllWatched,
+            partialMissingCount: partialMissingCount,
+            isDisabledMissing: isDisabledMissing
+        )
+    }
+
     struct Row: Identifiable, Equatable {
         var id: String
         var fileID: Int64
@@ -1496,24 +1812,32 @@ enum TitleDetailFilms {
         var isResumable: Bool
         var isWatched: Bool
         var canReveal: Bool
+        var revealsFolder: Bool = false
         var canRemoveFromRecent: Bool
         var hasManualPlacement: Bool
         var folder: String?
+        var parts: [PartItem] = []
         var accessibilityLabel: String
         var accessibilityValue: String
     }
 
     /// Summary under the section header: `4 部 · 已看 1 部`.
     static func summary(films: [TitleDetailMemberFilm]) -> String {
-        let watched = films.filter(\.file.watched).count
+        let watched = films.filter { film in
+            if film.files.count > 1 {
+                return film.files.last?.watched == true && !(film.files.last?.isResumable ?? false)
+            }
+            return film.file.watched
+        }.count
         return FL("\(films.count) 部 · 已看 \(watched) 部")
     }
 
-    /// Builds film rows for the `剧场版` group in their already-sorted release/part/name order (Decisions 5, 6, 10; UI spec).
+    /// Builds film rows for the `剧场版` group in their already-sorted release/part/name order (Decisions 5, 6, 10; UI spec §3).
     static func rows(
         films: [TitleDetailMemberFilm],
         matches: [String: SeriesFilmMatcher.FilmMatchResult],
         movieDetails: [String: TMDBTitleDetails],
+        tvDetails: [String: TMDBTitleDetails] = [:],
         selectedFilmKey: String?,
         missing: Set<Int64>,
         drives: any RemoteDriveResolving = RemoteDriveRegistry.live
@@ -1521,28 +1845,35 @@ enum TitleDetailFilms {
         let activeKey = selectedFilmKey ?? films.first?.id
         return films.map { film in
             let match = matches[film.id]
-            let details = match.flatMap { movieDetails[$0.tmdbMovieID] ?? $0.details }
-            let file = film.file
-            let isMissing = missing.contains(file.id)
+            let details: TMDBTitleDetails? = match.flatMap { movieDetails[$0.tmdbMovieID] ?? $0.details }
+                ?? film.lockedTMDBTVSeriesID.flatMap { tvDetails[$0] }
+            let metrics = multiPartMetrics(for: film, missing: missing)
+            let file = metrics.currentPart
+            let isMissing = metrics.isDisabledMissing
             let isSelected = film.id == activeKey
-            let isUnmatched = match == nil
+            let isUnmatched = match == nil && film.lockedTMDBTVSeriesID == nil
 
             let title: String = {
                 if let t = details?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
                 if let t = match?.candidate?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
                 if let t = film.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+                if let folder = film.unitFolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !folder.isEmpty { return folder }
                 return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
             }()
 
             let year = TitleDetailFormat.year(of: details?.releaseDate ?? match?.candidate?.releaseDate) ?? film.matchedYear
             let minutes: Int? = {
                 if let m = details?.runtimeMinutes, m > 0 { return m }
-                if file.duration > 0 { return max(Int((file.duration / 60).rounded()), 1) }
+                let dur = metrics.totalDuration > 0 ? metrics.totalDuration : file.duration
+                if dur > 0 { return max(Int((dur / 60).rounded()), 1) }
                 return nil
             }()
             let minutesText = minutes.map { FL("\($0) 分钟") }
+            let partsText = film.files.count > 1 ? FL("\(film.files.count) 部分") : nil
+            let partialMissingText = metrics.partialMissingCount > 0 ? FL("缺 \(metrics.partialMissingCount) 部分") : nil
             let driveName = (!file.url.isFileURL) ? drives.displayName(of: file.url).flatMap { $0.isEmpty ? nil : $0 } : nil
-            let caption = [year.map(String.init), minutesText, driveName].compactMap { $0 }.joined(separator: " · ")
+            let caption = [year.map(String.init), minutesText, partsText, partialMissingText, driveName]
+                .compactMap { $0 }.joined(separator: " · ")
 
             let overview: String? = {
                 if let text = details?.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
@@ -1550,22 +1881,32 @@ enum TitleDetailFilms {
                 return nil
             }()
 
-            let remaining = TitleDetailFormat.remaining(of: file)
-            let status: TitleDetailEpisodes.Status = file.watched && !file.isResumable
+            let remaining = metrics.remainingText
+            let status: TitleDetailEpisodes.Status = metrics.isAllWatched
                 ? .watched
                 : (remaining.map(TitleDetailEpisodes.Status.remaining) ?? .none)
-            let progress: Double? = (file.isResumable && file.duration > 0)
-                ? min(file.resumePosition / file.duration, 1)
-                : nil
+            let progress: Double? = metrics.fraction
 
-            let hasLibraryState = !file.allMediaIDs.isEmpty || file.watched || file.isResumable || file.lastPlayed != nil
+            let hasLibraryState = film.files.contains { !$0.allMediaIDs.isEmpty || $0.watched || $0.isResumable || $0.lastPlayed != nil }
             let placementNote = film.placementNote ?? file.placementNote
             let hasManualPlacement = file.manualPlacement != nil || placementNote == .manual
 
-            // VoiceOver label per UI spec: `复活的星环，2019 年，112 分钟，剩余 46 分钟[，按时长归类|，手动归类|，未匹配]`
+            let partItems: [PartItem] = film.files.count > 1 ? film.files.enumerated().map { idx, part in
+                let partNum = idx + 1
+                let partTitle: String
+                if let dur = TitleDetailFormat.duration(seconds: part.duration) {
+                    partTitle = FL("第 \(partNum) 部分 · \(verbatim: dur)")
+                } else {
+                    partTitle = FL("第 \(partNum) 部分")
+                }
+                return PartItem(id: part.id, index: partNum, title: partTitle, isMissing: missing.contains(part.id))
+            } : []
+
+            // VoiceOver label per UI spec §3: `静默星图的计算，2021 年，48 分钟，4 个部分，剩余 30 分钟，未匹配`
             var a11yParts: [String] = [title]
             if let year { a11yParts.append(FL("\(year) 年")) }
             if let minutesText { a11yParts.append(minutesText) }
+            if film.files.count > 1 { a11yParts.append(FL("\(film.files.count) 个部分")) }
             if isMissing {
                 a11yParts.append(FL("找不到文件"))
             } else if status == .watched {
@@ -1573,6 +1914,7 @@ enum TitleDetailFilms {
             } else if let remaining {
                 a11yParts.append(remaining)
             }
+            if let partialMissingText { a11yParts.append(partialMissingText) }
             if let placementNote {
                 a11yParts.append(TitleDetailPlacementFormat.label(for: placementNote))
             }
@@ -1586,8 +1928,8 @@ enum TitleDetailFilms {
                 valueParts.append(FL("找不到文件"))
             } else if status == .watched {
                 valueParts.append(FL("已看完"))
-            } else if file.isResumable, file.duration > 0 {
-                valueParts.append(FL("已看 \(FlayerL10n.percent(min(file.resumePosition / file.duration, 1)))"))
+            } else if let progress, progress > 0 {
+                valueParts.append(FL("已看 \(FlayerL10n.percent(progress))"))
                 if let remaining { valueParts.append(remaining) }
             }
 
@@ -1604,12 +1946,14 @@ enum TitleDetailFilms {
                 status: status,
                 isSelected: isSelected,
                 isMissing: isMissing,
-                isResumable: file.isResumable,
+                isResumable: metrics.hasProgress,
                 isWatched: status == .watched,
                 canReveal: file.url.isFileURL && !isMissing,
+                revealsFolder: film.unitFolderName != nil && film.files.count > 1,
                 canRemoveFromRecent: hasLibraryState,
                 hasManualPlacement: hasManualPlacement,
                 folder: TitleDetailFormat.secondaryLocation(of: file.url, drives: drives),
+                parts: partItems,
                 accessibilityLabel: a11yLabel,
                 accessibilityValue: valueParts.joined(separator: ", ")
             )

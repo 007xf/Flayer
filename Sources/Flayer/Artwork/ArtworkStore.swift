@@ -173,6 +173,84 @@ public enum ArtworkStoreError: Error, Equatable, Sendable {
     case historyOff
 }
 
+/// A remembered match (or negative miss) shared across Home, Drive Browser, and Series Page unit resolution
+/// (`online_match_cache`, D5.2). Additive table; never overwrites a user-locked `artwork` row.
+public struct OnlineMatchCacheRecord: Equatable, Sendable {
+    public var titleKey: String
+    /// Canonical lookup bucket: `"series"`, `"film"`, or `"config"` (for persisted TMDB image configuration).
+    public var kind: String
+    public var provider: String
+    public var providerID: String
+    public var matchedTitle: String
+    public var matchedYear: Int?
+    public var originalTitle: String?
+    public var contentFacts: PosterContentFacts?
+    public var posterPath: String?
+    public var backdropPath: String?
+    public var overview: String?
+    public var originalLanguage: String?
+    /// Unit role written by the unified unit resolver: `"film"`, `"series"`, `"season:<N>"`, or nil (N3, A2).
+    public var unitRole: String?
+    /// Anchor series key when `unitRole == "season:<N>"` so Home folds numeric-unit seasons into the anchor (A2).
+    public var anchorKey: String?
+    public var isMiss: Bool
+    public var fetchedAt: Date
+    public var expiresAt: Date
+
+    public init(
+        titleKey: String,
+        kind: String,
+        provider: String,
+        providerID: String,
+        matchedTitle: String,
+        matchedYear: Int? = nil,
+        originalTitle: String? = nil,
+        contentFacts: PosterContentFacts? = nil,
+        posterPath: String? = nil,
+        backdropPath: String? = nil,
+        overview: String? = nil,
+        originalLanguage: String? = nil,
+        unitRole: String? = nil,
+        anchorKey: String? = nil,
+        isMiss: Bool = false,
+        fetchedAt: Date = Date(),
+        expiresAt: Date
+    ) {
+        self.titleKey = titleKey
+        self.kind = kind
+        self.provider = provider
+        self.providerID = providerID
+        self.matchedTitle = matchedTitle
+        self.matchedYear = matchedYear
+        self.originalTitle = originalTitle
+        self.contentFacts = contentFacts
+        self.posterPath = posterPath
+        self.backdropPath = backdropPath
+        self.overview = overview
+        self.originalLanguage = originalLanguage
+        self.unitRole = unitRole
+        self.anchorKey = anchorKey
+        self.isMiss = isMiss
+        self.fetchedAt = fetchedAt
+        self.expiresAt = expiresAt
+    }
+
+    public static func miss(titleKey: String, kind: String, now: Date = Date(), ttl: TimeInterval = ArtworkExpiry.miss) -> OnlineMatchCacheRecord {
+        OnlineMatchCacheRecord(
+            titleKey: titleKey,
+            kind: kind,
+            provider: "",
+            providerID: "",
+            matchedTitle: "",
+            isMiss: true,
+            fetchedAt: now,
+            expiresAt: now.addingTimeInterval(ttl)
+        )
+    }
+
+    public func isExpired(at now: Date) -> Bool { expiresAt <= now }
+}
+
 public enum ArtworkExpiry {
     public static let day: TimeInterval = 86_400
     /// TMDB data and images may be kept for six months at most.
@@ -205,6 +283,8 @@ public final class ArtworkStore: @unchecked Sendable {
     private var hasContentColumns = false
     private var hasMatchedTitleColumns = false
     private var hasPlacementTable = false
+    private var hasOnlineMatchCacheTable = false
+    private var hasOnlineMatchUnitColumns = false
 
     public convenience init(databaseURL: URL, directories: ArtworkDirectories, cacheLimit: Int = ArtworkStore.defaultCacheLimit,
                 clock: @escaping @Sendable () -> Date = { Date() }) throws {
@@ -226,6 +306,7 @@ public final class ArtworkStore: @unchecked Sendable {
         ensureContentColumns()
         ensureMatchedTitleColumns()
         ensurePlacementTable()
+        ensureOnlineMatchCacheTable()
         removeRetiredFolders(for: directories.cache)
         removeRetiredFolders(for: directories.titleDetails)
         detailCache.prune(generation: clears.value)
@@ -261,6 +342,51 @@ public final class ArtworkStore: @unchecked Sendable {
             _ = try? database.execute(MediaLibrary.mediaPlacementSchema)
         }
         hasPlacementTable = database.tableExists("media_placement")
+    }
+
+    /// Additive `online_match_cache` table shared by Home, Drive Browser, and Series Page unit resolution (D5.2, N3, A2, S4).
+    /// Added in place without bumping `ArtworkSchema.version` (stays 3) so 0.6.1 still opens the database cleanly.
+    private func ensureOnlineMatchCacheTable() {
+        if !database.tableExists("online_match_cache") {
+            _ = try? database.execute("""
+                CREATE TABLE IF NOT EXISTS online_match_cache (
+                    title_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    matched_title TEXT NOT NULL,
+                    matched_year INTEGER,
+                    original_title TEXT,
+                    content_media TEXT,
+                    content_genres TEXT,
+                    poster_path TEXT,
+                    backdrop_path TEXT,
+                    overview TEXT,
+                    original_language TEXT,
+                    unit_role TEXT,
+                    anchor_key TEXT,
+                    is_miss INTEGER NOT NULL DEFAULT 0,
+                    fetched_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (title_key, kind)
+                );
+                """)
+        } else {
+            if !database.columnExists("original_title", in: "online_match_cache") {
+                _ = try? database.execute("ALTER TABLE online_match_cache ADD COLUMN original_title TEXT;")
+            }
+            if !database.columnExists("unit_role", in: "online_match_cache") {
+                _ = try? database.execute("ALTER TABLE online_match_cache ADD COLUMN unit_role TEXT;")
+            }
+            if !database.columnExists("anchor_key", in: "online_match_cache") {
+                _ = try? database.execute("ALTER TABLE online_match_cache ADD COLUMN anchor_key TEXT;")
+            }
+        }
+        hasOnlineMatchCacheTable = database.tableExists("online_match_cache")
+        hasOnlineMatchUnitColumns = hasOnlineMatchCacheTable
+            && database.columnExists("original_title", in: "online_match_cache")
+            && database.columnExists("unit_role", in: "online_match_cache")
+            && database.columnExists("anchor_key", in: "online_match_cache")
     }
 
     /// Changes whenever automatic data is cleared. A caller reads it before it starts working and hands it back
@@ -662,6 +788,9 @@ public final class ArtworkStore: @unchecked Sendable {
         _ = try? database.run("DELETE FROM artwork WHERE source != 'user' AND user_locked = 0")
         _ = try? database.run("UPDATE artwork SET file = '', file_size = 0, width = 0, height = 0, expires_at = ? WHERE source != 'user' AND user_locked = 1",
                               [.real(clock().timeIntervalSince1970)])
+        if hasOnlineMatchCacheTable {
+            _ = try? database.run("DELETE FROM online_match_cache")
+        }
     }
 
     /// Clears the posters that came from an online service ("clear downloaded posters" in Settings): their files and records
@@ -684,6 +813,9 @@ public final class ArtworkStore: @unchecked Sendable {
                 _ = try? database.run("DELETE FROM artwork WHERE title_key = ?", [.text(record.titleKey)])
             }
         }
+        if hasOnlineMatchCacheTable {
+            _ = try? database.run("DELETE FROM online_match_cache")
+        }
         return rows.count
     }
 
@@ -703,6 +835,17 @@ public final class ArtworkStore: @unchecked Sendable {
             removeFile(of: record, except: nil)
             _ = try? database.run("DELETE FROM artwork WHERE title_key = ?", [.text(record.titleKey)])
         }
+        if hasOnlineMatchCacheTable {
+            let locked = Set(recordsLocked(titleKeys).values.filter(\.userLocked).map(\.titleKey))
+            let removable = titleKeys.filter { !$0.isEmpty && !locked.contains($0) }
+            var remainingKeys = removable[...]
+            while !remainingKeys.isEmpty {
+                let chunk = Array(remainingKeys.prefix(500))
+                remainingKeys = remainingKeys.dropFirst(chunk.count)
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                _ = try? database.run("DELETE FROM online_match_cache WHERE title_key IN (\(marks))", chunk.map { .text($0) })
+            }
+        }
     }
 
     /// 清除播放历史: all identification rows, and every artwork record and file that is not a user's own image.
@@ -716,6 +859,9 @@ public final class ArtworkStore: @unchecked Sendable {
         try database.transaction {
             try database.run("DELETE FROM media_identity")
             try database.run("DELETE FROM artwork WHERE source != 'user'")
+            if hasOnlineMatchCacheTable {
+                try database.run("DELETE FROM online_match_cache")
+            }
         }
         retireCacheFolder(directories.cache)
     }
@@ -784,6 +930,497 @@ public final class ArtworkStore: @unchecked Sendable {
             && !known.contains(url.lastPathComponent) {
             try? fileManager.removeItem(at: url)
         }
+    }
+
+    // MARK: Shared online match cache (D5.2)
+
+    public static let tmdbConfigCacheKey = "__tmdb_image_config__"
+    public static let tmdbConfigCacheKind = "config"
+    public static let tmdbConfigTTL: TimeInterval = 30 * ArtworkExpiry.day
+
+    /// Reads an unexpired match (or negative miss) from `online_match_cache`. Returns nil when absent or expired.
+    public func onlineMatch(forKey titleKey: String, kind: String) -> OnlineMatchCacheRecord? {
+        guard !titleKey.isEmpty, !kind.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard hasOnlineMatchCacheTable else { return nil }
+        guard let row = (try? database.query(
+            "SELECT * FROM online_match_cache WHERE title_key = ? AND kind = ? LIMIT 1",
+            [.text(titleKey), .text(kind)]
+        ))?.first,
+              let record = Self.onlineMatchRecord(from: row) else {
+            return nil
+        }
+        return record.isExpired(at: clock()) ? nil : record
+    }
+
+    /// Reads the persisted TMDB image configuration `(secureBaseURL, posterSize)` when unexpired (30-day TTL, D5.5).
+    public func tmdbImageConfig() -> (base: String, size: String)? {
+        guard let record = onlineMatch(forKey: Self.tmdbConfigCacheKey, kind: Self.tmdbConfigCacheKind),
+              !record.isMiss,
+              let base = record.posterPath, !base.isEmpty,
+              let size = record.backdropPath, !size.isEmpty else {
+            return nil
+        }
+        return (base, size)
+    }
+
+    /// Persists the TMDB image configuration for 30 days (D5.5). Respects generation guard.
+    public func saveTMDBImageConfig(base: String, size: String, ifGeneration generation: Int? = nil) {
+        let now = clock()
+        let record = OnlineMatchCacheRecord(
+            titleKey: Self.tmdbConfigCacheKey,
+            kind: Self.tmdbConfigCacheKind,
+            provider: ArtworkService.tmdb.rawValue,
+            providerID: "config",
+            matchedTitle: "",
+            posterPath: base,
+            backdropPath: size,
+            isMiss: false,
+            fetchedAt: now,
+            expiresAt: now.addingTimeInterval(Self.tmdbConfigTTL)
+        )
+        try? saveOnlineMatch(record, ifGeneration: generation)
+    }
+
+    /// Stores an automatic match or negative miss in `online_match_cache`. Never writes if `ifGeneration` is stale
+    /// (history/cache was cleared while work ran) or if the key has a user-locked `artwork` row.
+    /// When `preserveUnitRoleIfUnchangedProvider` is true (Home/Drive single-title lookups whose folder classification
+    /// is unknown, S4), an existing `unit_role` and `anchor_key` written by the series page are kept when the new
+    /// non-miss match has the same provider and provider ID.
+    public func saveOnlineMatch(
+        _ record: OnlineMatchCacheRecord,
+        ifGeneration generation: Int? = nil,
+        preserveUnitRoleIfUnchangedProvider: Bool = false
+    ) throws {
+        guard !record.titleKey.isEmpty, !record.kind.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard hasOnlineMatchCacheTable else { return }
+        if let generation, generation != clears.value {
+            throw ArtworkStoreError.cleared
+        }
+        if record.kind != Self.tmdbConfigCacheKind,
+           let lockedRow = (try? database.query("SELECT user_locked FROM artwork WHERE title_key = ? LIMIT 1", [.text(record.titleKey)]))?.first,
+           (lockedRow["user_locked"]?.intValue ?? 0) != 0 {
+            return
+        }
+        let factCols = record.contentFacts?.columnValues
+        if hasOnlineMatchUnitColumns {
+            var effectiveUnitRole = Self.nonEmpty(record.unitRole)
+            var effectiveAnchorKey = Self.nonEmpty(record.anchorKey)
+            if preserveUnitRoleIfUnchangedProvider, !record.isMiss,
+               (effectiveUnitRole == nil || effectiveAnchorKey == nil),
+               !record.provider.isEmpty, !record.providerID.isEmpty,
+               let existing = (try? database.query("""
+                   SELECT unit_role, anchor_key FROM online_match_cache
+                   WHERE title_key = ? AND is_miss = 0 AND provider = ? AND provider_id = ?
+                     AND (unit_role IS NOT NULL OR anchor_key IS NOT NULL)
+                   ORDER BY CASE WHEN kind = ? THEN 0 ELSE 1 END, fetched_at DESC
+                   LIMIT 1
+                   """, [.text(record.titleKey), .text(record.provider), .text(record.providerID), .text(record.kind)]))?.first {
+                if effectiveUnitRole == nil { effectiveUnitRole = Self.nonEmpty(existing["unit_role"]?.stringValue) }
+                if effectiveAnchorKey == nil { effectiveAnchorKey = Self.nonEmpty(existing["anchor_key"]?.stringValue) }
+            }
+            try database.run("""
+                INSERT INTO online_match_cache (
+                    title_key, kind, provider, provider_id, matched_title, matched_year, original_title,
+                    content_media, content_genres, poster_path, backdrop_path, overview,
+                    original_language, unit_role, anchor_key, is_miss, fetched_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(title_key, kind) DO UPDATE SET
+                    provider=excluded.provider,
+                    provider_id=excluded.provider_id,
+                    matched_title=excluded.matched_title,
+                    matched_year=excluded.matched_year,
+                    original_title=excluded.original_title,
+                    content_media=excluded.content_media,
+                    content_genres=excluded.content_genres,
+                    poster_path=excluded.poster_path,
+                    backdrop_path=excluded.backdrop_path,
+                    overview=excluded.overview,
+                    original_language=excluded.original_language,
+                    unit_role=excluded.unit_role,
+                    anchor_key=excluded.anchor_key,
+                    is_miss=excluded.is_miss,
+                    fetched_at=excluded.fetched_at,
+                    expires_at=excluded.expires_at
+                """, [
+                    .text(record.titleKey),
+                    .text(record.kind),
+                    .text(record.provider),
+                    .text(record.providerID),
+                    .text(record.matchedTitle),
+                    Self.optional(record.matchedYear),
+                    Self.nonEmpty(record.originalTitle).map(SQLiteValue.text) ?? .null,
+                    factCols.map { .text($0.media) } ?? .null,
+                    factCols.map { .text($0.genres) } ?? .null,
+                    Self.nonEmpty(record.posterPath).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.backdropPath).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.overview).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.originalLanguage).map(SQLiteValue.text) ?? .null,
+                    effectiveUnitRole.map(SQLiteValue.text) ?? .null,
+                    effectiveAnchorKey.map(SQLiteValue.text) ?? .null,
+                    .integer(record.isMiss ? 1 : 0),
+                    .real(record.fetchedAt.timeIntervalSince1970),
+                    .real(record.expiresAt.timeIntervalSince1970)
+                ])
+        } else {
+            try database.run("""
+                INSERT INTO online_match_cache (
+                    title_key, kind, provider, provider_id, matched_title, matched_year,
+                    content_media, content_genres, poster_path, backdrop_path, overview,
+                    original_language, is_miss, fetched_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(title_key, kind) DO UPDATE SET
+                    provider=excluded.provider,
+                    provider_id=excluded.provider_id,
+                    matched_title=excluded.matched_title,
+                    matched_year=excluded.matched_year,
+                    content_media=excluded.content_media,
+                    content_genres=excluded.content_genres,
+                    poster_path=excluded.poster_path,
+                    backdrop_path=excluded.backdrop_path,
+                    overview=excluded.overview,
+                    original_language=excluded.original_language,
+                    is_miss=excluded.is_miss,
+                    fetched_at=excluded.fetched_at,
+                    expires_at=excluded.expires_at
+                """, [
+                    .text(record.titleKey),
+                    .text(record.kind),
+                    .text(record.provider),
+                    .text(record.providerID),
+                    .text(record.matchedTitle),
+                    Self.optional(record.matchedYear),
+                    factCols.map { .text($0.media) } ?? .null,
+                    factCols.map { .text($0.genres) } ?? .null,
+                    Self.nonEmpty(record.posterPath).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.backdropPath).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.overview).map(SQLiteValue.text) ?? .null,
+                    Self.nonEmpty(record.originalLanguage).map(SQLiteValue.text) ?? .null,
+                    .integer(record.isMiss ? 1 : 0),
+                    .real(record.fetchedAt.timeIntervalSince1970),
+                    .real(record.expiresAt.timeIntervalSince1970)
+                ])
+        }
+    }
+
+    /// Reads stored anchor titles (`matched_title` and `original_title`) for an enclosing series folder's key
+    /// from `artwork` and `online_match_cache` so Home, Drive Browser, and Series Page share the exact same
+    /// D2.4 composite anchor titles (S4).
+    public func storedAnchorTitles(enclosingTitle: String, enclosingYear: Int?) -> [String] {
+        let trimmed = enclosingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let datedKey = enclosingYear.map { MediaTitleParser.titleKey(title: trimmed, year: $0) } ?? ""
+        let plainKey = MediaTitleParser.titleKey(title: trimmed, year: nil)
+        let keys = Array(Set([datedKey, plainKey].filter { !$0.isEmpty }))
+        guard !keys.isEmpty else { return [] }
+
+        lock.lock(); defer { lock.unlock() }
+        var titles: [String] = []
+        var seen = Set<String>()
+        func append(_ raw: String?) {
+            guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return }
+            let norm = ArtworkTitleMatcher.normalize(t)
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                titles.append(t)
+            }
+        }
+        let artRows = recordsLocked(keys)
+        for key in [datedKey, plainKey] where !key.isEmpty {
+            if let rec = artRows[key], rec.userLocked || rec.source == .online {
+                append(rec.matchedTitle)
+            }
+        }
+        if hasOnlineMatchCacheTable {
+            let now = clock()
+            for key in [datedKey, plainKey] where !key.isEmpty {
+                for kind in ["series", "film"] {
+                    if let row = (try? database.query(
+                        "SELECT * FROM online_match_cache WHERE title_key = ? AND kind = ? LIMIT 1",
+                        [.text(key), .text(kind)]
+                    ))?.first,
+                       let rec = Self.onlineMatchRecord(from: row),
+                       !rec.isMiss, !rec.isExpired(at: now) {
+                        append(rec.matchedTitle)
+                        append(rec.originalTitle)
+                    }
+                }
+            }
+        }
+        return titles
+    }
+
+    /// Reads stored enclosing anchor identity (provider, providerID, matchedTitle, originalTitle, year, contentFacts)
+    /// from `artwork` / `online_match_cache` for A1/A3/A4 unit resolution on Home and Drive Browser.
+    public func storedAnchorMatch(enclosingTitle: String, enclosingYear: Int?) -> (provider: String, providerID: String, title: String?, originalTitle: String?, year: Int?, contentFacts: PosterContentFacts?)? {
+        let trimmed = enclosingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let datedKey = enclosingYear.map { MediaTitleParser.titleKey(title: trimmed, year: $0) } ?? ""
+        let plainKey = MediaTitleParser.titleKey(title: trimmed, year: nil)
+        let keys = [datedKey, plainKey].filter { !$0.isEmpty }
+        guard !keys.isEmpty else { return nil }
+
+        lock.lock(); defer { lock.unlock() }
+        let artRows = recordsLocked(keys)
+        let now = clock()
+        for key in keys {
+            if let rec = artRows[key], rec.userLocked || (rec.source == .online && !rec.isExpired(at: now)),
+               !rec.provider.isEmpty, !rec.providerID.isEmpty {
+                var origTitle: String?
+                if hasOnlineMatchCacheTable,
+                   let row = (try? database.query(
+                       "SELECT * FROM online_match_cache WHERE title_key = ? AND is_miss = 0 LIMIT 1",
+                       [.text(key)]
+                   ))?.first,
+                   let cached = Self.onlineMatchRecord(from: row),
+                   cached.provider == rec.provider, cached.providerID == rec.providerID {
+                    origTitle = cached.originalTitle
+                }
+                return (rec.provider, rec.providerID, rec.matchedTitle, origTitle, rec.matchedYear, rec.contentFacts)
+            }
+        }
+        if hasOnlineMatchCacheTable {
+            for key in keys {
+                for kind in ["series", "film"] {
+                    if let row = (try? database.query(
+                        "SELECT * FROM online_match_cache WHERE title_key = ? AND kind = ? LIMIT 1",
+                        [.text(key), .text(kind)]
+                    ))?.first,
+                       let rec = Self.onlineMatchRecord(from: row),
+                       !rec.isMiss, !rec.isExpired(at: now),
+                       !rec.provider.isEmpty, !rec.providerID.isEmpty {
+                        return (rec.provider, rec.providerID, rec.matchedTitle.isEmpty ? nil : rec.matchedTitle, rec.originalTitle, rec.matchedYear, rec.contentFacts)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    public var onlineMatchCacheCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        guard hasOnlineMatchCacheTable else { return 0 }
+        return Int((try? database.scalarInt("SELECT COUNT(*) FROM online_match_cache WHERE kind != ?", [.text(Self.tmdbConfigCacheKind)])) ?? 0)
+    }
+
+    // MARK: Idempotent 0.6.1 migration (D4.3, D6.1-D6.4)
+
+    public struct Migration061Summary: Equatable, Sendable {
+        public var healedEpisodes = 0
+        public var migratedLockedEpisodeKeys = 0
+        public var copiedLockedArtwork = 0
+    }
+
+    /// Additive, idempotent migration for databases written by Flayer 0.6.1 (D4.3, D6.1-D6.4):
+    /// - D6.1 / D4.3: heals `episode IS NULL` on name-sourced `media_identity` rows (updating episode/episode_end/season
+    ///   only; never alters a user-locked key or its `artwork` row, e.g. `晴空物話|2009`).
+    /// - D6.2: when a name-sourced row points at a user-locked `artwork` row keyed by an episode title (e.g. `零点的回响`
+    ///   locked to TV `时轨之门 0`) and the 0.6.2 parser yields a different key, copies the locked `artwork` row to the new
+    ///   key via `INSERT OR IGNORE` (never overwriting an existing row), re-points `media_identity` to the new key, and
+    ///   keeps the old `artwork` row intact so 0.6.1 still finds it after a downgrade.
+    /// - D6.4: never modifies `media_placement`.
+    /// - History off: writes nothing and returns an empty summary.
+    @discardableResult
+    public func migrate061Identities(persistHistory: Bool = true) -> Migration061Summary {
+        var summary = Migration061Summary()
+        guard persistHistory else { return summary }
+        lock.lock(); defer { lock.unlock() }
+        guard database.tableExists("media"), database.tableExists("media_identity"), database.tableExists("artwork") else {
+            return summary
+        }
+        guard let rows = try? database.query("""
+            SELECT m.id AS media_id, m.path AS path, i.series_key AS series_key,
+                   i.season AS season, i.episode AS episode, i.episode_end AS episode_end,
+                   i.kind AS kind, i.source AS source
+            FROM media m
+            JOIN media_identity i ON i.media_id = m.id
+            WHERE i.source = 'name'
+            """) else {
+            return summary
+        }
+        guard !rows.isEmpty else { return summary }
+
+        let oldKeys = Array(Set(rows.compactMap { $0["series_key"]?.stringValue }.filter { !$0.isEmpty }))
+        let artworkByKey = recordsLocked(oldKeys)
+
+        _ = try? database.transaction {
+            for row in rows {
+                guard let mediaID = row["media_id"]?.intValue,
+                      let path = row["path"]?.stringValue, !path.isEmpty,
+                      let oldKey = row["series_key"]?.stringValue, !oldKey.isEmpty else {
+                    continue
+                }
+                let storedSeason: Int? = row["season"].flatMap { if case .null = $0 { return nil }; return $0.intValue.map(Int.init) }
+                let storedEpisode: Int? = row["episode"].flatMap { if case .null = $0 { return nil }; return $0.intValue.map(Int.init) }
+                let storedEpisodeEnd: Int? = row["episode_end"].flatMap { if case .null = $0 { return nil }; return $0.intValue.map(Int.init) }
+
+                let parsed = MediaTitleParser.parse(path: path)
+                let newKey = parsed.titleKey
+                guard !newKey.isEmpty else { continue }
+
+                // D6.2: user-locked row keyed by an episode title (or whose locked matched_title normalizes to the new key).
+                if oldKey != newKey, let locked = artworkByKey[oldKey], locked.userLocked {
+                    let oldBase = SeriesFilmRules.baseKey(of: oldKey)
+                    let newBase = SeriesFilmRules.baseKey(of: newKey)
+                    let epKey = parsed.episodeTitle.map { MediaTitleParser.titleKey(title: $0, year: nil) } ?? ""
+                    let matchesEpisodeTitle = !epKey.isEmpty && (oldKey == epKey || oldBase == epKey)
+                    let matchedNorm = locked.matchedTitle.map { MediaTitleParser.titleKey(title: $0, year: nil) } ?? ""
+                    let matchesLockedTitle = !matchedNorm.isEmpty && (matchedNorm == newBase || matchedNorm == newKey)
+
+                    if matchesEpisodeTitle || matchesLockedTitle {
+                        let copyOutcome = try copyLockedArtworkRow(from: locked, toKey: newKey)
+                        guard copyOutcome != .skipped else { continue }
+                        if copyOutcome == .copied { summary.copiedLockedArtwork += 1 }
+                        let effectiveSeason = parsed.season ?? storedSeason
+                        let effectiveEpisode = parsed.episode ?? storedEpisode
+                        let effectiveEpisodeEnd = parsed.episodeEnd ?? storedEpisodeEnd
+                        try database.run("""
+                            UPDATE media_identity
+                            SET title = ?, alt_title = ?, year = ?, season = ?, season_end = ?,
+                                episode = ?, episode_end = ?, kind = ?, guess = ?, series_key = ?
+                            WHERE media_id = ?
+                            """, [
+                                .text(parsed.title),
+                                .text(parsed.alternateTitle ?? ""),
+                                Self.optional(parsed.year),
+                                Self.optional(effectiveSeason),
+                                Self.optional(parsed.seasonEnd),
+                                Self.optional(effectiveEpisode),
+                                Self.optional(effectiveEpisodeEnd),
+                                .text(parsed.kind.rawValue),
+                                .text(parsed.kindGuess.rawValue),
+                                .text(newKey),
+                                .integer(mediaID),
+                            ])
+                        summary.migratedLockedEpisodeKeys += 1
+                        continue
+                    }
+                }
+
+                // D4.3 & D6.1 & S10: heal missing episode number without changing series_key, locked artwork,
+                // or a non-unknown stored kind (matches HomeModel in-memory heal).
+                if storedEpisode == nil, let parsedEpisode = parsed.episode {
+                    let effectiveSeason = storedSeason ?? parsed.season
+                    let effectiveEpisodeEnd = storedEpisodeEnd ?? parsed.episodeEnd
+                    let storedKindRaw = row["kind"]?.stringValue ?? MediaTitleKind.unknown.rawValue
+                    let effectiveKind: String = (storedKindRaw == MediaTitleKind.unknown.rawValue)
+                        ? parsed.kind.rawValue
+                        : storedKindRaw
+                    try database.run("""
+                        UPDATE media_identity
+                        SET season = ?, episode = ?, episode_end = ?, kind = ?
+                        WHERE media_id = ?
+                        """, [
+                            Self.optional(effectiveSeason),
+                            Self.optional(parsedEpisode),
+                            Self.optional(effectiveEpisodeEnd),
+                            .text(effectiveKind),
+                            .integer(mediaID),
+                        ])
+                    summary.healedEpisodes += 1
+                }
+            }
+        }
+        return summary
+    }
+
+    private enum LockedArtworkCopyOutcome {
+        case copied
+        case alreadyLocked
+        case skipped
+    }
+
+    /// Copies a user-locked `artwork` row to `newKey` (B1, N6):
+    /// - If `newKey` already holds a `user_locked == 1` row, skips without copying any file (returns `.alreadyLocked`).
+    /// - If `newKey` holds an unlocked row (automatic/generated/miss), replaces it so the hand choice always wins.
+    /// - Duplicates any backing image file only when writing, removes the copied file on any failure or 0-row change,
+    ///   and cleans up the replaced unlocked row's file after commit.
+    private func copyLockedArtworkRow(from record: ArtworkRecord, toKey newKey: String) throws -> LockedArtworkCopyOutcome {
+        let existing = recordsLocked([newKey])[newKey]
+        if let existing, existing.userLocked {
+            return .alreadyLocked
+        }
+        var copiedFileName = record.fileName
+        var newlyCopiedURL: URL?
+        if !record.fileName.isEmpty, let sourceURL = fileURL(for: record), fileManager.fileExists(atPath: sourceURL.path) {
+            let folder = record.source == .user ? directories.userImages : directories.cache
+            let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
+            let digest = SHA256.hash(data: Data(newKey.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
+            let candidateName = digest + "-" + String(UInt32.random(in: 0...UInt32.max), radix: 16) + "." + ext
+            let destURL = folder.appendingPathComponent(candidateName)
+            try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            if (try? fileManager.copyItem(at: sourceURL, to: destURL)) != nil {
+                copiedFileName = candidateName
+                newlyCopiedURL = destURL
+            }
+        }
+        var columns = ["title_key", "source", "provider", "provider_id", "file", "file_size", "width", "height",
+                       "source_stamp", "fetched_at", "expires_at", "attempts", "user_locked", "last_used_at"]
+        var values: [SQLiteValue] = [
+            .text(newKey), .text(record.source.rawValue), .text(record.provider), .text(record.providerID),
+            .text(copiedFileName), .integer(record.fileSize), .integer(Int64(record.width)), .integer(Int64(record.height)),
+            .text(record.sourceStamp), .real(record.fetchedAt.timeIntervalSince1970), SQLiteValue.date(record.expiresAt),
+            .integer(Int64(record.attempts)), .integer(1), .real(record.lastUsedAt.timeIntervalSince1970)
+        ]
+        if hasContentColumns {
+            let factCols = record.contentFacts?.columnValues
+            columns.append(contentsOf: ["content_media", "content_genres"])
+            values.append(factCols.map { .text($0.media) } ?? .null)
+            values.append(factCols.map { .text($0.genres) } ?? .null)
+        }
+        if hasMatchedTitleColumns {
+            columns.append(contentsOf: ["matched_title", "matched_year"])
+            values.append(Self.nonEmpty(record.matchedTitle).map(SQLiteValue.text) ?? .null)
+            values.append(Self.optional(record.matchedYear))
+        }
+        let colList = columns.joined(separator: ", ")
+        let placeholders = Array(repeating: "?", count: columns.count).joined(separator: ", ")
+        do {
+            if existing != nil {
+                try database.run("DELETE FROM artwork WHERE title_key = ? AND user_locked = 0", [.text(newKey)])
+            }
+            try database.run("INSERT OR IGNORE INTO artwork (\(colList)) VALUES (\(placeholders))", values)
+            let changed = (try? database.scalarInt("SELECT changes()")) ?? 0
+            if changed <= 0 {
+                if let newlyCopiedURL { try? fileManager.removeItem(at: newlyCopiedURL) }
+                return recordsLocked([newKey])[newKey]?.userLocked == true ? .alreadyLocked : .skipped
+            }
+            if let existing {
+                removeFile(of: existing, except: copiedFileName)
+            }
+            return .copied
+        } catch {
+            if let newlyCopiedURL { try? fileManager.removeItem(at: newlyCopiedURL) }
+            throw error
+        }
+    }
+
+    private static func onlineMatchRecord(from row: [String: SQLiteValue]) -> OnlineMatchCacheRecord? {
+        guard let titleKey = row["title_key"]?.stringValue,
+              let kind = row["kind"]?.stringValue else { return nil }
+        let matchedYear: Int? = row["matched_year"].flatMap { value in
+            if case .null = value { return nil }
+            return value.intValue.map(Int.init)
+        }
+        return OnlineMatchCacheRecord(
+            titleKey: titleKey,
+            kind: kind,
+            provider: row["provider"]?.stringValue ?? "",
+            providerID: row["provider_id"]?.stringValue ?? "",
+            matchedTitle: row["matched_title"]?.stringValue ?? "",
+            matchedYear: matchedYear,
+            originalTitle: Self.nonEmpty(row["original_title"]?.stringValue),
+            contentFacts: PosterContentFacts.fromColumns(media: row["content_media"]?.stringValue, genres: row["content_genres"]?.stringValue),
+            posterPath: Self.nonEmpty(row["poster_path"]?.stringValue),
+            backdropPath: Self.nonEmpty(row["backdrop_path"]?.stringValue),
+            overview: Self.nonEmpty(row["overview"]?.stringValue),
+            originalLanguage: Self.nonEmpty(row["original_language"]?.stringValue),
+            unitRole: Self.nonEmpty(row["unit_role"]?.stringValue),
+            anchorKey: Self.nonEmpty(row["anchor_key"]?.stringValue),
+            isMiss: (row["is_miss"]?.intValue ?? 0) != 0,
+            fetchedAt: Date(timeIntervalSince1970: row["fetched_at"]?.doubleValue ?? 0),
+            expiresAt: Date(timeIntervalSince1970: row["expires_at"]?.doubleValue ?? 0)
+        )
     }
 
     // MARK: Manual placements

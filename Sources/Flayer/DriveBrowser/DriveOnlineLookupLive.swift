@@ -22,6 +22,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
     private struct LookupKey: Hashable {
         let query: DriveLookupQuery
         let language: String
+        let includeDetails: Bool
     }
 
     private struct SeasonKey: Hashable {
@@ -129,9 +130,19 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         self.clock = clock
         self.policyProvider = policyProvider
         self.seenGeneration = artworkStore?.currentGeneration ?? 0
+        if let artworkStore {
+            let provider = policyProvider
+            online?.attachConfigStore(artworkStore, canWrite: {
+                provider?().persistHistory ?? true
+            })
+        }
     }
 
     func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy) async -> DriveLookupOutcome {
+        await lookup(query, policy: policy, includeDetails: true)
+    }
+
+    func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome {
         guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
         guard let online, !online.isolated else { return .unavailable }
         let providers = online.providers()
@@ -139,7 +150,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         syncGeneration()
 
         let lang = TMDBDetailLanguage.interfaceCode(language())
-        let key = LookupKey(query: query, language: lang)
+        let key = LookupKey(query: query, language: lang, includeDetails: includeDetails)
         if let cached = lookupCache[key] {
             if cached.expiresAt == nil || cached.expiresAt! > clock() {
                 return cached.outcome
@@ -155,7 +166,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         let generation = currentGeneration
         let task = Task { [weak self] () -> DriveLookupOutcome in
             guard let self else { return .noMatch }
-            return await self.performLookup(query: query, lang: lang, policy: policy,
+            return await self.performLookup(query: query, lang: lang, includeDetails: includeDetails, policy: policy,
                                             online: online, providers: providers, generation: generation)
         }
         lookupTasks[key] = task
@@ -213,11 +224,13 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         }
 
         let generation = currentGeneration
-        let cacheKey = "drive/image/\(ref.provider)/\(url.absoluteString)"
-        if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache,
-           let file = cache.imageFile(key: cacheKey, generation: generation),
-           let data = try? Data(contentsOf: file), !data.isEmpty {
-            return data
+        let cacheKey = Self.sharedImageCacheKey(service: service, url: url)
+        let legacyCacheKey = "drive/image/\(ref.provider)/\(url.absoluteString)"
+        if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache {
+            if let file = cache.imageFile(key: cacheKey, generation: generation) ?? cache.imageFile(key: legacyCacheKey, generation: generation),
+               let data = try? Data(contentsOf: file), !data.isEmpty {
+                return data
+            }
         }
 
         if let running = imageTasks[ref] {
@@ -235,6 +248,231 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         if imageTasks[ref] == task { imageTasks[ref] = nil }
         guard effectiveAllowsLookup(passed: policy) else { return nil }
         return data
+    }
+
+    // MARK: - S3: Drive series detail unit resolution
+
+    func loadUnitOfflineState(for units: [TitleDetailDiscoveredUnit], anchorKey: String) async -> DriveUnitOfflineState {
+        guard let store = artworkStore, (!units.isEmpty || !anchorKey.isEmpty) else { return DriveUnitOfflineState() }
+        let drives = RemoteDriveRegistry.live
+        return await Task.detached(priority: .utility) {
+            var state = DriveUnitOfflineState()
+            if !anchorKey.isEmpty {
+                if let art = store.record(forKey: anchorKey), art.userLocked || art.source == .online, !art.providerID.isEmpty {
+                    state.anchorProvider = art.provider
+                    state.anchorProviderID = art.providerID
+                    state.anchorGenreIDs = art.contentFacts?.genreIDs ?? []
+                } else if let cached = store.onlineMatch(forKey: anchorKey, kind: "series") ?? store.onlineMatch(forKey: anchorKey, kind: "film"),
+                          !cached.isMiss, !cached.providerID.isEmpty {
+                    state.anchorProvider = cached.provider
+                    state.anchorProviderID = cached.providerID
+                    state.anchorGenreIDs = cached.contentFacts?.genreIDs ?? []
+                }
+            }
+            guard !units.isEmpty else { return state }
+            let paths = units.flatMap { unit in
+                unit.files.flatMap { $0.allURLs.compactMap { MediaLibrary.placementPath(for: $0, drives: drives) } }
+            }
+            state.placements = store.placements(forPaths: paths)
+            let keys = Array(Set(units.map(\.compositeKey).filter { !$0.isEmpty }))
+            state.artwork = store.records(forKeys: keys)
+            for unit in units where !unit.compositeKey.isEmpty {
+                let cacheKind = unit.classification == .episodeLike ? "series" : "film"
+                if let hit = store.onlineMatch(forKey: unit.compositeKey, kind: cacheKind) {
+                    state.cache[unit.compositeKey] = hit
+                } else if unit.classification == .filmLike, let fallbackHit = store.onlineMatch(forKey: unit.compositeKey, kind: "series") {
+                    state.cache[unit.compositeKey] = fallbackHit
+                } else if unit.classification == .episodeLike, let fallbackHit = store.onlineMatch(forKey: unit.compositeKey, kind: "film") {
+                    state.cache[unit.compositeKey] = fallbackHit
+                }
+                if case .ready(_, let url) = store.lookup(key: unit.compositeKey) {
+                    state.posterFiles[unit.compositeKey] = url
+                }
+            }
+            return state
+        }.value
+    }
+
+    func persistKnownUnitRoles(_ records: [OnlineMatchCacheRecord], policy: DrivePicturePolicy) async -> Bool {
+        guard effectivePersistHistory(passed: policy),
+              effectiveAllowsLookup(passed: policy),
+              let store = artworkStore, !records.isEmpty else { return false }
+        let generation = currentGeneration
+        return await Task.detached(priority: .utility) {
+            var wrote = false
+            for record in records {
+                guard store.currentGeneration == generation else { return false }
+                do {
+                    try store.saveOnlineMatch(record, ifGeneration: generation)
+                    wrote = true
+                } catch {
+                    return wrote
+                }
+            }
+            return wrote
+        }.value
+    }
+
+    func seriesMovieCandidates(
+        forAnchorTMDBID tmdbID: String,
+        seriesTitles: [String],
+        seriesYear: Int?,
+        seriesFacts: PosterContentFacts?,
+        policy: DrivePicturePolicy
+    ) async -> [TMDBMovieCandidate] {
+        guard effectiveAllowsLookup(passed: policy),
+              TMDBClient.validDetailProviderID(tmdbID),
+              !seriesTitles.isEmpty,
+              let online, !online.isolated else { return [] }
+        syncGeneration()
+        let generation = currentGeneration
+        let lang = TMDBDetailLanguage.interfaceCode(language())
+        let cacheKey = "series-movies/\(tmdbID)/\(lang)"
+        if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache,
+           let entry = cache.read([TMDBMovieCandidate].self, key: cacheKey, generation: generation),
+           entry.expiresAt > clock() {
+            return entry.value
+        }
+        guard let tmdb = online.tmdbClient(), tmdb.isAvailable else { return [] }
+        let maySend = makeMaySend(passed: policy)
+        do {
+            let candidates = try await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await tmdb.searchSeriesMovies(
+                    titles: seriesTitles,
+                    language: lang,
+                    seriesYear: seriesYear,
+                    seriesFacts: seriesFacts,
+                    isAllowed: maySend
+                )
+            }
+            guard !Task.isCancelled, effectiveAllowsLookup(passed: policy), generation == currentGeneration else {
+                return candidates
+            }
+            if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache {
+                let entry = TitleDetailCache.Entry(value: candidates, expiresAt: clock().addingTimeInterval(TitleDetailCache.lifetime))
+                if let data = try? JSONEncoder().encode(entry), tmdb.detailCacheDataIsSafe(data) {
+                    cache.write(data, key: cacheKey, extension: "json", generation: generation)
+                }
+            }
+            return candidates
+        } catch {
+            return []
+        }
+    }
+
+    func resolveUnitsOnline(
+        offline: SeriesUnitResolver.OfflineResolutionOutput,
+        anchor: SeriesUnitResolver.AnchorContext,
+        movieCandidates: [TMDBMovieCandidate],
+        movieDetails: [String: TMDBTitleDetails],
+        preloadedBangumiRelations: [BangumiRelatedSubject]?,
+        budget: UnitResolutionBudget,
+        policy: DrivePicturePolicy
+    ) async -> SeriesUnitResolver.OnlineResolutionOutput {
+        guard effectiveAllowsLookup(passed: policy),
+              !offline.needsCompositeSearch.isEmpty,
+              let online, !online.isolated else {
+            return SeriesUnitResolver.OnlineResolutionOutput()
+        }
+        syncGeneration()
+        let generation = currentGeneration
+        let tmdb = online.tmdbClient()
+        let bangumi = online.bangumiClient()
+        guard (tmdb?.isAvailable == true) || (bangumi?.isAvailable == true) else {
+            return SeriesUnitResolver.OnlineResolutionOutput()
+        }
+        let lang = TMDBDetailLanguage.interfaceCode(language())
+        let persist = effectivePersistHistory(passed: policy)
+        let maySend = makeMaySend(passed: policy)
+        let store = artworkStore
+        let fetchers = UnitResolverFetchers.live(
+            tmdb: tmdb,
+            bangumi: bangumi,
+            store: store,
+            language: lang,
+            generation: generation,
+            persistHistory: persist,
+            isAllowed: {
+                guard await maySend() else { return false }
+                if let store { return store.currentGeneration == generation }
+                return true
+            },
+            now: clock
+        )
+        return await ArtworkRequestLane.$current.withValue(.interactive) {
+            await SeriesUnitResolver.resolveOnline(
+                offline: offline,
+                anchor: anchor,
+                movieCandidates: movieCandidates,
+                movieDetails: movieDetails,
+                preloadedBangumiRelations: preloadedBangumiRelations,
+                fetchers: fetchers,
+                budget: budget,
+                classificationKnown: true
+            )
+        }
+    }
+
+    func relatedTVDetails(tvID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails? {
+        guard effectiveAllowsLookup(passed: policy),
+              TMDBClient.validDetailProviderID(tvID),
+              let online, !online.isolated,
+              let tmdb = online.tmdbClient(), tmdb.isAvailable else { return nil }
+        syncGeneration()
+        let lang = TMDBDetailLanguage.interfaceCode(language())
+        let res = await fetchTMDBDetails(tmdb: tmdb, media: .tv, providerID: tvID, lang: lang, policy: policy, generation: currentGeneration)
+        if case .details(let details) = res { return details }
+        return nil
+    }
+
+    func relatedTVSeason(tvID: String, seasonNumber: Int, originalLanguage: String?, policy: DrivePicturePolicy) async -> TMDBSeasonDetails? {
+        guard effectiveAllowsLookup(passed: policy),
+              TMDBClient.validDetailProviderID(tvID), seasonNumber >= 0,
+              let online, !online.isolated,
+              let tmdb = online.tmdbClient(), tmdb.isAvailable else { return nil }
+        syncGeneration()
+        let generation = currentGeneration
+        let lang = TMDBDetailLanguage.interfaceCode(language())
+        let cacheKey = "tv/\(tvID)/\(lang)/season/\(seasonNumber)"
+        if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache,
+           let entry = cache.read(TMDBSeasonDetails.self, key: cacheKey, generation: generation),
+           entry.expiresAt > clock() {
+            return entry.value
+        }
+        let maySend = makeMaySend(passed: policy)
+        do {
+            let details = try await ArtworkRequestLane.$current.withValue(.interactive) {
+                try await tmdb.seasonDetails(
+                    providerID: tvID,
+                    seasonNumber: seasonNumber,
+                    language: lang,
+                    originalLanguage: originalLanguage,
+                    isAllowed: maySend
+                )
+            }
+            if effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
+               generation == currentGeneration, let cache = artworkStore?.detailCache {
+                let entry = TitleDetailCache.Entry(value: details, expiresAt: clock().addingTimeInterval(TitleDetailCache.lifetime))
+                if let data = try? JSONEncoder().encode(entry), tmdb.detailCacheDataIsSafe(data) {
+                    cache.write(data, key: cacheKey, extension: "json", generation: generation)
+                }
+            }
+            return details
+        } catch {
+            return nil
+        }
+    }
+
+    func movieDetails(movieID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails? {
+        guard effectiveAllowsLookup(passed: policy),
+              TMDBClient.validDetailProviderID(movieID),
+              let online, !online.isolated,
+              let tmdb = online.tmdbClient(), tmdb.isAvailable else { return nil }
+        syncGeneration()
+        let lang = TMDBDetailLanguage.interfaceCode(language())
+        let res = await fetchTMDBDetails(tmdb: tmdb, media: .movie, providerID: movieID, lang: lang, policy: policy, generation: currentGeneration)
+        if case .details(let details) = res { return details }
+        return nil
     }
 
     // MARK: Internals
@@ -308,23 +546,86 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         }
     }
 
-    private func performLookup(query: DriveLookupQuery, lang: String, policy: DrivePicturePolicy,
+    private func performLookup(query: DriveLookupQuery, lang: String, includeDetails: Bool, policy: DrivePicturePolicy,
                                online: OnlineArtworkService, providers: [any ArtworkProvider],
                                generation: Int) async -> DriveLookupOutcome {
-        let key = LookupKey(query: query, language: lang)
+        let key = LookupKey(query: query, language: lang, includeDetails: includeDetails)
         let cacheKey = Self.lookupCacheKey(query: query, lang: lang)
+
+        // D5.2 read order: 1. user-locked artwork row -> 2. unexpired online artwork row -> 3. shared online_match_cache.
+        if effectiveAllowsLookup(passed: policy), let store = artworkStore {
+            let storedMatch = resolveFromSharedStore(query: query, store: store)
+            switch storedMatch {
+            case .miss:
+                if generation == currentGeneration {
+                    lookupCache[key] = CachedLookupEntry(outcome: .noMatch, expiresAt: nil)
+                }
+                return .noMatch
+            case .hit(var baseMatch, let cachedOrigLang):
+                var originalLang = cachedOrigLang
+                var detailsFailed = false
+                var detailsCancelled = false
+                if includeDetails, baseMatch.provider == ArtworkService.tmdb.rawValue,
+                   TMDBClient.validDetailProviderID(baseMatch.providerID),
+                   let tmdb = online.tmdbClient(), tmdb.isAvailable {
+                    let media: TMDBMediaType = baseMatch.hasEpisodeStills ? .tv : .movie
+                    let detailResult = await fetchTMDBDetails(tmdb: tmdb, media: media, providerID: baseMatch.providerID,
+                                                              lang: lang, policy: policy, generation: generation)
+                    guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
+                    switch detailResult {
+                    case .details(let details):
+                        baseMatch.details = details
+                        if let title = details.title, !title.isEmpty { baseMatch.title = title }
+                        if let overview = details.overview { baseMatch.overview = overview }
+                        if let orig = details.originalLanguage { originalLang = orig }
+                        if let poster = details.poster {
+                            baseMatch.poster = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "poster:" + poster.path)
+                        }
+                        if let backdrop = details.backdrop {
+                            baseMatch.backdrop = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "backdrop:" + backdrop.path)
+                        }
+                    case .failed:
+                        detailsFailed = true
+                    case .disabled:
+                        return .notAllowed
+                    case .cancelled:
+                        detailsCancelled = true
+                    }
+                }
+                if let originalLang { originalLanguages[baseMatch.providerID] = originalLang }
+                if generation == currentGeneration {
+                    if detailsFailed {
+                        let now = clock()
+                        lookupCache[key] = CachedLookupEntry(outcome: .matched(baseMatch),
+                                                             expiresAt: now.addingTimeInterval(Self.failureCacheLifetime))
+                        sweepFailureMemory(now: now)
+                    } else if !detailsCancelled {
+                        lookupCache[key] = CachedLookupEntry(outcome: .matched(baseMatch), expiresAt: nil)
+                    }
+                }
+                return .matched(baseMatch)
+            case .none:
+                break
+            }
+        }
+
         if effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
            let cache = artworkStore?.detailCache,
            let entry = cache.read(CachedMatch.self, key: cacheKey, generation: generation),
            entry.expiresAt > clock() {
             var match = entry.value.match
-            if match.details == nil, match.provider == ArtworkService.tmdb.rawValue,
+            if includeDetails, match.details == nil, match.provider == ArtworkService.tmdb.rawValue,
                TMDBClient.validDetailProviderID(match.providerID) {
                 let media: TMDBMediaType = match.hasEpisodeStills ? .tv : .movie
                 let sharedKey = Self.sharedTitleCacheKey(media: media, providerID: match.providerID, lang: lang)
                 if let cachedDetails = cache.read(TMDBTitleDetails.self, key: sharedKey, generation: generation),
                    cachedDetails.expiresAt > clock() {
                     match.details = cachedDetails.value
+                } else if let tmdb = online.tmdbClient(), tmdb.isAvailable {
+                    if case .details(let fetched) = await fetchTMDBDetails(tmdb: tmdb, media: media, providerID: match.providerID,
+                                                                           lang: lang, policy: policy, generation: generation) {
+                        match.details = fetched
+                    }
                 }
             }
             if let orig = entry.value.originalLanguage { originalLanguages[match.providerID] = orig }
@@ -332,9 +633,29 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             return .matched(match)
         }
 
-        // Pass strictly cleaned title, kind and local matching year (year stays local for candidate scoring and is never sent to providers).
+        // A1 + S4: route composite unit queries through the unified `SeriesUnitResolver` with enriched enclosing anchors
+        // so Series Page, Drive Detail Page, and Home share identical rules, cache writes, and zero-request reuse.
+        if let composite = query.composite {
+            return await performCompositeUnitLookup(
+                query: query,
+                composite: composite,
+                lang: lang,
+                includeDetails: includeDetails,
+                policy: policy,
+                online: online,
+                generation: generation
+            )
+        }
+
+        // Pass strictly cleaned title, optional alternate title, kind, composite context and local matching year.
         let guess: MediaKindGuess = query.kind == .series ? .series : .film
-        let artworkQuery = ArtworkQuery(title: query.title, year: query.year, kind: guess)
+        let artworkQuery = ArtworkQuery(
+            title: query.title,
+            alternateTitle: query.alternateTitle,
+            year: query.year,
+            kind: guess,
+            composite: query.composite
+        )
         let byIdentifier = Dictionary(uniqueKeysWithValues: providers.map { ($0.identifier, $0) })
         let ordered = ArtworkProviderChain.order(for: guess).compactMap { byIdentifier[$0] }
         let maySend = makeMaySend(passed: policy)
@@ -363,13 +684,22 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             guard let rawMatch else { continue }
             guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
 
-            var overview: String?
-            var posterRef: DriveArtworkRef? = DriveArtworkRef(provider: client.service.rawValue,
-                                                              id: "url:" + rawMatch.imageURL.absoluteString)
-            var backdropRef: DriveArtworkRef?
+            var overview: String? = rawMatch.overview
+            var posterPath = rawMatch.posterPath
+            var backdropPath = rawMatch.backdropPath
+            var posterRef: DriveArtworkRef? = if client.service == .tmdb, let p = posterPath, TMDBClient.validPosterPath(p) {
+                DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "poster:" + p)
+            } else {
+                DriveArtworkRef(provider: client.service.rawValue, id: "url:" + rawMatch.imageURL.absoluteString)
+            }
+            var backdropRef: DriveArtworkRef? = if client.service == .tmdb, let b = backdropPath, TMDBClient.validPosterPath(b) {
+                DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "backdrop:" + b)
+            } else {
+                nil
+            }
             var resolvedTitle = rawMatch.title
             var hasEpisodeStills = false
-            var originalLang: String?
+            var originalLang: String? = rawMatch.originalLanguage
             var fetchedDetails: TMDBTitleDetails?
             var detailsFailed = false
             var detailsCancelled = false
@@ -377,7 +707,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             if client.service == .tmdb, let tmdb = client as? TMDBClient {
                 let media: TMDBMediaType = rawMatch.contentFacts?.media ?? (query.kind == .series ? .tv : .movie)
                 hasEpisodeStills = (media == .tv)
-                if TMDBClient.validDetailProviderID(rawMatch.providerID) {
+                if includeDetails, TMDBClient.validDetailProviderID(rawMatch.providerID) {
                     let detailResult = await fetchTMDBDetails(tmdb: tmdb, media: media, providerID: rawMatch.providerID,
                                                               lang: lang, policy: policy, generation: generation)
                     guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
@@ -385,12 +715,14 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                     case .details(let details):
                         fetchedDetails = details
                         if let title = details.title, !title.isEmpty { resolvedTitle = title }
-                        overview = details.overview
-                        originalLang = details.originalLanguage
+                        if let detailOverview = details.overview { overview = detailOverview }
+                        if let detailOrig = details.originalLanguage { originalLang = detailOrig }
                         if let poster = details.poster {
+                            posterPath = poster.path
                             posterRef = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "poster:" + poster.path)
                         }
                         if let backdrop = details.backdrop {
+                            backdropPath = backdrop.path
                             backdropRef = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "backdrop:" + backdrop.path)
                         }
                     case .failed:
@@ -419,6 +751,28 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             )
             if let originalLang { originalLanguages[result.providerID] = originalLang }
             if generation == currentGeneration {
+                // D5.2: write automatic match to shared `online_match_cache` (only when history + online matching are on).
+                if !detailsCancelled, effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
+                   let store = artworkStore {
+                    let now = clock()
+                    let sharedRecord = OnlineMatchCacheRecord(
+                        titleKey: query.titleKey,
+                        kind: query.cacheKind,
+                        provider: rawMatch.provider,
+                        providerID: rawMatch.providerID,
+                        matchedTitle: resolvedTitle,
+                        matchedYear: resolvedYear,
+                        contentFacts: rawMatch.contentFacts,
+                        posterPath: posterPath ?? rawMatch.imageURL.absoluteString,
+                        backdropPath: backdropPath,
+                        overview: overview,
+                        originalLanguage: originalLang,
+                        isMiss: false,
+                        fetchedAt: now,
+                        expiresAt: now.addingTimeInterval(TitleDetailCache.lifetime)
+                    )
+                    try? store.saveOnlineMatch(sharedRecord, ifGeneration: generation)
+                }
                 if detailsFailed {
                     // pct:S-1: a transient details failure must NOT freeze a details-less TMDB match
                     // for 30 days on disk — keep it in memory for 60 s only so later lookups retry details.
@@ -428,7 +782,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                     sweepFailureMemory(now: now)
                 } else if !detailsCancelled {
                     lookupCache[key] = CachedLookupEntry(outcome: .matched(result), expiresAt: nil)
-                    if effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
+                    if includeDetails, effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
                        let cache = artworkStore?.detailCache {
                         let entry = TitleDetailCache.Entry(value: CachedMatch(result, originalLanguage: originalLang),
                                                            expiresAt: clock().addingTimeInterval(TitleDetailCache.lifetime))
@@ -449,9 +803,314 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             let now = clock()
             let expiry: Date? = sawTransportError ? now.addingTimeInterval(Self.failureCacheLifetime) : nil
             lookupCache[key] = CachedLookupEntry(outcome: .noMatch, expiresAt: expiry)
-            if sawTransportError { sweepFailureMemory(now: now) }
+            if sawTransportError {
+                sweepFailureMemory(now: now)
+            } else if effectivePersistHistory(passed: policy), let store = artworkStore {
+                // D5.5: persist genuine negative drive lookups with the same 30-day back-off as Home.
+                try? store.saveOnlineMatch(.miss(titleKey: query.titleKey, kind: query.cacheKind, now: now), ifGeneration: generation)
+            }
         }
         return .noMatch
+    }
+
+    /// Unified A1 + S4 unit lookup for composite Drive titles (`<anchor> <unit>`).
+    private func performCompositeUnitLookup(
+        query: DriveLookupQuery,
+        composite: CompositeTitleContext,
+        lang: String,
+        includeDetails: Bool,
+        policy: DrivePicturePolicy,
+        online: OnlineArtworkService,
+        generation: Int
+    ) async -> DriveLookupOutcome {
+        let key = LookupKey(query: query, language: lang, includeDetails: includeDetails)
+        let cacheKey = Self.lookupCacheKey(query: query, lang: lang)
+        let maySend = makeMaySend(passed: policy)
+        let persist = effectivePersistHistory(passed: policy)
+
+        let folderAnchor = composite.anchorTitles.first ?? ""
+        let storedAnchor = artworkStore?.storedAnchorMatch(enclosingTitle: folderAnchor, enclosingYear: composite.anchorYear)
+        let storedTitles = artworkStore?.storedAnchorTitles(enclosingTitle: folderAnchor, enclosingYear: composite.anchorYear) ?? []
+        var cachedAnchorDetails: TMDBTitleDetails?
+        if persist, let cache = artworkStore?.detailCache,
+           storedAnchor?.provider == ArtworkService.tmdb.rawValue,
+           let anchorID = storedAnchor?.providerID, TMDBClient.validDetailProviderID(anchorID) {
+            let media: TMDBMediaType = storedAnchor?.contentFacts?.media ?? .tv
+            let sharedKey = Self.sharedTitleCacheKey(media: media, providerID: anchorID, lang: lang)
+            if let entry = cache.read(TMDBTitleDetails.self, key: sharedKey, generation: generation),
+               entry.expiresAt > clock() {
+                cachedAnchorDetails = entry.value
+            }
+        }
+
+        let anchorTitle = cachedAnchorDetails?.title ?? storedAnchor?.title ?? storedTitles.first
+        let anchorOrigTitle = cachedAnchorDetails?.originalTitle ?? storedAnchor?.originalTitle
+        let anchorMedia: TMDBMediaType = storedAnchor?.contentFacts?.media ?? .tv
+        let anchorGenres = cachedAnchorDetails?.genres.map(\.id).isEmpty == false
+            ? (cachedAnchorDetails?.genres.map(\.id) ?? [])
+            : (storedAnchor?.contentFacts?.genreIDs ?? [])
+        let anchorSeriesKey = MediaTitleParser.titleKey(title: folderAnchor, year: composite.anchorYear)
+        let anchor = SeriesUnitResolver.AnchorContext(
+            seriesKey: anchorSeriesKey,
+            folderTitle: folderAnchor,
+            folderYear: composite.anchorYear,
+            tmdbTitle: anchorTitle,
+            tmdbOriginalTitle: anchorOrigTitle,
+            tmdbYear: TitleDetailFormat.year(of: cachedAnchorDetails?.releaseDate) ?? storedAnchor?.year,
+            tmdbSeasons: cachedAnchorDetails?.seasons ?? [],
+            anchorMedia: anchorMedia,
+            provider: storedAnchor?.provider,
+            tmdbID: storedAnchor?.provider == ArtworkService.tmdb.rawValue ? storedAnchor?.providerID : nil,
+            bangumiSubjectID: storedAnchor?.provider == ArtworkService.bangumi.rawValue ? storedAnchor?.providerID : nil,
+            genreIDs: anchorGenres,
+            collectionID: cachedAnchorDetails?.collectionID
+        )
+
+        let identity = MediaTitleParser.unitCompositeIdentity(
+            enclosingTitle: folderAnchor,
+            enclosingYear: composite.anchorYear,
+            subfolderName: composite.unitTitle
+        )
+        let unit = TitleDetailDiscoveredUnit(
+            key: identity?.unitTitle ?? composite.unitTitle,
+            folderName: identity?.unitTitle ?? composite.unitTitle,
+            folderURL: URL(fileURLWithPath: "/"),
+            isWeakUnit: identity?.isWeakUnit ?? (MediaTitleParser.weakUnitFolderLabel(composite.unitTitle) != nil),
+            compositeTitle: identity?.compositeTitle ?? query.title,
+            compositeKey: query.titleKey,
+            anchorTitle: folderAnchor,
+            anchorYear: composite.anchorYear,
+            roleWord: identity?.roleWord ?? UnitRoleWord.classify(composite.unitTitle),
+            files: [],
+            classification: query.kind == .series ? .episodeLike : .filmLike
+        )
+
+        let fetchers = UnitResolverFetchers.live(
+            tmdb: online.tmdbClient(),
+            bangumi: online.bangumiClient(),
+            store: artworkStore,
+            language: lang,
+            generation: generation,
+            persistHistory: persist,
+            preserveUnitRoleIfUnchangedProvider: true,
+            isAllowed: maySend,
+            now: clock
+        )
+        let outcome = await SeriesUnitResolver.resolveSingleUnit(
+            unit: unit,
+            anchor: anchor,
+            fetchers: fetchers,
+            classificationKnown: false
+        )
+        guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
+
+        let resolvedFields: (provider: String, providerID: String, title: String, year: Int?, media: TMDBMediaType, posterPath: String?, backdropPath: String?, overview: String?)?
+        switch outcome.resolution {
+        case .relatedTV(let prov, let id, let title, let year, let poster, let backdrop, let overview, _):
+            resolvedFields = (prov, id, title, year, .tv, poster, backdrop, overview)
+        case .filmMovie(let prov, let id, let title, let year, let poster, let backdrop, let overview, _):
+            resolvedFields = (prov, id, title, year, .movie, poster, backdrop, overview)
+        case .filmTV(let prov, let id, let title, let year, let poster, let backdrop, let overview, _):
+            resolvedFields = (prov, id, title, year, .tv, poster, backdrop, overview)
+        case .anchorSeason:
+            if let anchorID = anchor.tmdbID, !anchorID.isEmpty {
+                resolvedFields = (
+                    ArtworkService.tmdb.rawValue,
+                    anchorID,
+                    anchor.tmdbTitle ?? anchor.folderTitle,
+                    anchor.effectiveYear,
+                    .tv,
+                    cachedAnchorDetails?.poster?.path,
+                    cachedAnchorDetails?.backdrop?.path,
+                    cachedAnchorDetails?.overview
+                )
+            } else {
+                resolvedFields = nil
+            }
+        case .anchorSpecial, .excludedStandalone, .unmatched:
+            resolvedFields = nil
+        }
+
+        guard let resolved = resolvedFields else {
+            if generation == currentGeneration {
+                lookupCache[key] = CachedLookupEntry(outcome: .noMatch, expiresAt: nil)
+            }
+            return .noMatch
+        }
+
+        let isTMDB = resolved.provider == ArtworkService.tmdb.rawValue
+        var resolvedTitle = resolved.title
+        var overview = resolved.overview
+        var originalLang: String?
+        var posterRef: DriveArtworkRef? = resolved.posterPath.flatMap { path in
+            if isTMDB && TMDBClient.validPosterPath(path) {
+                return DriveArtworkRef(provider: resolved.provider, id: "poster:" + path)
+            }
+            return DriveArtworkRef(provider: resolved.provider, id: "url:" + path)
+        }
+        var backdropRef: DriveArtworkRef? = resolved.backdropPath.flatMap { path in
+            guard isTMDB && TMDBClient.validPosterPath(path) else { return nil }
+            return DriveArtworkRef(provider: resolved.provider, id: "backdrop:" + path)
+        }
+        var fetchedDetails: TMDBTitleDetails?
+        var detailsFailed = false
+        var detailsCancelled = false
+
+        if includeDetails, isTMDB, TMDBClient.validDetailProviderID(resolved.providerID),
+           let tmdb = online.tmdbClient(), tmdb.isAvailable {
+            let detailResult = await fetchTMDBDetails(
+                tmdb: tmdb,
+                media: resolved.media,
+                providerID: resolved.providerID,
+                lang: lang,
+                policy: policy,
+                generation: generation
+            )
+            guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
+            switch detailResult {
+            case .details(let details):
+                fetchedDetails = details
+                if let t = details.title, !t.isEmpty { resolvedTitle = t }
+                if let ov = details.overview { overview = ov }
+                if let orig = details.originalLanguage { originalLang = orig }
+                if let p = details.poster {
+                    posterRef = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "poster:" + p.path)
+                }
+                if let b = details.backdrop {
+                    backdropRef = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "backdrop:" + b.path)
+                }
+            case .failed:
+                detailsFailed = true
+            case .disabled:
+                return .notAllowed
+            case .cancelled:
+                detailsCancelled = true
+            }
+        }
+
+        let match = DriveLookupMatch(
+            titleKey: MediaTitleParser.titleKey(title: resolvedTitle, year: resolved.year),
+            provider: resolved.provider,
+            providerID: resolved.providerID,
+            title: resolvedTitle,
+            year: resolved.year,
+            overview: overview,
+            poster: posterRef,
+            backdrop: backdropRef,
+            hasEpisodeStills: isTMDB && resolved.media == .tv,
+            details: fetchedDetails
+        )
+        if let originalLang { originalLanguages[match.providerID] = originalLang }
+        if generation == currentGeneration {
+            if detailsFailed {
+                let now = clock()
+                lookupCache[key] = CachedLookupEntry(outcome: .matched(match), expiresAt: now.addingTimeInterval(Self.failureCacheLifetime))
+                sweepFailureMemory(now: now)
+            } else if !detailsCancelled {
+                lookupCache[key] = CachedLookupEntry(outcome: .matched(match), expiresAt: nil)
+                if includeDetails, persist, effectiveAllowsLookup(passed: policy),
+                   let cache = artworkStore?.detailCache {
+                    let entry = TitleDetailCache.Entry(value: CachedMatch(match, originalLanguage: originalLang),
+                                                       expiresAt: clock().addingTimeInterval(TitleDetailCache.lifetime))
+                    if let encoded = try? JSONEncoder().encode(entry),
+                       online.tmdbClient()?.detailCacheDataIsSafe(encoded) ?? true {
+                        cache.write(encoded, key: cacheKey, extension: "json", generation: generation)
+                    }
+                }
+            }
+        }
+        return .matched(match)
+    }
+
+    private enum SharedStoreLookup {
+        case hit(DriveLookupMatch, originalLanguage: String?)
+        case miss
+        case none
+    }
+
+    /// D5.2 read order across all surfaces: user-locked artwork row -> unexpired online artwork row -> online_match_cache.
+    private func resolveFromSharedStore(query: DriveLookupQuery, store: ArtworkStore) -> SharedStoreLookup {
+        let titleKey = query.titleKey
+        let alternateKind = query.cacheKind == "series" ? "film" : "series"
+        let cachedMeta = store.onlineMatch(forKey: titleKey, kind: query.cacheKind)
+            ?? (query.composite != nil ? store.onlineMatch(forKey: titleKey, kind: alternateKind) : nil)
+
+        // 1. User-locked online artwork row always wins.
+        if let record = store.record(forKey: titleKey), record.userLocked,
+           record.source == .online, !record.provider.isEmpty, !record.providerID.isEmpty {
+            let matchingCache = (cachedMeta?.isMiss == false && cachedMeta?.provider == record.provider && cachedMeta?.providerID == record.providerID) ? cachedMeta : nil
+            return .hit(Self.driveMatch(fromArtwork: record, query: query, extra: matchingCache), originalLanguage: matchingCache?.originalLanguage)
+        }
+
+        // 2. Unexpired online artwork row.
+        if case .ready(let record, _) = store.lookup(key: titleKey),
+           record.source == .online, !record.provider.isEmpty, !record.providerID.isEmpty {
+            let matchingCache = (cachedMeta?.isMiss == false && cachedMeta?.provider == record.provider && cachedMeta?.providerID == record.providerID) ? cachedMeta : nil
+            return .hit(Self.driveMatch(fromArtwork: record, query: query, extra: matchingCache), originalLanguage: matchingCache?.originalLanguage)
+        }
+
+        // 3. Shared online_match_cache (positive hit or persisted negative miss).
+        if let cached = cachedMeta {
+            if cached.isMiss { return .miss }
+            guard !cached.provider.isEmpty, !cached.providerID.isEmpty else { return .none }
+            let isTMDB = cached.provider == ArtworkService.tmdb.rawValue
+            let media: TMDBMediaType = cached.contentFacts?.media ?? (query.kind == .series ? .tv : .movie)
+            let posterRef: DriveArtworkRef? = cached.posterPath.flatMap { path in
+                if isTMDB && TMDBClient.validPosterPath(path) {
+                    return DriveArtworkRef(provider: cached.provider, id: "poster:" + path)
+                }
+                return DriveArtworkRef(provider: cached.provider, id: "url:" + path)
+            }
+            let backdropRef: DriveArtworkRef? = cached.backdropPath.flatMap { path in
+                guard isTMDB && TMDBClient.validPosterPath(path) else { return nil }
+                return DriveArtworkRef(provider: cached.provider, id: "backdrop:" + path)
+            }
+            let resolvedTitle = cached.matchedTitle.isEmpty ? query.title : cached.matchedTitle
+            let resolvedYear = cached.matchedYear ?? query.year
+            let match = DriveLookupMatch(
+                titleKey: MediaTitleParser.titleKey(title: resolvedTitle, year: resolvedYear),
+                provider: cached.provider,
+                providerID: cached.providerID,
+                title: resolvedTitle,
+                year: resolvedYear,
+                overview: cached.overview,
+                poster: posterRef,
+                backdrop: backdropRef,
+                hasEpisodeStills: isTMDB && media == .tv,
+                details: nil
+            )
+            return .hit(match, originalLanguage: cached.originalLanguage)
+        }
+        return .none
+    }
+
+    private static func driveMatch(fromArtwork record: ArtworkRecord, query: DriveLookupQuery, extra: OnlineMatchCacheRecord?) -> DriveLookupMatch {
+        let isTMDB = record.provider == ArtworkService.tmdb.rawValue
+        let media: TMDBMediaType = record.contentFacts?.media ?? (query.kind == .series ? .tv : .movie)
+        let resolvedTitle = record.matchedTitle ?? query.title
+        let resolvedYear = record.matchedYear ?? query.year
+        let posterRef: DriveArtworkRef? = extra?.posterPath.flatMap { path in
+            if isTMDB && TMDBClient.validPosterPath(path) {
+                return DriveArtworkRef(provider: record.provider, id: "poster:" + path)
+            }
+            return DriveArtworkRef(provider: record.provider, id: "url:" + path)
+        }
+        let backdropRef: DriveArtworkRef? = extra?.backdropPath.flatMap { path in
+            guard isTMDB && TMDBClient.validPosterPath(path) else { return nil }
+            return DriveArtworkRef(provider: record.provider, id: "backdrop:" + path)
+        }
+        return DriveLookupMatch(
+            titleKey: MediaTitleParser.titleKey(title: resolvedTitle, year: resolvedYear),
+            provider: record.provider,
+            providerID: record.providerID,
+            title: resolvedTitle,
+            year: resolvedYear,
+            overview: extra?.overview,
+            poster: posterRef,
+            backdrop: backdropRef,
+            hasEpisodeStills: isTMDB && media == .tv,
+            details: nil
+        )
     }
 
     private func fetchTMDBDetails(tmdb: TMDBClient, media: TMDBMediaType, providerID: String,
@@ -645,9 +1304,14 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         }
     }
 
+    /// Unified image cache key shared with `FlayerTitleDetailService` so each still/backdrop/poster downloads once (D5.5).
+    static func sharedImageCacheKey(service: ArtworkService, url: URL) -> String {
+        "online/image/\(service.rawValue)/\(url.absoluteString)"
+    }
+
     private static func lookupCacheKey(query: DriveLookupQuery, lang: String) -> String {
         let year = query.year.map(String.init) ?? "-"
-        return "drive/lookup/\(query.kind.rawValue)/\(lang)/\(query.title)/\(year)"
+        return "drive/lookup/v2/\(query.kind.rawValue)/\(lang)/\(query.title)/\(year)"
     }
 
     static func resolveImageURL(_ ref: DriveArtworkRef, service: ArtworkService) -> URL? {

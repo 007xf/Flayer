@@ -1,18 +1,34 @@
 import Foundation
 
+/// Request queue lane priority (D5.4): interactive page work (opened detail page search/details/season/poster)
+/// takes the next slot ahead of background work (off-screen stills, Home prefetch).
+public enum ArtworkRequestPriority: Int, Sendable, Equatable {
+    case background = 0
+    case interactive = 1
+}
+
+/// Task-local lane binding so an opened page's requests run in `.interactive` without threading priority through every API.
+public enum ArtworkRequestLane {
+    @TaskLocal public static var current: ArtworkRequestPriority = .background
+    /// Optional flight token so a coalesced background request can be promoted to `.interactive` when an interactive caller joins (N1).
+    @TaskLocal public static var priorityToken: UUID? = nil
+}
+
 public struct ArtworkHTTPRequest: Equatable, Sendable {
     public var service: ArtworkService
     public var url: URL
     public var method = "GET"
     public var headers: [String: String]
     public var body: Data?
-    /// A picture download (the larger body cap and the image host apply) rather than a JSON call.
+    /// A picture download (the larger body cap, dedicated CDN pool and image host apply) rather than a JSON API call.
     public var isImage: Bool
     /// Detail metadata uses exact API endpoints. A redirect must not carry its authenticated request elsewhere.
     public var followsRedirects: Bool
+    /// Explicit priority override; nil inherits `ArtworkRequestLane.current`.
+    public var priority: ArtworkRequestPriority?
 
     public init(service: ArtworkService, url: URL, method: String = "GET", headers: [String: String] = [:], body: Data? = nil,
-                isImage: Bool = false, followsRedirects: Bool = true) {
+                isImage: Bool = false, followsRedirects: Bool = true, priority: ArtworkRequestPriority? = nil) {
         self.service = service
         self.url = url
         self.method = method
@@ -20,6 +36,7 @@ public struct ArtworkHTTPRequest: Equatable, Sendable {
         self.body = body
         self.isImage = isImage
         self.followsRedirects = followsRedirects
+        self.priority = priority
     }
 }
 
@@ -105,8 +122,11 @@ public final class ArtworkRequestTally: @unchecked Sendable {
 
 /// The one queue every poster request goes through.
 ///
-/// - At most two requests per second per service (`minimumInterval` 0.5 s between the start of two requests).
-/// - At most `maximumInFlight` (3) requests at the same time over all services.
+/// - API requests: at most two requests per second for Bangumi/TVmaze (`minimumInterval` 0.5 s) and ten per second for
+///   TMDB (`tmdbMinimumInterval` 0.1 s), with at most `maximumInFlight` (3) API requests in flight overall.
+/// - Image CDN downloads (`isImage == true`): dedicated pool of `maximumImageInFlight` (6) concurrent requests with no
+///   API rate spacing.
+/// - Priority lanes: `.interactive` waiters always receive the next slot ahead of `.background` waiters.
 /// - A 429 or 503 backs the service off: no request goes to it until the pause has passed (the `Retry-After` value, at
 ///   most `maximumBackoff` = 10 minutes; without one 30 s, doubling for each answer in a row). While it is backed off
 ///   requests fail at once with `backedOff`; the title is not marked as a miss.
@@ -114,38 +134,92 @@ public final class ArtworkRequestTally: @unchecked Sendable {
 /// - Nothing is logged. The only record is a request counter per service.
 public actor ArtworkRequestQueue {
     public static let minimumInterval: TimeInterval = 0.5
+    public static let tmdbMinimumInterval: TimeInterval = 0.1
     public static let maximumInFlight = 3
+    public static let maximumImageInFlight = 6
     public static let maximumBackoff: TimeInterval = 600
     public static let defaultBackoff: TimeInterval = 30
+
+    private struct Waiter {
+        let id: UUID
+        let token: UUID?
+        let continuation: CheckedContinuation<Void, any Error>
+    }
 
     private let transport: any ArtworkTransport
     private let clock: any ArtworkClock
     private let isEnabled: @Sendable () -> Bool
     private let interval: TimeInterval
+    private let tmdbInterval: TimeInterval
     private let inFlightLimit: Int
+    private let imageInFlightLimit: Int
     private var nextSlot: [ArtworkService: Date] = [:]
     private var backoff: [ArtworkService: Date] = [:]
     private var streaks: [ArtworkService: Int] = [:]
     private var inFlight = 0
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var imageInFlight = 0
+    private var interactiveWaiting: [Waiter] = []
+    private var backgroundWaiting: [Waiter] = []
+    private var interactiveImageWaiting: [Waiter] = []
+    private var backgroundImageWaiting: [Waiter] = []
+    private var promotedTokens: Set<UUID> = []
     public private(set) var requestCounts: [ArtworkService: Int] = [:]
 
     public init(transport: any ArtworkTransport = BoundedArtworkTransport(), clock: any ArtworkClock = SystemArtworkClock(),
-                minimumInterval: TimeInterval = ArtworkRequestQueue.minimumInterval, maximumInFlight: Int = ArtworkRequestQueue.maximumInFlight,
+                minimumInterval: TimeInterval = ArtworkRequestQueue.minimumInterval,
+                tmdbMinimumInterval: TimeInterval? = nil,
+                maximumInFlight: Int = ArtworkRequestQueue.maximumInFlight,
+                maximumImageInFlight: Int = ArtworkRequestQueue.maximumImageInFlight,
                 isEnabled: @escaping @Sendable () -> Bool = { true }) {
         self.transport = transport
         self.clock = clock
         self.interval = minimumInterval
+        self.tmdbInterval = tmdbMinimumInterval ?? (minimumInterval == ArtworkRequestQueue.minimumInterval ? Self.tmdbMinimumInterval : minimumInterval)
         self.inFlightLimit = max(1, maximumInFlight)
+        self.imageInFlightLimit = max(1, maximumImageInFlight)
         self.isEnabled = isEnabled
     }
 
     public var totalRequests: Int { requestCounts.values.reduce(0, +) }
 
+    private func spacing(for service: ArtworkService) -> TimeInterval {
+        service == .tmdb ? tmdbInterval : interval
+    }
+
     /// Whether the service is backed off at the moment (for tests and for the interface).
     public func isBackedOff(_ service: ArtworkService) -> Bool {
         guard let until = backoff[service] else { return false }
         return until > clock.now()
+    }
+
+    /// Promotes any queued background waiters belonging to `token` into the `.interactive` lane and remembers
+    /// the promotion for subsequent requests under `token` (N1).
+    public func promote(token: UUID) {
+        promotedTokens.insert(token)
+        var promotedAPI: [Waiter] = []
+        backgroundWaiting.removeAll { waiter in
+            if waiter.token == token {
+                promotedAPI.append(waiter)
+                return true
+            }
+            return false
+        }
+        interactiveWaiting.append(contentsOf: promotedAPI)
+
+        var promotedImages: [Waiter] = []
+        backgroundImageWaiting.removeAll { waiter in
+            if waiter.token == token {
+                promotedImages.append(waiter)
+                return true
+            }
+            return false
+        }
+        interactiveImageWaiting.append(contentsOf: promotedImages)
+    }
+
+    /// Releases a finished flight's promotion token.
+    public func releasePromotion(token: UUID) {
+        promotedTokens.remove(token)
     }
 
     /// Sends a request and returns an answer with a 2xx status. Everything else is an error that names no address.
@@ -155,20 +229,42 @@ public actor ArtworkRequestQueue {
         guard ArtworkNetworkPolicy.permits(request.url, service: request.service, isImage: request.isImage) else { throw ArtworkOnlineError.hostNotAllowed }
         if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
         let service = request.service
-        var now = clock.now()
-        if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
-        let start = max(now, nextSlot[service] ?? now)
-        nextSlot[service] = start.addingTimeInterval(interval)
-        if start > now { try await clock.sleep(until: start) }
-        guard isEnabled() else { throw ArtworkOnlineError.disabled }
-        now = clock.now()
-        if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
-        await acquire()
-        defer { release() }
-        if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
-        try Task.checkCancellation()
-        guard isEnabled() else { throw ArtworkOnlineError.disabled }
+        let token = ArtworkRequestLane.priorityToken
+        let priority: ArtworkRequestPriority = {
+            if let explicit = request.priority { return explicit }
+            if let token, promotedTokens.contains(token) { return .interactive }
+            return ArtworkRequestLane.current
+        }()
         if let until = backoff[service], until > clock.now() { throw ArtworkOnlineError.backedOff }
+
+        if request.isImage {
+            try await acquireImage(priority: priority, token: token)
+            defer { releaseImage() }
+            if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
+            try Task.checkCancellation()
+            guard isEnabled() else { throw ArtworkOnlineError.disabled }
+            if let until = backoff[service], until > clock.now() { throw ArtworkOnlineError.backedOff }
+            return try await performSend(request, service: service)
+        } else {
+            try await acquireAPI(priority: priority, token: token)
+            defer { releaseAPI() }
+            try Task.checkCancellation()
+            guard isEnabled() else { throw ArtworkOnlineError.disabled }
+            var now = clock.now()
+            if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
+            let start = max(now, nextSlot[service] ?? now)
+            nextSlot[service] = start.addingTimeInterval(spacing(for: service))
+            if start > now { try await clock.sleep(until: start) }
+            if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
+            try Task.checkCancellation()
+            guard isEnabled() else { throw ArtworkOnlineError.disabled }
+            now = clock.now()
+            if let until = backoff[service], until > now { throw ArtworkOnlineError.backedOff }
+            return try await performSend(request, service: service)
+        }
+    }
+
+    private func performSend(_ request: ArtworkHTTPRequest, service: ArtworkService) async throws -> ArtworkHTTPResponse {
         requestCounts[service, default: 0] += 1
         ArtworkRequestTally.current?.add(service)
         let response = try await transport.send(request)
@@ -202,12 +298,85 @@ public actor ArtworkRequestQueue {
         return min(maximumBackoff, defaultBackoff * pow(2, Double(min(streak, 5))))
     }
 
-    private func acquire() async {
+    private func acquireAPI(priority: ArtworkRequestPriority, token: UUID?) async throws {
         if inFlight < inFlightLimit { inFlight += 1; return }
-        await withCheckedContinuation { waiting.append($0) }   // the slot is handed over by release()
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : .background
+                let waiter = Waiter(id: id, token: token, continuation: continuation)
+                if effective == .interactive {
+                    interactiveWaiting.append(waiter)
+                } else {
+                    backgroundWaiting.append(waiter)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id, isImage: false) }
+        }
     }
 
-    private func release() {
-        if waiting.isEmpty { inFlight -= 1 } else { waiting.removeFirst().resume() }
+    private func releaseAPI() {
+        if !interactiveWaiting.isEmpty {
+            interactiveWaiting.removeFirst().continuation.resume()
+        } else if !backgroundWaiting.isEmpty {
+            backgroundWaiting.removeFirst().continuation.resume()
+        } else {
+            inFlight -= 1
+        }
+    }
+
+    private func acquireImage(priority: ArtworkRequestPriority, token: UUID?) async throws {
+        if imageInFlight < imageInFlightLimit { imageInFlight += 1; return }
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : .background
+                let waiter = Waiter(id: id, token: token, continuation: continuation)
+                if effective == .interactive {
+                    interactiveImageWaiting.append(waiter)
+                } else {
+                    backgroundImageWaiting.append(waiter)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id, isImage: true) }
+        }
+    }
+
+    private func releaseImage() {
+        if !interactiveImageWaiting.isEmpty {
+            interactiveImageWaiting.removeFirst().continuation.resume()
+        } else if !backgroundImageWaiting.isEmpty {
+            backgroundImageWaiting.removeFirst().continuation.resume()
+        } else {
+            imageInFlight -= 1
+        }
+    }
+
+    private func cancelWaiter(id: UUID, isImage: Bool) {
+        if isImage {
+            if let idx = interactiveImageWaiting.firstIndex(where: { $0.id == id }) {
+                interactiveImageWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            } else if let idx = backgroundImageWaiting.firstIndex(where: { $0.id == id }) {
+                backgroundImageWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            }
+        } else {
+            if let idx = interactiveWaiting.firstIndex(where: { $0.id == id }) {
+                interactiveWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            } else if let idx = backgroundWaiting.firstIndex(where: { $0.id == id }) {
+                backgroundWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            }
+        }
     }
 }

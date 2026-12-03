@@ -3200,7 +3200,19 @@
   "位于第 %@ 集之后": "nach Folge %@",
   "清除全部手动归类？": "Alle manuellen Zuordnungen löschen?",
   "所有手动归类以及手动匹配的特别篇与电影记录都会被删除，并将恢复自动判断。此操作无法撤销。": "Alle manuellen Zuordnungen sowie manuell ausgewählte Zuordnungen für Spezialfolgen und Filme werden gelöscht und die automatische Zuordnung wird wiederhergestellt. Dies kann nicht rückgängig gemacht werden.",
-  "无法清除手动归类": "Manuelle Zuordnungen konnten nicht gelöscht werden"
+  "无法清除手动归类": "Manuelle Zuordnungen konnten nicht gelöscht werden",
+  "关联剧集": "Verwandte Serie",
+  "关联剧集 · %@ · %@ 集": "Verwandte Serie · %@ · %@ Folgen",
+  "打开单独页面": "Eigene Seite öffnen",
+  "打开单独页面，%@": "Eigene Seite öffnen, %@",
+  "还没有「%@」的在线资料。": "Noch keine Online-Angaben zu „%@“.",
+  "这一组没有单独的海报，显示的是剧集的": "Diese Gruppe hat kein eigenes Poster – es wird das der Serie gezeigt",
+  "%@ 部分": "Teile: %@",
+  "%@ 个部分": "Teile: %@",
+  "缺 %@ 部分": "Fehlende Teile: %@",
+  "播放部分": "Teil wiedergeben",
+  "第 %@ 部分": "Teil %@",
+  "第 %@ 部分 · %@": "Teil %@ · %@"
  },
  "catalog": {
   "打开文件...": "Dateien öffnen…",

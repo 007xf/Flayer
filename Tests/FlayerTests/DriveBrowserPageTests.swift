@@ -1179,7 +1179,11 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         clock.advance(seconds: 30)
         picSleeper.fireAll(matching: .seconds(30))
         await picSleeper.waitForExactActiveCount(0, matching: .seconds(30))
-        try await yieldUntil { aModel1.state.isFinal && aModel2.state.isFinal && state.showsReadingDone }
+        try await yieldUntil {
+            aModel1.state.isFinal && aModel2.state.isFinal
+                && state.pictureStatus.driveReadsFinished == 2
+                && state.showsReadingDone
+        }
         #expect(state.pictureStatus.readFailures == DrivePictureFailureCounts(timedOut: 1, noData: 1))
         let footnoteA = try #require(DriveFootnote.text(provider: nil, status: state.pictureStatus, showsDone: state.showsReadingDone))
         #expect(footnoteA.contains(DriveFootnote.failureSummary(state.pictureStatus.readFailures) ?? "missing"))

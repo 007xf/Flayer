@@ -30,6 +30,7 @@ public enum SeriesFilmRules {
         "torrent", "torrents", "bt", "pt", "nas", "dav", "webdav",
         "home", "user", "users", "volume", "volumes", "root",
         "newfolder", "untitledfolder", "inbox", "unsorted", "misc", "other", "others", "collection", "collections",
+        "clip", "clips", "recording", "recordings", "screenshot", "screenshots",
         "下载", "桌面", "文稿", "文档", "视频", "影片", "电影", "剧集", "电视剧", "连续剧",  // l10n-ignore: folder vocabulary, never shown
         "美剧", "日剧", "韩剧", "英剧", "国产剧", "港剧", "台剧",  // l10n-ignore: folder vocabulary, never shown
         "动漫", "动画", "番剧", "追番", "新番", "完结番",  // l10n-ignore: folder vocabulary, never shown
@@ -66,6 +67,16 @@ public enum SeriesFilmRules {
         if isFilmsFolderName(trimmed) || MediaTitleParser.seasonNumber(ofFolderName: trimmed) != nil {
             return true
         }
+        return isStopContainerFolderName(trimmed)
+    }
+
+    /// True when `rawName` is a stop container folder during upward path walking (`Downloads`, `Desktop`, `Documents`,
+    /// `Users`, `Volumes`, `TV`, `动漫`, `下载`, `Clips`, `dav`, etc.). Excludes transparent season/films folders.
+    public static func isStopContainerFolderName(_ rawName: String) -> Bool {
+        let trimmed = rawName.precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "\u{3000}", with: " ")  // l10n-ignore: ideographic space normalization, never shown
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "/" else { return true }
         let compact = compactFoldedName(trimmed)
         guard !compact.isEmpty else { return true }
         return genericContainerFolderNames.contains(compact)
@@ -187,6 +198,43 @@ public enum SeriesFilmRules {
         return seriesRootKeys.contains(directoryKey(for: seriesRoot))
     }
 
+    /// Extended Rule A (D2.5): true when `fileURL` sits directly inside a named subfolder (not a season, specials,
+    /// ancillary, generic, weak-unit, or year-tagged standalone folder) that sits directly inside one of `seriesRootKeys`.
+    public static func isFileDirectlyInNamedSubfolder(fileURL: URL, seriesRootKeys: Set<String>) -> Bool {
+        guard !seriesRootKeys.isEmpty,
+              let subfolder = parentDirectory(of: fileURL),
+              let seriesRoot = parentDirectory(of: subfolder),
+              seriesRootKeys.contains(directoryKey(for: seriesRoot)) else {
+            return false
+        }
+        let name = MediaTitleParser.trimFolderName(subfolder.lastPathComponent)
+        guard !name.isEmpty, name != "/",
+              MediaTitleParser.seasonNumber(ofFolderName: name) == nil,
+              !isFilmsFolderName(name),
+              !isAncillarySeriesSubfolderName(name),
+              !isStopContainerFolderName(name),
+              MediaTitleParser.weakUnitFolderLabel(name) == nil,
+              !MediaTitleParser.isQualityOrReleaseOnlyFolder(name) else {
+            return false
+        }
+        // A subfolder carrying its own year is treated as a standalone dated film folder, not a unit of the enclosing folder.
+        let parsedSub = MediaTitleParser.parse(name: name, isFolder: true)
+        return !parsedSub.title.isEmpty && parsedSub.year == nil
+    }
+
+    /// True when `fileURL` sits directly inside a weak unit subfolder (`0`, `2`, `II`, …) directly inside one of
+    /// `seriesRootKeys`. Used by Home's Rule A fold ONLY when the series page explicitly persisted `unit_role == "film"` (S3).
+    public static func isFileDirectlyInWeakUnitSubfolder(fileURL: URL, seriesRootKeys: Set<String>) -> Bool {
+        guard !seriesRootKeys.isEmpty,
+              let subfolder = parentDirectory(of: fileURL),
+              let seriesRoot = parentDirectory(of: subfolder),
+              seriesRootKeys.contains(directoryKey(for: seriesRoot)) else {
+            return false
+        }
+        let name = MediaTitleParser.trimFolderName(subfolder.lastPathComponent)
+        return !name.isEmpty && MediaTitleParser.weakUnitFolderLabel(name) != nil
+    }
+
     /// Base title key without any `|YYYY` or `#film` suffix.
     public static func baseKey(of key: String) -> String {
         var work = key
@@ -212,7 +260,7 @@ public enum SeriesFilmRules {
     )
     private static let boundaryPunctuation = Set(":：-–—·・/／(（[【「『~～,，")  // l10n-ignore: punctuation delimiters
 
-    /// Evaluates Rule B (matched-title prefix + boundary) together with Guards 4, 5, and 6.
+    /// Evaluates Rule B (matched-title prefix + boundary) together with Guards 4, 5, 6, and 6b (D3.2).
     public static func matchesSeriesByTitle(
         filmTitle: String,
         filmYear: Int?,
@@ -221,6 +269,10 @@ public enum SeriesFilmRules {
         seriesYear: Int?,
         seriesFacts: PosterContentFacts?
     ) -> Bool {
+        // Guard 6b (D3.2): a TV series match is never a film.
+        if filmFacts?.media == .tv {
+            return false
+        }
         // Guard 5: year plausibility (when both years are known, film >= series - 1).
         if let fYear = filmYear, let sYear = seriesYear, fYear < sYear - 1 {
             return false
@@ -388,13 +440,20 @@ public enum SeriesFilmRules {
         if !outsideBrackets.isEmpty {
             // Non-bracket text exists (e.g. `[VCB-Studio] X Movie 01 [1080p]`): parse `outsideBrackets` first
             // so MediaTitleParser does not strip a trailing installment number (`01`) as an episode number.
-            let (outsidePart, outsideSub) = extractLeadingPartAndSubtitle(outsideBrackets, seriesTitles: seriesTitles)
-            if let outsidePart { partNumber = outsidePart }
-            if let outsideSub, !outsideSub.isEmpty { subtitle = outsideSub }
+            let outsideIsOpaqueDigits = outsideBrackets.allSatisfy({ $0.isASCII && $0.isNumber })
+            if !outsideIsOpaqueDigits {
+                let (outsidePart, outsideSub) = extractLeadingPartAndSubtitle(outsideBrackets, seriesTitles: seriesTitles)
+                if let outsidePart { partNumber = outsidePart }
+                if let outsideSub, !outsideSub.isEmpty { subtitle = outsideSub }
+            }
 
             let parsed = MediaTitleParser.parse(url: url)
             if partNumber == nil, let p = parsed.part { partNumber = p }
-            if partNumber == nil || subtitle == nil, !parsed.title.isEmpty {
+            if subtitle == nil, let sub = parsed.subfolderTitle, !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
+                subtitle = sub
+            }
+            if partNumber == nil || subtitle == nil, !parsed.title.isEmpty,
+               !parsed.title.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 let (parsedPart, cleanedSub) = extractLeadingPartAndSubtitle(parsed.title, seriesTitles: seriesTitles)
                 if partNumber == nil, let parsedPart { partNumber = parsedPart }
                 if subtitle == nil, let cleanedSub, !cleanedSub.isEmpty { subtitle = cleanedSub }
@@ -467,8 +526,11 @@ public enum SeriesFilmRules {
         if subtitle == nil || partNumber == nil {
             let parsed = MediaTitleParser.parse(url: url)
             if partNumber == nil, let parsedPart = parsed.part { partNumber = parsedPart }
-            let candidate = !parsed.title.isEmpty ? parsed.title : outsideBrackets
-            if !candidate.isEmpty {
+            if subtitle == nil, let sub = parsed.subfolderTitle, !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
+                subtitle = sub
+            }
+            let candidate = !parsed.title.isEmpty ? parsed.title : (outsideBrackets.allSatisfy({ $0.isASCII && $0.isNumber }) ? "" : outsideBrackets)
+            if !candidate.isEmpty, !candidate.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 let (parsedPart, cleanedSub) = extractLeadingPartAndSubtitle(candidate, seriesTitles: seriesTitles)
                 if partNumber == nil, let parsedPart { partNumber = parsedPart }
                 if subtitle == nil, let cleanedSub, !cleanedSub.isEmpty { subtitle = cleanedSub }
@@ -586,9 +648,282 @@ public enum SeriesFilmRules {
             || (0x20000...0x2FA1F).contains(scalar.value)
     }
 
-    private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+    fileprivate static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
         isIdeograph(scalar)
             || (0x3040...0x30FF).contains(scalar.value)
             || (0xAC00...0xD7AF).contains(scalar.value)
+    }
+}
+
+// MARK: - Composite Title Acceptance Rule (D2.4)
+
+/// Anchor + unit context carried by queries whose title was composed from an enclosing series folder and a subfolder
+/// (`时轨之门 0`, `时轨之门 雾港的回声`, `时轨之门 静默星图的计算`). Enforces the strict D2.4 acceptance rule across
+/// Home, Drive Browser, and Series Page unit resolution.
+public struct CompositeTitleContext: Hashable, Sendable {
+    public var anchorTitles: [String]
+    public var anchorYear: Int?
+    public var unitTitle: String
+
+    public init(anchorTitles: [String], anchorYear: Int? = nil, unitTitle: String) {
+        self.anchorTitles = anchorTitles
+        self.anchorYear = anchorYear
+        self.unitTitle = unitTitle
+    }
+
+    public init?(parsed: ParsedMediaTitle) {
+        guard let anchor = parsed.enclosingSeriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !anchor.isEmpty,
+              let unit = parsed.subfolderTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !unit.isEmpty else { return nil }
+        self.anchorTitles = [anchor]
+        self.anchorYear = parsed.enclosingSeriesYear
+        self.unitTitle = unit
+    }
+
+    /// Shared S4 helper called by Home, Drive Browser, and Series Page: enriches a composite query's
+    /// `anchorTitles` with stored match titles (`matched_title`, `original_title`) for the enclosing series folder.
+    public static func enriched(
+        for parsed: ParsedMediaTitle,
+        store: ArtworkStore?,
+        extraAnchorTitles: [String] = []
+    ) -> CompositeTitleContext? {
+        guard var context = CompositeTitleContext(parsed: parsed) else { return nil }
+        let stored = store?.storedAnchorTitles(
+            enclosingTitle: parsed.enclosingSeriesTitle ?? "",
+            enclosingYear: parsed.enclosingSeriesYear
+        ) ?? []
+        var seen = Set(context.anchorTitles.map(ArtworkTitleMatcher.normalize))
+        for raw in stored + extraAnchorTitles {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let norm = ArtworkTitleMatcher.normalize(trimmed)
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                context.anchorTitles.append(trimmed)
+            }
+        }
+        return context
+    }
+}
+
+/// D2.4 acceptance rule for composite titles (`<anchor> <unit>`) on Home, Drive Browser, and Series Page.
+/// Never uses fuzzy similarity ratios or suffix overlap; never accepts a candidate equal to the anchor itself.
+public enum CompositeTitleRule {
+    public enum MatchQuality: Int, Comparable, Sendable {
+        case contained = 1
+        case prefix = 2
+        case exact = 3
+
+        public static func < (lhs: MatchQuality, rhs: MatchQuality) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    private static let leadingTheatricalCompactPrefixes: [String] = [
+        "剧场版", "电影版", "映画", "themovie", "movie"  // l10n-ignore: title matching vocabulary, never shown
+    ]
+
+    /// Width-folds, case-folds, Traditional->Simplified folds, strips Latin diacritics, and drops spaces & punctuation.
+    public static func normalize(_ text: String) -> String {
+        let stripped = ArtworkTitleMatcher.stripTrailingYear(text)
+        let folded = SeriesFilmRules.foldForComparison(stripped)
+        var out = ""
+        out.reserveCapacity(folded.count)
+        for ch in folded where ch.isLetter || ch.isNumber {
+            out.append(ch)
+        }
+        return out
+    }
+
+    public static func accepts(
+        anchorTitles: [String],
+        anchorYear: Int?,
+        unitTitle: String,
+        candidateNames: [String],
+        candidateYear: Int?
+    ) -> Bool {
+        evaluate(
+            anchorTitles: anchorTitles,
+            anchorYear: anchorYear,
+            unitTitle: unitTitle,
+            candidateNames: candidateNames,
+            candidateYear: candidateYear
+        ) != nil
+    }
+
+    public static func evaluate(
+        anchorTitles: [String],
+        anchorYear: Int?,
+        unitTitle: String,
+        candidateNames: [String],
+        candidateYear: Int?
+    ) -> MatchQuality? {
+        if let anchorYear, let candidateYear, candidateYear < anchorYear - 1 {
+            return nil
+        }
+        let normUnit = normalize(unitTitle)
+        guard !normUnit.isEmpty else { return nil }
+
+        let normAnchors = Array(Set(anchorTitles.map(normalize).filter { !$0.isEmpty }))
+            .sorted { $0.count > $1.count }
+        guard !normAnchors.isEmpty else { return nil }
+
+        let normCandidateNames = candidateNames.map(normalize).filter { !$0.isEmpty }
+        guard !normCandidateNames.isEmpty else { return nil }
+
+        // Never accept a result whose title equals the anchor itself (`时轨之门 0` must never resolve to `时轨之门`).
+        if normCandidateNames.contains(where: { normAnchors.contains($0) }) {
+            return nil
+        }
+
+        let isWeakUnit = MediaTitleParser.weakUnitFolderLabel(unitTitle) != nil
+        let weakUnitNumber = MediaTitleParser.weakUnitNumericValue(unitTitle)
+        let weakUnitForms: [(norm: String, isDigits: Bool)] = {
+            var forms: [(String, Bool)] = [(normUnit, normUnit.allSatisfy { $0.isASCII && $0.isNumber })]
+            if let n = weakUnitNumber, n >= 2, let roman = MediaTitleParser.romanNumeral(for: n)?.lowercased() {
+                let digitStr = String(n)
+                if !forms.contains(where: { $0.0 == digitStr }) { forms.append((digitStr, true)) }
+                if !forms.contains(where: { $0.0 == roman }) { forms.append((roman, false)) }
+            }
+            return forms
+        }()
+        var cjkCount = 0
+        var latinCount = 0
+        for scalar in normUnit.unicodeScalars {
+            if SeriesFilmRules.isCJK(scalar) { cjkCount += 1 }
+            else if scalar.value < 0x0250, CharacterSet.alphanumerics.contains(scalar) { latinCount += 1 }
+        }
+        let hasSubstantialLength = (cjkCount >= 3 || latinCount >= 4)
+
+        let spacedAnchors = anchorTitles
+            .map { SeriesFilmRules.foldPreservingRomanBoundary(ArtworkTitleMatcher.stripTrailingYear($0)) }
+            .filter { !$0.isEmpty }
+            .sorted { $0.count > $1.count }
+
+        var best: MatchQuality?
+        func record(_ q: MatchQuality) {
+            if let existing = best {
+                if q > existing { best = q }
+            } else {
+                best = q
+            }
+        }
+
+        for rawName in candidateNames {
+            let strippedRaw = ArtworkTitleMatcher.stripTrailingYear(rawName)
+            let normFull = normalize(strippedRaw)
+            guard !normFull.isEmpty else { continue }
+
+            var forms = [normFull]
+            for prefix in leadingTheatricalCompactPrefixes where normFull.hasPrefix(prefix) && normFull.count > prefix.count {
+                forms.append(String(normFull.dropFirst(prefix.count)))
+            }
+
+            for form in forms {
+                for normAnchor in normAnchors {
+                    guard form.hasPrefix(normAnchor) else { continue }
+                    let tail = String(form.dropFirst(normAnchor.count))
+                    guard !tail.isEmpty else { continue }
+                    if weakUnitForms.contains(where: { tail == $0.norm }) {
+                        record(.exact)
+                        continue
+                    }
+                    if isWeakUnit {
+                        for formEntry in weakUnitForms where tail.hasPrefix(formEntry.norm) {
+                            if hasWeakUnitBoundary(rawName: strippedRaw, spacedAnchors: spacedAnchors, normTail: tail, normUnit: formEntry.norm, isDigitsUnit: formEntry.isDigits) {
+                                record(.prefix)
+                            }
+                        }
+                    }
+                    if hasSubstantialLength, tail.contains(normUnit) {
+                        record(.contained)
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    private static func hasWeakUnitBoundary(
+        rawName: String,
+        spacedAnchors: [String],
+        normTail: String,
+        normUnit: String,
+        isDigitsUnit: Bool
+    ) -> Bool {
+        let rest = normTail.dropFirst(normUnit.count)
+        guard let nextCompact = rest.first else { return true }
+        if isDigitsUnit {
+            // Digit boundary: `"0"` matches `"0: ..."` / `"0剧场版"` but NEVER `"01"` or `"00"`.
+            return !(nextCompact.isASCII && nextCompact.isNumber)
+        }
+        // Roman numeral boundary: check the spaced folded tail so `"II: Rebellion"` passes while `"III"` fails.
+        let spaced = SeriesFilmRules.foldPreservingRomanBoundary(rawName)
+        let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":：-–—·・/／~～,，(（[【「『"))  // l10n-ignore: delimiters
+        for anchor in spacedAnchors {
+            if let range = spaced.range(of: anchor) {
+                let rawTail = String(spaced[range.upperBound...]).trimmingCharacters(in: delimiters)
+                if rawTail.hasPrefix(normUnit) {
+                    let after = rawTail.dropFirst(normUnit.count)
+                    guard let ch = after.first else { return true }
+                    return !(ch.isASCII && ch.isLetter)
+                }
+            }
+        }
+        return !(nextCompact.isASCII && nextCompact.isLetter)
+    }
+}
+
+// MARK: - Role-Word Unit Vocabulary (Addendum A3)
+
+/// Relation role words where a subfolder name describes its relation to the anchor series rather than a title (A3).
+public enum UnitRoleWord: String, Hashable, Sendable {
+    case specials
+    case prequel
+    case sequel
+    case sideStory
+    case recap
+
+    private static let specialsWords: Set<String> = [
+        "special", "specials", "sp", "sps", "ova", "ovas", "oad", "oads",
+        "特别篇", "特典", "番外", "番外篇"  // l10n-ignore: folder vocabulary, never shown
+    ]
+    private static let prequelWords: Set<String> = [
+        "前传", "前篇", "前章", "前日谈", "prequel"  // l10n-ignore: folder vocabulary, never shown
+    ]
+    private static let sequelWords: Set<String> = [
+        "后传", "续篇", "续集", "续章", "新篇", "新章", "后篇", "完结篇", "终章", "最终章", "sequel"  // l10n-ignore: folder vocabulary, never shown
+    ]
+    private static let sideStoryWords: Set<String> = [
+        "外传", "别传", "衍生", "spin-off", "spinoff", "gaiden"  // l10n-ignore: folder vocabulary, never shown
+    ]
+    private static let recapWords: Set<String> = [
+        "总集篇", "recap"  // l10n-ignore: folder vocabulary, never shown
+    ]
+
+    /// Normalizes (trim, width-fold, Traditional -> Simplified, lowercase) and matches the whole folder name.
+    public static func classify(_ rawFolderName: String) -> UnitRoleWord? {
+        let trimmed = rawFolderName
+            .precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "\u{3000}", with: " ")  // l10n-ignore: ideographic space normalization, never shown
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let folded = SeriesFilmRules.foldForComparison(trimmed)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        if specialsWords.contains(folded) { return .specials }
+        if prequelWords.contains(folded) { return .prequel }
+        if sequelWords.contains(folded) { return .sequel }
+        if sideStoryWords.contains(folded) { return .sideStory }
+        if recapWords.contains(folded) { return .recap }
+        return nil
+    }
+
+    /// Bangumi `GET /v0/subjects/{id}/subjects` `relation` values matching this role word (A3).
+    public var bangumiRelationValues: Set<String> {
+        switch self {
+        case .prequel: return ["前传"]  // l10n-ignore: Bangumi API relation value
+        case .sequel: return ["续集"]  // l10n-ignore: Bangumi API relation value
+        case .sideStory, .specials: return ["番外篇", "衍生"]  // l10n-ignore: Bangumi API relation values
+        case .recap: return ["总集篇"]  // l10n-ignore: Bangumi API relation value
+        }
     }
 }

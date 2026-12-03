@@ -75,9 +75,16 @@ public struct HomeMediaRow: Equatable, Sendable {
     public var identity: HomeIdentity?
     /// Per-file manual placement override from `media_placement`, if any.
     public var placement: MediaPlacementRecord?
+    /// Unit role persisted in `online_match_cache` by the unified unit resolver (`"film"`, `"series"`, `"season:<N>"`) (N3, A2).
+    public var unitRole: String?
+    /// Anchor series key persisted in `online_match_cache` when `unitRole == "season:<N>"` (A2).
+    public var unitAnchorKey: String?
+    /// Matched TMDB media (`movie` / `tv`) persisted in `online_match_cache` (used as fallback when `artwork.content_media` is absent, B1).
+    public var unitContentMedia: TMDBMediaType?
 
     public init(mediaID: Int64, url: URL, libraryTitle: String = "", duration: Double = 0, lastPlayed: Date, resumePosition: Double = 0,
-                watched: Bool = false, identity: HomeIdentity? = nil, placement: MediaPlacementRecord? = nil) {
+                watched: Bool = false, identity: HomeIdentity? = nil, placement: MediaPlacementRecord? = nil,
+                unitRole: String? = nil, unitAnchorKey: String? = nil, unitContentMedia: TMDBMediaType? = nil) {
         self.mediaID = mediaID
         self.url = url
         self.libraryTitle = libraryTitle
@@ -87,6 +94,9 @@ public struct HomeMediaRow: Equatable, Sendable {
         self.watched = watched
         self.identity = identity
         self.placement = placement
+        self.unitRole = unitRole
+        self.unitAnchorKey = unitAnchorKey
+        self.unitContentMedia = unitContentMedia
     }
 }
 
@@ -103,6 +113,7 @@ public final class HomeLibraryReader: @unchecked Sendable {
     private var hasContentColumns = false
     private var hasMatchedTitleColumns = false
     private var hasPlacementTable = false
+    private var hasUnitRoleColumns = false
     private var statements = 0
     private var mainThreadStatements = 0
 
@@ -122,6 +133,7 @@ public final class HomeLibraryReader: @unchecked Sendable {
         hasContentColumns = false
         hasMatchedTitleColumns = false
         hasPlacementTable = false
+        hasUnitRoleColumns = false
     }
 
     /// Played rows, most recent first. An unreadable library gives an empty list.
@@ -135,6 +147,9 @@ public final class HomeLibraryReader: @unchecked Sendable {
                 hasMatchedTitleColumns = database.columnExists("matched_title", in: "artwork")
                     && database.columnExists("matched_year", in: "artwork")
                 hasPlacementTable = database.tableExists("media_placement")
+                hasUnitRoleColumns = database.tableExists("online_match_cache")
+                    && database.columnExists("unit_role", in: "online_match_cache")
+                    && database.columnExists("anchor_key", in: "online_match_cache")
             }
         }
         guard let database else { return [] }
@@ -150,18 +165,26 @@ public final class HomeLibraryReader: @unchecked Sendable {
         if !hasPlacementTable {
             hasPlacementTable = database.tableExists("media_placement")
         }
+        if !hasUnitRoleColumns {
+            hasUnitRoleColumns = database.tableExists("online_match_cache")
+                && database.columnExists("unit_role", in: "online_match_cache")
+                && database.columnExists("anchor_key", in: "online_match_cache")
+        }
         statements += 1
         if Thread.isMainThread { mainThreadStatements += 1 }
         let contentFields = hasContentColumns ? ", a.content_media AS a_content_media, a.content_genres AS a_content_genres" : ""
         let matchedFields = hasMatchedTitleColumns ? ", a.matched_title AS a_matched_title, a.matched_year AS a_matched_year" : ""
         let placementFields = hasPlacementTable ? ", p.role AS p_role, p.series_key AS p_series_key, p.tmdb_ref AS p_tmdb_ref, p.updated_at AS p_updated_at" : ""
         let placementJoin = hasPlacementTable ? "LEFT JOIN media_placement p ON p.path = m.path" : ""
+        let unitRoleSubquery = hasUnitRoleColumns
+            ? ", (SELECT group_concat(title_key || char(31) || COALESCE(unit_role, '') || char(31) || COALESCE(anchor_key, '') || char(31) || COALESCE(content_media, ''), char(30)) FROM online_match_cache WHERE is_miss = 0 AND (unit_role IS NOT NULL OR anchor_key IS NOT NULL OR content_media IS NOT NULL)) AS c_unit_roles"
+            : ""
         let result = try? database.query("""
             SELECT m.id AS id, m.path AS path, m.title AS title, m.duration AS duration, m.last_played AS last_played,
                    m.resume_position AS resume_position, m.watched AS watched,
                    i.title AS i_title, i.alt_title AS i_alt_title, i.year AS i_year, i.season AS i_season, i.episode AS i_episode,
                    i.kind AS i_kind, i.guess AS i_guess, i.series_key AS i_series_key, i.source AS i_source,
-                   a.user_locked AS a_user_locked, a.source AS a_source, a.provider AS a_provider, a.provider_id AS a_provider_id\(contentFields)\(matchedFields)\(placementFields)
+                   a.user_locked AS a_user_locked, a.source AS a_source, a.provider AS a_provider, a.provider_id AS a_provider_id\(contentFields)\(matchedFields)\(placementFields)\(unitRoleSubquery)
             FROM media m
             LEFT JOIN media_identity i ON i.media_id = m.id
             LEFT JOIN artwork a ON a.title_key = i.series_key AND i.series_key != ''
@@ -169,10 +192,30 @@ public final class HomeLibraryReader: @unchecked Sendable {
             WHERE m.last_played IS NOT NULL
             ORDER BY m.last_played DESC, m.id DESC LIMIT ?
             """, [.integer(Int64(max(1, limit)))])
-        return (result ?? []).compactMap(Self.row(from:))
+        let rawRows = result ?? []
+        let unitRoleMap = Self.parseUnitRoles(rawRows.first?["c_unit_roles"]?.stringValue)
+        return rawRows.compactMap { Self.row(from: $0, unitRoleMap: unitRoleMap) }
     }
 
-    static func row(from values: [String: SQLiteValue]) -> HomeMediaRow? {
+    private static func parseUnitRoles(_ raw: String?) -> [String: (role: String?, anchorKey: String?, media: TMDBMediaType?)] {
+        guard let raw, !raw.isEmpty else { return [:] }
+        var map: [String: (role: String?, anchorKey: String?, media: TMDBMediaType?)] = [:]
+        for entry in raw.split(separator: "\u{1E}", omittingEmptySubsequences: true) {
+            let parts = entry.split(separator: "\u{1F}", omittingEmptySubsequences: false)
+            guard parts.count >= 3 else { continue }
+            let key = String(parts[0])
+            let role = parts[1].isEmpty ? nil : String(parts[1])
+            let anchor = parts[2].isEmpty ? nil : String(parts[2])
+            let media: TMDBMediaType? = parts.count >= 4 ? TMDBMediaType(rawValue: String(parts[3])) : nil
+            if !key.isEmpty && (role != nil || anchor != nil || media != nil) {
+                let prev = map[key]
+                map[key] = (role ?? prev?.role, anchor ?? prev?.anchorKey, media ?? prev?.media)
+            }
+        }
+        return map
+    }
+
+    static func row(from values: [String: SQLiteValue], unitRoleMap: [String: (role: String?, anchorKey: String?, media: TMDBMediaType?)] = [:]) -> HomeMediaRow? {
         guard let path = values["path"]?.stringValue, let id = values["id"]?.intValue,
               let played = values["last_played"]?.doubleValue, played > 0 else { return nil }
         var identity: HomeIdentity?
@@ -223,9 +266,27 @@ public final class HomeLibraryReader: @unchecked Sendable {
                 updatedAt: Date(timeIntervalSince1970: values["p_updated_at"]?.doubleValue ?? 0)
             )
         }
-        return HomeMediaRow(mediaID: id, url: MediaLibrary.url(fromStored: path), libraryTitle: values["title"]?.stringValue ?? "",
+        let url = MediaLibrary.url(fromStored: path)
+        var resolvedUnitRole: String?
+        var resolvedAnchorKey: String?
+        var resolvedUnitMedia: TMDBMediaType?
+        if !unitRoleMap.isEmpty {
+            let lookupKey: String = {
+                if let stored = identity?.seriesKey, !stored.isEmpty { return stored }
+                let parsed = url.isFileURL ? MediaTitleParser.parse(url: url) : MediaTitleParser.parse(path: url.path)
+                return parsed.titleKey
+            }()
+            if let entry = unitRoleMap[lookupKey] {
+                resolvedUnitRole = entry.role
+                resolvedAnchorKey = entry.anchorKey
+                resolvedUnitMedia = entry.media
+            }
+        }
+        return HomeMediaRow(mediaID: id, url: url, libraryTitle: values["title"]?.stringValue ?? "",
                             duration: values["duration"]?.doubleValue ?? 0, lastPlayed: Date(timeIntervalSince1970: played),
                             resumePosition: values["resume_position"]?.doubleValue ?? 0, watched: (values["watched"]?.intValue ?? 0) != 0,
-                            identity: identity, placement: placement)
+                            identity: identity, placement: placement,
+                            unitRole: resolvedUnitRole, unitAnchorKey: resolvedAnchorKey,
+                            unitContentMedia: resolvedUnitMedia)
     }
 }

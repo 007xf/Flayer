@@ -120,10 +120,18 @@ enum DriveBrowserHash {
 ///   (folders, subtitles) or a source that is gone.
 protocol DriveBrowserListing: Sendable {
     func list(_ folder: DriveFolderRef) async throws -> [NetworkShareEntry]
+    /// Lists `folder` only when the drive or mount is already connected (never starts QuarkFS).
+    /// Returns nil when the drive is not ready or listing fails (S3).
+    func listIfReady(_ folder: DriveFolderRef) async -> [NetworkShareEntry]?
     func stableSource(for entry: NetworkShareEntry, in folder: DriveFolderRef) -> MediaSource?
 }
 
 extension DriveBrowserListing {
+    func listIfReady(_ folder: DriveFolderRef) async -> [NetworkShareEntry]? {
+        guard !Task.isCancelled else { return nil }
+        return try? await list(folder)
+    }
+
     /// The identity of a media entry, nil when it has no stable source.
     func identity(for entry: NetworkShareEntry, in folder: DriveFolderRef) -> DriveFileIdentity? {
         stableSource(for: entry, in: folder).map { DriveFileIdentity(entry: entry, stable: $0, source: folder.source) }
@@ -403,19 +411,31 @@ extension DrivePictureService {
 
 enum DriveLookupKind: String, Hashable, Sendable, Codable { case series, film }
 
-/// The only input of an online lookup: a cleaned title, a kind and an optional year. It cannot hold a path, a file name
-/// with release tags, a host or a drive address.
+/// The only input of an online lookup: a cleaned title (plus optional alternate title and composite anchor context),
+/// a kind and an optional year. It cannot hold a path, a file name with release tags, a host or a drive address.
 struct DriveLookupQuery: Hashable, Sendable {
     let title: String
+    let alternateTitle: String?
     let kind: DriveLookupKind
     let year: Int?
+    let composite: CompositeTitleContext?
 
-    /// From the parser's cleaned title (`ParsedMediaTitle.title`); nil when the parser found no title. Leading and
-    /// trailing white space is dropped; nothing else from the name is kept.
+    /// Canonical title key shared with Home and `ArtworkStore` (`MediaTitleParser.titleKey`).
+    var titleKey: String { MediaTitleParser.titleKey(title: title, year: year) }
+    /// Canonical cache bucket for `online_match_cache` (`"series"` or `"film"`).
+    var cacheKind: String { kind == .series ? "series" : "film" }
+
+    /// From the parser's cleaned title (`ParsedMediaTitle.title`); nil when the parser found no title or when the title
+    /// fails `PreparedTitle.looksLikeATitle` (D5.1: bare numbers/counters like `"01"` never leave the machine).
     init?(parsed: ParsedMediaTitle, kind: DriveLookupKind) {
         let title = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
-        self.title = title; self.kind = kind; self.year = parsed.year
+        guard !title.isEmpty, PreparedTitle.looksLikeATitle(title) else { return nil }
+        self.title = title
+        let alt = parsed.alternateTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.alternateTitle = (alt.map { !$0.isEmpty && PreparedTitle.looksLikeATitle($0) } == true) ? alt : nil
+        self.kind = kind
+        self.year = parsed.year
+        self.composite = CompositeTitleContext(parsed: parsed)
     }
 }
 
@@ -464,10 +484,57 @@ struct DriveEpisodeStill: Equatable, Sendable {
 ///   artwork store (its size limits and cache rules) and returns encoded bytes.
 /// - Results may be cached by the back end with the existing artwork rules; nothing is cached with history off.
 /// - All work is off the main actor; network failures come back as `.noMatch`, `[]` or nil, never as a thrown error.
+/// Offline unit state loaded off the main actor from the shared `ArtworkStore` for a drive series detail page (S3).
+struct DriveUnitOfflineState: Sendable {
+    var placements: [String: MediaPlacementRecord] = [:]
+    var artwork: [String: ArtworkRecord] = [:]
+    var cache: [String: OnlineMatchCacheRecord] = [:]
+    var posterFiles: [String: URL] = [:]
+    var anchorProvider: String? = nil
+    var anchorProviderID: String? = nil
+    var anchorGenreIDs: [Int] = []
+}
+
 protocol DriveOnlineLookup: Sendable {
     func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy) async -> DriveLookupOutcome
+    func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome
     func seasonEpisodes(of match: DriveLookupMatch, season: Int, policy: DrivePicturePolicy) async -> [DriveEpisodeStill]
     func imageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data?
+
+    // S3: Drive series detail page unit resolution sharing `SeriesUnitResolver`, `UnitResolutionBudget`, and `online_match_cache`.
+    func loadUnitOfflineState(for units: [TitleDetailDiscoveredUnit], anchorKey: String) async -> DriveUnitOfflineState
+    func persistKnownUnitRoles(_ records: [OnlineMatchCacheRecord], policy: DrivePicturePolicy) async -> Bool
+    func seriesMovieCandidates(forAnchorTMDBID tmdbID: String, seriesTitles: [String], seriesYear: Int?, seriesFacts: PosterContentFacts?, policy: DrivePicturePolicy) async -> [TMDBMovieCandidate]
+    func resolveUnitsOnline(offline: SeriesUnitResolver.OfflineResolutionOutput, anchor: SeriesUnitResolver.AnchorContext, movieCandidates: [TMDBMovieCandidate], movieDetails: [String: TMDBTitleDetails], preloadedBangumiRelations: [BangumiRelatedSubject]?, budget: UnitResolutionBudget, policy: DrivePicturePolicy) async -> SeriesUnitResolver.OnlineResolutionOutput
+    func relatedTVDetails(tvID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails?
+    func relatedTVSeason(tvID: String, seasonNumber: Int, originalLanguage: String?, policy: DrivePicturePolicy) async -> TMDBSeasonDetails?
+    func movieDetails(movieID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails?
+}
+
+extension DriveOnlineLookup {
+    func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome {
+        await lookup(query, policy: policy)
+    }
+
+    func loadUnitOfflineState(for units: [TitleDetailDiscoveredUnit], anchorKey: String) async -> DriveUnitOfflineState {
+        DriveUnitOfflineState()
+    }
+
+    func persistKnownUnitRoles(_ records: [OnlineMatchCacheRecord], policy: DrivePicturePolicy) async -> Bool {
+        false
+    }
+
+    func seriesMovieCandidates(forAnchorTMDBID tmdbID: String, seriesTitles: [String], seriesYear: Int?, seriesFacts: PosterContentFacts?, policy: DrivePicturePolicy) async -> [TMDBMovieCandidate] {
+        []
+    }
+
+    func resolveUnitsOnline(offline: SeriesUnitResolver.OfflineResolutionOutput, anchor: SeriesUnitResolver.AnchorContext, movieCandidates: [TMDBMovieCandidate], movieDetails: [String: TMDBTitleDetails], preloadedBangumiRelations: [BangumiRelatedSubject]?, budget: UnitResolutionBudget, policy: DrivePicturePolicy) async -> SeriesUnitResolver.OnlineResolutionOutput {
+        SeriesUnitResolver.OnlineResolutionOutput()
+    }
+
+    func relatedTVDetails(tvID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails? { nil }
+    func relatedTVSeason(tvID: String, seasonNumber: Int, originalLanguage: String?, policy: DrivePicturePolicy) async -> TMDBSeasonDetails? { nil }
+    func movieDetails(movieID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails? { nil }
 }
 
 // MARK: - The services the interface receives

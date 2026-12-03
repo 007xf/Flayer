@@ -42,29 +42,51 @@ struct TitleDetailSections: View {
 
     private var activeGroupID: TitleDetailSeason.ID? {
         let id = model.selectedSeason ?? TitleDetailEpisodes.initialSeason(local)
-        if !local.isDrive, id == .films, !model.sortedFilms.isEmpty { return .films }
+        if id == .films, !model.sortedFilms.isEmpty { return .films }
         if let id, local.seasons.contains(where: { $0.id == id }) { return id }
         if let first = local.seasons.first?.id { return first }
-        if !local.isDrive, !model.sortedFilms.isEmpty { return .films }
+        if !model.sortedFilms.isEmpty { return .films }
         return nil
     }
 
     private var showsSelectedFilmDetails: Bool {
-        !local.isDrive && local.kind == .series && activeGroupID == .films
+        local.kind == .series && activeGroupID == .films
+    }
+
+    private var activeRelatedKey: String? {
+        guard local.kind == .series, case .related(let key)? = activeGroupID else { return nil }
+        return key
     }
 
     var body: some View {
-        let cast: [TitleDetailCast.Item] = showsSelectedFilmDetails
-            ? TitleDetailCast.items(model.selectedFilmDetails)
-            : TitleDetailCast.items(model.tmdb)
-        let info: [(label: String, value: String)] = showsSelectedFilmDetails
-            ? TitleDetailInfo.rows(
-                kind: .film,
-                displayTitle: model.selectedFilm.map { model.displayTitle(for: $0) } ?? local.displayTitle,
-                tmdb: model.selectedFilmDetails
-            )
-            : TitleDetailInfo.rows(local: local, tmdb: model.tmdb)
-        let loading = showsSelectedFilmDetails ? false : (model.enrichment == .loading)
+        let cast: [TitleDetailCast.Item] = {
+            if showsSelectedFilmDetails { return TitleDetailCast.items(model.selectedFilmDetails) }
+            if let key = activeRelatedKey { return TitleDetailCast.items(model.relatedDetails[key]) }
+            return TitleDetailCast.items(model.tmdb)
+        }()
+        let info: [(label: String, value: String)] = {
+            if showsSelectedFilmDetails {
+                let kind: TitleDetailKind = model.selectedFilm?.lockedTMDBTVSeriesID != nil ? .series : .film
+                return TitleDetailInfo.rows(
+                    kind: kind,
+                    displayTitle: model.selectedFilm.map { model.displayTitle(for: $0) } ?? local.displayTitle,
+                    tmdb: model.selectedFilmDetails
+                )
+            }
+            if let key = activeRelatedKey {
+                let relTitle = local.relatedGroup(for: key)?.displayTitle(
+                    parentTitle: model.tmdb?.title ?? local.displayTitle,
+                    tmdbTitle: model.relatedDetails[key]?.title
+                ) ?? local.displayTitle
+                return TitleDetailInfo.rows(kind: .series, displayTitle: relTitle, tmdb: model.relatedDetails[key])
+            }
+            return TitleDetailInfo.rows(local: local, tmdb: model.tmdb)
+        }()
+        let loading: Bool = {
+            if showsSelectedFilmDetails { return false }
+            if let key = activeRelatedKey { return model.relatedEnrichments[key] == .loading }
+            return model.enrichment == .loading
+        }()
         if local.kind == .series {
             episodes
             castSection(cast, loading: loading)
@@ -130,9 +152,9 @@ struct TitleDetailSections: View {
 
     @ViewBuilder private var episodes: some View {
         if let activeID = activeGroupID {
-            let options = TitleDetailEpisodes.options(local)
+            let options = TitleDetailEpisodes.options(local, relatedDetails: model.relatedDetails)
             let isDrive = model.drive != nil
-            let isFilms = !isDrive && activeID == .films
+            let isFilms = activeID == .films && !model.sortedFilms.isEmpty
             let sectionHeading = isFilms ? FL("电影") : (isDrive ? FL("剧集", context: "episodes") : FL("剧集"))
             let singleCount: String? = (!isDrive && options.isEmpty)
                 ? (isFilms ? FL("\(model.sortedFilms.count) 部") : TitleDetailFormat.count(local.files.count))
@@ -143,11 +165,30 @@ struct TitleDetailSections: View {
                     return TitleDetailFilms.summary(films: model.sortedFilms)
                 }
                 guard let group = episodeGroup else { return "" }
+                let tmdbSeason: TMDBTitleDetails.SeasonCount? = {
+                    if let number = group.seasonNumber {
+                        return model.tmdb?.seasonCount(number)
+                    }
+                    if case .related(let key) = group.id {
+                        let rel = local.relatedGroup(for: key)
+                        let relTMDB = model.relatedDetails[key]
+                        let year = TitleDetailFormat.year(of: relTMDB?.releaseDate) ?? rel?.matchedYear
+                        let regularSeasons = (relTMDB?.seasons ?? []).filter { $0.seasonNumber > 0 }
+                        let epSum = regularSeasons.compactMap(\.episodeCount).reduce(0, +)
+                        let loadedSum = (model.relatedSeasonData[key] ?? [:]).values.reduce(0) { $0 + $1.episodes.count }
+                        let total = max(epSum, loadedSum)
+                        if total > 0 || year != nil {
+                            return TMDBTitleDetails.SeasonCount(episodes: total, year: year)
+                        }
+                    }
+                    return nil
+                }()
                 return TitleDetailEpisodes.summary(
                     group: group,
                     local: local,
-                    tmdbSeason: group.seasonNumber.flatMap { model.tmdb?.seasonCount($0) },
-                    showsSeasonName: !options.isEmpty
+                    tmdbSeason: tmdbSeason,
+                    showsSeasonName: !options.isEmpty,
+                    relatedDetails: model.relatedDetails
                 )
             }()
             Section {
@@ -156,6 +197,7 @@ struct TitleDetailSections: View {
                         films: model.sortedFilms,
                         matches: model.filmMatches,
                         movieDetails: model.filmDetails,
+                        tvDetails: model.filmTVDetails,
                         selectedFilmKey: model.selectedFilm?.id,
                         missing: model.missing,
                         drives: model.drives
@@ -167,17 +209,33 @@ struct TitleDetailSections: View {
                         model: model,
                         session: session,
                         play: { play(fileID: $0, fromStart: $1) },
-                        reveal: { reveal(fileID: $0) }
+                        playPart: { play(fileID: $0, fromStart: true) },
+                        reveal: { reveal(fileID: $0) },
+                        revealFolder: { revealFolder(ofFileID: $0) }
                     )
                     .frame(maxWidth: width, alignment: .leading)
                     .padding(.top, -FlayerSpace.xl)
                 } else if let group = episodeGroup {
+                    let isRelatedMatched: String? = if case .related(let k) = group.id { k } else { nil }
+                    let isRelatedUnmatched: Bool = if case .relatedUnmatched = group.id { true } else { false }
                     let number = group.seasonNumber
-                    let season = number.flatMap { model.seasonData[$0] }
-                    let tmdbReady = model.tmdb != nil
+                    let relatedSeasons = isRelatedMatched.flatMap { model.relatedSeasonData[$0] } ?? [:]
+                    let season: TMDBSeasonDetails? = {
+                        if let number { return model.seasonData[number] }
+                        if isRelatedMatched != nil {
+                            let firstSeason = group.episodes.compactMap(\.season).filter { $0 > 0 }.min() ?? 1
+                            return relatedSeasons[firstSeason] ?? relatedSeasons.values.first
+                        }
+                        return nil
+                    }()
+                    let tmdbReady: Bool = {
+                        if let key = isRelatedMatched { return model.relatedDetails[key] != nil }
+                        if isRelatedUnmatched { return false }
+                        return model.tmdb != nil
+                    }()
                     let joinsUnnumbered = !isDrive && group.id == .unnumbered
                     let joinsSpecials = !isDrive && group.id == .specials
-                    let specialsGroup = !isDrive ? local.seasons.first(where: { $0.id == .specials }) : nil
+                    let specialsGroup = (!isDrive && !group.id.isRelatedGroup) ? local.seasons.first(where: { $0.id == .specials }) : nil
                     let tmdbTitles = (joinsSpecials || specialsGroup != nil) ? [model.tmdb?.title, model.tmdb?.originalTitle].compactMap { $0 } : []
                     let resolvedSpecialMatches: [Int64: TMDBEpisodeDetails]? = {
                         if joinsSpecials { return model.specialMatches(for: group) }
@@ -193,10 +251,14 @@ struct TitleDetailSections: View {
                         tmdbReady: tmdbReady,
                         missing: model.missing,
                         unnumberedSeasons: joinsUnnumbered ? model.seasonData : [:],
-                        tmdbSeasons: (joinsUnnumbered || joinsSpecials || specialsGroup != nil) ? (model.tmdb?.seasons ?? []) : [],
+                        tmdbSeasons: {
+                            if let key = isRelatedMatched { return model.relatedDetails[key]?.seasons ?? [] }
+                            return (joinsUnnumbered || joinsSpecials || specialsGroup != nil) ? (model.tmdb?.seasons ?? []) : []
+                        }(),
                         tmdbTitles: tmdbTitles,
                         specialMatches: resolvedSpecialMatches,
-                        season0Details: !isDrive ? model.seasonData[0] : nil,
+                        season0Details: (!isDrive && !group.id.isRelatedGroup) ? model.seasonData[0] : nil,
+                        relatedSeasonsByNumber: relatedSeasons,
                         driveFacts: { model.drive?.episodeFacts(for: $0) },
                         drives: model.drives
                     )
@@ -236,8 +298,16 @@ struct TitleDetailSections: View {
                             FlayerFittingSegmented(
                                 label: sectionHeading,
                                 selection: Binding(get: { activeID }, set: { model.select(season: $0) }),
-                                items: options.map { FlayerSegmentItem(value: $0.id, title: $0.title, accessibilityLabel: $0.accessibilityLabel) },
+                                items: options.map {
+                                    FlayerSegmentItem(
+                                        value: $0.id,
+                                        title: $0.title,
+                                        accessibilityLabel: $0.accessibilityLabel,
+                                        startsSection: $0.startsSection
+                                    )
+                                },
                                 menuForm: .compact,
+                                menuAlignment: .trailing,
                                 pulsingValue: model.pulsingSegment
                             )
                             .frame(maxWidth: FlayerMetrics.detailSeasonPickerMaxWidth)
@@ -263,11 +333,7 @@ struct TitleDetailSections: View {
     // MARK: Actions
 
     private func findFile(fileID: Int64) -> TitleDetailFile? {
-        if let file = local.files.first(where: { $0.id == fileID }) { return file }
-        if let film = local.film(forFileID: fileID) {
-            return film.files.first(where: { $0.id == fileID }) ?? film.file
-        }
-        return nil
+        local.file(forID: fileID)
     }
 
     private func play(fileID: Int64, fromStart: Bool) {
@@ -278,6 +344,11 @@ struct TitleDetailSections: View {
     private func reveal(fileID: Int64) {
         guard let file = findFile(fileID: fileID), file.url.isFileURL else { return }
         session.home.revealer([file.url])
+    }
+
+    private func revealFolder(ofFileID fileID: Int64) {
+        guard let file = findFile(fileID: fileID), file.url.isFileURL else { return }
+        session.home.revealer([file.url.deletingLastPathComponent()])
     }
 }
 
@@ -674,7 +745,7 @@ struct TitleDetailEpisodeRowView: View {
     private var stillSize: CGSize { TitleDetailLayout.stillSize(compact: compact || tightDriveRow) }
     private var statusWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailEpisodeStatusWidth, scale: textScale) }
     private var playTitle: String { row.isResumable ? TitleDetailText.resume : FL("播放") }
-    private var file: TitleDetailFile? { model.local.files.first(where: { $0.id == row.id }) }
+    private var file: TitleDetailFile? { model.local.file(forID: row.id) }
     private var placementSection: TitleDetailRowMenu.PlacementSection? {
         TitleDetailRowMenu.PlacementSection.forEpisodeRow(groupID: groupID, hasManualPlacement: row.hasManualPlacement, isDrive: row.isDrive)
     }
@@ -781,7 +852,7 @@ struct TitleDetailEpisodeRowView: View {
             .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
             Spacer(minLength: 0)
             if compact {
-                if placementSection != nil {
+                if placementSection != nil || !menu.isEmpty {
                     FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
                         popUpMenu(atTrailingEdge: true)
                     }
@@ -882,8 +953,13 @@ struct TitleDetailEpisodeRowView: View {
         .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
         .overlay(alignment: .bottom) {
             if let progress = row.progress, progress > 0 {
-                HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
-                                height: FlayerMetrics.posterProgressHeight, rounded: false)
+                if image != nil {
+                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
+                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
+                } else {
+                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.Surface.textSecondary.opacity(0.35), fill: FlayerPalette.accent,
+                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
+                }
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -964,7 +1040,7 @@ struct TitleDetailEpisodeRowView: View {
                         .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
                         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
                 }
-                if placementSection != nil {
+                if placementSection != nil || !menu.isEmpty {
                     FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
                         popUpMenu(atTrailingEdge: true)
                     }
@@ -1122,7 +1198,7 @@ struct TitleDetailSpecialPointerRowView: View {
                     .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
                     .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
                 }
-                if placementSection != nil {
+                if placementSection != nil || !menu.isEmpty {
                     FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
                         popUpMenu(atTrailingEdge: true)
                     }
@@ -1323,7 +1399,7 @@ private struct RowPlacementAccessibilityActions: ViewModifier {
     }
 }
 
-private struct OptionalAccessibilityAction: ViewModifier {
+struct OptionalAccessibilityAction: ViewModifier {
     let enabled: Bool
     let title: String
     let action: () -> Void
@@ -1348,7 +1424,9 @@ struct TitleDetailFilmList: View {
     @ObservedObject var model: TitleDetailModel
     let session: FlayerSession
     let play: (Int64, Bool) -> Void
+    let playPart: (Int64) -> Void
     let reveal: (Int64) -> Void
+    let revealFolder: (Int64) -> Void
 
     @FocusState private var focused: String?
     @StateObject private var pending = FlayerLocal<String?>(nil)
@@ -1372,8 +1450,18 @@ struct TitleDetailFilmList: View {
                         isEntry: row.id == entry,
                         focus: $focused,
                         pending: pending,
-                        play: { play(row.fileID, $0) },
-                        reveal: { reveal(row.fileID) }
+                        play: { fromStart in
+                            let targetID = fromStart ? (film?.files.first?.id ?? row.fileID) : row.fileID
+                            play(targetID, fromStart)
+                        },
+                        playPart: playPart,
+                        reveal: {
+                            if row.revealsFolder {
+                                revealFolder(row.fileID)
+                            } else {
+                                reveal(row.fileID)
+                            }
+                        }
                     )
                     .id(row.id)
                 }
@@ -1420,6 +1508,7 @@ struct TitleDetailFilmRowView: View {
     let focus: FocusState<String?>.Binding
     let pending: FlayerLocal<String?>
     let play: (Bool) -> Void
+    let playPart: (Int64) -> Void
     let reveal: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
@@ -1483,12 +1572,31 @@ struct TitleDetailFilmRowView: View {
     }
 
     private func popUpMenu(atTrailingEdge: Bool) {
-        let baseItems = menu.map { entry in
-            HomeMenuAnchor.MenuItem(
+        var baseItems: [HomeMenuAnchor.MenuItem] = []
+        let partSubmenuItem: HomeMenuAnchor.MenuItem? = row.parts.isEmpty ? nil : HomeMenuAnchor.MenuItem(
+            title: FL("播放部分"),
+            isEnabled: row.parts.contains(where: { !$0.isMissing }),
+            submenu: row.parts.map { part in
+                HomeMenuAnchor.MenuItem(title: part.title, isEnabled: !part.isMissing) {
+                    playPart(part.id)
+                }
+            }
+        )
+        var insertedParts = false
+        let insertAfter: TitleDetailRowMenu.Entry = menu.contains(.playFromStart) ? .playFromStart : .play
+        for entry in menu {
+            baseItems.append(HomeMenuAnchor.MenuItem(
                 title: TitleDetailRowMenu.title(of: entry),
                 isEnabled: markingOn || !TitleDetailRowMenu.isMarking(entry),
                 run: { run(entry) }
-            )
+            ))
+            if !insertedParts, entry == insertAfter, let partSubmenuItem {
+                baseItems.append(partSubmenuItem)
+                insertedParts = true
+            }
+        }
+        if !insertedParts, let partSubmenuItem {
+            baseItems.insert(partSubmenuItem, at: 0)
         }
         var sections: [[HomeMenuAnchor.MenuItem]] = []
         if !baseItems.isEmpty { sections.append(baseItems) }
@@ -1579,10 +1687,31 @@ struct TitleDetailFilmRowView: View {
             return .handled
         }
         .contextMenu {
+            let insertAfter: TitleDetailRowMenu.Entry = menu.contains(.playFromStart) ? .playFromStart : .play
             ForEach(menu, id: \.self) { entry in
                 Button(TitleDetailRowMenu.title(of: entry)) { run(entry) }.disabled(TitleDetailRowMenu.isMarking(entry) && !markingOn)
+                if !row.parts.isEmpty, entry == insertAfter {
+                    Menu {
+                        ForEach(row.parts) { part in
+                            Button(part.title) { playPart(part.id) }.disabled(part.isMissing)
+                        }
+                    } label: {
+                        Label(FL("播放部分"), systemImage: "list.number")
+                    }
+                    .disabled(!row.parts.contains(where: { !$0.isMissing }))
+                }
             }
-            if !menu.isEmpty { Divider() }
+            if !row.parts.isEmpty, !menu.contains(insertAfter) {
+                Menu {
+                    ForEach(row.parts) { part in
+                        Button(part.title) { playPart(part.id) }.disabled(part.isMissing)
+                    }
+                } label: {
+                    Label(FL("播放部分"), systemImage: "list.number")
+                }
+                .disabled(!row.parts.contains(where: { !$0.isMissing }))
+            }
+            if !menu.isEmpty || !row.parts.isEmpty { Divider() }
             TitleDetailRowPlacementMenu.swiftUIItems(
                 section: placementSection,
                 enabled: markingOn,
@@ -1628,8 +1757,13 @@ struct TitleDetailFilmRowView: View {
         .clipShape(posterShape)
         .overlay(alignment: .bottom) {
             if let progress = row.progress, progress > 0 {
-                HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
-                                height: FlayerMetrics.posterProgressHeight, rounded: false)
+                if image != nil {
+                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
+                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
+                } else {
+                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.Surface.textSecondary.opacity(0.35), fill: FlayerPalette.accent,
+                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
+                }
             }
         }
         .overlay(alignment: .topTrailing) {

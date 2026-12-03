@@ -10,6 +10,7 @@ enum FlayerRenderDetail {
     enum Scene {
         case film, filmFewCast, filmLongOverview, filmOverviewExpanded
         case series, series60, seriesSources, seriesFilms, seriesSeason, seriesSpecialsCard, seriesFilmsUnnumbered
+        case seriesRelated, seriesRelatedLoading, seriesRelatedUnmatched, seriesRelatedMany, seriesFilmUnits
         case noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
     }
 
@@ -43,6 +44,11 @@ enum FlayerRenderDetail {
         case .seriesSeason: return starRingSeries(title, selected: .numbered(2))
         case .seriesSpecialsCard: return starRingSeries(title, selected: .specials)
         case .seriesFilmsUnnumbered: return starRingSeries(title, selected: .unnumbered, includeUnnumbered: true)
+        case .seriesRelated: return chronoGateSeries(title, variant: .related)
+        case .seriesRelatedLoading: return chronoGateSeries(title, variant: .relatedLoading)
+        case .seriesRelatedUnmatched: return chronoGateSeries(title, variant: .relatedUnmatched)
+        case .seriesRelatedMany: return chronoGateSeries(title, variant: .relatedMany)
+        case .seriesFilmUnits: return chronoGateSeries(title, variant: .filmUnits)
         case .noMatch: return localOnly(title, state: .none(.noMatch))
         case .matchingOff: return localOnly(title, state: .none(.matchingOff))
         case .unavailable: return localOnly(title, state: .unavailable)
@@ -633,6 +639,413 @@ enum FlayerRenderDetail {
         return fixture
     }
 
+    private enum ChronoGateVariant {
+        case related
+        case relatedLoading
+        case relatedUnmatched
+        case relatedMany
+        case filmUnits
+    }
+
+    /// Invented franchise `时轨之门` (`Chrono Gate`, 2011) for 0.6.2 related-series, unmatched-related,
+    /// picker-overflow, and multi-part folder film unit surfaces (UI spec §5).
+    private static func chronoGateSeries(_ title: HomeTitle, variant: ChronoGateVariant) -> TitleDetailFixture {
+        let seriesName = SampleText.pick("时轨之门", latin: "Chrono Gate")  // l10n-ignore
+        let related0Name = SampleText.pick("时轨之门 0", latin: "Chrono Gate 0")  // l10n-ignore
+        let relatedEchoName = SampleText.pick("时轨之门：零之回响", latin: "Chrono Gate: Echo of Zero")  // l10n-ignore
+        let relatedSideName = SampleText.pick("时轨之门 外传", latin: "Chrono Gate Side Story")  // l10n-ignore
+        let unmatchedFolder = SampleText.pick("回廊记录", latin: "Corridor Logs")  // l10n-ignore
+        let fogFilmTitle = SampleText.pick("时轨之门：雾港的回声", latin: "Chrono Gate: Echo of Fog Harbor")  // l10n-ignore
+        let fogFolder = SampleText.pick("雾港的回声", latin: "Echo of Fog Harbor")  // l10n-ignore
+        let webSeriesFolder = SampleText.pick("静默星图的计算", latin: "Silent Star Chart Calculation")  // l10n-ignore
+        let singleFilmTitle = SampleText.pick("时轨之门：边界协定", latin: "Chrono Gate: Boundary Protocol")  // l10n-ignore
+        let baseFolder = "\(folder)/（2011）\(seriesName)"  // l10n-ignore
+
+        let tech = TitleDetailTechnicalFacts(
+            container: "mkv", videoCodec: "HEVC", audioCodec: "FLAC",
+            resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 2
+        )
+
+        func makeEp(_ id: Int64, path: String, season: Int?, episode: Int?, duration: Double = 1440,
+                    resume: Double = 0, watched: Bool = false, frame: Bool = true) -> TitleDetailFile {
+            let fileName = (path as NSString).lastPathComponent
+            return TitleDetailFile(
+                id: id,
+                url: URL(fileURLWithPath: "\(baseFolder)/\(path)"),
+                title: fileName,
+                season: season,
+                episode: episode,
+                duration: duration,
+                resumePosition: resume,
+                watched: watched,
+                lastPlayed: (watched || resume > 0) ? Date(timeIntervalSince1970: 1_799_500_000 + Double(id)) : nil,
+                technical: tech,
+                frameThumbnailFile: frame ? URL(fileURLWithPath: "/private/fixture/chrono-gate/frames/\(id).jpg") : nil
+            )
+        }
+
+        var epFiles: [TitleDetailFile] = []
+        let seasonCount = variant == .relatedMany ? 3 : 2
+        for s in 1...seasonCount {
+            for e in 1...4 {
+                epFiles.append(makeEp(
+                    900 + Int64(s * 20 + e),
+                    path: "S0\(s)/\(seriesName) S0\(s)E\(String(format: "%02d", e)).mkv",
+                    season: s,
+                    episode: e,
+                    watched: s == 1 && e <= 2
+                ))
+            }
+        }
+        epFiles.append(makeEp(
+            999,
+            path: SampleText.pick("花絮特辑.mkv", latin: "Bonus_Featurette.mkv"),  // l10n-ignore
+            season: nil,
+            episode: nil
+        ))
+
+        let related0Episodes: [TitleDetailFile] = (1...24).map { n in
+            makeEp(
+                1100 + Int64(n),
+                path: " 0/[\(String(format: "%02d", n))][\(seriesName) 0][1080p].mkv",
+                season: 1,
+                episode: n,
+                duration: 1440,
+                resume: n == 2 ? 720 : 0,
+                watched: n < 2,
+                frame: n != 3
+            )
+        }
+        let related0Group = TitleDetailRelatedSeries(
+            key: "0",
+            folderName: "0",
+            compositeKey: MediaTitleParser.titleKey(title: "\(seriesName) 0", year: nil),
+            compositeTitle: "\(seriesName) 0",
+            tmdbSeriesID: "9102",
+            matchedTitle: related0Name,
+            matchedYear: 2018,
+            isUserLocked: false,
+            posterFile: nil,
+            folderURL: URL(fileURLWithPath: "\(baseFolder)/ 0"),
+            episodes: related0Episodes
+        )
+
+        let unmatchedEpisodes: [TitleDetailFile] = (1...5).map { n in
+            makeEp(
+                1200 + Int64(n),
+                path: "\(unmatchedFolder)/\(unmatchedFolder)_\(String(format: "%02d", n)).mkv",
+                season: nil,
+                episode: n,
+                duration: 1440,
+                resume: n == 3 ? 660 : 0,
+                watched: n < 3,
+                frame: true
+            )
+        }
+        let unmatchedGroup = TitleDetailRelatedSeries(
+            key: unmatchedFolder,
+            folderName: unmatchedFolder,
+            compositeKey: MediaTitleParser.titleKey(title: "\(seriesName) \(unmatchedFolder)", year: nil),
+            compositeTitle: "\(seriesName) \(unmatchedFolder)",
+            tmdbSeriesID: nil,
+            matchedTitle: nil,
+            matchedYear: nil,
+            isUserLocked: false,
+            posterFile: nil,
+            folderURL: URL(fileURLWithPath: "\(baseFolder)/\(unmatchedFolder)"),
+            episodes: unmatchedEpisodes
+        )
+
+        var relatedGroups: [TitleDetailRelatedSeries] = [related0Group]
+        if variant == .relatedUnmatched {
+            relatedGroups.append(unmatchedGroup)
+        } else if variant == .relatedMany {
+            let echoEpisodes = (1...6).map { n in
+                makeEp(1300 + Int64(n), path: "\(relatedEchoName)/0\(n).mkv", season: 1, episode: n)
+            }
+            let sideEpisodes = (1...4).map { n in
+                makeEp(1400 + Int64(n), path: "\(relatedSideName)/0\(n).mkv", season: 1, episode: n)
+            }
+            relatedGroups.append(TitleDetailRelatedSeries(
+                key: "echo",
+                folderName: relatedEchoName,
+                compositeKey: MediaTitleParser.titleKey(title: relatedEchoName, year: nil),
+                compositeTitle: relatedEchoName,
+                tmdbSeriesID: "9103",
+                matchedTitle: relatedEchoName,
+                matchedYear: 2020,
+                folderURL: URL(fileURLWithPath: "\(baseFolder)/\(relatedEchoName)"),
+                episodes: echoEpisodes
+            ))
+            relatedGroups.append(TitleDetailRelatedSeries(
+                key: "side",
+                folderName: relatedSideName,
+                compositeKey: MediaTitleParser.titleKey(title: relatedSideName, year: nil),
+                compositeTitle: relatedSideName,
+                tmdbSeriesID: "9104",
+                matchedTitle: relatedSideName,
+                matchedYear: 2022,
+                folderURL: URL(fileURLWithPath: "\(baseFolder)/\(relatedSideName)"),
+                episodes: sideEpisodes
+            ))
+            relatedGroups.append(unmatchedGroup)
+        }
+
+        let fogFile = makeEp(1501, path: "\(fogFolder)/01.mkv", season: nil, episode: nil, duration: 90 * 60, watched: false)
+        let webParts: [TitleDetailFile] = (1...4).map { idx in
+            let isPart2 = idx == 2
+            return makeEp(
+                1510 + Int64(idx),
+                path: "\(webSeriesFolder)/0\(idx).mkv",
+                season: nil,
+                episode: nil,
+                duration: 12 * 60,
+                resume: isPart2 ? 12 * 60 * 0.4 : 0,
+                watched: idx < 2
+            )
+        }
+        let singleFilmFile = makeEp(
+            1520,
+            path: "Movies/\(singleFilmTitle) (2015).mkv",
+            season: nil,
+            episode: nil,
+            duration: 96 * 60,
+            watched: true
+        )
+
+        let films: [TitleDetailMemberFilm] = [
+            TitleDetailMemberFilm(
+                id: "chrono-film-fog",
+                file: fogFile,
+                files: [fogFile],
+                lockedTMDBMovieID: "8101",
+                matchedTitle: fogFilmTitle,
+                matchedYear: 2013,
+                descriptor: .init(subtitle: fogFolder),
+                unitFolderName: fogFolder
+            ),
+            TitleDetailMemberFilm(
+                id: "chrono-film-web",
+                file: webParts[0],
+                files: webParts,
+                matchedYear: 2021,
+                descriptor: .init(subtitle: webSeriesFolder),
+                unitFolderName: webSeriesFolder
+            ),
+            TitleDetailMemberFilm(
+                id: "chrono-film-single",
+                file: singleFilmFile,
+                files: [singleFilmFile],
+                lockedTMDBMovieID: "8102",
+                matchedTitle: singleFilmTitle,
+                matchedYear: 2015,
+                descriptor: .init(subtitle: singleFilmTitle)
+            ),
+        ]
+
+        let selectedGroup: TitleDetailSeason.ID
+        switch variant {
+        case .related, .relatedLoading, .relatedMany: selectedGroup = .related(key: "0")
+        case .relatedUnmatched: selectedGroup = .relatedUnmatched(key: unmatchedFolder)
+        case .filmUnits: selectedGroup = .films
+        }
+
+        let local = TitleDetailLocal(
+            titleKey: title.key,
+            displayTitle: seriesName,
+            year: 2011,
+            kind: .series,
+            files: epFiles,
+            preferredFileID: 923,
+            films: films,
+            initialFilmKey: variant == .filmUnits ? "chrono-film-web" : nil,
+            relatedSeries: relatedGroups,
+            fileExists: { _ in true }
+        )
+
+        let animationGenre = TMDBGenre(id: 16, name: SampleText.pick("动画", latin: "Animation"))  // l10n-ignore
+        let sciFiGenre = TMDBGenre(id: 878, name: SampleText.pick("科幻", latin: "Sci-Fi"))  // l10n-ignore
+        let thrillerGenre = TMDBGenre(id: 9648, name: SampleText.pick("悬疑", latin: "Mystery"))  // l10n-ignore
+        let creator = TMDBPerson(id: 70, name: SampleText.pick("顾临海", latin: "Caleb Mercer"), profile: nil)  // l10n-ignore
+        let related0Creator = TMDBPerson(id: 71, name: SampleText.pick("江观潮", latin: "Owen Halstead"), profile: nil)  // l10n-ignore
+
+        var parentTMDB = TMDBTitleDetails()
+        parentTMDB.title = seriesName
+        parentTMDB.originalTitle = "Chrono Gate"
+        parentTMDB.originalLanguage = "ja"
+        parentTMDB.overview = SampleText.pick(
+            "在临海旧城的一座气象观测塔里，几名修补旧式钟摆仪器的研究员意外记录到了一段来自潮汐之外的回波，整座港口的时间刻度由此开始偏移。",  // l10n-ignore
+            latin: "Inside a coastal observatory tower, a team repairing pendulum instruments picks up an echo from beyond the tide, nudging the harbor's clocks out of sync."
+        )
+        parentTMDB.runtimeMinutes = 24
+        parentTMDB.releaseDate = "2011-07-08"
+        parentTMDB.genres = [animationGenre, sciFiGenre, thrillerGenre]
+        parentTMDB.creators = [creator]
+        parentTMDB.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+        parentTMDB.seasons = (1...seasonCount).map { s in
+            TMDBSeasonSummary(seasonNumber: s, name: nil, overview: nil, airDate: "\(2010 + s)-07-08", episodeCount: 12, poster: nil)
+        }
+        parentTMDB.cast = castNames.prefix(8).enumerated().map { idx, entry in
+            TMDBCastMember(id: 200 + idx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/chrono-person\(idx).jpg"))
+        }
+
+        let related0Poster = TMDBDetailImage(kind: .poster, path: "/chrono-rel0-poster.jpg")
+        let related0Backdrop = TMDBDetailImage(kind: .backdrop, path: "/chrono-rel0-backdrop.jpg")
+        var related0TMDB = TMDBTitleDetails()
+        related0TMDB.title = related0Name
+        related0TMDB.originalTitle = "Chrono Gate 0"
+        related0TMDB.originalLanguage = "ja"
+        related0TMDB.overview = SampleText.pick(
+            "未能重启观测塔的那条冬日支线。离开钟表工坊的记录员在港口档案室里整理旧胶卷，直到一台能复原失落潮表的终端重新亮起。",  // l10n-ignore
+            latin: "On the winter branch where the tower stayed dark, the archivist sorts old harbor reels until a tide-chart terminal powers back on."
+        )
+        related0TMDB.runtimeMinutes = 24
+        related0TMDB.releaseDate = "2018-09-14"
+        related0TMDB.genres = [animationGenre, sciFiGenre, thrillerGenre]
+        related0TMDB.creators = [related0Creator]
+        related0TMDB.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+        related0TMDB.poster = related0Poster
+        related0TMDB.backdrop = related0Backdrop
+        related0TMDB.seasons = [
+            TMDBSeasonSummary(seasonNumber: 1, name: nil, overview: nil, airDate: "2018-09-14", episodeCount: 24, poster: related0Poster),
+        ]
+        related0TMDB.cast = castNames.prefix(7).enumerated().map { idx, entry in
+            TMDBCastMember(id: 300 + idx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/chrono-person\(idx).jpg"))
+        }
+
+        let rel0EpNames = SampleText.pick([
+            "零点的回响", "闭环曲线", "冬港潮汐表", "雾钟的刻度",  // l10n-ignore
+            "灯塔盲区", "双轨校准", "雨夜电报", "旧胶卷目录",  // l10n-ignore
+            "潮门重开", "静海余波",  // l10n-ignore
+        ], latin: [
+            "Echo at Zero", "Closed Loop Curve", "Winter Harbor Tide Chart", "Ticks of the Fog Bell",
+            "Lighthouse Blind Spot", "Dual-Track Calibration", "Rainy Night Telegraph", "Old Reel Index",
+            "Reopening the Tide Gate", "Afterglow on Still Water",
+        ])
+        let rel0EpOverviews = SampleText.pick([
+            "海雾尚未散去的清晨，记录员在港口档案室翻出了一盘没有编号的磁带。",  // l10n-ignore
+            "老式潮表终端首次通电，显示屏上跳出了三年前停运灯塔的读数。",  // l10n-ignore
+            "冬夜的值班室里风声渐紧，一封没有署名的电报从旧线路传了进来。",  // l10n-ignore
+            "搭档把两份互不相符的航海日志摆上桌面，要求重新核对去年的封港日期。",  // l10n-ignore
+            "来自北岸气象站的访客送来一套备用齿轮，钟楼顶层的检修灯亮到天明。",  // l10n-ignore
+            "大雪封路的前夜，港务局临时封锁了东码头，众人只得改道渡口会合。",  // l10n-ignore
+            "无线电备用频道里反复传来同一段报时信号，每隔七分钟偏移半秒。",  // l10n-ignore
+            "防波堤尽头的旧站台在涨潮前露出石阶，那里停着一班早已撤销的夜班电车。",  // l10n-ignore
+            "档案室的铁柜逐层打开，里面封存着观测塔停摆前最后一轮完整的刻度记录。",  // l10n-ignore
+            "赶在冬至大潮到来之前，几人决定重新校对港口的基准时钟。",  // l10n-ignore
+        ], latin: [
+            "On a foggy morning, the archivist pulls an unnumbered magnetic tape from the harbor vault.",
+            "The old tide-chart terminal powers on and displays readings from a lighthouse shut down three years earlier.",
+            "Wind rattles the winter watch room as an unsigned telegraph arrives over a retired line.",
+            "A partner spreads two mismatched ship logs across the desk and asks to verify last year's harbor closure.",
+            "A visitor from the north weather station brings spare brass gears, keeping the bell tower lit until dawn.",
+            "On the eve of heavy snow, the port authority closes the east pier and the crew regroups by ferry.",
+            "A spare radio channel repeats the same time-signal chime, drifting half a second every seven minutes.",
+            "At low tide, stone steps emerge beside the breakwater where a discontinued night tram still rests.",
+            "Steel cabinets in the archive unlock shelf by shelf, revealing the last full calibration logs before shutdown.",
+            "Ahead of the solstice spring tide, the team sets out to recalibrate the harbor's reference clock.",
+        ])
+        let rel0Season1 = TMDBSeasonDetails(
+            seasonNumber: 1,
+            name: nil,
+            overview: related0TMDB.overview,
+            airDate: "2018-09-14",
+            poster: related0Poster,
+            episodes: (1...24).map { n in
+                let idx = (n - 1) % rel0EpNames.count
+                return TMDBEpisodeDetails(
+                    number: n,
+                    name: rel0EpNames[idx],
+                    overview: rel0EpOverviews[idx],
+                    airDate: String(format: "2018-09-%02d", min(28, 3 + n)),
+                    runtimeMinutes: 24,
+                    still: n == 3 ? nil : TMDBDetailImage(kind: .still, path: "/chrono-rel0-still\(n).jpg")
+                )
+            }
+        )
+
+        let fogPoster = TMDBDetailImage(kind: .poster, path: "/chrono-fog-poster.jpg")
+        let fogBackdrop = TMDBDetailImage(kind: .backdrop, path: "/chrono-fog-backdrop.jpg")
+        let singleFilmPoster = TMDBDetailImage(kind: .poster, path: "/chrono-single-poster.jpg")
+
+        var fogDetails = TMDBTitleDetails()
+        fogDetails.title = fogFilmTitle
+        fogDetails.originalTitle = "Chrono Gate: Echo of Fog Harbor"
+        fogDetails.overview = SampleText.pick(
+            "港口的基准时钟恢复运转一年后，大雾笼罩的防波堤上再次传来了熟悉的报时声。为了追寻那道只在涨潮时出现的信号，众人重返旧灯塔。",  // l10n-ignore
+            latin: "A year after the harbor clock steadies, a familiar chime drifts across the fog-bound breakwater, drawing the team back to the old lighthouse."
+        )
+        fogDetails.releaseDate = "2013-11-03"
+        fogDetails.runtimeMinutes = 90
+        fogDetails.genres = [animationGenre, sciFiGenre]
+        fogDetails.directors = [creator]
+        fogDetails.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+        fogDetails.poster = fogPoster
+        fogDetails.backdrop = fogBackdrop
+
+        var singleDetails = TMDBTitleDetails()
+        singleDetails.title = singleFilmTitle
+        singleDetails.originalTitle = "Chrono Gate: Boundary Protocol"
+        singleDetails.overview = SampleText.pick(
+            "紧接主篇终章之后的剧场特别篇，记录了港口恢复通航之后几位守塔人各自的去向。",  // l10n-ignore
+            latin: "A theatrical epilogue following each keeper after the harbor reopens."
+        )
+        singleDetails.releaseDate = "2015-05-19"
+        singleDetails.runtimeMinutes = 96
+        singleDetails.genres = [animationGenre, sciFiGenre]
+        singleDetails.directors = [creator]
+        singleDetails.poster = singleFilmPoster
+
+        var fixture = TitleDetailFixture(local: local, enrichment: .ready(parentTMDB, freshness: .fresh))
+        fixture.poster = FlayerRenderImages.poster(seed: 29, size: NSSize(width: 360, height: 540), playMark: false)
+        fixture.backdrop = backdrop(seed: 14)
+        fixture.tmdbBackdrop = backdrop(seed: 14)
+        fixture.selectedSeason = selectedGroup
+        if variant == .filmUnits {
+            fixture.selectedFilmKey = "chrono-film-web"
+        }
+        fixture.movieCandidates = [
+            TMDBMovieCandidate(id: "8101", title: fogFilmTitle, overview: fogDetails.overview, releaseDate: "2013-11-03", poster: fogPoster, backdrop: fogBackdrop),
+            TMDBMovieCandidate(id: "8102", title: singleFilmTitle, overview: singleDetails.overview, releaseDate: "2015-05-19", poster: singleFilmPoster),
+        ]
+        fixture.filmDetails = ["8101": fogDetails, "8102": singleDetails]
+
+        if variant == .relatedLoading {
+            fixture.relatedEnrichments["0"] = .loading
+        } else {
+            fixture.relatedDetails["0"] = related0TMDB
+            fixture.relatedEnrichments["0"] = .ready(related0TMDB, freshness: .fresh)
+            fixture.relatedSeasonData["0"] = [1: rel0Season1]
+            if let related0Poster {
+                fixture.images[related0Poster] = FlayerRenderImages.poster(seed: 67, size: NSSize(width: 360, height: 540), playMark: false)
+            }
+            if let related0Backdrop {
+                fixture.images[related0Backdrop] = backdrop(seed: 23)
+            }
+            for ep in rel0Season1.episodes {
+                if let still = ep.still {
+                    fixture.images[still] = FlayerRenderImages.poster(seed: ep.number * 7 + 31, size: NSSize(width: 320, height: 180), playMark: false)
+                }
+            }
+        }
+
+        if let fogPoster { fixture.images[fogPoster] = FlayerRenderImages.poster(seed: 53, size: NSSize(width: 360, height: 540), playMark: false) }
+        if let fogBackdrop { fixture.images[fogBackdrop] = backdrop(seed: 19) }
+        if let singleFilmPoster { fixture.images[singleFilmPoster] = FlayerRenderImages.poster(seed: 73, size: NSSize(width: 360, height: 540), playMark: false) }
+
+        for (idx, member) in parentTMDB.cast.enumerated() {
+            if let profile = member.profile {
+                fixture.images[profile] = FlayerRenderImages.poster(seed: idx + 13, size: NSSize(width: 144, height: 144), playMark: false)
+            }
+        }
+        for file in epFiles + related0Episodes + unmatchedEpisodes + webParts + [fogFile, singleFilmFile] {
+            if let frame = file.frameThumbnailFile {
+                fixture.frames[frame] = FlayerRenderImages.poster(seed: Int(file.id) % 50 + 17, size: NSSize(width: 320, height: 180), playMark: false)
+            }
+        }
+        return fixture
+    }
+
     /// A title TMDB knows nothing of: the local frames, the file names and the technical facts carry the page.
     private static func localOnly(_ title: HomeTitle, state: TitleDetailEnrichment<TMDBTitleDetails>) -> TitleDetailFixture {
         var files: [TitleDetailFile] = []
@@ -696,6 +1109,12 @@ extension FlayerRenderSurfaces {
         detailSurface("detail-series-specials-card", .seriesSpecialsCard, note: "Series with Specials selected: header card falls back to the series poster and overview with the fallback info chip; one OVA row carries the length note."),
         detailSurface("detail-series-films-unnumbered", .seriesFilmsUnnumbered, size: CGSize(width: 1180, height: 980), note: "Series with both Films and Unnumbered groups: Unnumbered selected with its fallback chip and a row carrying the manual placement note."),
         detailSurface("detail-narrow-640-series-films", .seriesFilms, size: CGSize(width: 640, height: 820), note: "Compact 640 pt window with Films selected: compact card, group picker, and compact 42x63 film rows."),
+        detailSurface("detail-series-related", .seriesRelated, size: CGSize(width: 1180, height: 980), note: "Chrono Gate with related series Chrono Gate 0 selected: own poster, overview, eyebrow, Open Its Own Page button, E2 partly watched, E3 without still, segmented picker."),
+        detailSurface("detail-series-related-loading", .seriesRelatedLoading, size: CGSize(width: 1180, height: 980), note: "Chrono Gate with related series Chrono Gate 0 while TMDB loads: overview and cast skeletons, placeholder poster, local names and frame stills."),
+        detailSurface("detail-series-related-unmatched", .seriesRelatedUnmatched, note: "Chrono Gate with unmatched related folder group selected: parent poster, fallback info chip, inline Match action, local-fact episode rows."),
+        detailSurface("detail-series-related-many", .seriesRelatedMany, size: CGSize(width: 1180, height: 980), note: "Chrono Gate with 3 seasons, 3 related series, unmatched group, and unnumbered files: group picker automatically switches to compact pop-up form."),
+        detailSurface("detail-series-film-units", .seriesFilmUnits, size: CGSize(width: 1180, height: 980), note: "Chrono Gate Films group: matched folder film unit, selected 4-part unmatched film unit at part 2 40%, and single-file film."),
+        detailSurface("detail-narrow-640-series-related", .seriesRelated, size: CGSize(width: 640, height: 820), note: "Compact 640 pt window with related series Chrono Gate 0 selected: compact card, Open Its Own Page action, segmented picker, compact episode rows with ellipsis menu."),
         detailSurface("detail-series-60", .series60, note: "A 60-episode season, scrolled so that the pinned header shows under the top row."),
         detailSurface("detail-series-sources", .seriesSources, size: CGSize(width: 1180, height: 1280), note: "One season of six episodes across local files and two remote drives (Archive Drive, Cloud Box): merged alternate copies with also-on text, drive-only rows with drive display names, listed-but-never-played rows without track badges, and known track counts including zero."),
         detailSurface("detail-no-match", .noMatch, note: "No TMDB match: local frames, file names and technical facts, and the inline match-poster action."),

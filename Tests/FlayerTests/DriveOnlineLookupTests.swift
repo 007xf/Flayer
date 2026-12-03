@@ -230,8 +230,13 @@ struct DriveLookupTests {
         for detailPath in ["/3/tv/901", "/3/tv/901/credits", "/3/tv/901/season/1"] {
             let matchReq = try #require(recorded.first { $0.url.path == detailPath })
             let items = try #require(URLComponents(url: matchReq.url, resolvingAgainstBaseURL: false)?.queryItems)
-            #expect(items.count == 2)
-            #expect(Set(items.map(\.name)) == Set(["language", "api_key"]))
+            if detailPath == "/3/tv/901" {
+                #expect(Set(items.map(\.name)) == Set(["language", "append_to_response", "api_key"]))
+                #expect(items.first { $0.name == "append_to_response" }?.value == "credits")
+            } else {
+                #expect(items.count == 2)
+                #expect(Set(items.map(\.name)) == Set(["language", "api_key"]))
+            }
         }
         let imageReq = try #require(recorded.first { $0.url.path == "/t/p/w300/ep3.jpg" })
         #expect((URLComponents(url: imageReq.url, resolvingAgainstBaseURL: false)?.queryItems ?? []).isEmpty)
@@ -677,7 +682,8 @@ struct DriveLookupTests {
         #expect(creditsReqs.count == 1)
         let detailItems = try #require(URLComponents(url: detailReqs[0].url, resolvingAgainstBaseURL: false)?.queryItems)
         let creditsItems = try #require(URLComponents(url: creditsReqs[0].url, resolvingAgainstBaseURL: false)?.queryItems)
-        #expect(Set(detailItems.map(\.name)) == Set(["language", "api_key"]))
+        #expect(Set(detailItems.map(\.name)) == Set(["language", "append_to_response", "api_key"]))
+        #expect(detailItems.first { $0.name == "append_to_response" }?.value == "credits")
         #expect(Set(creditsItems.map(\.name)) == Set(["language", "api_key"]))
 
         // A second LiveDriveOnlineLookup over the same ArtworkStore restores details from disk with ZERO extra requests.

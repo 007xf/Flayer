@@ -817,7 +817,7 @@ final class DriveFolderPicture: ObservableObject {
                 self.image = decoded
                 return
             }
-            switch await self.lookup.lookup(query, policy: latest) {
+            switch await self.lookup.lookup(query, policy: latest, includeDetails: false) {
             case .matched(let match):
                 guard !Task.isCancelled, self.taskToken == token else { return }
                 guard let ref = match.backdrop else { self.resolvedNoMatch = true; return }

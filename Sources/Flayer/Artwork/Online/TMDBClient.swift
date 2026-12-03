@@ -17,6 +17,141 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
     private let lock = NSLock()
     private var disabled = false
     private var imageBase: (base: String, size: String)?
+    private var configStore: ArtworkStore?
+    private var configCanWrite: @Sendable () -> Bool = { true }
+    private let matchCoalescer = MatchCoalescer()
+
+    private struct MatchFlightKey: Hashable, Sendable {
+        let titles: [String]
+        let year: Int?
+        let kind: MediaKindGuess
+        let providerIDs: [String: String]
+        let composite: CompositeTitleContext?
+    }
+
+    private actor MatchCoalescer {
+        private final class Flight: @unchecked Sendable {
+            let id = UUID()
+            let token = UUID()
+            var task: Task<Void, Never>?
+            var waiters: [UUID: CheckedContinuation<ArtworkMatch?, any Error>] = [:]
+            var cancelledWaiters: Set<UUID> = []
+            var finished = false
+            var result: Result<ArtworkMatch?, any Error>?
+        }
+
+        private var flights: [MatchFlightKey: Flight] = [:]
+        private var promoteAction: @Sendable (UUID, ArtworkRequestQueue) async -> Void = { token, queue in
+            await queue.promote(token: token)
+        }
+
+        func setPromoteAction(_ action: @escaping @Sendable (UUID, ArtworkRequestQueue) async -> Void) {
+            promoteAction = action
+        }
+
+        func run(
+            key: MatchFlightKey,
+            priority: ArtworkRequestPriority,
+            queue: ArtworkRequestQueue,
+            operation: @escaping @Sendable () async throws -> ArtworkMatch?
+        ) async throws -> ArtworkMatch? {
+            try Task.checkCancellation()
+            let waiterID = UUID()
+            let flight: Flight
+            let isNewFlight: Bool
+            if let existing = flights[key], !existing.finished {
+                flight = existing
+                isNewFlight = false
+            } else {
+                flight = Flight()
+                flights[key] = flight
+                isNewFlight = true
+            }
+            let token = flight.token
+            let promote = promoteAction
+            if isNewFlight {
+                flight.task = Task {
+                    let outcome: Result<ArtworkMatch?, any Error>
+                    do {
+                        let value = try await ArtworkRequestLane.$priorityToken.withValue(token) {
+                            try await ArtworkRequestLane.$current.withValue(priority) {
+                                try await operation()
+                            }
+                        }
+                        outcome = .success(value)
+                    } catch {
+                        outcome = .failure(error)
+                    }
+                    await self.finish(key: key, flight: flight, outcome: outcome, queue: queue)
+                }
+            }
+            // B3: Register the waiter's continuation BEFORE any `await` (promotion runs asynchronously
+            // after registration), and resume/cancel against the captured `flight` object rather than
+            // gating on `flights[key]`, so an interactive waiter can never be stranded on an orphaned flight.
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ArtworkMatch?, any Error>) in
+                    if Task.isCancelled || flight.cancelledWaiters.remove(waiterID) != nil {
+                        continuation.resume(throwing: CancellationError())
+                        if flight.waiters.isEmpty, !flight.finished {
+                            flight.task?.cancel()
+                            if flights[key]?.id == flight.id {
+                                flights[key] = nil
+                            }
+                            Task { await queue.releasePromotion(token: token) }
+                        }
+                        return
+                    }
+                    if flight.finished, let result = flight.result {
+                        continuation.resume(with: result)
+                        return
+                    }
+                    flight.waiters[waiterID] = continuation
+                    if !isNewFlight, priority == .interactive {
+                        Task { await promote(token, queue) }
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(waiterID: waiterID, key: key, flight: flight, queue: queue) }
+            }
+        }
+
+        private func finish(key: MatchFlightKey, flight: Flight, outcome: Result<ArtworkMatch?, any Error>, queue: ArtworkRequestQueue) async {
+            if !flight.finished {
+                flight.finished = true
+                flight.result = outcome
+                if flights[key]?.id == flight.id {
+                    flights[key] = nil
+                }
+                let waiters = Array(flight.waiters.values)
+                flight.waiters.removeAll()
+                for continuation in waiters {
+                    continuation.resume(with: outcome)
+                }
+            }
+            await queue.releasePromotion(token: flight.token)
+        }
+
+        private func cancelWaiter(waiterID: UUID, key: MatchFlightKey, flight: Flight, queue: ArtworkRequestQueue) async {
+            guard !flight.finished else { return }
+            if let continuation = flight.waiters.removeValue(forKey: waiterID) {
+                continuation.resume(throwing: CancellationError())
+            } else {
+                flight.cancelledWaiters.insert(waiterID)
+            }
+            if flight.waiters.isEmpty {
+                flight.task?.cancel()
+                if flights[key]?.id == flight.id {
+                    flights[key] = nil
+                }
+                await queue.releasePromotion(token: flight.token)
+            }
+        }
+    }
+
+    /// Test seam to gate `queue.promote(token:)` deterministically without sleeps (B3).
+    func setMatchPromotionHook(_ hook: @escaping @Sendable (UUID, ArtworkRequestQueue) async -> Void) async {
+        await matchCoalescer.setPromoteAction(hook)
+    }
 
     public static let defaultImageBase = "https://image.tmdb.org/t/p/"
     public static let preferredPosterWidth = 500
@@ -29,11 +164,23 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
         self.userAgent = userAgent
     }
 
+    /// Attaches the shared `ArtworkStore` so `/3/configuration` is persisted for 30 days (D5.5).
+    func attachConfigStore(_ store: ArtworkStore?, canWrite: @escaping @Sendable () -> Bool = { true }) {
+        lock.lock()
+        configStore = store
+        configCanWrite = canWrite
+        lock.unlock()
+    }
+
     public var isAvailable: Bool { lock.lock(); defer { lock.unlock() }; return !disabled }
 
     private func turnOff() { lock.lock(); disabled = true; lock.unlock() }
     private func cachedImageBase() -> (String, String)? { lock.lock(); defer { lock.unlock() }; return imageBase }
     private func setImageBase(_ value: (String, String)) { lock.lock(); imageBase = value; lock.unlock() }
+    private func currentConfigStore() -> (ArtworkStore?, @Sendable () -> Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (configStore, configCanWrite)
+    }
 
     enum Media { case movie, tv }
 
@@ -99,9 +246,13 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
 
     /// The existing v3 key is confined to the exact TMDB API request. Errors from an injected transport may carry URLs,
     /// so callers of the detail service get only the artwork error vocabulary.
-    func detailJSON(path: String, language: String, maySend: @escaping @Sendable () async -> Bool) async throws -> [String: Any]? {
+    func detailJSON(path: String, language: String, extraQuery: [(String, String)] = [],
+                    maySend: @escaping @Sendable () async -> Bool) async throws -> [String: Any]? {
         guard isAvailable else { throw ArtworkOnlineError.unavailable }
-        guard let url = ArtworkURL.make(host: service.apiHost, path: path, query: [("language", language), ("api_key", secret.reveal())]) else {
+        var queryItems: [(String, String)] = [("language", language)]
+        queryItems.append(contentsOf: extraQuery)
+        queryItems.append(("api_key", secret.reveal()))
+        guard let url = ArtworkURL.make(host: service.apiHost, path: path, query: queryItems) else {
             throw ArtworkOnlineError.badResponse
         }
         do {
@@ -133,6 +284,23 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
     func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
         guard isAvailable else { throw ArtworkOnlineError.unavailable }
         guard !Self.cleanedTitle(query).isEmpty else { return nil }
+        if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
+        let flightKey = MatchFlightKey(
+            titles: query.titles.map { Self.cleanedTitle($0) }.filter { !$0.isEmpty },
+            year: query.year,
+            kind: query.kind,
+            providerIDs: query.providerIDs,
+            composite: query.composite
+        )
+        let result = try await matchCoalescer.run(key: flightKey, priority: ArtworkRequestLane.current, queue: queue) {
+            try await self.performMatch(for: query, maySend: maySend)
+        }
+        if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
+        return result
+    }
+
+    private func performMatch(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
+        guard isAvailable else { throw ArtworkOnlineError.unavailable }
         // Title first, then the alternate title; for each, the media of the kind. The year is not sent: a server-side year filter
         // finds nothing when the file's year is off by one, so the rule of `ArtworkTitleMatcher` is applied here to the answer.
         for title in query.titles where !Self.cleanedTitle(title).isEmpty {
@@ -141,12 +309,51 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
                 guard let object = try await send(url, maySend: maySend) as? [String: Any], let rows = object["results"] as? [Any] else { throw ArtworkOnlineError.badResponse }
                 guard let chosen = Self.choose(from: rows, for: query, media: media) else { continue }
                 let (base, size) = try await posterBase(maySend: maySend)
-                guard let url = ArtworkNetworkPolicy.imageURL(from: base + size + chosen.path, service: service) else { continue }
-                return ArtworkMatch(provider: service.rawValue, providerID: chosen.id, title: chosen.title, year: chosen.year, imageURL: url, similarity: chosen.similarity,
-                                    contentFacts: chosen.contentFacts)
+                guard let imageURL = ArtworkNetworkPolicy.imageURL(from: base + size + chosen.path, service: service) else { continue }
+                return ArtworkMatch(
+                    provider: service.rawValue,
+                    providerID: chosen.id,
+                    title: chosen.title,
+                    year: chosen.year,
+                    imageURL: imageURL,
+                    similarity: chosen.similarity,
+                    contentFacts: chosen.contentFacts,
+                    posterPath: chosen.path,
+                    backdropPath: chosen.backdropPath,
+                    overview: chosen.overview,
+                    originalLanguage: chosen.originalLanguage
+                )
             }
         }
         return nil
+    }
+
+    /// Downloads ONLY the poster image for an already-identified TMDB match from `online_match_cache` (0 search calls, D5.2).
+    func poster(forCachedMatch cached: OnlineMatchCacheRecord, maySend: (@Sendable () async -> Bool)? = nil) async throws -> ProviderPoster? {
+        guard isAvailable, cached.provider == service.rawValue, !cached.providerID.isEmpty,
+              let path = cached.posterPath, !path.isEmpty else { return nil }
+        let url: URL?
+        if Self.validPosterPath(path) {
+            url = TMDBDetailImage(kind: .poster, path: path)?.url
+        } else {
+            url = ArtworkNetworkPolicy.imageURL(from: path, service: service)
+        }
+        guard let imageURL = url else { return nil }
+        let data: Data
+        do { data = try await fetchImage(at: imageURL, maySend: maySend) } catch ArtworkOnlineError.http(404) { return nil }
+        return ProviderPoster(
+            data: data,
+            provider: identifier,
+            providerID: cached.providerID,
+            expiresAt: clock.now().addingTimeInterval(ArtworkExpiry.tmdb),
+            contentFacts: cached.contentFacts,
+            title: cached.matchedTitle.isEmpty ? nil : cached.matchedTitle,
+            year: cached.matchedYear,
+            posterPath: cached.posterPath,
+            backdropPath: cached.backdropPath,
+            overview: cached.overview,
+            originalLanguage: cached.originalLanguage
+        )
     }
 
     /// What the service's search answers, for the match dialog: the same requests as `match`, without the confidence rule (adult
@@ -187,23 +394,40 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
     }
 
     /// `contentFacts`: the movie / tv flag and the `genre_ids` of the answer row, read from the response that was already received.
-    struct Chosen { var id: String; var title: String; var year: Int?; var path: String; var similarity: Double; var contentFacts: PosterContentFacts? = nil }
+    struct Chosen {
+        var id: String
+        var title: String
+        var year: Int?
+        var path: String
+        var similarity: Double
+        var contentFacts: PosterContentFacts? = nil
+        var backdropPath: String? = nil
+        var overview: String? = nil
+        var originalLanguage: String? = nil
+    }
 
     /// Reads the rows defensively and applies the confidence rule; adult entries are never used.
     static func choose(from rows: [Any], for query: ArtworkQuery, media: Media) -> Chosen? {
         var candidates: [ArtworkCandidate] = []
-        var details: [String: (title: String, path: String, facts: PosterContentFacts)] = [:]
+        var details: [String: (title: String, path: String, facts: PosterContentFacts, backdrop: String?, overview: String?, originalLanguage: String?)] = [:]
         for case let row as [String: Any] in rows {
             guard let id = ArtworkJSON.int(row["id"]), ArtworkJSON.bool(row["adult"]) != true, let path = ArtworkJSON.string(row["poster_path"]), validPosterPath(path) else { continue }
             let titleKey = media == .movie ? "title" : "name", originalKey = media == .movie ? "original_title" : "original_name"
             let names = [ArtworkJSON.string(row[titleKey]), ArtworkJSON.string(row[originalKey])].compactMap { $0 }
             guard !names.isEmpty else { continue }
             let year = ArtworkJSON.year(row[media == .movie ? "release_date" : "first_air_date"])
+            let backdrop: String? = ArtworkJSON.string(row["backdrop_path"]).flatMap { validPosterPath($0) ? $0 : nil }
+            let overview: String? = ArtworkJSON.string(row["overview"]).flatMap {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : String(trimmed.prefix(16_384))
+            }
+            let origLang: String? = ArtworkJSON.string(row["original_language"]).flatMap { TMDBDetailLanguage.code($0) == nil ? nil : $0 }
             candidates.append(ArtworkCandidate(providerID: String(id), names: names, year: year, imageText: path, kindMatches: true, isSeries: media == .tv))
-            details[String(id)] = (names[0], path, PosterContentFacts(media: media == .movie ? .movie : .tv, genreIDs: PosterContentFacts.genreIDs(from: row["genre_ids"])))
+            details[String(id)] = (names[0], path, PosterContentFacts(media: media == .movie ? .movie : .tv, genreIDs: PosterContentFacts.genreIDs(from: row["genre_ids"])), backdrop, overview, origLang)
         }
         guard let best = ArtworkTitleMatcher.best(for: query, among: candidates), let detail = details[best.candidate.providerID] else { return nil }
-        return Chosen(id: best.candidate.providerID, title: detail.title, year: best.candidate.year, path: detail.path, similarity: best.similarity, contentFacts: detail.facts)
+        return Chosen(id: best.candidate.providerID, title: detail.title, year: best.candidate.year, path: detail.path, similarity: best.similarity,
+                      contentFacts: detail.facts, backdropPath: detail.backdrop, overview: detail.overview, originalLanguage: detail.originalLanguage)
     }
 
     /// `/abc123.jpg`: a slash and plain file-name characters, nothing that could change the address.
@@ -221,10 +445,20 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
         return widths.min { abs($0.1 - preferredPosterWidth) < abs($1.1 - preferredPosterWidth) }?.0 ?? "w500"
     }
 
-    /// The service's own picture address and size, asked once per client; the defaults when it cannot be read.
+    /// The service's own picture address and size, persisted for 30 days in `ArtworkStore` when attached (D5.5);
+    /// the defaults when it cannot be read.
     private func posterBase(maySend: (@Sendable () async -> Bool)? = nil) async throws -> (String, String) {
         if let cached = cachedImageBase() { return cached }
+        let (store, canWrite) = currentConfigStore()
+        if let stored = store?.tmdbImageConfig(),
+           stored.base.hasSuffix("/"),
+           ArtworkNetworkPolicy.imageURL(from: stored.base, service: service) != nil {
+            setImageBase(stored)
+            return stored
+        }
+        let generation = store?.currentGeneration
         var result = (Self.defaultImageBase, "w500")
+        var fetched = false
         if let url = ArtworkURL.make(host: service.apiHost, path: "/3/configuration", query: [("api_key", secret.reveal())]) {
             do {
                 if let object = try await send(url, maySend: maySend) as? [String: Any], let images = object["images"] as? [String: Any],
@@ -232,6 +466,7 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
                    ArtworkNetworkPolicy.imageURL(from: base, service: service) != nil {
                     let sizes = (images["poster_sizes"] as? [Any])?.compactMap { ArtworkJSON.string($0) } ?? []
                     result = (base, sizes.isEmpty ? "w500" : Self.nearestPosterSize(sizes))
+                    fetched = true
                 }
             } catch ArtworkOnlineError.disabled { throw ArtworkOnlineError.disabled }
             catch ArtworkOnlineError.unavailable { throw ArtworkOnlineError.unavailable }
@@ -239,6 +474,10 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
             catch { /* the defaults */ }
         }
         setImageBase(result)
+        if fetched, let store, canWrite() {
+            if let maySend, !(await maySend()) { return result }
+            store.saveTMDBImageConfig(base: result.0, size: result.1, ifGeneration: generation)
+        }
         return result
     }
 }

@@ -11,13 +11,17 @@ public struct ArtworkQuery: Equatable, Sendable {
     public var kind: MediaKindGuess
     /// Explicit ids from the name or an NFO file (`tmdb`, `imdb`, `tvdb`, `bangumi`).
     public var providerIDs: [String: String]
+    /// Composite folder context (`<enclosing> <unit>`) when the title came from a subfolder under a series root (D2.4).
+    public var composite: CompositeTitleContext? = nil
 
-    public init(title: String, alternateTitle: String? = nil, year: Int? = nil, kind: MediaKindGuess = .unknown, providerIDs: [String: String] = [:]) {
+    public init(title: String, alternateTitle: String? = nil, year: Int? = nil, kind: MediaKindGuess = .unknown,
+                providerIDs: [String: String] = [:], composite: CompositeTitleContext? = nil) {
         self.title = title
         self.alternateTitle = alternateTitle
         self.year = year
         self.kind = kind
         self.providerIDs = providerIDs
+        self.composite = composite
     }
 }
 
@@ -34,9 +38,19 @@ public struct ProviderPoster: Sendable {
     public var title: String?
     /// Release or first-air year as returned by the provider (stored on `artwork.matched_year`).
     public var year: Int?
+    /// Provider poster path or URL (cached in `online_match_cache`, D5.2).
+    public var posterPath: String?
+    /// Provider backdrop path (cached in `online_match_cache`, D5.5).
+    public var backdropPath: String?
+    /// Provider overview text from search response (D5.5).
+    public var overview: String?
+    /// Provider original language code from search response.
+    public var originalLanguage: String?
 
     public init(data: Data, provider: String, providerID: String, expiresAt: Date? = nil,
-                contentFacts: PosterContentFacts? = nil, title: String? = nil, year: Int? = nil) {
+                contentFacts: PosterContentFacts? = nil, title: String? = nil, year: Int? = nil,
+                posterPath: String? = nil, backdropPath: String? = nil, overview: String? = nil,
+                originalLanguage: String? = nil) {
         self.data = data
         self.provider = provider
         self.providerID = providerID
@@ -44,6 +58,10 @@ public struct ProviderPoster: Sendable {
         self.contentFacts = contentFacts
         self.title = title
         self.year = year
+        self.posterPath = posterPath
+        self.backdropPath = backdropPath
+        self.overview = overview
+        self.originalLanguage = originalLanguage
     }
 }
 

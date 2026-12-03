@@ -55,6 +55,9 @@ struct HomeNavigation: Equatable, Sendable {
     /// Set only when a mouse click on a poster opened a title's page: the window plays this title if the very next left mouse-down is
     /// the second click of that same double-click (see `playForSecondClick`). Cleared by every other way the situation changes.
     private(set) var armedDoubleClick: HomeTitle?
+    /// Transient `HomeTitle` used when opening a related series' standalone page (`打开单独页面`) whose episodes
+    /// are discovered on disk/drive and may not yet be in `HomeModel.allTitles`. Cleared on leaving that title route.
+    private(set) var transientTitle: HomeTitle?
 
     /// The sidebar's choice (a click on a sidebar row or the switch in the compact top row).
     mutating func select(_ page: HomePage) {
@@ -62,6 +65,7 @@ struct HomeNavigation: Equatable, Sendable {
         focusKey = nil
         pendingRestore = nil
         armedDoubleClick = nil
+        transientTitle = nil
     }
 
     /// The home page has put its scroll offset and focus back.
@@ -74,6 +78,16 @@ struct HomeNavigation: Equatable, Sendable {
     mutating func openTitle(key: String) {
         focusKey = key
         route = .title(key: key, from: route.page)
+        armedDoubleClick = nil
+        if transientTitle?.key != key { transientTitle = nil }
+    }
+
+    /// Opens the standalone detail page of a related series (`打开单独页面`, UI spec §1), supplying a synthesized
+    /// fallback `HomeTitle` in case its episodes have not yet been played into `HomeModel.allTitles`.
+    mutating func openStandaloneTitle(_ title: HomeTitle) {
+        focusKey = title.key
+        transientTitle = title
+        route = .title(key: title.key, from: route.page)
         armedDoubleClick = nil
     }
 
@@ -103,6 +117,7 @@ struct HomeNavigation: Equatable, Sendable {
         route = HomeRoute.root(of: from)
         pendingRestore = focusKey
         armedDoubleClick = nil
+        transientTitle = nil
         return true
     }
 

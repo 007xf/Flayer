@@ -1,5 +1,40 @@
 import Foundation
 
+/// One related subject returned by Bangumi `GET /v0/subjects/{subject_id}/subjects` (OpenAPI v0 `v0_subject_relation`, A3).
+public struct BangumiRelatedSubject: Codable, Equatable, Hashable, Sendable {
+    public var id: Int
+    /// Bangumi subject type (`2` = anime, `6` = real/live-action).
+    public var type: Int
+    public var name: String
+    public var nameCN: String
+    /// Relation string from Bangumi (`前传`, `续集`, `番外篇`, `衍生`, `总集篇`, …).
+    public var relation: String
+    /// Optional release year when supplied.
+    public var year: Int?
+    public var posterURL: URL?
+
+    public init(id: Int, type: Int, name: String, nameCN: String = "", relation: String, year: Int? = nil, posterURL: URL? = nil) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.nameCN = nameCN
+        self.relation = relation
+        self.year = year
+        self.posterURL = posterURL
+    }
+
+    public var preferredTitle: String {
+        let cn = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cn.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : cn
+    }
+
+    public var alternateTitle: String? {
+        let cn = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        let orig = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!cn.isEmpty && !orig.isEmpty && cn != orig) ? orig : nil
+    }
+}
+
 /// Bangumi (api.bgm.tv; pictures from lain.bgm.tv): one POST subject search per title, the Chinese name preferred, anime
 /// first. The request carries the cleaned title and the subject types that fit the kind; the year is used on this side
 /// only. Entries Bangumi marks `nsfw` are never used.
@@ -116,5 +151,61 @@ public struct BangumiClient: OnlineArtworkClient, OnlineArtworkMatchGating {
         let title = shown[best.candidate.providerID]
         return ArtworkMatch(provider: service.rawValue, providerID: best.candidate.providerID, title: title?.0 ?? best.candidate.names[0], year: title?.1,
                             imageURL: url, similarity: best.similarity)
+    }
+
+    /// Fetches related subjects via Bangumi OpenAPI v0 `GET /v0/subjects/{subject_id}/subjects` (A3).
+    /// Returns an empty list on 404; throws on transport/rate-limit errors so callers do not cache transient errors as misses.
+    public func relatedSubjects(subjectID: String, maySend: (@Sendable () async -> Bool)? = nil) async throws -> [BangumiRelatedSubject] {
+        guard TMDBClient.validDetailProviderID(subjectID),
+              let url = ArtworkURL.make(host: service.apiHost, path: "/v0/subjects/\(subjectID)/subjects") else {
+            throw ArtworkOnlineError.badResponse
+        }
+        let request = ArtworkHTTPRequest(
+            service: service,
+            url: url,
+            method: "GET",
+            headers: ["User-Agent": userAgent, "Accept": "application/json"],
+            followsRedirects: false
+        )
+        do {
+            let response = try await queue.send(request, maySend: maySend)
+            guard let rows = ArtworkJSON.root(response.body) as? [Any] else {
+                throw ArtworkOnlineError.badResponse
+            }
+            return Self.parseRelatedSubjects(from: rows, service: service)
+        } catch ArtworkOnlineError.http(404) {
+            return []
+        }
+    }
+
+    /// Parses `v0_subject_relation` array rows defensively. Exposed for tests.
+    static func parseRelatedSubjects(from rows: [Any], service: ArtworkService = .bangumi) -> [BangumiRelatedSubject] {
+        var out: [BangumiRelatedSubject] = []
+        var seen = Set<Int>()
+        for case let row as [String: Any] in rows {
+            guard let id = ArtworkJSON.int(row["id"]), id > 0,
+                  let type = ArtworkJSON.int(row["type"]),
+                  let relation = ArtworkJSON.string(row["relation"]),
+                  seen.insert(id).inserted else { continue }
+            let name = ArtworkJSON.string(row["name"]) ?? ""
+            let nameCN = ArtworkJSON.string(row["name_cn"]) ?? ""
+            guard !name.isEmpty || !nameCN.isEmpty else { continue }
+            let images = row["images"] as? [String: Any]
+            let imageText = ["large", "common", "medium", "small", "grid"]
+                .compactMap { ArtworkJSON.string(images?[$0]) }
+                .first ?? ArtworkJSON.string(row["image"])
+            let posterURL = imageText.flatMap { ArtworkNetworkPolicy.imageURL(from: $0, service: service) }
+            let year = ArtworkJSON.year(row["date"])
+            out.append(BangumiRelatedSubject(
+                id: id,
+                type: type,
+                name: name,
+                nameCN: nameCN,
+                relation: relation,
+                year: year,
+                posterURL: posterURL
+            ))
+        }
+        return out
     }
 }

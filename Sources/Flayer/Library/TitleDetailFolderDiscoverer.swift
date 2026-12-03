@@ -17,14 +17,16 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
 
     static let maximumFolders = 4
     static let maximumFilmFolders = 4
+    static let maximumUnitFolders = 12
     static let defaultCacheLifetime: TimeInterval = 60
     private static let maximumCachedFolders = 64
 
     struct DiscoveryResult: Sendable {
         var episodeFiles: [TitleDetailFile] = []
         var filmFiles: [TitleDetailFile] = []
+        var units: [TitleDetailDiscoveredUnit] = []
 
-        var isEmpty: Bool { episodeFiles.isEmpty && filmFiles.isEmpty }
+        var isEmpty: Bool { episodeFiles.isEmpty && filmFiles.isEmpty && units.isEmpty }
     }
 
     private struct CacheEntry {
@@ -217,19 +219,81 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
             }
         }
 
-        // Expand sibling films folders ONLY under verified series roots (separate `maximumFilmFolders` cap so
-        // 4 season folders never crowd out `剧场版合集/`).
+        // Expand sibling films folders AND non-season subfolder units ONLY under verified series roots (D2.1, S1, A3).
+        struct RawUnitFolder {
+            let folderURL: URL
+            let folderName: String
+            let key: String
+            let isWeakUnit: Bool
+            let compositeTitle: String
+            let compositeKey: String
+            let roleWord: UnitRoleWord?
+            let anchorTitle: String
+            let anchorYear: Int?
+        }
+        var unitFoldersToList: [RawUnitFolder] = []
+        var seenUnitFolders = Set<String>()
+        var usedUnitKeys = Set<String>()
+
+        func appendRawUnit(sibling: DiscoveredEntry, anchorTitle: String, anchorYear: Int?) {
+            let target = sibling.url.isFileURL ? sibling.url.standardizedFileURL : WebDAVClient.directoryURL(sibling.url)
+            let targetKey = Self.folderKey(target)
+            guard seenUnitFolders.insert(targetKey).inserted else { return }
+            guard let identity = MediaTitleParser.unitCompositeIdentity(
+                enclosingTitle: anchorTitle,
+                enclosingYear: anchorYear,
+                subfolderName: sibling.name
+            ) else { return }
+            let rawTrimmed = MediaTitleParser.trimFolderName(sibling.name)
+            let unitKey: String = {
+                if usedUnitKeys.insert(identity.unitTitle).inserted { return identity.unitTitle }
+                if usedUnitKeys.insert(rawTrimmed).inserted { return rawTrimmed }
+                return "\(identity.unitTitle)#\(unitFoldersToList.count + 1)"
+            }()
+            unitFoldersToList.append(RawUnitFolder(
+                folderURL: target,
+                folderName: identity.unitTitle,
+                key: unitKey,
+                isWeakUnit: identity.isWeakUnit,
+                compositeTitle: identity.compositeTitle,
+                compositeKey: identity.compositeKey,
+                roleWord: identity.roleWord,
+                anchorTitle: anchorTitle,
+                anchorYear: anchorYear
+            ))
+        }
+
         if isSeries {
             for root in verifiedSeriesRoots {
                 guard !Task.isCancelled else { return DiscoveryResult() }
-                guard filmFoldersToList.count < Self.maximumFilmFolders else { break }
                 guard let siblings = await listFolder(root) else { continue }
+                let parsedRoot = MediaTitleParser.parse(name: root.lastPathComponent, isFolder: true)
+                let anchorTitle = parsedRoot.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let anchorYear = parsedRoot.year
+
                 let filmFolders = siblings
                     .filter { $0.isDirectory && SeriesFilmRules.isFilmsFolderName($0.name) }
                     .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 for sibling in filmFolders where filmFoldersToList.count < Self.maximumFilmFolders {
                     let target = sibling.url.isFileURL ? sibling.url.standardizedFileURL : WebDAVClient.directoryURL(sibling.url)
                     enqueueFilmFolder(target)
+                }
+
+                // D2.1: direct subfolders that are NOT season, specials, films, ancillary, stop, or quality-only.
+                let unitCandidates = siblings
+                    .filter { $0.isDirectory && Self.isCandidateUnitFolderName($0.name, anchorTitle: anchorTitle) }
+                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                for sibling in unitCandidates where unitFoldersToList.count < Self.maximumUnitFolders {
+                    appendRawUnit(sibling: sibling, anchorTitle: anchorTitle, anchorYear: anchorYear)
+                }
+
+                // A3: specials/OVA/番外 folders under the series root are also tracked for side-story fallback
+                // (used ONLY when the folder is episode-like and nothing matches in Season 0).
+                let specialsCandidates = siblings
+                    .filter { $0.isDirectory && UnitRoleWord.classify($0.name) == .specials }
+                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                for sibling in specialsCandidates.prefix(4) {
+                    appendRawUnit(sibling: sibling, anchorTitle: anchorTitle, anchorYear: anchorYear)
                 }
             }
         }
@@ -271,8 +335,55 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
             }
         }
 
-        guard (!candidates.isEmpty || !filmCandidates.isEmpty), !Task.isCancelled else { return DiscoveryResult() }
-        let allPaths = candidates.map(\.path) + filmCandidates.map(\.path)
+        struct RawUnitVideo {
+            let url: URL
+            let path: String
+            let parsed: ParsedMediaTitle
+        }
+        var unitEntries: [(unit: RawUnitFolder, videos: [RawUnitVideo])] = []
+        if isSeries && !unitFoldersToList.isEmpty {
+            for unitFolder in unitFoldersToList {
+                guard !Task.isCancelled else { return DiscoveryResult() }
+                guard let entries = await listFolder(unitFolder.folderURL) else { continue }
+                var videos: [RawUnitVideo] = []
+                var seenUnitPaths = Set<String>()
+                func collectVideo(_ entry: DiscoveredEntry) {
+                    let url = entry.url
+                    guard PlaylistStore.isMediaFile(url), !PlaylistStore.isAudioFile(url), !PlaylistStore.isPlaylistFile(url) else { return }
+                    if !url.isFileURL { guard acceptsRemote(url) else { return } }
+                    let path = Self.normalizedPath(for: url)
+                    guard seenUnitPaths.insert(path).inserted else { return }
+                    let parsed = url.isFileURL ? MediaTitleParser.parse(url: url) : MediaTitleParser.parse(path: url.path)
+                    videos.append(RawUnitVideo(url: url, path: path, parsed: parsed))
+                }
+                for entry in entries where !entry.isDirectory {
+                    collectVideo(entry)
+                }
+                // D2.1: descend one level through transparent wrappers (quality/release folders or season folders inside a sequel unit).
+                let wrappers = entries.filter { entry in
+                    guard entry.isDirectory else { return false }
+                    let name = MediaTitleParser.trimFolderName(entry.name)
+                    guard !name.isEmpty, !name.hasPrefix(".") else { return false }
+                    return MediaTitleParser.isQualityOrReleaseOnlyFolder(name)
+                        || MediaTitleParser.seasonNumber(ofFolderName: name) != nil
+                }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                for wrapper in wrappers.prefix(4) {
+                    guard !Task.isCancelled else { return DiscoveryResult() }
+                    let target = wrapper.url.isFileURL ? wrapper.url.standardizedFileURL : WebDAVClient.directoryURL(wrapper.url)
+                    guard let inner = await listFolder(target) else { continue }
+                    for entry in inner where !entry.isDirectory {
+                        collectVideo(entry)
+                    }
+                }
+                if !videos.isEmpty {
+                    unitEntries.append((unitFolder, videos))
+                }
+            }
+        }
+
+        let unitPaths = unitEntries.flatMap { $0.videos.map(\.path) }
+        guard (!candidates.isEmpty || !filmCandidates.isEmpty || !unitPaths.isEmpty), !Task.isCancelled else { return DiscoveryResult() }
+        let allPaths = Array(Set(candidates.map(\.path) + filmCandidates.map(\.path) + unitPaths))
         let states = await readWatchStates(allPaths)
         guard !Task.isCancelled else { return DiscoveryResult() }
 
@@ -339,7 +450,171 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
             )
         }
 
-        return DiscoveryResult(episodeFiles: episodeFiles, filmFiles: filmFiles)
+        let seriesMedian = SeriesFilmMatcher.medianEpisodeDuration(
+            files: existingFiles + episodeFiles,
+            tmdbRuntimeMinutes: nil
+        )
+        let discoveredUnits: [TitleDetailDiscoveredUnit] = unitEntries.compactMap { item in
+            let files: [TitleDetailFile] = item.videos.map { video in
+                let state = states[video.path]
+                let resolution: TitleDetailTechnicalFacts.Resolution? = {
+                    guard let width = state?.videoWidth, let height = state?.videoHeight, width > 0, height > 0 else { return nil }
+                    return .init(width: width, height: height)
+                }()
+                let ext = video.url.pathExtension.lowercased()
+                let technical = TitleDetailTechnicalFacts(
+                    container: ext.isEmpty ? nil : ext,
+                    resolution: resolution,
+                    audioTrackCount: state?.audioTrackCount,
+                    subtitleTrackCount: state?.subtitleTrackCount
+                )
+                let title = video.url.deletingPathExtension().lastPathComponent
+                let bareEpisode: Int? = {
+                    if let ep = video.parsed.episode { return ep }
+                    guard item.unit.isWeakUnit else { return nil }
+                    return Self.bareDigitIndex(of: video.url)
+                }()
+                return TitleDetailFile(
+                    id: TitleDetailFile.ephemeralID(for: video.url),
+                    url: video.url,
+                    title: title,
+                    season: video.parsed.season,
+                    seasonEnd: video.parsed.seasonEnd,
+                    episode: bareEpisode,
+                    episodeEnd: video.parsed.episodeEnd,
+                    episodeTitle: video.parsed.episodeTitle,
+                    isSpecial: video.parsed.kind == .special,
+                    fractionalEpisode: video.parsed.fractionalEpisode,
+                    specialTag: video.parsed.specialTag,
+                    duration: state?.duration ?? 0,
+                    resumePosition: state?.position ?? 0,
+                    watched: state?.watched ?? false,
+                    lastPlayed: state?.lastPlayed,
+                    technical: technical
+                )
+            }.sorted(by: TitleDetailLocal.compareEpisodes)
+
+            guard let classification = Self.classifyUnit(
+                files: files,
+                isWeakUnit: item.unit.isWeakUnit,
+                seriesMedianEpisodeSeconds: seriesMedian
+            ) else {
+                return nil
+            }
+            // A3: specials/OVA folders only enter the side-story unit path when episode-like.
+            if item.unit.roleWord == .specials, classification != .episodeLike {
+                return nil
+            }
+            return TitleDetailDiscoveredUnit(
+                key: item.unit.key,
+                folderName: item.unit.folderName,
+                folderURL: item.unit.folderURL,
+                isWeakUnit: item.unit.isWeakUnit,
+                compositeTitle: item.unit.compositeTitle,
+                compositeKey: item.unit.compositeKey,
+                anchorTitle: item.unit.anchorTitle,
+                anchorYear: item.unit.anchorYear,
+                roleWord: item.unit.roleWord,
+                files: files,
+                classification: classification
+            )
+        }
+
+        return DiscoveryResult(episodeFiles: episodeFiles, filmFiles: filmFiles, units: discoveredUnits)
+    }
+
+    // MARK: Subfolder unit helpers (D2.1, D2.2)
+
+    /// True when a direct subfolder of a verified series root qualifies for D2.1 unit discovery.
+    static func isCandidateUnitFolderName(_ rawName: String, anchorTitle: String) -> Bool {
+        let trimmed = MediaTitleParser.trimFolderName(rawName)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix(".") else { return false }
+        if let role = UnitRoleWord.classify(trimmed) {
+            return role != .specials
+        }
+        if MediaTitleParser.seasonNumber(ofFolderName: trimmed) != nil { return false }
+        if SeriesFilmRules.isFilmsFolderName(trimmed) { return false }
+        if SeriesFilmRules.isAncillarySeriesSubfolderName(trimmed) { return false }
+        if SeriesFilmRules.isStopContainerFolderName(trimmed) { return false }
+        if MediaTitleParser.isQualityOrReleaseOnlyFolder(trimmed) { return false }
+        if MediaTitleParser.weakUnitFolderLabel(trimmed) != nil { return true }
+        let parsed = MediaTitleParser.parse(name: trimmed, isFolder: true)
+        guard !parsed.title.isEmpty else { return false }
+        if parsed.year != nil {
+            // Only keep a year-tagged subfolder under a series root when it explicitly starts with the anchor title.
+            let anchorKey = MediaTitleParser.titleKey(title: anchorTitle, year: nil)
+            let subKey = MediaTitleParser.titleKey(title: parsed.title, year: nil)
+            return !anchorKey.isEmpty && subKey.hasPrefix(anchorKey)
+        }
+        return true
+    }
+
+    /// D2.2 unit classification (decision wins over UI spec):
+    /// - `filmLike`: 1 main video (others < 5 min or < 10% of main); OR 2–6 non-weak videos that are short
+    ///   (median < 60% of series' median episode length, or < 15 min when unknown) or numbered parts / bare counters.
+    /// - `episodeLike`: >= 3 numbered videos, OR >= 2 numbered videos when `isWeakUnit`.
+    static func classifyUnit(
+        files: [TitleDetailFile],
+        isWeakUnit: Bool,
+        seriesMedianEpisodeSeconds: Double?
+    ) -> TitleDetailUnitClassification? {
+        guard !files.isEmpty else { return nil }
+        if files.count == 1 { return .filmLike }
+
+        // One main video plus tiny extras (< 5 min or < 10% of main duration).
+        let knownDurations = files.map(\.duration).filter { $0 > 0 }.sorted()
+        if knownDurations.count == files.count, let main = knownDurations.last, main >= 900 {
+            let others = knownDurations.dropLast()
+            if others.allSatisfy({ $0 < 300 || $0 < main * 0.10 }) {
+                return .filmLike
+            }
+        }
+
+        // 2–6 non-weak videos that are short (e.g. `静默星图的计算/` web series) or numbered parts/bare counters.
+        if !isWeakUnit, (2...6).contains(files.count) {
+            if !knownDurations.isEmpty {
+                let mid = knownDurations.count / 2
+                let median = knownDurations.count % 2 == 1
+                    ? knownDurations[mid]
+                    : (knownDurations[mid - 1] + knownDurations[mid]) / 2.0
+                let shortLimit = seriesMedianEpisodeSeconds.map { $0 * 0.60 } ?? 900.0
+                if median < shortLimit {
+                    return .filmLike
+                }
+            }
+            let explicitEpisodeCount = files.filter { $0.episode != nil || $0.season != nil }.count
+            if explicitEpisodeCount == 0 {
+                let partOrCounterCount = files.filter { file in
+                    let parsed = MediaTitleParser.parse(name: file.url.lastPathComponent, isFolder: false)
+                    return parsed.part != nil || Self.bareDigitIndex(of: file.url) != nil
+                }.count
+                if partOrCounterCount >= 2 {
+                    return .filmLike
+                }
+            }
+        }
+
+        // Episode-like: >= 3 numbered videos, or >= 2 when unit name is weak (D1.4).
+        let numberedCount = files.filter { file in
+            file.episode != nil || file.season != nil || (isWeakUnit && Self.bareDigitIndex(of: file.url) != nil)
+        }.count
+        if numberedCount >= 3 || (isWeakUnit && numberedCount >= 2) {
+            return .episodeLike
+        }
+
+        if files.count <= 6 {
+            return .filmLike
+        }
+        return .episodeLike
+    }
+
+    private static func bareDigitIndex(of url: URL) -> Int? {
+        let stem = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...3).contains(stem.count), stem.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(stem), value >= 0 else {
+            return nil
+        }
+        return value
     }
 
     // MARK: Listing & cache
@@ -405,8 +680,14 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
 
     /// True when a candidate bare-season-folder parent (`root`, already known not to be a generic container folder
     /// like `Downloads` or `TV`) holds no sibling folders or direct episode files belonging to another series.
-    static func isUncontestedSeriesRoot(_ root: URL, siblings: [DiscoveredEntry], seriesBaseKeys: Set<String>) -> Bool {
-        let rootBase = SeriesFilmRules.baseKey(of: MediaTitleParser.parse(name: root.lastPathComponent, isFolder: true).titleKey)
+    static func isUncontestedSeriesRoot(
+        _ root: URL,
+        siblings: [DiscoveredEntry],
+        seriesBaseKeys: Set<String>,
+        rootName: String? = nil
+    ) -> Bool {
+        let effectiveRootName = rootName ?? root.lastPathComponent
+        let rootBase = SeriesFilmRules.baseKey(of: MediaTitleParser.parse(name: effectiveRootName, isFolder: true).titleKey)
         let allowedBaseKeys: Set<String> = rootBase.isEmpty ? seriesBaseKeys : seriesBaseKeys.union([rootBase])
         for entry in siblings {
             let trimmed = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,13 +696,22 @@ final class TitleDetailFolderDiscoverer: @unchecked Sendable {
                 if MediaTitleParser.seasonNumber(ofFolderName: trimmed) != nil { continue }
                 if SeriesFilmRules.isFilmsFolderName(trimmed) { continue }
                 if SeriesFilmRules.isAncillarySeriesSubfolderName(trimmed) { continue }
+                if MediaTitleParser.weakUnitFolderLabel(trimmed) != nil { continue }
+                if MediaTitleParser.isQualityOrReleaseOnlyFolder(trimmed) { continue }
                 let folderBase = SeriesFilmRules.baseKey(of: MediaTitleParser.parse(name: trimmed, isFolder: true).titleKey)
                 if folderBase.isEmpty || allowedBaseKeys.contains(folderBase) { continue }
                 return false
             } else {
                 let url = entry.url
-                guard PlaylistStore.isMediaFile(url), !PlaylistStore.isAudioFile(url), !PlaylistStore.isPlaylistFile(url) else { continue }
-                let parsed = url.isFileURL ? MediaTitleParser.parse(url: url) : MediaTitleParser.parse(path: url.path)
+                let nameURL = URL(fileURLWithPath: trimmed)
+                let isVideoFile = (PlaylistStore.isMediaFile(url) && !PlaylistStore.isAudioFile(url) && !PlaylistStore.isPlaylistFile(url))
+                    || (PlaylistStore.isMediaFile(nameURL) && !PlaylistStore.isAudioFile(nameURL) && !PlaylistStore.isPlaylistFile(nameURL))
+                guard isVideoFile else { continue }
+                let parsed: ParsedMediaTitle = {
+                    if url.isFileURL { return MediaTitleParser.parse(url: url) }
+                    if url.lastPathComponent == entry.name { return MediaTitleParser.parse(path: url.path) }
+                    return MediaTitleParser.parse(name: entry.name, isFolder: false, parents: [effectiveRootName])
+                }()
                 guard parsed.kind == .episode || parsed.season != nil || parsed.episode != nil else { continue }
                 let fileBase = SeriesFilmRules.baseKey(of: parsed.titleKey)
                 if !fileBase.isEmpty && !allowedBaseKeys.contains(fileBase) {

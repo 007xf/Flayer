@@ -3200,7 +3200,19 @@
   "位于第 %@ 集之后": "après l’épisode %@",
   "清除全部手动归类？": "Effacer tous les classements manuels ?",
   "所有手动归类以及手动匹配的特别篇与电影记录都会被删除，并将恢复自动判断。此操作无法撤销。": "Tous les classements manuels ainsi que les correspondances choisies manuellement pour les épisodes spéciaux et les films seront supprimés, et le classement automatique sera rétabli. Cette action est irréversible.",
-  "无法清除手动归类": "Impossible d’effacer les classements manuels"
+  "无法清除手动归类": "Impossible d’effacer les classements manuels",
+  "关联剧集": "Série associée",
+  "关联剧集 · %@ · %@ 集": "Série associée · %@ · %@ épisodes",
+  "打开单独页面": "Ouvrir sa propre page",
+  "打开单独页面，%@": "Ouvrir sa propre page, %@",
+  "还没有「%@」的在线资料。": "Aucune information en ligne pour « %@ » pour l’instant.",
+  "这一组没有单独的海报，显示的是剧集的": "Ce groupe n’a pas d’affiche propre ; celle de la série est affichée",
+  "%@ 部分": "Parties : %@",
+  "%@ 个部分": "Parties : %@",
+  "缺 %@ 部分": "Parties manquantes : %@",
+  "播放部分": "Lire une partie",
+  "第 %@ 部分": "Partie %@",
+  "第 %@ 部分 · %@": "Partie %@ · %@"
  },
  "catalog": {
   "打开文件...": "Ouvrir des fichiers…",

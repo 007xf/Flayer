@@ -3200,6 +3200,18 @@
   "位于第 %@ 集之后": "after Episode %@",
   "清除全部手动归类？": "Clear all manual placements?",
   "所有手动归类以及手动匹配的特别篇与电影记录都会被删除，并将恢复自动判断。此操作无法撤销。": "All manual placements and hand-picked matches for specials and films will be deleted, and automatic placement will be restored. This cannot be undone.",
-  "无法清除手动归类": "Could not clear manual placements"
+  "无法清除手动归类": "Could not clear manual placements",
+  "关联剧集": "Related Series",
+  "关联剧集 · %@ · %@ 集": "Related Series · %@ · %@ episodes",
+  "打开单独页面": "Open Its Own Page",
+  "打开单独页面，%@": "Open its own page, %@",
+  "还没有「%@」的在线资料。": "No online info for “%@” yet.",
+  "这一组没有单独的海报，显示的是剧集的": "This group has no poster of its own; showing the series’s",
+  "%@ 部分": "Parts: %@",
+  "%@ 个部分": "Parts: %@",
+  "缺 %@ 部分": "Missing parts: %@",
+  "播放部分": "Play Part",
+  "第 %@ 部分": "Part %@",
+  "第 %@ 部分 · %@": "Part %@ · %@"
  }
 }

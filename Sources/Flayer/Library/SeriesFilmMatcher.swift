@@ -139,6 +139,8 @@ public enum SeriesFilmMatcher {
         seriesTitles: [String] = [],
         seriesYear: Int? = nil,
         seriesFacts: PosterContentFacts? = nil,
+        medianEpisodeSeconds: Double? = nil,
+        episodeLikeUnitDirectories: Set<String> = [],
         allowLengthTier: Bool = true
     ) -> [String: FilmMatchResult] {
         guard !films.isEmpty else { return [:] }
@@ -154,34 +156,46 @@ public enum SeriesFilmMatcher {
         var claimedIDs = Set<String>()
 
         // Step 0: Films that already have their own hand or automatic TMDB movie match.
+        // Films carrying a TV identity (locked TV match or web series) are skipped from movie guessing (D3.3, D3.4).
+        var skipMovieMatchingIDs = Set<String>()
         for film in films {
-            guard let locked = film.lockedTMDBMovieID, !locked.isEmpty else { continue }
-            assigned[film.id] = FilmMatchResult(
-                tmdbMovieID: locked,
-                candidate: allCandidatesByID[locked],
-                details: candidateDetails[locked],
-                matchedByLength: false
-            )
-            claimedIDs.insert(locked)
+            if let locked = film.lockedTMDBMovieID, !locked.isEmpty {
+                assigned[film.id] = FilmMatchResult(
+                    tmdbMovieID: locked,
+                    candidate: allCandidatesByID[locked],
+                    details: candidateDetails[locked],
+                    matchedByLength: false
+                )
+                claimedIDs.insert(locked)
+            } else if film.lockedTMDBTVSeriesID != nil || film.isUserLocked {
+                skipMovieMatchingIDs.insert(film.id)
+            }
         }
 
-        let remainingAfterLocked = films.filter { assigned[$0.id] == nil }
+        let remainingAfterLocked = films.filter { assigned[$0.id] == nil && !skipMovieMatchingIDs.contains($0.id) }
         guard !remainingAfterLocked.isEmpty, !eligibleCandidates.isEmpty else { return assigned }
 
-        let foldedCandidates: [(candidate: TMDBMovieCandidate, foldedTitles: [String], partNumbers: Set<Int>)] = eligibleCandidates.map { candidate in
+        let foldedSeriesTitles = seriesTitles.map { foldForMatch($0) }.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        let foldedCandidates: [(candidate: TMDBMovieCandidate, foldedTitles: [String], foldedTails: [String], partNumbers: Set<Int>)] = eligibleCandidates.map { candidate in
             let rawTitles = [candidate.title, candidate.originalTitle].compactMap { $0 }.filter { !$0.isEmpty }
             let folded = rawTitles.map { foldForMatch($0) }
+            let tails: [String] = folded.map { full in
+                for prefix in foldedSeriesTitles where full.hasPrefix(prefix) && full.count > prefix.count {
+                    return String(full.dropFirst(prefix.count))
+                }
+                return full
+            }
             var parts = Set<Int>()
             for raw in rawTitles {
                 parts.formUnion(extractInstallmentNumbers(from: raw, stripping: seriesTitles))
             }
-            return (candidate, folded, parts)
+            return (candidate, folded, tails, parts)
         }
 
         // Step 1: Subtitle containment (1-to-1 unique).
         do {
             var edges: [(filmID: String, candidateID: String)] = []
-            for film in films where assigned[film.id] == nil {
+            for film in films where assigned[film.id] == nil && !skipMovieMatchingIDs.contains(film.id) {
                 guard let subtitle = film.descriptor.subtitle, isUsableSubtitle(subtitle) else { continue }
                 let foldedSub = foldForMatch(subtitle)
                 guard !foldedSub.isEmpty else { continue }
@@ -198,7 +212,7 @@ public enum SeriesFilmMatcher {
         // Step 2: Part number against candidate installment number (1-to-1 unique).
         do {
             var edges: [(filmID: String, candidateID: String)] = []
-            for film in films where assigned[film.id] == nil {
+            for film in films where assigned[film.id] == nil && !skipMovieMatchingIDs.contains(film.id) {
                 guard let part = film.descriptor.partNumber else { continue }
                 for item in foldedCandidates where !claimedIDs.contains(item.candidate.id) {
                     if item.partNumbers.contains(part) {
@@ -211,13 +225,37 @@ public enum SeriesFilmMatcher {
         }
 
         // Step 3: Length fallback against candidate runtime (1-to-1 unique), deferred until all candidate runtimes settle.
+        // D3.4 vetoes: skip when TV/locked, in an episode-like unit, within ±3 min of series median episode length,
+        // or when the file carries a usable subtitle that conflicts with the candidate's tail.
         if allowLengthTier {
             var edges: [(filmID: String, candidateID: String)] = []
-            for film in films where assigned[film.id] == nil {
+            for film in films where assigned[film.id] == nil && !skipMovieMatchingIDs.contains(film.id) {
                 guard film.file.duration > 0 else { continue }
+                guard film.lockedTMDBTVSeriesID == nil, !film.isUserLocked else { continue }
+                if let median = medianEpisodeSeconds, median > 0,
+                   abs(film.file.duration - median) <= minimumToleranceSeconds {
+                    continue
+                }
+                if let parent = SeriesFilmRules.parentDirectory(of: film.file.url),
+                   episodeLikeUnitDirectories.contains(SeriesFilmRules.directoryKey(for: parent)) {
+                    continue
+                }
+                let parsedFile = MediaTitleParser.parse(url: film.file.url)
+                if parsedFile.episode != nil,
+                   let sub = parsedFile.subfolderTitle, MediaTitleParser.weakUnitFolderLabel(sub) != nil {
+                    continue
+                }
+                let rawSubtitle = film.descriptor.subtitle ?? parsedFile.episodeTitle
+                let usableFoldedSubtitle: String? = rawSubtitle.flatMap { isUsableSubtitle($0) ? foldForMatch($0) : nil }
                 for item in foldedCandidates where !claimedIDs.contains(item.candidate.id) {
                     guard let runtime = candidateDetails[item.candidate.id]?.runtimeMinutes,
                           durationsMatch(fileSeconds: film.file.duration, candidateMinutes: runtime) else { continue }
+                    if let sub = usableFoldedSubtitle, !sub.isEmpty {
+                        let tailMatches = item.foldedTails.contains { tail in
+                            !tail.isEmpty && (tail.contains(sub) || sub.contains(tail))
+                        } || item.foldedTitles.contains { $0.contains(sub) }
+                        if !tailMatches { continue }
+                    }
                     edges.append((film.id, item.candidate.id))
                 }
             }
@@ -249,7 +287,17 @@ public enum SeriesFilmMatcher {
             seriesFacts: seriesFacts
         )
         guard !filtered.isEmpty else { return [] }
-        let hasUnmatchedFilmWithDuration = films.contains { existingMatches[$0.id] == nil && $0.file.duration > 0 }
+        let hasUnmatchedFilmWithDuration = films.contains { film in
+            guard existingMatches[film.id] == nil,
+                  film.lockedTMDBTVSeriesID == nil,
+                  !film.isUserLocked,
+                  film.file.duration > 0 else { return false }
+            if let median = medianEpisodeSeconds, median > 0,
+               abs(film.file.duration - median) <= minimumToleranceSeconds {
+                return false
+            }
+            return true
+        }
         let hasOutlierEpisodeFile: Bool = {
             guard let median = medianEpisodeSeconds, median > 0 else { return false }
             let threshold = filmLengthThreshold(medianEpisodeSeconds: median)
@@ -527,9 +575,20 @@ public enum SeriesFilmMatcher {
         return out
     }
 
+    private static let opaqueTechnicalLabelRegex = try! NSRegularExpression(
+        pattern: #"^(?:disc|disk|cd|bd|dvd|vol|volume|track|file|video|clip|title|movie|film|part|pt|ep|episode|vts|m2ts)[_\-\s]*0*[0-9]{1,4}$"#,  // l10n-ignore: filename vocabulary
+        options: [.caseInsensitive]
+    )
+
     private static func isUsableSubtitle(_ subtitle: String) -> Bool {
-        let folded = foldForMatch(subtitle)
-        guard !folded.isEmpty else { return false }
+        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        if opaqueTechnicalLabelRegex.firstMatch(in: trimmed, range: range) != nil {
+            return false
+        }
+        let folded = foldForMatch(trimmed)
+        guard !folded.isEmpty, !folded.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
         let hasCJK = folded.unicodeScalars.contains {
             (0x3040...0x30FF).contains($0.value)
                 || (0x3400...0x4DBF).contains($0.value)
@@ -613,7 +672,7 @@ public enum SeriesFilmMatcher {
         }
     }
 
-    private static func resolveStrictUniquePairs<Left: Hashable, Right: Hashable>(
+    static func resolveStrictUniquePairs<Left: Hashable, Right: Hashable>(
         _ edges: [(Left, Right)]
     ) -> [Left: Right] {
         guard !edges.isEmpty else { return [:] }

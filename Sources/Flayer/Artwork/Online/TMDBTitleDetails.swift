@@ -119,6 +119,8 @@ public struct TMDBTitleDetails: Codable, Equatable, Sendable {
     public var seasons: [TMDBSeasonSummary] = []
     public var poster: TMDBDetailImage?
     public var backdrop: TMDBDetailImage?
+    /// TMDB collection ID from `belongs_to_collection.id` on movie details (A3 film anchor candidates).
+    public var collectionID: String? = nil
 }
 
 public struct TMDBEpisodeDetails: Codable, Equatable, Sendable {
@@ -178,18 +180,49 @@ public extension TMDBClient {
     }
 
     /// Enrich an existing match by its provider ID. Only missing translations use the next language.
+    /// Requests `append_to_response=credits` on the title endpoint (D5.5) and falls back to `/credits`
+    /// only when embedded credits were not returned.
     func titleDetails(media: TMDBMediaType, providerID: String, language: String,
                       isAllowed: @escaping @Sendable () async -> Bool = { true }) async throws -> TMDBTitleDetails {
         guard Self.validDetailProviderID(providerID) else { throw ArtworkOnlineError.badResponse }
         let endpoint = "/3/\(media.rawValue)/\(providerID)"
         let preferred = TMDBDetailLanguage.interfaceCode(language)
-        let title = try await localizedDetails(preferred: preferred, originalLanguage: nil, path: endpoint, isAllowed: isAllowed,
-                                               parse: { try TMDBDetailJSON.title($0, media: media, providerID: providerID) },
-                                               needsTranslation: { $0.needsTranslation }, originalLanguageOf: { $0.originalLanguage })
-        guard var details = title else { throw ArtworkOnlineError.http(404) }
-        if let credits = try await localizedDetails(preferred: preferred, originalLanguage: details.originalLanguage, path: endpoint + "/credits",
-                                                     isAllowed: isAllowed,
-                                                     parse: { TMDBDetailJSON.credits($0) }, needsTranslation: { $0.needsTranslation(media: media) }) {
+        let envelope = try await localizedDetails(
+            preferred: preferred,
+            originalLanguage: nil,
+            path: endpoint,
+            extraQuery: [("append_to_response", "credits")],
+            isAllowed: isAllowed,
+            parse: { try TMDBDetailJSON.titleEnvelope($0, media: media, providerID: providerID) },
+            needsTranslation: { $0.needsTranslation },
+            originalLanguageOf: { $0.details.originalLanguage }
+        )
+        guard let envelope else { throw ArtworkOnlineError.http(404) }
+        var details = envelope.details
+        if let embedded = envelope.embeddedCredits {
+            var resolved = embedded
+            if resolved.needsTranslation(media: media) {
+                if let fallback = try await localizedDetails(
+                    preferred: preferred == TMDBDetailLanguage.english ? (TMDBDetailLanguage.code(details.originalLanguage) ?? preferred) : TMDBDetailLanguage.english,
+                    originalLanguage: details.originalLanguage,
+                    path: endpoint + "/credits",
+                    isAllowed: isAllowed,
+                    parse: { TMDBDetailJSON.credits($0) },
+                    needsTranslation: { $0.needsTranslation(media: media) }
+                ) {
+                    resolved = resolved.fillingMissing(from: fallback)
+                }
+            }
+            details.cast = resolved.cast
+            details.directors = resolved.directors
+        } else if let credits = try await localizedDetails(
+            preferred: preferred,
+            originalLanguage: details.originalLanguage,
+            path: endpoint + "/credits",
+            isAllowed: isAllowed,
+            parse: { TMDBDetailJSON.credits($0) },
+            needsTranslation: { $0.needsTranslation(media: media) }
+        ) {
             details.cast = credits.cast
             details.directors = credits.directors
         }
@@ -275,6 +308,46 @@ public extension TMDBClient {
         return order.compactMap { byID[$0] }
     }
 
+    /// Searches TMDB movies or TV series for unit resolution and returns typed `UnitSearchCandidate` records
+    /// so `SeriesUnitResolver` stays pure and free of concrete HTTP clients or raw JSON dictionaries (A1).
+    func searchUnitCandidates(
+        media: TMDBMediaType,
+        query: String,
+        language: String,
+        isAllowed: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> [UnitSearchCandidate] {
+        guard isAvailable else { throw ArtworkOnlineError.unavailable }
+        let cleaned = Self.cleanedTitle(query)
+        guard !cleaned.isEmpty, PreparedTitle.looksLikeATitle(cleaned) else { return [] }
+        let preferred = TMDBDetailLanguage.interfaceCode(language)
+        let path = media == .movie ? "/3/search/movie" : "/3/search/tv"
+        guard let root = try await detailSearchJSON(
+            path: path,
+            query: cleaned,
+            language: preferred,
+            page: 1,
+            maySend: isAllowed
+        ) else { return [] }
+        return TMDBDetailJSON.unitSearchCandidates(root, media: media)
+    }
+
+    /// Fetches TMDB movie collection parts (`GET /3/collection/{id}`) so a film anchor's collection parts join
+    /// candidate films for film-like subfolder units (A3).
+    func collectionParts(
+        collectionID: String,
+        language: String,
+        isAllowed: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> [TMDBMovieCandidate] {
+        guard isAvailable, Self.validDetailProviderID(collectionID) else { return [] }
+        let preferred = TMDBDetailLanguage.interfaceCode(language)
+        guard let root = try await detailJSON(
+            path: "/3/collection/\(collectionID)",
+            language: preferred,
+            maySend: isAllowed
+        ) else { return [] }
+        return TMDBDetailJSON.collectionParts(root)
+    }
+
     func detailImage(_ image: TMDBDetailImage, isAllowed: (@Sendable () async -> Bool)? = nil) async throws -> NormalizedArtwork {
         guard let url = image.url else { throw ArtworkOnlineError.badResponse }
         do {
@@ -292,12 +365,13 @@ public extension TMDBClient {
     }
 
     private func localizedDetails<Value: TMDBLocalized>(preferred: String, originalLanguage: String?, path: String,
+                                                         extraQuery: [(String, String)] = [],
                                                          isAllowed: @escaping @Sendable () async -> Bool,
                                                          parse: ([String: Any]) throws -> Value,
                                                          needsTranslation: (Value) -> Bool, originalLanguageOf: (Value) -> String? = { _ in nil }) async throws -> Value? {
         func read(_ language: String) async throws -> Value? {
             guard await isAllowed() else { throw ArtworkOnlineError.disabled }
-            return try await detailJSON(path: path, language: language, maySend: isAllowed).map(parse)
+            return try await detailJSON(path: path, language: language, extraQuery: extraQuery, maySend: isAllowed).map(parse)
         }
         var value = try await read(preferred)
         if value.map(needsTranslation) != false, preferred != TMDBDetailLanguage.english,
@@ -320,8 +394,9 @@ private protocol TMDBLocalized {
 }
 
 extension TMDBTitleDetails: TMDBLocalized {
+    /// D5.5: translation fallback only when title or overview is missing (never for tagline or season overview).
     fileprivate var needsTranslation: Bool {
-        title == nil || overview == nil || tagline == nil || genres.isEmpty || seasons.contains { $0.name == nil || $0.overview == nil }
+        title == nil || overview == nil
     }
 
     fileprivate func fillingMissing(from fallback: TMDBTitleDetails) -> TMDBTitleDetails {
@@ -340,6 +415,7 @@ extension TMDBTitleDetails: TMDBLocalized {
         result.seasons = mergeNumbered(seasons, fallback.seasons, by: \.seasonNumber)
         result.poster = poster ?? fallback.poster
         result.backdrop = backdrop ?? fallback.backdrop
+        result.collectionID = collectionID ?? fallback.collectionID
         return result
     }
 }
@@ -352,8 +428,13 @@ extension TMDBSeasonSummary: TMDBLocalized {
 }
 
 extension TMDBSeasonDetails: TMDBLocalized {
+    /// D5.5: season fallback only when empty or more than half the episodes lack an overview.
     fileprivate var needsTranslation: Bool {
-        name == nil || overview == nil || episodes.isEmpty || episodes.contains { $0.name == nil || $0.overview == nil }
+        guard !episodes.isEmpty else { return true }
+        let missingOverview = episodes.reduce(into: 0) { count, ep in
+            if ep.overview == nil { count += 1 }
+        }
+        return missingOverview * 2 > episodes.count
     }
 
     fileprivate func fillingMissing(from fallback: TMDBSeasonDetails) -> TMDBSeasonDetails {
@@ -384,8 +465,9 @@ private struct TMDBTitleCredits: TMDBLocalized {
     var cast: [TMDBCastMember]
     var directors: [TMDBPerson]
 
+    /// D5.5: credits fallback only when cast is empty (or movie directors missing); never for missing character names.
     func needsTranslation(media: TMDBMediaType) -> Bool {
-        cast.isEmpty || cast.contains { $0.character == nil } || (media == .movie && directors.isEmpty)
+        cast.isEmpty || (media == .movie && directors.isEmpty)
     }
 
     func fillingMissing(from fallback: TMDBTitleCredits) -> TMDBTitleCredits {
@@ -397,6 +479,25 @@ private struct TMDBTitleCredits: TMDBLocalized {
                                   character: member.character ?? alternate.character, profile: member.profile ?? alternate.profile)
         }
         return TMDBTitleCredits(cast: cast.isEmpty ? fallback.cast : cast, directors: directors.isEmpty ? fallback.directors : directors)
+    }
+}
+
+private struct TMDBTitleEnvelope: TMDBLocalized {
+    var details: TMDBTitleDetails
+    var embeddedCredits: TMDBTitleCredits?
+
+    var needsTranslation: Bool { details.needsTranslation }
+
+    func fillingMissing(from fallback: TMDBTitleEnvelope) -> TMDBTitleEnvelope {
+        let mergedDetails = details.fillingMissing(from: fallback.details)
+        let mergedCredits: TMDBTitleCredits?
+        switch (embeddedCredits, fallback.embeddedCredits) {
+        case let (a?, b?): mergedCredits = a.fillingMissing(from: b)
+        case let (a?, nil): mergedCredits = a
+        case let (nil, b?): mergedCredits = b
+        case (nil, nil): mergedCredits = nil
+        }
+        return TMDBTitleEnvelope(details: mergedDetails, embeddedCredits: mergedCredits)
     }
 }
 
@@ -424,6 +525,12 @@ private enum TMDBDetailJSON {
         return TMDBPerson(id: positive(row["id"]), name: name, profile: image(row["profile_path"], .profile))
     }
 
+    fileprivate static func titleEnvelope(_ root: [String: Any], media: TMDBMediaType, providerID: String) throws -> TMDBTitleEnvelope {
+        let details = try title(root, media: media, providerID: providerID)
+        let embedded = (root["credits"] as? [String: Any]).map { credits($0) }
+        return TMDBTitleEnvelope(details: details, embeddedCredits: embedded)
+    }
+
     fileprivate static func title(_ root: [String: Any], media: TMDBMediaType, providerID: String) throws -> TMDBTitleDetails {
         if let returnedID = root["id"], positive(returnedID) != Int(providerID) { throw ArtworkOnlineError.badResponse }
         let movie = media == .movie
@@ -433,13 +540,17 @@ private enum TMDBDetailJSON {
         }
         let vote = ArtworkJSON.bool(root["vote_average"]) == nil ? (root["vote_average"] as? NSNumber)?.doubleValue : nil
         let episodeRuntime = (root["episode_run_time"] as? [Any] ?? []).lazy.compactMap { positive($0) }.first
+        let collectionID: String? = movie
+            ? (root["belongs_to_collection"] as? [String: Any]).flatMap { positive($0["id"]).map(String.init) }
+            : nil
         return TMDBTitleDetails(title: text(root[movie ? "title" : "name"]), originalTitle: text(root[movie ? "original_title" : "original_name"]),
                                 originalLanguage: ArtworkJSON.string(root["original_language"]).flatMap { TMDBDetailLanguage.code($0) == nil ? nil : $0 },
                                 overview: text(root["overview"]), tagline: text(root["tagline"]), runtimeMinutes: movie ? positive(root["runtime"]) : episodeRuntime,
                                 releaseDate: text(root[movie ? "release_date" : "first_air_date"]), voteAverage: vote.flatMap { (0...10).contains($0) ? $0 : nil },
                                 genres: genres, productionCountries: productionCountries(root), creators: rows(root["created_by"]).compactMap(person),
                                 seasons: movie ? [] : rows(root["seasons"]).compactMap(seasonSummary).sorted { $0.seasonNumber < $1.seasonNumber },
-                                poster: image(root["poster_path"], .poster), backdrop: image(root["backdrop_path"], .backdrop))
+                                poster: image(root["poster_path"], .poster), backdrop: image(root["backdrop_path"], .backdrop),
+                                collectionID: collectionID)
     }
 
     private static func productionCountries(_ root: Object) -> [TMDBProductionCountry] {
@@ -481,7 +592,15 @@ private enum TMDBDetailJSON {
     }
 
     fileprivate static func movieCandidates(_ root: [String: Any]) -> [TMDBMovieCandidate] {
-        rows(root["results"]).compactMap { row -> TMDBMovieCandidate? in
+        movieCandidates(from: rows(root["results"]))
+    }
+
+    fileprivate static func collectionParts(_ root: [String: Any]) -> [TMDBMovieCandidate] {
+        movieCandidates(from: rows(root["parts"]))
+    }
+
+    private static func movieCandidates(from list: [Object]) -> [TMDBMovieCandidate] {
+        list.compactMap { row -> TMDBMovieCandidate? in
             guard let id = positive(row["id"]), ArtworkJSON.bool(row["adult"]) != true else { return nil }
             let title = text(row["title"])
             let original = text(row["original_title"])
@@ -494,6 +613,33 @@ private enum TMDBDetailJSON {
                 releaseDate: text(row["release_date"]),
                 poster: image(row["poster_path"], .poster),
                 backdrop: image(row["backdrop_path"], .backdrop),
+                genreIDs: PosterContentFacts.genreIDs(from: row["genre_ids"])
+            )
+        }
+    }
+
+    fileprivate static func unitSearchCandidates(_ root: [String: Any], media: TMDBMediaType) -> [UnitSearchCandidate] {
+        let titleKey = media == .movie ? "title" : "name"
+        let origKey = media == .movie ? "original_title" : "original_name"
+        let dateKey = media == .movie ? "release_date" : "first_air_date"
+        return rows(root["results"]).compactMap { row -> UnitSearchCandidate? in
+            guard let idInt = positive(row["id"]), ArtworkJSON.bool(row["adult"]) != true else { return nil }
+            let title = text(row[titleKey])
+            let original = text(row[origKey])
+            guard let primary = title ?? original else { return nil }
+            let posterPath = ArtworkJSON.string(row["poster_path"]).flatMap { TMDBClient.validPosterPath($0) ? $0 : nil }
+            let backdropPath = ArtworkJSON.string(row["backdrop_path"]).flatMap { TMDBClient.validPosterPath($0) ? $0 : nil }
+            let origLang = ArtworkJSON.string(row["original_language"]).flatMap { TMDBDetailLanguage.code($0) == nil ? nil : $0 }
+            return UnitSearchCandidate(
+                media: media,
+                id: String(idInt),
+                title: primary,
+                originalTitle: original,
+                year: ArtworkJSON.year(row[dateKey]),
+                posterPath: posterPath,
+                backdropPath: backdropPath,
+                overview: text(row["overview"]),
+                originalLanguage: origLang,
                 genreIDs: PosterContentFacts.genreIDs(from: row["genre_ids"])
             )
         }

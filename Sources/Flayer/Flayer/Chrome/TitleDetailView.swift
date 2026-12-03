@@ -68,6 +68,9 @@ struct TitleDetailScreen: View {
             selectedFilm: model.selectedFilm,
             filmMatch: model.selectedFilmMatch,
             filmDetails: model.selectedFilmDetails,
+            relatedDetails: model.relatedDetails,
+            relatedEnrichments: model.relatedEnrichments,
+            relatedSeasonData: model.relatedSeasonData,
             missing: model.missing,
             drives: model.drives
         )
@@ -152,6 +155,12 @@ struct TitleDetailScreen: View {
                                         TitleDetailFilmActions.presentMatch(for: film, model: model, session: session)
                                     }
                                 },
+                                matchRelated: { unitKey in
+                                    presentRelatedSeriesMatch(for: unitKey)
+                                },
+                                openRelatedStandalone: { unitKey in
+                                    openRelatedStandalonePage(for: unitKey)
+                                },
                                 addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil)
                 .contextMenu {
                     if standaloneFilmMenu {
@@ -185,17 +194,92 @@ struct TitleDetailScreen: View {
                           openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
     }
+
+    private func presentRelatedSeriesMatch(for unitKey: String) {
+        guard !model.isFixture, let group = model.local.relatedGroup(for: unitKey) else { return }
+        Task { @MainActor in
+            await HomeMatchDialog.presentForSeries(
+                home: session.home,
+                initialTitle: group.folderName,
+                year: nil,
+                suggestedCandidates: group.suggestedCandidates,
+                window: NSApp.keyWindow ?? NSApp.mainWindow
+            ) { candidate in
+                guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
+                let ok = await model.chooseRelatedSeriesMatch(candidate, forUnitKey: unitKey)
+                return ok ? .success(()) : .failure(.saveFailed)
+            }
+        }
+    }
+
+    private func openRelatedStandalonePage(for unitKey: String) {
+        guard !model.isFixture, let group = model.local.relatedGroup(for: unitKey) else { return }
+        if let existing = session.home.model.model.title(forKey: group.compositeKey) {
+            withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) {
+                session.ui.navigation.openTitle(key: existing.key)
+            }
+            return
+        }
+        guard !group.episodes.isEmpty else { return }
+        let items: [HomeItem] = group.episodes.map { ep in
+            HomeItem(
+                id: ep.id,
+                url: ep.url,
+                title: ep.title,
+                season: ep.season,
+                episode: ep.episode,
+                duration: ep.duration,
+                resumePosition: ep.resumePosition,
+                watched: ep.watched,
+                lastPlayed: ep.lastPlayed ?? .distantPast
+            )
+        }
+        let resume = items.first(where: \.isResumable) ?? items.first(where: { !$0.watched }) ?? items[0]
+        let displayTitle = group.displayTitle(
+            parentTitle: model.tmdb?.title ?? model.local.displayTitle,
+            tmdbTitle: model.relatedDetails[unitKey]?.title
+        )
+        let year = TitleDetailFormat.year(of: model.relatedDetails[unitKey]?.releaseDate) ?? group.matchedYear
+        let standalone = HomeTitle(
+            key: group.compositeKey,
+            memberKeys: [group.compositeKey],
+            displayTitle: displayTitle,
+            kind: .series,
+            guess: .series,
+            year: year,
+            items: items,
+            resumeItem: resume,
+            lastPlayed: items.map(\.lastPlayed).max() ?? .distantPast,
+            progress: (resume.isResumable && resume.duration > 0) ? min(resume.resumePosition / resume.duration, 1) : (items.allSatisfy(\.watched) ? 1 : 0),
+            isFinished: !items.contains(where: \.isResumable) && items.allSatisfy(\.watched),
+            isUnfinished: items.contains(where: \.isResumable),
+            remainingSeconds: (resume.isResumable && resume.duration > 0) ? max(resume.duration - resume.resumePosition, 0) : nil,
+            caption: .episodeCount(items.count),
+            canReveal: items.first?.url.isFileURL == true
+        )
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) {
+            session.ui.navigation.openStandaloneTitle(standalone)
+        }
+    }
 }
 
 /// Shared helper to open the film match sheet (`匹配…`) for a film inside a series' `剧场版` group.
 @MainActor
 enum TitleDetailFilmActions {
     /// Initial query for `匹配…` on a member film: for a matched film, its matched TMDB title;
-    /// for an unmatched film, only the series' TMDB title (never text parsed from a file or folder name).
+    /// for an unmatched folder film unit, the unit folder name (UI spec §3);
+    /// for other unmatched films, only the series' TMDB title (never text parsed from a raw filename).
     static func initialMatchTitle(for film: TitleDetailMemberFilm, model: TitleDetailModel) -> String {
         if let match = model.filmMatches[film.id] {
             if let t = model.filmDetails[match.tmdbMovieID]?.title, !t.isEmpty { return t }
             if let t = match.candidate?.title, !t.isEmpty { return t }
+        }
+        if let tvID = film.lockedTMDBTVSeriesID {
+            if let t = model.filmTVDetails[tvID]?.title, !t.isEmpty { return t }
+            if let t = film.matchedTitle, !t.isEmpty { return t }
+        }
+        if let folder = film.unitFolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !folder.isEmpty {
+            return folder
         }
         return model.tmdb?.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? ""
     }
@@ -221,6 +305,7 @@ enum TitleDetailFilmActions {
                 home: session.home,
                 initialTitle: initialTitle,
                 year: year,
+                suggestedCandidates: film.suggestedCandidates,
                 window: NSApp.keyWindow ?? NSApp.mainWindow
             ) { candidate in
                 guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
@@ -250,6 +335,8 @@ struct TitleDetailCardView: View {
     let matchPoster: () -> Void
     var presentation: TitleDetailCard.GroupPresentation? = nil
     var matchFilm: (() -> Void)? = nil
+    var matchRelated: ((String) -> Void)? = nil
+    var openRelatedStandalone: ((String) -> Void)? = nil
     var addToSeries: (() -> Void)? = nil
 
     @FocusState private var focus: Focus?
@@ -265,6 +352,15 @@ struct TitleDetailCardView: View {
         if let presentation {
             if presentation.usesFilmPlaceholderWhenNoPoster {
                 return model.selectedFilm.flatMap { model.filmPosterImage(for: $0) }
+            }
+            if presentation.usesOwnPosterOnly {
+                if let remote = presentation.posterTMDB, let image = model.images[remote] {
+                    return image
+                }
+                if let key = presentation.relatedPosterKey, let localPoster = model.relatedLocalPosters[key] {
+                    return localPoster
+                }
+                return nil
             }
             if let remote = presentation.posterTMDB, let image = model.images[remote] {
                 return image
@@ -298,6 +394,12 @@ struct TitleDetailCardView: View {
         .flayerFamilyRoot(.onVideo)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(cardA11y)
+        .modifier(OptionalAccessibilityAction(
+            enabled: presentation?.isUnmatchedRelated == true && presentation?.relatedUnitKey != nil && matchRelated != nil,
+            title: FL("匹配…")
+        ) {
+            if let key = presentation?.relatedUnitKey { matchRelated?(key) }
+        })
         .task { if primary.isEnabled { focus = .primary } }
     }
 
@@ -311,9 +413,24 @@ struct TitleDetailCardView: View {
                 .flayerFont(.heroTitle).lineLimit(2).truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true).help(name)
                 .padding(.top, FlayerSpace.gap)
-            if !meta.isEmpty {
-                Text(meta).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
-                    .padding(.top, FlayerSpace.gap)
+            if !meta.isEmpty || (presentation?.openStandaloneTitle != nil && openRelatedStandalone != nil) {
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.md) {
+                    if !meta.isEmpty {
+                        Text(meta).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
+                    }
+                    if let openTitle = presentation?.openStandaloneTitle, let unitKey = presentation?.relatedUnitKey, openRelatedStandalone != nil {
+                        Button(action: { openRelatedStandalone?(unitKey) }) {
+                            HStack(spacing: FlayerSpace.xxs) {
+                                Text(openTitle).flayerFont(.body, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).underline()
+                                Image(systemName: "arrow.up.forward.square").font(.flayerGlyph(12)).foregroundStyle(FlayerPalette.textPrimary).accessibilityHidden(true)
+                            }
+                        }
+                        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.xxs))).focusEffectDisabled()
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel(presentation?.openStandaloneAccessibilityLabel ?? openTitle)
+                    }
+                }
+                .padding(.top, FlayerSpace.gap)
             }
             if let sidecars = model.drive?.sidecarLine {
                 Text(sidecars).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
@@ -382,6 +499,8 @@ struct TitleDetailCardView: View {
                     Button(action: {
                         if presentation?.isUnmatchedFilm == true, let matchFilm {
                             matchFilm()
+                        } else if presentation?.isUnmatchedRelated == true, let key = presentation?.relatedUnitKey, let matchRelated {
+                            matchRelated(key)
                         } else {
                             matchPoster()
                         }
@@ -405,26 +524,38 @@ struct TitleDetailCardView: View {
 
     @ViewBuilder private var buttonRow: some View {
         if let drive = model.drive {
-            // A drive item (spec 5.2): the same two buttons, then 标记为已看 for the clicked file.
-            let watched = local.playbackFile?.watched == true
+            // A drive item (spec 5.2, S5): when the active group contains the clicked file, target the
+            // clicked file (`local.playbackFile`); use `presentation.targetFile` only for another group.
+            let target = TitleDetailCard.driveButtonTarget(
+                local: local,
+                presentation: presentation,
+                selectedGroup: model.selectedSeason,
+                selectedFilm: model.selectedFilm
+            )
+            let continueReq = target.continueRequest
+            let startReq = target.playFromStartRequest
+            let targetFile = target.targetFile
+            let watched = targetFile?.watched == true
             let mark = DriveDetailText.markButton(watched: watched)
             // Observe preferences so toggling persistHistory redraws the marking button immediately.
             let _ = preferences.value.persistHistory
             let historyOn = drive.historyOn()
             DriveHeroButtons {
                 FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
-                    if let request = local.continueRequest { play(request) }
+                    if let request = continueReq { play(request) }
                 }
                 .focused($focus, equals: .primary)
+                .accessibilityLabel((target.usesGroupTarget ? presentation?.primaryAccessibilityLabel : nil) ?? primary.title)
             } second: {
                 if primary.showsFromStart {
                     FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
-                        if let request = local.playFromStartRequest { play(request) }
+                        if let request = startReq { play(request) }
                     }
+                    .accessibilityLabel((target.usesGroupTarget ? presentation?.fromStartAccessibilityLabel : nil) ?? TitleDetailText.playFromStart)
                 }
             } third: {
-                FlayerCapsuleButton(title: mark.title, symbol: mark.symbol, style: .onImageSecondary, isEnabled: historyOn && local.playbackFile != nil) {
-                    if let file = local.playbackFile { drive.setWatched(file, !watched) }
+                FlayerCapsuleButton(title: mark.title, symbol: mark.symbol, style: .onImageSecondary, isEnabled: historyOn && targetFile != nil) {
+                    if let file = targetFile { drive.setWatched(file, !watched) }
                 }
                 .help(historyOn ? "" : DriveDetailText.historyOffHelp)
             }
@@ -558,19 +689,18 @@ struct TitleDetailOverview: View {
     }
 }
 
-/// Three bars where the overview will be, spoken as one element (`正在加载 TMDB 资料…`).
+/// Two bars where the overview will be, spoken as one element (`正在加载 TMDB 资料…`).
 struct TitleDetailSkeletonBars: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(FlayerMetrics.detailSkeletonShares.enumerated()), id: \.offset) { index, share in
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(FlayerMetrics.detailSkeletonShares.enumerated()), id: \.offset) { _, share in
                 RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.OnVideo.fillHover)
                     .frame(height: FlayerMetrics.detailSkeletonBar)
                     .frame(maxWidth: FlayerMetrics.detailOverviewMaxWidth * share, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if index < FlayerMetrics.detailSkeletonShares.count - 1 { Spacer(minLength: 0) }
             }
         }
-        .frame(height: FlayerMetrics.detailSkeletonBlockHeight)
+        .frame(height: FlayerMetrics.detailSkeletonBlockHeight, alignment: .center)
         .frame(maxWidth: FlayerMetrics.detailOverviewMaxWidth, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(TitleDetailText.loading)

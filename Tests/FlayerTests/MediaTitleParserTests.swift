@@ -368,9 +368,10 @@ struct MediaTitleParserTests {
             // 7. Lone 【01】 without a season folder stays unrecognised
             Case("【01】.mkv",
                  title: "", season: nil, episode: nil, episodeTitle: nil, kind: .unknown),
-            // 8. Episode-only 【01】【标题】【1080P】 without a season folder does NOT become an episode
+            // 8. D1.3: leading numeric bracket followed by another bracket is episode + episodeTitle (never a release group);
+            //    under stop container `Downloads`, title stays empty.
             Case("Downloads/【01】【标题】【1080P】.mkv",
-                 title: "标题", season: nil, episode: nil, episodeTitle: nil, kind: .movie),
+                 title: "", season: nil, episode: 1, episodeTitle: "标题", kind: .episode),
             // 9. No episode title group (only technical tags and 8-hex checksums follow)
             Case("Night Shift/Season 2/[S02][07][1080p][HEVC][A1B2C3D4].mkv",
                  title: "Night Shift", season: 2, episode: 7, episodeTitle: nil, kind: .episode),
@@ -457,8 +458,10 @@ struct MediaTitleParserTests {
         }
 
         // Without a recognised series or season parent, numeric-only files stay plain files (not episodes).
+        // Under D1.3 + D1.5, an opaque video stem (`01.mkv`) inside a titled folder takes that folder's title while staying non-episodic;
+        // audio files (`01.mp3`) never take a folder title and keep their 0.6.1 output (S8).
         for (path, expectedTitle) in [("01.mkv", "01"), ("Downloads/01.mkv", "01"), ("Downloads/1.mkv", "1"),
-                                      ("Downloads/004.mkv", "004"), ("Films/Silent Harbor (2014)/01.mkv", "01"),
+                                      ("Downloads/004.mkv", "004"), ("Films/Silent Harbor (2014)/01.mkv", "Silent Harbor"),
                                       ("Soundtrack Album/01.mp3", "01"),
                                       ("Films/300.mkv", "300"), ("Films/9.mkv", "9"), ("Films/1408.mkv", "1408"),
                                       ("Downloads/2006.mkv", "2006"), ("2006.mkv", "2006")] {
@@ -497,11 +500,11 @@ struct MediaTitleParserTests {
         // Small WxH like 4x4 is not a 3-4 digit pixel dimension and stays part of the title.
         let small = MediaTitleParser.parse(name: "Room 4x4 (2020).mkv", maxYear: 2027)
         #expect(small.title == "Room 4x4" && small.year == 2020 && small.kind == .movie)
-        // Specials folder vocabulary stays narrow (no widening to 特典映像 / 番外篇).
+        // Specials folder vocabulary stays narrow (no widening to 特典映像); 番外篇 goes to season 0 first per Addendum A3.
         #expect(MediaTitleParser.seasonNumber(ofFolderName: "特典") == 0)
         #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外") == 0)
+        #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外篇") == 0)
         #expect(MediaTitleParser.seasonNumber(ofFolderName: "特典映像") == nil)
-        #expect(MediaTitleParser.seasonNumber(ofFolderName: "番外篇") == nil)
     }
 
     @Test func bracketedFractionalRecapsAndOVASpecialsParseToSeasonZero() {
@@ -712,5 +715,134 @@ struct MediaTitleParserTests {
 
         let withEpisodeWord = MediaTitleParser.parse(path: "Show Episode 2.4.mkv", maxYear: 2027)
         #expect(withEpisodeWord.title == "Show" && withEpisodeWord.season == 0 && withEpisodeWord.fractionalEpisode == "2.4" && withEpisodeWord.kind == .special)
+    }
+
+    /// Pins parser output for standard "good" layouts and plain local folders against 0.6.1 (`1169f64`) expectations (D1 constraint, S8).
+    @Test func goodLayoutRegressionPinBeforeContextChanges() {
+        struct Case {
+            let path: String
+            let title: String
+            let year: Int?
+            let season: Int?
+            let episode: Int?
+            let kind: MediaTitleKind
+            let key: String
+        }
+        let cases: [Case] = [
+            Case(path: "Show (2011)/Season 1/Show S01E01.mkv", title: "Show", year: 2011, season: 1, episode: 1, kind: .episode, key: "show|2011"),
+            Case(path: "/Volumes/Media/TV/Show (2011)/Season 1/Show S01E01.mkv", title: "Show", year: 2011, season: 1, episode: 1, kind: .episode, key: "show|2011"),
+            Case(path: "/Volumes/Media/TV/Show/Season 1/Show S01E01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
+            Case(path: "/Volumes/Media/TV/Show/Season 1/01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
+            Case(path: "Show/Season 1/01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
+            Case(path: "Show (2011)/Show - 01.mkv", title: "Show", year: 2011, season: nil, episode: 1, kind: .episode, key: "show|2011"),
+            // D1.3 + D1.5: opaque `01.mkv` inside a dated titled folder takes the folder title (`1169f64` produced `"01"`).
+            Case(path: "Show (2011)/01.mkv", title: "Show", year: 2011, season: nil, episode: nil, kind: .movie, key: "show|2011"),
+            Case(path: "Show/Specials/01.mkv", title: "Show", year: nil, season: 0, episode: 1, kind: .special, key: "show"),
+            Case(path: "Show/Specials/Show S00E01.mkv", title: "Show", year: nil, season: 0, episode: 1, kind: .special, key: "show"),
+            Case(path: "TV/Show/Season 1/Show S01E02.mkv", title: "Show", year: nil, season: 1, episode: 2, kind: .episode, key: "show"),
+            Case(path: "TV/Show/Season 02/E05.mkv", title: "Show", year: nil, season: 2, episode: 5, kind: .episode, key: "show"),
+            Case(path: "Movies/Film (2014)/Film.mkv", title: "Film", year: 2014, season: nil, episode: nil, kind: .movie, key: "film|2014"),
+            Case(path: "Downloads/Show/Season 1/E01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
+            Case(path: "[Group] Show - 01 [1080p].mkv", title: "Show", year: nil, season: nil, episode: 1, kind: .episode, key: "show"),
+            Case(path: "/Volumes/Shelf/动漫/（2011）时轨之门/S01/【S01】【01】【开端】【HEVC 3840×2160 FLAC】.mkv", title: "时轨之门", year: 2011, season: 1, episode: 1, kind: .episode, key: "时轨之门|2011"),
+        ]
+        for c in cases {
+            let parsed = c.path.hasPrefix("/")
+                ? MediaTitleParser.parse(url: URL(fileURLWithPath: c.path), maxYear: 2027)
+                : MediaTitleParser.parse(path: c.path, maxYear: 2027)
+            #expect(parsed.title == c.title, "\(c.path): title \(parsed.title)")
+            #expect(parsed.year == c.year, "\(c.path): year \(String(describing: parsed.year))")
+            #expect(parsed.season == c.season, "\(c.path): season \(String(describing: parsed.season))")
+            #expect(parsed.episode == c.episode, "\(c.path): episode \(String(describing: parsed.episode))")
+            #expect(parsed.kind == c.kind, "\(c.path): kind \(parsed.kind)")
+            #expect(parsed.titleKey == c.key, "\(c.path): key \(parsed.titleKey)")
+        }
+
+        // Local home-folder paths (using the current user's isolated home directory).
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let homeFilm = MediaTitleParser.parse(url: home.appendingPathComponent("Movies/Film (2014)/Film.mkv"), maxYear: 2027)
+        #expect(homeFilm.title == "Film" && homeFilm.year == 2014 && homeFilm.kind == .movie && homeFilm.titleKey == "film|2014")
+        let homeDownloadShow = MediaTitleParser.parse(url: home.appendingPathComponent("Downloads/Show/Season 1/E01.mkv"), maxYear: 2027)
+        #expect(homeDownloadShow.title == "Show" && homeDownloadShow.season == 1 && homeDownloadShow.episode == 1 && homeDownloadShow.kind == .episode && homeDownloadShow.titleKey == "show")
+        let homeBareDownload = MediaTitleParser.parse(url: home.appendingPathComponent("Downloads/01.mkv"), maxYear: 2027)
+        #expect(homeBareDownload.title == "01" && homeBareDownload.kind == .movie)
+
+        // S8: `show` stays in genericContainerFolderNames so a multi-show `Show/` folder cannot become an unverified series root.
+        #expect(SeriesFilmRules.isGenericContainerFolderName("Show"))
+        #expect(SeriesFilmRules.candidateSeasonParentRoot(forEpisodeURL: URL(fileURLWithPath: "/private/fixture/Show/Season 1/Show S01E01.mkv")) == nil)
+
+        // S1: audio files keep the exact 0.6.1 (1169f64) output (bare episode + two-level parent logic; no 0.6.2 folder titling).
+        for ext in ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus"] {
+            let inSeason = MediaTitleParser.parse(path: "Show/Season 1/01.\(ext)", maxYear: 2027)
+            #expect(inSeason.title == "Show" && inSeason.year == nil && inSeason.season == 1 && inSeason.episode == 1 && inSeason.kind == .episode && inSeason.titleKey == "show",
+                    "Audio .\(ext) in Show/Season 1 must match 0.6.1 output")
+            let inAlbum = MediaTitleParser.parse(path: "Soundtrack Album/01.\(ext)", maxYear: 2027)
+            #expect(inAlbum.title == "01" && inAlbum.year == nil && inAlbum.season == nil && inAlbum.episode == nil && inAlbum.kind == .movie && inAlbum.titleKey == "01",
+                    "Audio .\(ext) in Soundtrack Album must match 0.6.1 output")
+            let inDated = MediaTitleParser.parse(path: "Films/Silent Harbor (2014)/01.\(ext)", maxYear: 2027)
+            #expect(inDated.title == "01" && inDated.year == nil && inDated.season == nil && inDated.episode == nil && inDated.kind == .movie && inDated.titleKey == "01",
+                    "Audio .\(ext) in Films/Silent Harbor (2014) must match 0.6.1 output")
+            let inUnit = MediaTitleParser.parse(path: "动漫/（2011）时轨之门/雾港的回声/01.\(ext)", maxYear: 2027)
+            #expect(inUnit.title == "01" && inUnit.year == nil && inUnit.season == nil && inUnit.episode == nil && inUnit.kind == .movie && inUnit.titleKey == "01",
+                    "Audio .\(ext) in unit subfolder must match 0.6.1 output")
+        }
+        // Extensions not in 0.6.1's `mediaExtensions` keep their exact 0.6.1 output (extension not stripped, still never take 0.6.2 folder titling).
+        for ext in ["ape", "wv", "alac"] {
+            let inSeason = MediaTitleParser.parse(path: "Show/Season 1/01.\(ext)", maxYear: 2027)
+            #expect(inSeason.title == "Show" && inSeason.year == nil && inSeason.season == 1 && inSeason.episode == nil && inSeason.episodeTitle == "01 \(ext)" && inSeason.kind == .episode && inSeason.titleKey == "show",
+                    "Audio .\(ext) in Show/Season 1 must match 0.6.1 output")
+            let inAlbum = MediaTitleParser.parse(path: "Soundtrack Album/01.\(ext)", maxYear: 2027)
+            #expect(inAlbum.title == "01 \(ext)" && inAlbum.year == nil && inAlbum.season == nil && inAlbum.episode == nil && inAlbum.kind == .movie && inAlbum.titleKey == "01\(ext)",
+                    "Audio .\(ext) in Soundtrack Album must match 0.6.1 output")
+            let inDated = MediaTitleParser.parse(path: "Films/Silent Harbor (2014)/01.\(ext)", maxYear: 2027)
+            #expect(inDated.title == "01 \(ext)" && inDated.year == nil && inDated.season == nil && inDated.episode == nil && inDated.kind == .movie && inDated.titleKey == "01\(ext)",
+                    "Audio .\(ext) in Films/Silent Harbor (2014) must match 0.6.1 output")
+            let inUnit = MediaTitleParser.parse(path: "动漫/（2011）时轨之门/雾港的回声/01.\(ext)", maxYear: 2027)
+            #expect(inUnit.title == "01 \(ext)" && inUnit.year == nil && inUnit.season == nil && inUnit.episode == nil && inUnit.kind == .movie && inUnit.titleKey == "01\(ext)",
+                    "Audio .\(ext) in unit subfolder must match 0.6.1 output")
+        }
+    }
+
+    /// N4: audio files route through a verbatim copy of the `1169f64` leaf & context parser so even bracketed
+    /// track names and unit-subfolder tracks match 0.6.1 byte for byte.
+    @Test func audioFilesKeepExact061OutputByteForByte() {
+        // Leading numeric bracket inside non-season folder (`专辑/【01】【晨雾小调】.mp3`): 0.6.1 ignores `[01]` as
+        // episode without a season parent, keeping `晨雾小调` as title (NOT taking `专辑` as series title!).
+        let bracketedTrack = MediaTitleParser.parse(path: "专辑/【01】【晨雾小调】.mp3", maxYear: 2027)
+        #expect(bracketedTrack.title == "晨雾小调")
+        #expect(bracketedTrack.year == nil)
+        #expect(bracketedTrack.season == nil)
+        #expect(bracketedTrack.episode == nil)
+        #expect(bracketedTrack.episodeTitle == nil)
+        #expect(bracketedTrack.kind == .movie)
+        #expect(bracketedTrack.titleKey == "晨雾小调")
+
+        // Same bracketed shape under a weak unit folder (`动漫/（2011）时轨之门/ 0/【01】【零点的回响】.flac`):
+        // audio keeps exact 0.6.1 output (`零点的回响`, movie) instead of 0.6.2's composite `时轨之门 0`.
+        let unitBracketedAudio = MediaTitleParser.parse(path: "动漫/（2011）时轨之门/ 0/【01】【零点的回响】.flac", maxYear: 2027)
+        #expect(unitBracketedAudio.title == "零点的回响")
+        #expect(unitBracketedAudio.season == nil)
+        #expect(unitBracketedAudio.episode == nil)
+        #expect(unitBracketedAudio.kind == .movie)
+        #expect(unitBracketedAudio.titleKey == "零点的回响")
+
+        // Bracketed track with trailing audio codec tag (`夜航原声集/【02】【港湾微光】【FLAC】.flac`).
+        let flacTrack = MediaTitleParser.parse(path: "夜航原声集/【02】【港湾微光】【FLAC】.flac", maxYear: 2027)
+        #expect(flacTrack.title == "港湾微光")
+        #expect(flacTrack.episode == nil)
+        #expect(flacTrack.kind == .movie)
+        #expect(flacTrack.titleKey == "港湾微光")
+
+        // Bare track inside a dated album folder (`（2018）冬港交响/01.mp3`) stays `01` (movie), matching 0.6.1.
+        let datedAlbum = MediaTitleParser.parse(path: "（2018）冬港交响/01.mp3", maxYear: 2027)
+        #expect(datedAlbum.title == "01")
+        #expect(datedAlbum.year == nil)
+        #expect(datedAlbum.episode == nil)
+        #expect(datedAlbum.kind == .movie)
+        #expect(datedAlbum.titleKey == "01")
+
+        // File URL overload routes directly to verbatim 0.6.1 without 0.6.2 parent sanitization/folder titling.
+        let viaURL = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Music/专辑/【01】【晨雾小调】.mp3"), maxYear: 2027)
+        #expect(viaURL.title == "晨雾小调" && viaURL.episode == nil && viaURL.kind == .movie && viaURL.titleKey == "晨雾小调")
     }
 }

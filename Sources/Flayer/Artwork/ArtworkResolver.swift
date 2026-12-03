@@ -293,9 +293,47 @@ public actor ArtworkResolver {
         case .knownMiss: skipOnline = true
         case .expired, .missing: break
         }
+        let cacheKind = title.isSeries ? "series" : "film"
+        let altCacheKind = title.isSeries ? "film" : "series"
+        let representative = title.representative.parsed
+        let enrichedComposite = CompositeTitleContext.enriched(for: representative, store: store)
+        let cachedOnlineMatch: OnlineMatchCacheRecord? = (!force && onlineAllowed && !skipOnline && producer.canAskOnline)
+            ? (store.onlineMatch(forKey: key, kind: cacheKind)
+                ?? (enrichedComposite != nil ? store.onlineMatch(forKey: key, kind: altCacheKind) : nil))
+            : nil
         let store = self.store, drives = self.drives, tools = producer.tools, sampler = remoteFrameSampler
+        let clock = self.clock
+        let tmdbClient = producer.providers[ArtworkService.tmdb.rawValue] as? TMDBClient
+        let bangumiClient = producer.providers[ArtworkService.bangumi.rawValue] as? BangumiClient
+        let resolveCompositeUnit: (@Sendable () async -> ArtworkProducer.CompositeUnitOnlineResult)?
+        if let composite = enrichedComposite, (tmdbClient != nil || bangumiClient != nil) {
+            let folderURL = title.representative.item.url.deletingLastPathComponent()
+            let displayTitle = title.displayTitle
+            let isSeries = title.isSeries
+            resolveCompositeUnit = {
+                await Self.resolveHomeCompositeUnit(
+                    composite: composite,
+                    titleKey: key,
+                    displayTitle: displayTitle,
+                    folderURL: folderURL,
+                    isSeries: isSeries,
+                    cacheKind: cacheKind,
+                    store: store,
+                    tmdbClient: tmdbClient,
+                    bangumiClient: bangumiClient,
+                    generation: generation,
+                    clock: clock
+                )
+            }
+        } else {
+            resolveCompositeUnit = nil
+        }
+        let canResolveComposite = resolveCompositeUnit != nil
         let result = await producer.produce(title, existing: current, force: force, skipOnline: skipOnline || !onlineAllowed,
                                             now: clock(), allowFrameSampling: allowFrameSampling, retryFrames: retryFrames,
+                                            cachedOnlineMatch: cachedOnlineMatch,
+                                            enrichedComposite: enrichedComposite,
+                                            resolveCompositeUnit: resolveCompositeUnit,
                                             remoteFrame: { url in
             guard let driveID = drives.driveID(of: url), await self.readsFrames(fromDrive: driveID) else { return nil }
             return await store.sampleRemote(url, generation: generation, frameToken: frameToken) {
@@ -335,6 +373,40 @@ public actor ArtworkResolver {
                                          contentFacts: production.contentFacts,
                                          matchedTitle: production.matchedTitle, matchedYear: production.matchedYear,
                                          ifGeneration: generation, ifFrameToken: frameToken)
+            // D5.2: mirror automatic online matches and genuine misses into shared `online_match_cache`.
+            // B1 + S5: never overwrite an unexpired shared cache row (which may carry a series-page `unit_role`),
+            // and let `SeriesUnitResolver` own cache writes for composite unit titles.
+            if recordsHistory && producer.onlineEnabled {
+                let now = clock()
+                let reusedSharedCache = (cachedOnlineMatch != nil
+                    && !cachedOnlineMatch!.isExpired(at: now)
+                    && !cachedOnlineMatch!.isMiss
+                    && cachedOnlineMatch!.provider == production.provider
+                    && cachedOnlineMatch!.providerID == production.providerID)
+                if production.source == .online && !production.provider.isEmpty && !production.providerID.isEmpty {
+                    if !reusedSharedCache && !canResolveComposite {
+                        let cached = OnlineMatchCacheRecord(
+                            titleKey: key,
+                            kind: cacheKind,
+                            provider: production.provider,
+                            providerID: production.providerID,
+                            matchedTitle: production.matchedTitle ?? title.displayTitle,
+                            matchedYear: production.matchedYear ?? title.representative.parsed.year,
+                            contentFacts: production.contentFacts,
+                            posterPath: production.posterPath,
+                            backdropPath: production.backdropPath,
+                            overview: production.overview,
+                            originalLanguage: production.originalLanguage,
+                            isMiss: false,
+                            fetchedAt: now,
+                            expiresAt: now.addingTimeInterval(TitleDetailCache.lifetime)
+                        )
+                        try? store.saveOnlineMatch(cached, ifGeneration: generation)
+                    }
+                } else if result.report.onlineState == "miss" && cachedOnlineMatch == nil && !canResolveComposite {
+                    try? store.saveOnlineMatch(.miss(titleKey: key, kind: cacheKind, now: now), ifGeneration: generation)
+                }
+            }
             statistics.stored += 1
             storedSinceTrim += 1
             if storedSinceTrim >= 25 { storedSinceTrim = 0; store.trimCache() }
@@ -371,6 +443,120 @@ public actor ArtworkResolver {
             }
             guard !HomeModelBuilder.isNetworkKey(record.seriesKey) else { continue }
             try? store.saveIdentity(record, ifGeneration: generation)
+        }
+    }
+
+    private nonisolated static func resolveHomeCompositeUnit(
+        composite: CompositeTitleContext,
+        titleKey: String,
+        displayTitle: String,
+        folderURL: URL,
+        isSeries: Bool,
+        cacheKind: String,
+        store: ArtworkStore,
+        tmdbClient: TMDBClient?,
+        bangumiClient: BangumiClient?,
+        generation: Int,
+        clock: @escaping @Sendable () -> Date
+    ) async -> ArtworkProducer.CompositeUnitOnlineResult {
+        let folderAnchor = composite.anchorTitles.first ?? ""
+        let storedAnchor = store.storedAnchorMatch(enclosingTitle: folderAnchor, enclosingYear: composite.anchorYear)
+        let lang = TMDBDetailLanguage.interfaceCode(FlayerL10n.current.rawValue)
+        var cachedAnchorDetails: TMDBTitleDetails?
+        if storedAnchor?.provider == ArtworkService.tmdb.rawValue,
+           let anchorID = storedAnchor?.providerID, TMDBClient.validDetailProviderID(anchorID) {
+            let media: TMDBMediaType = storedAnchor?.contentFacts?.media ?? .tv
+            let detailKey = "\(media.rawValue)/\(anchorID)/\(lang)"
+            if let entry = store.detailCache.read(TMDBTitleDetails.self, key: detailKey, generation: generation),
+               entry.expiresAt > clock() {
+                cachedAnchorDetails = entry.value
+            }
+        }
+        let detailGenreIDs = cachedAnchorDetails?.genres.map(\.id) ?? []
+        let anchorGenreIDs = detailGenreIDs.isEmpty ? (storedAnchor?.contentFacts?.genreIDs ?? []) : detailGenreIDs
+        let anchor = SeriesUnitResolver.AnchorContext(
+            seriesKey: MediaTitleParser.titleKey(title: folderAnchor, year: composite.anchorYear),
+            folderTitle: folderAnchor,
+            folderYear: composite.anchorYear,
+            tmdbTitle: cachedAnchorDetails?.title ?? storedAnchor?.title,
+            tmdbOriginalTitle: cachedAnchorDetails?.originalTitle ?? storedAnchor?.originalTitle,
+            tmdbYear: TitleDetailFormat.year(of: cachedAnchorDetails?.releaseDate) ?? storedAnchor?.year,
+            tmdbSeasons: cachedAnchorDetails?.seasons ?? [],
+            anchorMedia: storedAnchor?.contentFacts?.media ?? .tv,
+            provider: storedAnchor?.provider,
+            tmdbID: storedAnchor?.provider == ArtworkService.tmdb.rawValue ? storedAnchor?.providerID : nil,
+            bangumiSubjectID: storedAnchor?.provider == ArtworkService.bangumi.rawValue ? storedAnchor?.providerID : nil,
+            genreIDs: anchorGenreIDs,
+            collectionID: cachedAnchorDetails?.collectionID
+        )
+        let identity = MediaTitleParser.unitCompositeIdentity(
+            enclosingTitle: folderAnchor,
+            enclosingYear: composite.anchorYear,
+            subfolderName: composite.unitTitle
+        )
+        let unit = TitleDetailDiscoveredUnit(
+            key: identity?.unitTitle ?? composite.unitTitle,
+            folderName: identity?.unitTitle ?? composite.unitTitle,
+            folderURL: folderURL,
+            isWeakUnit: identity?.isWeakUnit ?? (MediaTitleParser.weakUnitFolderLabel(composite.unitTitle) != nil),
+            compositeTitle: identity?.compositeTitle ?? displayTitle,
+            compositeKey: titleKey,
+            anchorTitle: folderAnchor,
+            anchorYear: composite.anchorYear,
+            roleWord: identity?.roleWord ?? UnitRoleWord.classify(composite.unitTitle),
+            files: [],
+            classification: isSeries ? .episodeLike : .filmLike
+        )
+        let fetchers = UnitResolverFetchers.live(
+            tmdb: tmdbClient,
+            bangumi: bangumiClient,
+            store: store,
+            language: lang,
+            generation: generation,
+            persistHistory: true,
+            preserveUnitRoleIfUnchangedProvider: true,
+            isAllowed: { store.currentGeneration == generation },
+            now: clock
+        )
+        let result = await SeriesUnitResolver.resolveSingleUnit(
+            unit: unit,
+            anchor: anchor,
+            fetchers: fetchers,
+            classificationKnown: false
+        )
+        let now = clock()
+        switch result.resolution {
+        case .relatedTV(let prov, let id, let matchedTitle, let year, let poster, let backdrop, let overview, _):
+            return .matched(OnlineMatchCacheRecord(
+                titleKey: titleKey, kind: cacheKind, provider: prov, providerID: id,
+                matchedTitle: matchedTitle, matchedYear: year,
+                contentFacts: PosterContentFacts(media: .tv, genreIDs: anchor.genreIDs),
+                posterPath: poster, backdropPath: backdrop, overview: overview,
+                unitRole: nil, isMiss: false, fetchedAt: now,
+                expiresAt: now.addingTimeInterval(SeriesUnitResolver.positiveCacheTTL)
+            ))
+        case .filmMovie(let prov, let id, let matchedTitle, let year, let poster, let backdrop, let overview, _):
+            return .matched(OnlineMatchCacheRecord(
+                titleKey: titleKey, kind: cacheKind, provider: prov, providerID: id,
+                matchedTitle: matchedTitle, matchedYear: year,
+                contentFacts: PosterContentFacts(media: .movie, genreIDs: anchor.genreIDs),
+                posterPath: poster, backdropPath: backdrop, overview: overview,
+                unitRole: nil, isMiss: false, fetchedAt: now,
+                expiresAt: now.addingTimeInterval(SeriesUnitResolver.positiveCacheTTL)
+            ))
+        case .filmTV(let prov, let id, let matchedTitle, let year, let poster, let backdrop, let overview, _):
+            return .matched(OnlineMatchCacheRecord(
+                titleKey: titleKey, kind: cacheKind, provider: prov, providerID: id,
+                matchedTitle: matchedTitle, matchedYear: year,
+                contentFacts: PosterContentFacts(media: .tv, genreIDs: anchor.genreIDs),
+                posterPath: poster, backdropPath: backdrop, overview: overview,
+                unitRole: nil, isMiss: false, fetchedAt: now,
+                expiresAt: now.addingTimeInterval(SeriesUnitResolver.positiveCacheTTL)
+            ))
+        case .anchorSeason:
+            return .anchorSeason
+        case .anchorSpecial, .excludedStandalone, .unmatched:
+            return .miss
         }
     }
 }

@@ -216,12 +216,12 @@ extension FlayerMetrics {
     static let detailChipFill: Double = 0.35
     /// The placeholder cast avatar's initial.
     static let detailCastInitial: CGFloat = 24
-    /// A skeleton bar (the overview while TMDB data loads): height, radius, and the share of the width of each of the three.
+    /// A skeleton bar (the overview while TMDB data loads): height, radius, and the share of the width of each of the two bars.
     static let detailSkeletonBar: CGFloat = 12
     static let detailSkeletonRadius: CGFloat = 4
-    static let detailSkeletonShares: [CGFloat] = [0.92, 0.88, 0.60]
-    /// The three overview skeleton bars together (three lines of the overview's text).
-    static let detailSkeletonBlockHeight: CGFloat = 63
+    static let detailSkeletonShares: [CGFloat] = [0.92, 0.64]
+    /// The two overview skeleton bars together (matches a two-line overview height so the card stays steady when loading ends).
+    static let detailSkeletonBlockHeight: CGFloat = 42
     /// The two name bars under a skeleton cast avatar.
     static let detailCastSkeletonWide: CGFloat = 56
     static let detailCastSkeletonNarrow: CGFloat = 40

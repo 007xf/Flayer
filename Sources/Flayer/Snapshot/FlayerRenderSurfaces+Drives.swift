@@ -363,6 +363,8 @@ extension FlayerRenderSurfaces {
         case noData
         /// The history is off: marking is disabled and the overview says why.
         case historyOff
+        /// Drive series page with a discovered related-series group and a discovered film unit (fix3).
+        case seriesUnits
     }
 
     private static var deepSeaOverview: String {
@@ -429,6 +431,32 @@ extension FlayerRenderSurfaces {
         switch scene {
         case .series, .noData, .historyOff:
             driveSeasonFolder(state, historyOn: scene != .historyOff)
+        case .seriesUnits:
+            let driveID = FlayerPreferencesStore.shared.value.webDAVServers.first?.driveID ?? "webdav-snapshot"
+            let rootBase = "https://dav.example.com/"
+            let animeBase = "https://dav.example.com/Anime/"
+            let seriesBase = "https://dav.example.com/Anime/ChronoGate2011/"
+            let s01Base = "https://dav.example.com/Anime/ChronoGate2011/S01/"
+            let s01Entries = driveEntries([
+                ("【S01】【01】【开端】【HEVC 1080p FLAC】.mkv", .media, 1_450_000_000),  // l10n-ignore
+                ("【S01】【02】【遭遇】【HEVC 1080p FLAC】.mkv", .media, 1_480_000_000),  // l10n-ignore
+                ("【S01】【03】【潮汐】【HEVC 1080p FLAC】.mkv", .media, 1_420_000_000),  // l10n-ignore
+                ("【S01】【04】【回波】【HEVC 1080p FLAC】.mkv", .media, 1_510_000_000),  // l10n-ignore
+            ], base: s01Base)
+            let path = [
+                NASBrowserState.Crumb(title: "Home WebDAV", target: .remote(RemoteDriveFolder(url: URL(string: rootBase)!))),
+                NASBrowserState.Crumb(title: SampleText.pick("动漫", latin: "Anime"), target: .remote(RemoteDriveFolder(url: URL(string: animeBase)!))),  // l10n-ignore
+                NASBrowserState.Crumb(title: SampleText.pick("（2011）时轨之门", latin: "(2011) Chrono Gate"), target: .remote(RemoteDriveFolder(url: URL(string: seriesBase)!))),  // l10n-ignore
+                NASBrowserState.Crumb(title: "S01", target: .remote(RemoteDriveFolder(url: URL(string: s01Base)!))),
+            ]
+            let played = Date(timeIntervalSince1970: 1_799_000_000)
+            let s01States: [String: DriveWatchState] = [
+                s01Entries[0].url.absoluteString: DriveWatchState(watched: true, position: 0, duration: 1_440, lastPlayed: played, videoWidth: 1920, videoHeight: 1080, audioTrackCount: 2, subtitleTrackCount: 2),
+                s01Entries[1].url.absoluteString: DriveWatchState(watched: false, position: 600, duration: 1_440, lastPlayed: played, videoWidth: 1920, videoHeight: 1080, audioTrackCount: 2, subtitleTrackCount: 2),
+                s01Entries[2].url.absoluteString: DriveWatchState(watched: false, position: 0, duration: 1_440, lastPlayed: nil, videoWidth: 1920, videoHeight: 1080, audioTrackCount: 2, subtitleTrackCount: 2),
+                s01Entries[3].url.absoluteString: DriveWatchState(watched: false, position: 0, duration: 1_440, lastPlayed: nil, videoWidth: 1920, videoHeight: 1080, audioTrackCount: 2, subtitleTrackCount: 2),
+            ]
+            state.seedForSnapshot(selection: .drive(driveID), path: path, files: s01Entries, driveRows: driveRows(), watchStates: s01States)
         case .film:
             let filmURL = URL(string: "https://dav.example.com/Movies/Platform%20Seven%20(2020).mkv")!
             let facts = DriveWatchState(duration: 6_480, videoWidth: 1920, videoHeight: 1080, audioTrackCount: 2, subtitleTrackCount: 1)
@@ -450,7 +478,7 @@ extension FlayerRenderSurfaces {
         }
         let clicked: NetworkShareEntry
         switch scene {
-        case .film, .unmatched: clicked = state.files[0]
+        case .film, .unmatched, .seriesUnits: clicked = state.files[0]
         case .series, .noData, .historyOff: clicked = state.files[3]
         }
         guard let binding = state.showDetailForSnapshot(clicked) else { return }
@@ -491,6 +519,192 @@ extension FlayerRenderSurfaces {
         case .unmatched:
             fixture.backdrop = FlayerRenderDetail.backdrop(seed: 11)
             if let file = binding.pinnedFile { fixture.frames[file.url] = FlayerRenderDetail.backdrop(seed: 11) }
+        case .seriesUnits:
+            let seriesName = SampleText.pick("时轨之门", latin: "Chrono Gate")  // l10n-ignore
+            let relatedName = SampleText.pick("时轨之门 0", latin: "Chrono Gate 0")  // l10n-ignore
+            let fogFolder = SampleText.pick("雾港的回声", latin: "Echo of Fog Harbor")  // l10n-ignore
+            let fogFilmTitle = SampleText.pick("时轨之门：雾港的回声", latin: "Chrono Gate: Echo of Fog Harbor")  // l10n-ignore
+            let played = Date(timeIntervalSince1970: 1_799_050_000)
+            let tech = TitleDetailTechnicalFacts(container: "mkv", videoCodec: "HEVC", audioCodec: "FLAC",
+                                                 resolution: .init(width: 1920, height: 1080), audioTrackCount: 2, subtitleTrackCount: 2)
+            let relEpNames = SampleText.pick(["零点的回响", "闭环曲线", "冬港潮汐表", "雾钟的刻度"],  // l10n-ignore
+                                             latin: ["Echo at Zero", "Closed Loop Curve", "Winter Harbor Tide Chart", "Ticks of the Fog Bell"])
+            let relEpOverviews = SampleText.pick([
+                "海雾尚未散去的清晨，记录员在港口档案室翻出了一盘没有编号的磁带。",  // l10n-ignore
+                "老式潮表终端首次通电，显示屏上跳出了三年前停运灯塔的读数。",  // l10n-ignore
+                "冬夜的值班室里风声渐紧，一封没有署名的电报从旧线路传了进来。",  // l10n-ignore
+                "搭档把两份互不相符的航海日志摆上桌面，要求重新核对去年的封港日期。",  // l10n-ignore
+            ], latin: [
+                "On a foggy morning, the archivist pulls an unnumbered magnetic tape from the harbor vault.",
+                "The old tide-chart terminal powers on and displays readings from a lighthouse shut down three years earlier.",
+                "Wind rattles the winter watch room as an unsigned telegraph arrives over a retired line.",
+                "A partner spreads two mismatched ship logs across the desk and asks to verify last year's harbor closure.",
+            ])
+            let zeroBase = "https://dav.example.com/Anime/ChronoGate2011/0/"
+            var relEpisodes: [TitleDetailFile] = []
+            for n in 1...4 {
+                let url = URL(string: "\(zeroBase)ep0\(n).mkv")!
+                relEpisodes.append(TitleDetailFile(
+                    id: -4100 - Int64(n),
+                    url: url,
+                    title: String(format: "[%02d]%@.mkv", n, relEpNames[n - 1]),
+                    season: 1,
+                    episode: n,
+                    episodeTitle: relEpNames[n - 1],
+                    duration: 1_440,
+                    resumePosition: n == 2 ? 720 : 0,
+                    watched: n == 1,
+                    lastPlayed: n <= 2 ? played : nil,
+                    technical: tech,
+                    frameThumbnailFile: n == 3 ? nil : url
+                ))
+            }
+            let relatedGroup = TitleDetailRelatedSeries(
+                key: "0",
+                folderName: "0",
+                compositeKey: "时轨之门0",  // l10n-ignore
+                compositeTitle: relatedName,
+                tmdbSeriesID: "9102",
+                matchedTitle: relatedName,
+                matchedYear: 2018,
+                folderURL: URL(string: zeroBase)!,
+                episodes: relEpisodes
+            )
+            let fogURL = URL(string: "https://dav.example.com/Anime/ChronoGate2011/fog/01.mkv")!
+            let fogFile = TitleDetailFile(
+                id: -4201,
+                url: fogURL,
+                title: "01.mkv",
+                duration: 5_400,
+                resumePosition: 0,
+                watched: false,
+                technical: tech,
+                frameThumbnailFile: fogURL
+            )
+            let filmUnit = TitleDetailMemberFilm(
+                id: "drive-unit-fog",
+                file: fogFile,
+                files: [fogFile],
+                lockedTMDBMovieID: "7001",
+                matchedTitle: fogFilmTitle,
+                matchedYear: 2013,
+                descriptor: .init(subtitle: fogFolder),
+                unitFolderName: fogFolder
+            )
+            let localWithUnits = TitleDetailLocal(
+                titleKey: binding.local.titleKey,
+                displayTitle: seriesName,
+                year: 2011,
+                kind: .series,
+                files: binding.local.files,
+                preferredFileID: binding.local.playbackFile?.id,
+                pinnedFileID: binding.local.pinnedFileID,
+                isDrive: true,
+                films: [filmUnit],
+                relatedSeries: [relatedGroup],
+                fileExists: { _ in true }
+            )
+
+            let animGenre = TMDBGenre(id: 16, name: SampleText.pick("动画", latin: "Animation"))  // l10n-ignore
+            let sciGenre = TMDBGenre(id: 878, name: SampleText.pick("科幻", latin: "Sci-Fi"))  // l10n-ignore
+            let mysGenre = TMDBGenre(id: 9648, name: SampleText.pick("悬疑", latin: "Mystery"))  // l10n-ignore
+            let creator = TMDBPerson(id: 70, name: SampleText.pick("顾临海", latin: "Caleb Mercer"), profile: nil)  // l10n-ignore
+            let relCreator = TMDBPerson(id: 71, name: SampleText.pick("江观潮", latin: "Owen Halstead"), profile: nil)  // l10n-ignore
+
+            var parentTMDB = TMDBTitleDetails()
+            parentTMDB.title = seriesName
+            parentTMDB.originalTitle = "Chrono Gate"
+            parentTMDB.originalLanguage = "ja"
+            parentTMDB.overview = SampleText.pick(
+                "在临海旧城的一座气象观测塔里，几名修补旧式钟摆仪器的研究员意外记录到了一段来自潮汐之外的回波。",  // l10n-ignore
+                latin: "Inside a coastal observatory tower, researchers repairing pendulum instruments pick up an echo from beyond the tide."
+            )
+            parentTMDB.runtimeMinutes = 24
+            parentTMDB.releaseDate = "2011-07-08"
+            parentTMDB.genres = [animGenre, sciGenre, mysGenre]
+            parentTMDB.creators = [creator]
+            parentTMDB.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+            parentTMDB.seasons = [TMDBSeasonSummary(seasonNumber: 1, name: nil, overview: nil, airDate: "2011-07-08", episodeCount: 24, poster: nil)]
+            parentTMDB.cast = deepSeaCast.enumerated().map { idx, entry in
+                TMDBCastMember(id: 500 + idx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/drive-unit-person\(idx).jpg"))
+            }
+
+            let relPoster = TMDBDetailImage(kind: .poster, path: "/drive-rel0-poster.jpg")
+            let relBackdrop = TMDBDetailImage(kind: .backdrop, path: "/drive-rel0-backdrop.jpg")
+            var relTMDB = TMDBTitleDetails()
+            relTMDB.title = relatedName
+            relTMDB.originalTitle = "Chrono Gate 0"
+            relTMDB.originalLanguage = "ja"
+            relTMDB.overview = SampleText.pick(
+                "未能重启观测塔的那条冬日支线。离开钟表工坊的记录员在港口档案室里整理旧胶卷，直到一台能复原失落潮表的终端重新亮起。",  // l10n-ignore
+                latin: "On the winter branch where the tower stayed dark, the archivist sorts old harbor reels until a tide-chart terminal powers back on."
+            )
+            relTMDB.runtimeMinutes = 24
+            relTMDB.releaseDate = "2018-09-14"
+            relTMDB.genres = [animGenre, sciGenre, mysGenre]
+            relTMDB.creators = [relCreator]
+            relTMDB.productionCountries = [TMDBProductionCountry(code: "JP", name: SampleText.pick("日本", latin: "Japan"))]  // l10n-ignore
+            relTMDB.poster = relPoster
+            relTMDB.backdrop = relBackdrop
+            relTMDB.seasons = [TMDBSeasonSummary(seasonNumber: 1, name: nil, overview: nil, airDate: "2018-09-14", episodeCount: 4, poster: relPoster)]
+            relTMDB.cast = deepSeaCast.enumerated().map { idx, entry in
+                TMDBCastMember(id: 600 + idx, name: entry.0, character: entry.1, profile: TMDBDetailImage(kind: .profile, path: "/drive-unit-person\(idx).jpg"))
+            }
+
+            let fogPoster = TMDBDetailImage(kind: .poster, path: "/drive-fog-poster.jpg")
+            var fogTMDB = TMDBTitleDetails()
+            fogTMDB.title = fogFilmTitle
+            fogTMDB.originalTitle = "Chrono Gate: Echo of Fog Harbor"
+            fogTMDB.overview = SampleText.pick(
+                "港口的基准时钟恢复运转一年后，大雾笼罩的防波堤上再次传来了熟悉的报时声。",  // l10n-ignore
+                latin: "A year after the harbor clock steadies, a familiar chime drifts across the fog-bound breakwater."
+            )
+            fogTMDB.releaseDate = "2013-11-03"
+            fogTMDB.runtimeMinutes = 90
+            fogTMDB.poster = fogPoster
+            fogTMDB.genres = [animGenre, sciGenre]
+
+            let relSeason1 = TMDBSeasonDetails(
+                seasonNumber: 1,
+                name: nil,
+                overview: relTMDB.overview,
+                airDate: "2018-09-14",
+                poster: relPoster,
+                episodes: (1...4).map { n in
+                    TMDBEpisodeDetails(
+                        number: n,
+                        name: relEpNames[n - 1],
+                        overview: relEpOverviews[n - 1],
+                        airDate: String(format: "2018-09-%02d", 3 + n),
+                        runtimeMinutes: 24,
+                        still: n == 3 ? nil : TMDBDetailImage(kind: .still, path: "/drive-rel0-still\(n).jpg")
+                    )
+                }
+            )
+
+            var unitFixture = TitleDetailFixture(local: localWithUnits, enrichment: .ready(parentTMDB, freshness: .fresh))
+            unitFixture.poster = FlayerRenderImages.poster(seed: 19, size: NSSize(width: 360, height: 540), playMark: false)
+            unitFixture.backdrop = FlayerRenderDetail.backdrop(seed: 14)
+            unitFixture.tmdbBackdrop = FlayerRenderDetail.backdrop(seed: 14)
+            unitFixture.relatedDetails = ["0": relTMDB]
+            unitFixture.relatedEnrichments = ["0": .ready(relTMDB, freshness: .fresh)]
+            unitFixture.relatedSeasonData = ["0": [1: relSeason1]]
+            unitFixture.filmDetails = ["7001": fogTMDB]
+            unitFixture.selectedSeason = .related(key: "0")
+            if let relPoster { unitFixture.images[relPoster] = FlayerRenderImages.poster(seed: 31, size: NSSize(width: 360, height: 540), playMark: false) }
+            if let relBackdrop { unitFixture.images[relBackdrop] = FlayerRenderDetail.backdrop(seed: 22) }
+            if let fogPoster { unitFixture.images[fogPoster] = FlayerRenderImages.poster(seed: 25, size: NSSize(width: 360, height: 540), playMark: false) }
+            for idx in 0..<deepSeaCast.count {
+                if let profile = TMDBDetailImage(kind: .profile, path: "/drive-unit-person\(idx).jpg") {
+                    unitFixture.images[profile] = FlayerRenderImages.poster(seed: idx + 15, size: NSSize(width: 144, height: 144), playMark: false)
+                }
+            }
+            for ep in relSeason1.episodes {
+                if let still = ep.still {
+                    unitFixture.images[still] = FlayerRenderImages.poster(seed: ep.number * 7 + 11, size: NSSize(width: 320, height: 180), playMark: false)
+                }
+            }
+            fixture = unitFixture
         }
         fixture.scrolled = scrolled
         fixture.scrollTargetID = scrollTargetID
@@ -720,6 +934,11 @@ extension FlayerRenderSurfaces {
         },
         .init(name: "drives-overlay-detail", group: "drives", usesWindowSize: true, overVideo: true) { env in
             driveOverlayStage(env) { driveDetail($0, scene: .series) }
+        },
+        .init(name: "detail-drive-series-units", group: "drives", size: CGSize(width: 1180, height: 980)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .seriesUnits) }
+            built.notes.append("Drive series page with one discovered related-series group (Chrono Gate 0) and one film unit (Echo of Fog Harbor) in the group picker, rendered on the drive detail screen.")
+            return built
         },
     ]
 }

@@ -124,15 +124,27 @@ public enum ArtworkIdentifier {
                 }
                 let hasNameTitle = !parsed.title.isEmpty
                 if parsed.title.isEmpty {
-                    let fallback = item.libraryTitle.isEmpty ? item.url.deletingPathExtension().lastPathComponent : item.libraryTitle
-                    parsed.title = fallback
+                    let rawFallback = item.libraryTitle.isEmpty ? item.url.deletingPathExtension().lastPathComponent : item.libraryTitle
+                    let epFallback = parsed.episodeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    parsed.title = (epFallback?.isEmpty == false) ? epFallback! : rawFallback
                 }
                 return IdentifiedItem(item: item, parsed: parsed, nameParsed: nameParsed, usedNFO: usedNFO, hasNameTitle: hasNameTitle, fileSize: size, fileModified: modified)
             }
         }.value
-        let first = identified[0].parsed
-        var key = overrideKey ?? first.titleKey
-        if key.isEmpty { key = fallbackKey(forTitle: first.title) }
+        let firstItem = identified[0]
+        let first = firstItem.parsed
+        var key: String
+        if let overrideKey {
+            key = overrideKey
+        } else if firstItem.hasNameTitle {
+            key = first.titleKey
+            if key.isEmpty { key = fallbackKey(forTitle: first.title) }
+        } else {
+            let rawFallback = firstItem.item.libraryTitle.isEmpty
+                ? firstItem.item.url.deletingPathExtension().lastPathComponent
+                : firstItem.item.libraryTitle
+            key = fallbackKey(forTitle: rawFallback)
+        }
         let isSeries = identified.contains { [.episode, .special, .seriesFolder].contains($0.parsed.kind) }
         let detail = (!isSeries && first.year != nil) ? String(first.year!) : nil
         return PreparedTitle(key: key, items: identified, isSeries: isSeries, displayTitle: first.title, displayDetail: detail)
@@ -150,6 +162,10 @@ public struct PosterProduction: Sendable {
     public var contentFacts: PosterContentFacts? = nil
     public var matchedTitle: String? = nil
     public var matchedYear: Int? = nil
+    public var posterPath: String? = nil
+    public var backdropPath: String? = nil
+    public var overview: String? = nil
+    public var originalLanguage: String? = nil
 }
 
 /// What the producer did and found, for reports, the headless command and tests.
@@ -216,11 +232,23 @@ public struct ArtworkProducer: Sendable {
     public func produce(_ title: PreparedTitle, existing: ArtworkRecord?, force: Bool = false, skipOnline: Bool = false,
                         now: Date = Date()) async -> PosterProducerResult {
         await produce(title, existing: existing, force: force, skipOnline: skipOnline, now: now, allowFrameSampling: true,
-                      retryFrames: false, remoteFrame: { _ in nil }, playbackFrame: { nil })
+                      retryFrames: false, cachedOnlineMatch: nil, enrichedComposite: nil, resolveCompositeUnit: nil,
+                      remoteFrame: { _ in nil }, playbackFrame: { nil })
+    }
+
+    /// Outcome of Home's unified composite unit resolution pass (A1): either an online match ready for poster download,
+    /// an A2 anchor-season alias (folds into parent; no standalone poster search), or a genuine miss.
+    enum CompositeUnitOnlineResult: Sendable {
+        case matched(OnlineMatchCacheRecord)
+        case anchorSeason
+        case miss
     }
 
     func produce(_ title: PreparedTitle, existing: ArtworkRecord?, force: Bool, skipOnline: Bool, now: Date,
                  allowFrameSampling: Bool, retryFrames: Bool,
+                 cachedOnlineMatch: OnlineMatchCacheRecord? = nil,
+                 enrichedComposite: CompositeTitleContext? = nil,
+                 resolveCompositeUnit: (@Sendable () async -> CompositeUnitOnlineResult)? = nil,
                  remoteFrame: @Sendable (URL) async -> PosterFrameOutcome?,
                  playbackFrame: @Sendable () -> RGBFrame?) async -> PosterProducerResult {
         var report = PosterProductionReport()
@@ -286,45 +314,171 @@ public struct ArtworkProducer: Sendable {
         // 4. Online match: nothing here unless it is switched on and a provider exists.
         t = DispatchTime.now().uptimeNanoseconds
         if askOnline {
-            let representative = title.representative.parsed
-            // The other half of a dual-title name goes through the same check as the title.
-            let alternate = title.representative.alternateTitleForOnline
-            let query = ArtworkQuery(title: title.displayTitle, alternateTitle: alternate, year: representative.year, kind: representative.kindGuess, providerIDs: representative.providerIDs)
-            var answered = false, failed = false, skipped = false
             let tally = ArtworkRequestTally()
             defer {
                 report.httpRequests = tally.total
                 report.httpRequestsByService = Dictionary(uniqueKeysWithValues: tally.byService.map { ($0.key.rawValue, $0.value) })
             }
-            for identifier in ArtworkProviderChain.order(for: query.kind) {
-                // TMDB is the one provider that is legitimately absent (no key): its steps are skipped silently, but a miss
-                // without it is looked at again when a key appears.
-                guard let provider = providers[identifier] else { if identifier == "tmdb" { skipped = true }; continue }
-                guard provider.isAvailable else { skipped = true; continue }
-                do {
-                    let poster = try await ArtworkRequestTally.$current.withValue(tally) { try await provider.poster(for: query) }
-                    answered = true
-                    report.networkRequests += 1
-                    guard let poster, let artwork = await normalize(data: poster.data) else { continue }
+            // D5.2: reuse an unexpired shared match (or negative miss) from `online_match_cache` before searching.
+            func productionFromCachedMatch(_ cached: OnlineMatchCacheRecord) async -> PosterProduction? {
+                if cached.provider == ArtworkService.tmdb.rawValue,
+                   let tmdb = providers[ArtworkService.tmdb.rawValue] as? TMDBClient,
+                   tmdb.isAvailable {
+                    do {
+                        let poster = try await ArtworkRequestTally.$current.withValue(tally) {
+                            try await tmdb.poster(forCachedMatch: cached)
+                        }
+                        if let poster, let artwork = await normalize(data: poster.data) {
+                            return PosterProduction(
+                                artwork: artwork,
+                                source: .online,
+                                provider: poster.provider,
+                                providerID: poster.providerID,
+                                stamp: "on",
+                                expiresAt: poster.expiresAt,
+                                contentFacts: poster.contentFacts,
+                                matchedTitle: poster.title,
+                                matchedYear: poster.year,
+                                posterPath: poster.posterPath,
+                                backdropPath: poster.backdropPath,
+                                overview: poster.overview,
+                                originalLanguage: poster.originalLanguage
+                            )
+                        }
+                    } catch is CancellationError {
+                        return nil
+                    } catch {
+                        return nil
+                    }
+                } else if let rawPath = cached.posterPath,
+                          let service = ArtworkService(rawValue: cached.provider),
+                          let imageURL = ArtworkNetworkPolicy.imageURL(from: rawPath, service: service),
+                          let client = providers[cached.provider] as? any OnlineArtworkClient,
+                          client.isAvailable {
+                    do {
+                        let data = try await ArtworkRequestTally.$current.withValue(tally) {
+                            try await client.fetchImage(at: imageURL)
+                        }
+                        if let artwork = await normalize(data: data) {
+                            return PosterProduction(
+                                artwork: artwork,
+                                source: .online,
+                                provider: cached.provider,
+                                providerID: cached.providerID,
+                                stamp: "on",
+                                expiresAt: now.addingTimeInterval(ArtworkExpiry.tmdb),
+                                contentFacts: cached.contentFacts,
+                                matchedTitle: cached.matchedTitle.isEmpty ? nil : cached.matchedTitle,
+                                matchedYear: cached.matchedYear,
+                                posterPath: cached.posterPath,
+                                backdropPath: cached.backdropPath,
+                                overview: cached.overview,
+                                originalLanguage: cached.originalLanguage
+                            )
+                        }
+                    } catch {
+                        return nil
+                    }
+                }
+                return nil
+            }
+
+            if !force, let cached = cachedOnlineMatch, !cached.isExpired(at: now) {
+                if cached.isMiss || HomeModelBuilder.anchorSeasonNumber(from: cached.unitRole) != nil {
+                    report.onlineState = "miss"
+                } else if let prod = await productionFromCachedMatch(cached) {
                     lap("online", since: t)
                     report.onlineState = "hit"
-                    report.onlineProvider = poster.provider
+                    report.onlineProvider = prod.provider
                     report.httpRequests = tally.total
                     report.httpRequestsByService = Dictionary(uniqueKeysWithValues: tally.byService.map { ($0.key.rawValue, $0.value) })
-                    return PosterProducerResult(kept: nil, production: PosterProduction(artwork: artwork, source: .online, provider: poster.provider, providerID: poster.providerID,
-                                                                                       stamp: "on", expiresAt: poster.expiresAt, contentFacts: poster.contentFacts,
-                                                                                       matchedTitle: poster.title, matchedYear: poster.year), report: report)
-                } catch is CancellationError {
-                    break
-                } catch let error as ArtworkOnlineError where error == .unavailable || error == .disabled {
-                    skipped = true
-                } catch {
-                    answered = true
-                    report.networkRequests += 1
-                    failed = true
+                    return PosterProducerResult(kept: nil, production: prod, report: report)
                 }
             }
-            report.onlineState = failed ? "error" : (skipped ? "partial" : (answered ? "miss" : "none"))
+
+            // A1: composite unit titles run through the unified `SeriesUnitResolver` (never bypassing A2/A3/A4 rules).
+            if report.onlineState != "miss", let resolveCompositeUnit {
+                let httpBefore = tally.total
+                let unitOutcome = await ArtworkRequestTally.$current.withValue(tally) {
+                    await resolveCompositeUnit()
+                }
+                let sentCount = tally.total - httpBefore
+                if sentCount > 0 {
+                    report.networkRequests += sentCount
+                }
+                switch unitOutcome {
+                case .matched(let record):
+                    if let prod = await productionFromCachedMatch(record) {
+                        lap("online", since: t)
+                        report.onlineState = "hit"
+                        report.onlineProvider = prod.provider
+                        report.httpRequests = tally.total
+                        report.httpRequestsByService = Dictionary(uniqueKeysWithValues: tally.byService.map { ($0.key.rawValue, $0.value) })
+                        return PosterProducerResult(kept: nil, production: prod, report: report)
+                    }
+                    report.onlineState = "miss"
+                case .anchorSeason, .miss:
+                    report.onlineState = "miss"
+                }
+            } else if report.onlineState != "miss" {
+                let representative = title.representative.parsed
+                // The other half of a dual-title name goes through the same check as the title.
+                let alternate = title.representative.alternateTitleForOnline
+                let query = ArtworkQuery(
+                    title: title.displayTitle,
+                    alternateTitle: alternate,
+                    year: representative.year,
+                    kind: representative.kindGuess,
+                    providerIDs: representative.providerIDs,
+                    composite: enrichedComposite ?? CompositeTitleContext(parsed: representative)
+                )
+                var answered = false, failed = false, skipped = false
+                for identifier in ArtworkProviderChain.order(for: query.kind) {
+                    // TMDB is the one provider that is legitimately absent (no key): its steps are skipped silently, but a miss
+                    // without it is looked at again when a key appears.
+                    guard let provider = providers[identifier] else { if identifier == "tmdb" { skipped = true }; continue }
+                    guard provider.isAvailable else { skipped = true; continue }
+                    do {
+                        let poster = try await ArtworkRequestTally.$current.withValue(tally) { try await provider.poster(for: query) }
+                        answered = true
+                        report.networkRequests += 1
+                        guard let poster, let artwork = await normalize(data: poster.data) else { continue }
+                        lap("online", since: t)
+                        report.onlineState = "hit"
+                        report.onlineProvider = poster.provider
+                        report.httpRequests = tally.total
+                        report.httpRequestsByService = Dictionary(uniqueKeysWithValues: tally.byService.map { ($0.key.rawValue, $0.value) })
+                        return PosterProducerResult(
+                            kept: nil,
+                            production: PosterProduction(
+                                artwork: artwork,
+                                source: .online,
+                                provider: poster.provider,
+                                providerID: poster.providerID,
+                                stamp: "on",
+                                expiresAt: poster.expiresAt,
+                                contentFacts: poster.contentFacts,
+                                matchedTitle: poster.title,
+                                matchedYear: poster.year,
+                                posterPath: poster.posterPath,
+                                backdropPath: poster.backdropPath,
+                                overview: poster.overview,
+                                originalLanguage: poster.originalLanguage
+                            ),
+                            report: report
+                        )
+                    } catch is CancellationError {
+                        break
+                    } catch let error as ArtworkOnlineError where error == .unavailable || error == .disabled {
+                        skipped = true
+                    } catch {
+                        answered = true
+                        report.networkRequests += 1
+                        failed = true
+                    }
+                }
+                report.onlineState = failed ? "error" : (skipped ? "partial" : (answered ? "miss" : "none"))
+            }
         }
         lap("online", since: t)
 

@@ -225,6 +225,7 @@ struct DriveArrangeInput: Equatable, Sendable {
     var sort: DriveBrowserSort
     var filter: String
     var showsSubtitles: Bool
+    var parentNames: [String] = []
 }
 
 enum DriveEntryArranger {
@@ -234,10 +235,13 @@ enum DriveEntryArranger {
     static func isLarge(_ count: Int) -> Bool { count > offMainThreshold }
 
     /// Ordered, filtered, subtitle files only when asked for. A large folder runs on a detached task and never on the caller's actor.
-    static func arrange(_ entries: [NetworkShareEntry], sort: DriveBrowserSort, filter: String, showsSubtitles: Bool) async -> [NetworkShareEntry] {
-        guard isLarge(entries.count) else { return DriveBrowserOrdering.visible(entries, sort: sort, filter: filter, showsSubtitles: showsSubtitles) }
+    static func arrange(_ entries: [NetworkShareEntry], sort: DriveBrowserSort, filter: String, showsSubtitles: Bool,
+                        parents: [String] = []) async -> [NetworkShareEntry] {
+        guard isLarge(entries.count) else {
+            return DriveBrowserOrdering.visible(entries, sort: sort, filter: filter, showsSubtitles: showsSubtitles, parents: parents)
+        }
         return await Task.detached(priority: .userInitiated) {
-            DriveBrowserOrdering.visible(entries, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+            DriveBrowserOrdering.visible(entries, sort: sort, filter: filter, showsSubtitles: showsSubtitles, parents: parents)
         }.value
     }
 }

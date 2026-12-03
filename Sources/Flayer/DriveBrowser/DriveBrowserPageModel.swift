@@ -241,21 +241,152 @@ enum DriveBrowserOrdering {
         return name.range(of: needle, options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive]) != nil
     }
 
-    /// Folders first, then by the chosen field (names in natural order: 2 before 10). Subtitle files only when `showsSubtitles`.
-    static func visible(_ entries: [NetworkShareEntry], sort: DriveBrowserSort, filter: String, showsSubtitles: Bool) -> [NetworkShareEntry] {
+    /// Folders first, then by the chosen field (names in episode order for series videos sharing title key and season,
+    /// else natural order on whitespace-collapsed width-folded names: 2 before 10). Subtitle files only when `showsSubtitles`.
+    static func visible(_ entries: [NetworkShareEntry], sort: DriveBrowserSort, filter: String, showsSubtitles: Bool,
+                        parents: [String] = []) -> [NetworkShareEntry] {
         let kept = entries.filter { ($0.kind != .subtitle || showsSubtitles) && matches($0.name, filter: filter) }
-        return kept.sorted { lhs, rhs in
-            if (lhs.kind == .folder) != (rhs.kind == .folder) { return lhs.kind == .folder }
-            let order: ComparisonResult
-            switch sort.field {
-            case .name: order = lhs.name.localizedStandardCompare(rhs.name)
-            case .modified: order = compare(lhs.modified?.timeIntervalSince1970, rhs.modified?.timeIntervalSince1970)
-            case .size: order = compare(lhs.size.map(Double.init), rhs.size.map(Double.init))
+        if sort.field != .name {
+            return kept.sorted { lhs, rhs in
+                if (lhs.kind == .folder) != (rhs.kind == .folder) { return lhs.kind == .folder }
+                let order: ComparisonResult
+                switch sort.field {
+                case .name: order = .orderedSame
+                case .modified: order = compare(lhs.modified?.timeIntervalSince1970, rhs.modified?.timeIntervalSince1970)
+                case .size: order = compare(lhs.size.map(Double.init), rhs.size.map(Double.init))
+                }
+                // Equal values keep the name order whichever way the list runs.
+                if order == .orderedSame {
+                    let cmp = compareFoldedNames(lhs.name, rhs.name)
+                    return cmp == .orderedAscending
+                }
+                return sort.ascending ? order == .orderedAscending : order == .orderedDescending
             }
-            // Equal values keep the name order whichever way the list runs.
-            if order == .orderedSame { return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
+        }
+
+        // Precompute a strict total sort key per entry (O(N) parses, mathematically transitive):
+        // videos parsing to the same (titleKey, season) with episode numbers share their group's smallest folded name
+        // as anchor so they stay contiguous and sort strictly by (season, episode, episodeEnd, fraction).
+        struct GroupKey: Hashable {
+            let titleKey: String
+            let season: Int
+        }
+        struct EntryKey {
+            let entry: NetworkShareEntry
+            let isFolder: Bool
+            let foldedName: String
+            let group: GroupKey?
+            let season: Int
+            let episode: Int
+            let episodeEnd: Int
+            let fracWhole: Int
+            let fracHundredths: Int
+        }
+
+        var keys: [EntryKey] = []
+        keys.reserveCapacity(kept.count)
+        var groupCounts: [GroupKey: Int] = [:]
+        var groupAnchors: [GroupKey: String] = [:]
+
+        for entry in kept {
+            let isFolder = entry.kind == .folder
+            let folded = MediaTitleParser.collapsedWidthFoldedName(entry.name)
+            if !isFolder, DriveItemKind(entry) == .video {
+                let parsed = MediaTitleParser.parse(name: entry.name, isFolder: false, parents: parents)
+                let frac = Self.fractionalSortKey(parsed.fractionalEpisode)
+                if parsed.episode != nil || frac != nil {
+                    let season = parsed.season ?? Int.min
+                    let group = GroupKey(titleKey: parsed.titleKey, season: season)
+                    groupCounts[group, default: 0] += 1
+                    if let existing = groupAnchors[group] {
+                        if folded.localizedStandardCompare(existing) == .orderedAscending {
+                            groupAnchors[group] = folded
+                        }
+                    } else {
+                        groupAnchors[group] = folded
+                    }
+                    let ep = parsed.episode ?? Int.max
+                    let epEnd = parsed.episode.map { ($0 == parsed.episodeEnd ? nil : parsed.episodeEnd) ?? $0 } ?? Int.max
+                    keys.append(EntryKey(
+                        entry: entry, isFolder: false, foldedName: folded, group: group,
+                        season: season, episode: ep, episodeEnd: epEnd,
+                        fracWhole: frac?.0 ?? Int.max, fracHundredths: frac?.1 ?? Int.max
+                    ))
+                    continue
+                }
+            }
+            keys.append(EntryKey(
+                entry: entry, isFolder: isFolder, foldedName: folded, group: nil,
+                season: Int.max, episode: Int.max, episodeEnd: Int.max,
+                fracWhole: Int.max, fracHundredths: Int.max
+            ))
+        }
+
+        keys.sort { lhs, rhs in
+            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+            let lhsGroup: GroupKey? = lhs.group.flatMap { (groupCounts[$0] ?? 0) >= 2 ? $0 : nil }
+            let rhsGroup: GroupKey? = rhs.group.flatMap { (groupCounts[$0] ?? 0) >= 2 ? $0 : nil }
+
+            let order: ComparisonResult
+            if let lg = lhsGroup, let rg = rhsGroup, lg == rg {
+                if lhs.season != rhs.season {
+                    order = lhs.season < rhs.season ? .orderedAscending : .orderedDescending
+                } else if lhs.episode != rhs.episode {
+                    order = lhs.episode < rhs.episode ? .orderedAscending : .orderedDescending
+                } else if lhs.episodeEnd != rhs.episodeEnd {
+                    order = lhs.episodeEnd < rhs.episodeEnd ? .orderedAscending : .orderedDescending
+                } else if lhs.fracWhole != rhs.fracWhole {
+                    order = lhs.fracWhole < rhs.fracWhole ? .orderedAscending : .orderedDescending
+                } else if lhs.fracHundredths != rhs.fracHundredths {
+                    order = lhs.fracHundredths < rhs.fracHundredths ? .orderedAscending : .orderedDescending
+                } else {
+                    order = Self.compareFoldedNames(lhs.entry.name, rhs.entry.name, lhsFolded: lhs.foldedName, rhsFolded: rhs.foldedName)
+                }
+            } else {
+                let lhsAnchor = lhsGroup.flatMap { groupAnchors[$0] } ?? lhs.foldedName
+                let rhsAnchor = rhsGroup.flatMap { groupAnchors[$0] } ?? rhs.foldedName
+                let anchorCmp = lhsAnchor.localizedStandardCompare(rhsAnchor)
+                if anchorCmp != .orderedSame {
+                    order = anchorCmp
+                } else if lhsGroup != rhsGroup {
+                    let lt = lhsGroup?.titleKey ?? ""
+                    let rt = rhsGroup?.titleKey ?? ""
+                    if lt != rt {
+                        order = lt < rt ? .orderedAscending : .orderedDescending
+                    } else {
+                        let ls = lhsGroup?.season ?? Int.max
+                        let rs = rhsGroup?.season ?? Int.max
+                        order = ls == rs ? .orderedSame : (ls < rs ? .orderedAscending : .orderedDescending)
+                    }
+                } else {
+                    order = Self.compareFoldedNames(lhs.entry.name, rhs.entry.name, lhsFolded: lhs.foldedName, rhsFolded: rhs.foldedName)
+                }
+            }
+            if order == .orderedSame {
+                return Self.compareFoldedNames(lhs.entry.name, rhs.entry.name, lhsFolded: lhs.foldedName, rhsFolded: rhs.foldedName) == .orderedAscending
+            }
             return sort.ascending ? order == .orderedAscending : order == .orderedDescending
         }
+        return keys.map(\.entry)
+    }
+
+    private static func fractionalSortKey(_ label: String?) -> (Int, Int)? {
+        guard let label else { return nil }
+        let parts = label.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let whole = Int(parts[0]) else { return nil }
+        let fracStr = String(parts[1])
+        guard (1...2).contains(fracStr.count), fracStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let rawFrac = Int(fracStr) else { return nil }
+        return (whole, fracStr.count == 1 ? rawFrac * 10 : rawFrac)
+    }
+
+    private static func compareFoldedNames(_ lhsRaw: String, _ rhsRaw: String,
+                                           lhsFolded: String? = nil, rhsFolded: String? = nil) -> ComparisonResult {
+        let lf = lhsFolded ?? MediaTitleParser.collapsedWidthFoldedName(lhsRaw)
+        let rf = rhsFolded ?? MediaTitleParser.collapsedWidthFoldedName(rhsRaw)
+        let cmp = lf.localizedStandardCompare(rf)
+        if cmp != .orderedSame { return cmp }
+        return lhsRaw.localizedStandardCompare(rhsRaw)
     }
 
     /// Unknown values sort before known ones when ascending.

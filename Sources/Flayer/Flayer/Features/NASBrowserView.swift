@@ -154,6 +154,8 @@ final class NASBrowserState: ObservableObject {
     var snapshotScrollTarget: URL?
     /// The services of the picture, watch and lookup seam; nil in tests that do not need them.
     let services: DriveBrowserServices?
+    /// 60 s listing cache for drive series detail page unit discovery (S3).
+    var detailUnitDiscoverer = DriveDetailUnitDiscoverer()
 
     private let environment: NASBrowserEnvironment
     var sleepFunction: (Duration) async throws -> Void { environment.sleep }
@@ -566,7 +568,12 @@ final class NASBrowserState: ObservableObject {
         } else {
             rememberPlaybackIdentity(for: entry, playedURL: entry.url)
             let siblings = (given ?? files).filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }.map { MediaSource(url: $0.url) }
-            if !siblings.isEmpty { environment.playlist.load(sources: siblings) }
+            if !siblings.isEmpty {
+                environment.playlist.load(sources: siblings)
+                if let index = siblings.firstIndex(where: { $0.url == entry.url }) {
+                    environment.playlist.setCurrent(siblings[index])
+                }
+            }
             environment.open(.init(source: .url(entry.url), startTime: fromStart ? 0 : nil))
         }
         environment.dismiss()
@@ -856,8 +863,13 @@ final class NASBrowserState: ObservableObject {
 
     /// The folder being listed, as the seam names it (nil for Jellyfin / Emby and for the root).
     var currentFolderRef: DriveFolderRef? {
-        guard let target = path.last?.target else { return nil }
-        switch (target, selection) {
+        guard let crumb = path.last else { return nil }
+        return folderRef(for: crumb)
+    }
+
+    /// Converts a breadcrumb of the current drive/share/volume into its seam `DriveFolderRef` (S3).
+    func folderRef(for crumb: Crumb) -> DriveFolderRef? {
+        switch (crumb.target, selection) {
         case (.remote(let folder), .drive(let id)?): return DriveFolderRef(source: .remote(driveID: id), url: folder.url, itemID: folder.itemID)
         case (.folder(let url), .share(let id)?): return DriveFolderRef(source: .share(id), url: url)
         case (.folder(let url), .volume(let mount)?): return DriveFolderRef(source: .volume(mount), url: url)
@@ -892,7 +904,7 @@ final class NASBrowserState: ObservableObject {
 
     /// What the arranged list of the page is made from now (the folder's listing, the sort, the filter, the subtitle switch).
     func arrangementInput(sort: DriveBrowserSort, showsSubtitles: Bool) -> DriveArrangeInput {
-        DriveArrangeInput(filesRevision: filesRevision, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+        DriveArrangeInput(filesRevision: filesRevision, sort: sort, filter: filter, showsSubtitles: showsSubtitles, parentNames: parentNames)
     }
 
     /// The listed entries as the page shows them: ordered, filtered, subtitles only when asked for. Up to 500 entries this is computed here; a
@@ -902,7 +914,7 @@ final class NASBrowserState: ObservableObject {
         let input = arrangementInput(sort: sort, showsSubtitles: showsSubtitles)
         if let arranged, arranged.input == input { return arranged.entries }
         if !DriveEntryArranger.isLarge(files.count) || FlayerSnapshotMode.isActive || seeding {
-            let entries = DriveBrowserOrdering.visible(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+            let entries = DriveBrowserOrdering.visible(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles, parents: parentNames)
             arranged = (input, entries)
             rebuildEntryOrders(entries)
             return entries
@@ -931,7 +943,7 @@ final class NASBrowserState: ObservableObject {
     func arrange(sort: DriveBrowserSort, showsSubtitles: Bool) async {
         let input = arrangementInput(sort: sort, showsSubtitles: showsSubtitles)
         if arranged?.input == input { return }
-        let entries = await DriveEntryArranger.arrange(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles)
+        let entries = await DriveEntryArranger.arrange(files, sort: sort, filter: filter, showsSubtitles: showsSubtitles, parents: input.parentNames)
         guard !Task.isCancelled, arrangementInput(sort: sort, showsSubtitles: showsSubtitles) == input else { return }
         arranged = (input, entries)
         rebuildEntryOrders(entries)
@@ -1050,6 +1062,7 @@ final class NASBrowserState: ObservableObject {
             }
             self.recordFolderFacts()
             self.refreshDetail()
+            self.detail?.binding.notifyWatchStatesChanged()
             if self.needsWatchRefreshAfterFullBatch {
                 self.needsWatchRefreshAfterFullBatch = false
                 self.refreshVisibleWatchStates()
@@ -1092,6 +1105,7 @@ final class NASBrowserState: ObservableObject {
             }
             self.recordFolderFacts()
             self.refreshDetail()
+            self.detail?.binding.notifyWatchStatesChanged()
         }
     }
 
@@ -1311,10 +1325,12 @@ final class NASBrowserState: ObservableObject {
         guard let sample = videos.first(where: { parsed($0).episode != nil }) else { return }
         let parents = parentNames
         let folder = MediaTitleParser.parse(name: name, isFolder: true, parents: Array(parents.dropLast()))
-        let title = folder.title.isEmpty ? parsed(sample) : folder
+        let parsedSample = parsed(sample)
+        var title = parsedSample.title.isEmpty ? folder : parsedSample
+        if title.year == nil { title.year = folder.year }
         guard let query = DriveLookupQuery(parsed: title, kind: .series) else { return }
         folderQuery = query
-        let season = folder.season ?? parsed(sample).season ?? 1
+        let season = folder.season ?? parsedSample.season ?? 1
         let policy = lookupPolicy()
         guard policy.allowsOnlineLookup else { return }
         let generation = navigationGeneration
@@ -1324,7 +1340,7 @@ final class NASBrowserState: ObservableObject {
             defer {
                 if let self, self.lookupRunID == runID { self.lookupTask = nil }
             }
-            guard case .matched(let match) = await services.lookup.lookup(query, policy: policy), match.hasEpisodeStills else { return }
+            guard case .matched(let match) = await services.lookup.lookup(query, policy: policy, includeDetails: false), match.hasEpisodeStills else { return }
             let episodes = await services.lookup.seasonEpisodes(of: match, season: season, policy: policy)
             guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
             var titles: [Int: String] = [:]
@@ -1572,6 +1588,7 @@ final class NASBrowserState: ObservableObject {
         posterRequests.values.forEach { $0.cancel() }
         posterRequests.removeAll()
         posterCache.removeAll()
+        detailUnitDiscoverer.clearCache()
         services?.pictures.endSession()
         pictureStatus = services?.pictures.status ?? DrivePictureSessionStatus()
     }
@@ -1645,6 +1662,29 @@ final class NASBrowserState: ObservableObject {
             }
             guard self.navigationGeneration == generation else { return }
             self.refreshWatchStates()
+            self.detail?.binding.notifyWatchStatesChanged()
+        }
+    }
+
+    /// 标记为已看 / 未看 from a drive detail row (current folder or discovered sibling/unit folder).
+    /// Uses the discovered entry's own `stableSource` when provided and notifies the open detail page to
+    /// re-read discovered files' watch states strictly from the local store without listing the drive again (S2).
+    func markDetailEntry(_ entry: NetworkShareEntry, stableSource: MediaSource?, watched: Bool) {
+        guard recordsHistory(), let services, let folder = currentFolderRef else { return }
+        guard DriveMarkRules.markable([entry]).isEmpty == false else { return }
+        let source = stableSource ?? services.listing.stableSource(for: entry, in: folder)
+        guard let source else { return }
+        let generation = navigationGeneration
+        Task { [weak self] in
+            let result = await services.watch.setWatched([source], watched: watched)
+            guard let self, !result.historyOff else { return }
+            if result.marked.isEmpty {
+                if !result.notMarked.isEmpty { self.onMarkRefused?() }
+                return
+            }
+            guard self.navigationGeneration == generation else { return }
+            self.refreshWatchStates()
+            self.detail?.binding.notifyWatchStatesChanged()
         }
     }
 

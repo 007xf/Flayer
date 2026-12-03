@@ -38,24 +38,33 @@ final class HomeMatchModel: ObservableObject {
     @Published private(set) var choosingID: String?
 
     let year: Int?
+    /// Pre-populated candidates (e.g. Bangumi related subjects when A3 finds >= 2 matches for a role word) listed first.
+    let suggestedCandidates: [ArtworkSearchCandidate]
     private let backend: Backend
     private var searchRun = 0
 
-    init(title: HomeTitle, backend: Backend) {
+    init(title: HomeTitle, backend: Backend, suggestedCandidates: [ArtworkSearchCandidate] = []) {
         self.titleText = title.displayTitle
         self.year = title.year
         self.kind = Self.kinds.contains(title.guess) ? title.guess : (title.kind == .series ? .series : .film)
+        self.suggestedCandidates = suggestedCandidates
         self.backend = backend
+        if !suggestedCandidates.isEmpty {
+            self.candidates = suggestedCandidates
+            self.phase = .results
+        }
     }
 
-    /// A model that already shows a result, for the snapshot (no search runs).
+    /// A model that already shows a result, for the snapshot (no search runs), or seeded with suggested candidates (A3).
     init(title: String, year: Int?, kind: MediaKindGuess, phase: Phase, candidates: [ArtworkSearchCandidate] = [], images: [String: NSImage] = [:],
-         failedServices: [ArtworkService] = [], errorText: String? = nil, backend: Backend) {
+         failedServices: [ArtworkService] = [], errorText: String? = nil, suggestedCandidates: [ArtworkSearchCandidate] = [], backend: Backend) {
         self.titleText = title
         self.year = year
         self.kind = kind
-        self.phase = phase
-        self.candidates = candidates
+        self.suggestedCandidates = suggestedCandidates
+        let initialCandidates = candidates.isEmpty ? suggestedCandidates : candidates
+        self.phase = (phase == .idle && !suggestedCandidates.isEmpty) ? .results : phase
+        self.candidates = initialCandidates
         self.images = images
         self.failedServices = failedServices
         self.errorText = errorText
@@ -65,23 +74,32 @@ final class HomeMatchModel: ObservableObject {
     var canSearch: Bool { !titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && phase != .searching }
 
     /// Asks the services about the edited title and kind. A newer search makes an older answer obsolete.
+    /// Any `suggestedCandidates` (e.g. A3 Bangumi relations) are listed first, deduplicated by candidate ID.
     func search() async {
         guard canSearch else { return }
         searchRun += 1
         let run = searchRun
         phase = .searching
         errorText = nil
-        candidates = []
+        candidates = suggestedCandidates
         let answer = await backend.search(titleText, year, kind)
         guard run == searchRun else { return }
         failedServices = answer.failedServices
         switch answer.state {
-        case .matchingOff: phase = .matchingOff
-        case .historyOff: phase = .historyOff
-        case .noServices: phase = .noServices
+        case .matchingOff:
+            phase = suggestedCandidates.isEmpty ? .matchingOff : .results
+        case .historyOff:
+            phase = .historyOff
+        case .noServices:
+            phase = suggestedCandidates.isEmpty ? .noServices : .results
         case .searched:
-            candidates = answer.candidates
-            phase = answer.candidates.isEmpty ? (answer.failedServices.isEmpty ? .empty : .failed) : .results
+            var merged = suggestedCandidates
+            var seen = Set(suggestedCandidates.map(\.id))
+            for cand in answer.candidates where seen.insert(cand.id).inserted {
+                merged.append(cand)
+            }
+            candidates = merged
+            phase = merged.isEmpty ? (answer.failedServices.isEmpty ? .empty : .failed) : .results
         }
     }
 
@@ -135,11 +153,12 @@ struct HomeMatchDialog: View {
         }
     }
 
-    /// Presents the match dialog for a single film row inside a series' `剧场版` group (Decision 13; UI spec).
+    /// Presents the match dialog for a single film row inside a series' `剧场版` group (Decision 13; UI spec; A3).
     static func presentForFilm(
         home: FlayerHomeService,
         initialTitle: String,
         year: Int?,
+        suggestedCandidates: [ArtworkSearchCandidate] = [],
         window: NSWindow?,
         onChoose: @escaping (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
     ) async {
@@ -149,9 +168,30 @@ struct HomeMatchDialog: View {
             choose: onChoose,
             turnOnMatching: { await home.turnOnOnlineMatching() }
         )
-        let model = HomeMatchModel(title: initialTitle, year: year, kind: .film, phase: .idle, backend: backend)
+        let model = HomeMatchModel(title: initialTitle, year: year, kind: .film, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
-            HomeMatchDialog(model: model) { finish($0) }
+            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty) { finish($0) }
+        }
+    }
+
+    /// Presents the match dialog in TV mode (`.series`) for an unmatched related subfolder group (UI spec §2; A3).
+    static func presentForSeries(
+        home: FlayerHomeService,
+        initialTitle: String,
+        year: Int?,
+        suggestedCandidates: [ArtworkSearchCandidate] = [],
+        window: NSWindow?,
+        onChoose: @escaping (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
+    ) async {
+        let backend = HomeMatchModel.Backend(
+            search: { text, y, kind in await home.searchCandidates(title: text, year: y, kind: kind) },
+            poster: { await home.candidatePoster($0, pixelWidth: FlayerMetrics.posterPixelWidth / 2) },
+            choose: onChoose,
+            turnOnMatching: { await home.turnOnOnlineMatching() }
+        )
+        let model = HomeMatchModel(title: initialTitle, year: year, kind: .series, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
+        let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
+            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty) { finish($0) }
         }
     }
 

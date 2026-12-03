@@ -86,11 +86,40 @@ extension NASBrowserState {
         return DriveTitleDetailSource.make(input)
     }
 
+    /// Walks up from `currentFolderRef` past season/specials/transparent quality folders to locate the enclosing
+    /// drive series root folder crumb (S3), returning nil when the folder has no verified series root.
+    private func driveSeriesRootContext(currentFolder: DriveFolderRef) -> (root: DriveFolderRef, name: String, ancestors: [String])? {
+        // `path[0]` is the drive/share/volume root; `path[1...]` are real folder names.
+        // N-c: the walk-up may pass any number of season, specials, and quality folders;
+        // `DriveDetailUnitDiscoverer.discoverUnits` guards the resulting root with the
+        // series title/base key or `isUncontestedSeriesRoot` check before listing subfolders.
+        guard path.count >= 2 else { return nil }
+        var idx = path.count - 1
+        while idx >= 2 {
+            let trimmed = MediaTitleParser.trimFolderName(path[idx].title)
+            let isSeasonOrSpecial = MediaTitleParser.seasonNumber(ofFolderName: trimmed) != nil
+                || UnitRoleWord.classify(trimmed) == .specials
+            let isTransparentQuality = MediaTitleParser.isQualityOrReleaseOnlyFolder(trimmed)
+            if isSeasonOrSpecial || isTransparentQuality {
+                idx -= 1
+                continue
+            }
+            break
+        }
+        guard idx >= 1, let rootRef = folderRef(for: path[idx]) else { return nil }
+        let name = path[idx].title
+        let ancestors = idx > 1 ? path[1..<idx].map(\.title) : []
+        return (rootRef, name, ancestors)
+    }
+
     func makeDetailLevel(for entry: NetworkShareEntry, initialOnly: Bool = false) -> DriveDetailLevel? {
         final class BindingRef { weak var value: DriveDetailBinding? }
         let initialEntries: [NetworkShareEntry]? = initialOnly ? [entry] + files.filter { $0.kind == .subtitle } : nil
         guard let services, let folder = currentFolderRef, let output = detailOutput(for: entry, entries: initialEntries) else { return nil }
         let bindingRef = BindingRef()
+        let seriesRootContext = output.local.kind == .series ? driveSeriesRootContext(currentFolder: folder) : nil
+        let currentEntriesSnapshot = files
+        let discoverer = detailUnitDiscoverer
         let binding = DriveDetailBinding(
             output: output, historyOn: { [weak self] in self?.recordsHistory() ?? false },
             lookup: { [weak self, bindingRef] in
@@ -108,11 +137,23 @@ extension NASBrowserState {
             },
             play: { [weak self, bindingRef] file, fromStart in
                 guard let self, let entry = bindingRef.value?.entry(withID: file.id) else { return }
-                self.playQueue(entry, queue: self.preferredVisibleEntries(), fromStart: fromStart)
+                let queue = self.files.contains(where: { $0.id == entry.id }) ? self.preferredVisibleEntries() : [entry]
+                self.playQueue(entry, queue: queue, fromStart: fromStart)
+            },
+            playQueue: { [weak self, bindingRef] file, queueFiles, fromStart in
+                guard let self, let own = bindingRef.value, let entry = own.entry(withID: file.id) else { return }
+                let queueEntries: [NetworkShareEntry]
+                if let queueFiles, !queueFiles.isEmpty {
+                    let mapped = queueFiles.compactMap { own.entry(withID: $0.id) }
+                    queueEntries = mapped.isEmpty ? [entry] : mapped
+                } else {
+                    queueEntries = self.files.contains(where: { $0.id == entry.id }) ? self.preferredVisibleEntries() : [entry]
+                }
+                self.playQueue(entry, queue: queueEntries, fromStart: fromStart)
             },
             setWatched: { [weak self, bindingRef] file, watched in
-                guard let self, let entry = bindingRef.value?.entry(withID: file.id) else { return }
-                self.mark([entry], watched: watched)
+                guard let self, let own = bindingRef.value, let entry = own.entry(withID: file.id) else { return }
+                self.markDetailEntry(entry, stableSource: own.stableSource(withID: file.id), watched: watched)
             },
             copyName: { [bindingRef] file in
                 let raw = bindingRef.value?.entry(withID: file.id)?.name ?? file.title
@@ -124,6 +165,82 @@ extension NASBrowserState {
                       let identity = services.listing.identity(for: entry, in: folder) else { return }
                 services.pictures.readAgain([identity])
                 self?.resetTilePictureAfterReadAgain(for: entry.id)
+            },
+            readWatchStates: { paths in
+                guard !paths.isEmpty else { return [:] }
+                return await services.watch.watchStates(for: paths)
+            },
+            allowsOnlineLookup: { [weak self] in
+                self?.lookupPolicy().allowsOnlineLookup ?? false
+            },
+            discoverUnits: { [bindingRef] in
+                guard let ctx = seriesRootContext, !Task.isCancelled else { return DriveDetailUnitDiscoveryResult() }
+                let (localFiles, seriesTitleKey, seriesAltTitle) = await MainActor.run {
+                    let own = bindingRef.value
+                    return (own?.local.files ?? [], own?.local.titleKey ?? "", own?.query?.alternateTitle)
+                }
+                let median = SeriesFilmMatcher.medianEpisodeDuration(files: localFiles, tmdbRuntimeMinutes: nil)
+                return await discoverer.discoverUnits(
+                    seriesRoot: ctx.root,
+                    seriesRootName: ctx.name,
+                    seriesRootAncestors: ctx.ancestors,
+                    seriesTitleKey: seriesTitleKey,
+                    seriesAlternateTitle: seriesAltTitle,
+                    currentFolder: folder,
+                    currentFolderEntries: currentEntriesSnapshot,
+                    seriesMedianEpisodeSeconds: median,
+                    listing: services.listing,
+                    watch: services.watch
+                )
+            },
+            loadUnitOfflineState: { units, anchorKey in
+                await services.lookup.loadUnitOfflineState(for: units, anchorKey: anchorKey)
+            },
+            persistKnownUnitRoles: { [weak self] records in
+                guard let self else { return false }
+                let policy = self.lookupPolicy()
+                return await services.lookup.persistKnownUnitRoles(records, policy: policy)
+            },
+            seriesMovieCandidates: { [weak self] tmdbID, seriesTitles, seriesYear, seriesFacts in
+                guard let self else { return [] }
+                let policy = self.lookupPolicy()
+                return await services.lookup.seriesMovieCandidates(
+                    forAnchorTMDBID: tmdbID,
+                    seriesTitles: seriesTitles,
+                    seriesYear: seriesYear,
+                    seriesFacts: seriesFacts,
+                    policy: policy
+                )
+            },
+            resolveUnitsOnline: { [weak self] offline, anchor, movieCandidates, movieDetails, preloadedRelations, budget in
+                guard let self else { return SeriesUnitResolver.OnlineResolutionOutput() }
+                let policy = self.lookupPolicy()
+                return await services.lookup.resolveUnitsOnline(
+                    offline: offline,
+                    anchor: anchor,
+                    movieCandidates: movieCandidates,
+                    movieDetails: movieDetails,
+                    preloadedBangumiRelations: preloadedRelations,
+                    budget: budget,
+                    policy: policy
+                )
+            },
+            relatedTVDetails: { [weak self] tvID in
+                guard let self else { return nil }
+                return await services.lookup.relatedTVDetails(tvID: tvID, policy: self.lookupPolicy())
+            },
+            relatedTVSeason: { [weak self] tvID, seasonNumber, originalLanguage in
+                guard let self else { return nil }
+                return await services.lookup.relatedTVSeason(
+                    tvID: tvID,
+                    seasonNumber: seasonNumber,
+                    originalLanguage: originalLanguage,
+                    policy: self.lookupPolicy()
+                )
+            },
+            movieDetails: { [weak self] movieID in
+                guard let self else { return nil }
+                return await services.lookup.movieDetails(movieID: movieID, policy: self.lookupPolicy())
             })
         bindingRef.value = binding
         return DriveDetailLevel(entry: entry, binding: binding)
@@ -159,7 +276,10 @@ extension NASBrowserState {
         guard policy.persistHistory else { return DriveDetailLookup(enrichment: .none(.historyOff)) }
         guard policy.onlineMatching else { return DriveDetailLookup(enrichment: .none(.matchingOff)) }
         guard policy.onlineNoticeAcknowledged else { return DriveDetailLookup() }
-        switch await services.lookup.lookup(query, policy: policy) {
+        let lookupOutcome = await ArtworkRequestLane.$current.withValue(.interactive) {
+            await services.lookup.lookup(query, policy: policy, includeDetails: true)
+        }
+        switch lookupOutcome {
         case .noMatch: return DriveDetailLookup(enrichment: .none(.noMatch))
         case .notAllowed: return DriveDetailLookup(enrichment: .none(policy.persistHistory ? (policy.onlineMatching ? .noMatch : .matchingOff) : .historyOff))
         // No lookup service (the live adapter before the back end lands): nothing is said where the overview would be.
@@ -169,10 +289,13 @@ extension NASBrowserState {
             if details.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { details.title = match.title }
             if details.overview?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { details.overview = match.overview }
             var result = DriveDetailLookup(enrichment: .ready(details, freshness: .fresh),
-                                           posterRef: match.poster, backdropRef: match.backdrop, provider: match.provider)
+                                           posterRef: match.poster, backdropRef: match.backdrop,
+                                           provider: match.provider, providerID: match.providerID)
             if isSeries, let season, match.hasEpisodeStills {
                 guard !Task.isCancelled else { return result }
-                let episodes = await services.lookup.seasonEpisodes(of: match, season: season, policy: policy)
+                let episodes = await ArtworkRequestLane.$current.withValue(.interactive) {
+                    await services.lookup.seasonEpisodes(of: match, season: season, policy: policy)
+                }
                 if !episodes.isEmpty {
                     result.seasons[season] = TMDBSeasonDetails(
                         seasonNumber: season, name: nil, overview: nil, airDate: nil, poster: nil,
