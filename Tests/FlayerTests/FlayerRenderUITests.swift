@@ -3,12 +3,20 @@ import Foundation
 import Testing
 @testable import Flayer
 
+/// The surface names each group of 0.7.0 interface surfaces must register; a task fills in its own group's array in its own
+/// `FlayerRenderExpected+<group>.swift`.
+enum FlayerRenderExpected {
+    static var all: [String] {
+        shell + shellHome + vodSettings + vodFollow + vodDetail070 + vodPlayer + vodInspector + cinema + libraryTools + localTools + keys + keysPolish1 + vodSources + vodPage
+    }
+}
+
 @Suite("Offscreen interface snapshots", .serialized)
 @MainActor struct FlayerRenderUITests {
     private var names: [String] { FlayerRenderSurfaces.all.map(\.name) }
 
     @Test func listContainsTheExpectedSurfacesAndNamesAreUnique() {
-        let expected = ["home-first-launch", "home-first-launch-online-notice", "home-many", "home-few", "home-drag-over", "home-narrow-700", "home-narrow-520", "home-scrolled", "home-recents-page", "home-recents-mixed", "match-dialog-results", "detail-series", "detail-series-60", "detail-series-sources", "player-chrome", "player-paused", "player-live", "player-error", "player-error-drive-file", "player-error-drive-retrying", "detail-error-drive-file", "settings-translation-openai-keychain-denied", "player-ended", "player-ended-single", "player-ended-countdown", "player-scrub-hover-picture", "player-scrub-hover-time", "player-narrow-scrub-hover-picture", "player-mini-scrub-hover-picture", "player-scrub-hover-edge-start", "player-scrub-hover-edge-end", "player-scrub-preview-network-time-only", "player-scrub-preview-network-cached", "settings-online-posters-tmdb-builtin-field", "osd-message", "osd-volume",
+        let expected = ["detail-poster-hover", "detail-poster-focus", "detail-missing-playback-file", "detail-poster-menus", "dialog-match-season", "dialog-match-season-de", "dialog-match-season-matching-off", "detail-poster-hover-dark-poster", "detail-poster-hover-compact", "detail-poster-focus-compact", "detail-series-split-related", "detail-split-unit-page", "home-tile-menu", "detail-back-long-760", "detail-back-long-640", "drives-overlay-detail-long", "detail-back-long-de-760", "detail-back-long-scrolled", "detail-back-long-wide-1180", "detail-back-long-wide-edge", "detail-back-long-wide-scrolled", "settings-input-builtin-off-720", "settings-input-builtin-off-de-720", "settings-input-builtin-off-ru-720", "vod-results-grid", "vod-results-partial-failure", "vod-results-narrow-640", "vod-searching", "vod-empty-first", "vod-empty-no-sources", "vod-empty-no-results", "vod-empty-all-failed", "vod-detail-series", "vod-detail-series-120", "vod-detail-film", "vod-detail-probing", "vod-detail-unavailable", "vod-detail-narrow-640", "vod-detail-narrow-520", "vod-sources-panel", "vod-sources-panel-empty", "settings-vod", "settings-vod-full", "player-vod-line-menu", "home-first-launch", "home-first-launch-online-notice", "home-many", "home-few", "home-drag-over", "home-narrow-700", "home-narrow-520", "home-scrolled", "home-recents-page", "home-recents-mixed", "match-dialog-results", "detail-series", "detail-series-60", "detail-series-sources", "player-chrome", "player-paused", "player-live", "player-error", "player-error-drive-file", "player-error-drive-retrying", "detail-error-drive-file", "settings-translation-openai-keychain-denied", "player-ended", "player-ended-single", "player-ended-countdown", "player-scrub-hover-picture", "player-scrub-hover-time", "player-narrow-scrub-hover-picture", "player-mini-scrub-hover-picture", "player-scrub-hover-edge-start", "player-scrub-hover-edge-end", "player-scrub-preview-network-time-only", "player-scrub-preview-network-cached", "settings-online-posters-tmdb-builtin-field", "osd-message", "osd-volume",
                         "overlay-palette", "overlay-quick-search-files", "overlay-translate", "inspector-playlist", "inspector-video-effects-smart",
                         "inspector-video-effects-custom", "dialog-text", "dialog-shader-chain-levels", "settings-general", "settings-network", "settings-network-cache-empty", "settings-network-cache-off", "settings-network-cache-full", "settings-network-drive-frames", "settings-advanced",
                         "panel-online-subtitles", "live-browser-start", "drives-media-server",
@@ -23,6 +31,8 @@ import Testing
                         "drives-folder-narrow-640-list", "drives-detail-series", "drives-detail-series-scrolled", "drives-detail-series-cast",
                         "drives-detail-film", "drives-detail-film-info", "drives-detail-unmatched", "drives-detail-no-data", "drives-detail-online-notice",
                         "drives-detail-history-off", "drives-detail-error", "drives-detail-narrow-640", "drives-overlay-detail",
+                        "handoff-confirm-magnet", "handoff-confirm-torrent", "handoff-confirm-share", "handoff-confirm-cloud-mode", "handoff-confirm-cloud-direct", "handoff-confirm-torrent-cloud", "handoff-confirm-batch", "handoff-no-app", "handoff-no-app-torrent", "handoff-no-app-share",
+                        "home-download-notice", "home-download-notice-multi", "settings-handoff", "settings-handoff-no-folder",
                         "drives-folder-many", "drives-folder-many-list", "drives-folder-contrast", "drives-folder-context-menu", "drives-folder-options-menu",
                         "settings-accounts", "settings-accounts-signed-in", "settings-accounts-on", "accounts-browser-notice", "login-window",
                         "login-window-blocked", "login-window-google",
@@ -41,7 +51,7 @@ import Testing
                         "panel-transcription-running-settings-expanded", "panel-transcription-drive-over-limit-min",
                         "panel-transcription-translate-failed-narrow-min", "panel-transcription-finished-summary-large-text-short",
                         "panel-transcription-drive-over-limit-large-text-min"]
-        for name in expected { #expect(names.contains(name), "missing surface \(name)") }
+        for name in expected + FlayerRenderExpected.all { #expect(names.contains(name), "missing surface \(name)") }
         #expect(Set(names).count == names.count)
         for pane in FlayerSettingsPane.allCases { #expect(names.contains("settings-" + pane.rawValue)) }
         for mode in PictureEffectMode.allCases { #expect(names.contains("inspector-video-effects-" + mode.rawValue)) }
@@ -125,6 +135,30 @@ import Testing
         #expect(h2.map { $0.redComponent > 0.02 } == true, "the dark home content area is the dark surface, not black")
     }
 
+    /// Gated like the test above (own process). The back-pill and key-settings surfaces of 0.7.0 task K really render: no failure inside
+    /// their build closures, every picture is written, and the German and Russian ones differ from the source-language settings picture.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLAYER_RENDER_UI_TEST"] == "1"))
+    func theBackPillAndKeySettingsSurfacesRender() throws {
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-k-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: out) }
+        let surfaces = ["detail-back-long-760", "detail-back-long-640", "detail-back-long-de-760", "detail-back-long-scrolled", "detail-back-long-wide-1180",
+                        "detail-back-long-wide-edge", "detail-back-long-wide-scrolled", "settings-input-builtin-off-720", "settings-input-builtin-off-de-720",
+                        "settings-input-builtin-off-ru-720"]
+        var arguments = ["--render-ui", "--out", out.path, "--appearance", "light"]
+        for name in surfaces + ["drives-overlay-detail-long"] { arguments += ["--surface", name] }
+        #expect(FlayerRenderUI.run(arguments: arguments) == 0)
+        for name in surfaces {
+            let data = try Data(contentsOf: out.appendingPathComponent(name + "--light.png"))
+            #expect(NSBitmapImageRep(data: data) != nil, "\(name) is a picture")
+        }
+        let overlay = try FileManager.default.contentsOfDirectory(atPath: out.path).filter { $0.hasPrefix("drives-overlay-detail-long--") && $0.hasSuffix(".png") }
+        #expect(overlay.count == 2, "both video frames")
+        let source = try Data(contentsOf: out.appendingPathComponent("settings-input-builtin-off-720--light.png"))
+        for name in ["settings-input-builtin-off-de-720", "settings-input-builtin-off-ru-720"] {
+            #expect(try Data(contentsOf: out.appendingPathComponent(name + "--light.png")) != source, "\(name) is not the source-language picture")
+        }
+    }
+
     /// Gated like the test above (own process). A surface rendered with --language de gets the code in its name and its JSON and
     /// differs from the same surface rendered in the source language.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["FLAYER_RENDER_UI_TEST"] == "1"))
@@ -206,6 +240,15 @@ import Testing
                     fixture.session.ui.routePickerRevealed = true
                     fixture.session.ui.homeScrollOffsets[.home] = 240
                     fixture.session.ui.navigation.openTitle(key: "title-1")
+                    fixture.session.ui.navigation.setSidebarHidden(true)
+                    fixture.session.slots.set(7, for: FlayerSessionSlotKey<Int>("test.leak"))
+                    fixture.session.cinemaPageKeys = { _ in true }
+                    fixture.session.ui.vodPageMode = .follow
+                    fixture.session.ui.vodBrowseSelection.year = 2024
+                    fixture.session.ui.vodPlayback.titleKey = "leaked-title"
+                    fixture.session.ui.showActionNotice(FlayerActionNoticeItem(symbol: "arrow.uturn.backward", text: "leaked", actionTitle: "undo", action: .openLinePanel,
+                                                                               deadline: Date().addingTimeInterval(60), pausesOnHover: false))
+                    fixture.session.ui.inspectorScrollTarget = .vodSkipPoints
                     fixture.session.ui.options.playbackInfoOverlay = true
                     fixture.session.ui.keyboardFocus.setKeyboardNavigating(true)
                     fixture.session.ui.keyboardFocus.simulateFocus(rank: 2)
@@ -238,6 +281,12 @@ import Testing
                     #expect(!fixture.session.ui.routePickerOpen && !fixture.session.ui.routePickerRevealed)
                     #expect(fixture.session.ui.homeScrollOffsets.isEmpty)
                     #expect(fixture.session.ui.navigation == HomeNavigation())
+                    #expect(!fixture.session.ui.navigation.sidebarHidden)
+                    #expect(fixture.session.slots.value(for: FlayerSessionSlotKey<Int>("test.leak")) == nil)
+                    #expect(fixture.session.cinemaPageKeys == nil)
+                    #expect(fixture.session.ui.vodPageMode == .search && fixture.session.ui.vodBrowseSelection == VodBrowseSelection())
+                    #expect(fixture.session.ui.vodPlayback == FlayerVodPlaybackUIState())
+                    #expect(fixture.session.ui.actionNotice == nil && fixture.session.ui.inspectorScrollTarget == nil)
                     #expect(fixture.session.ui.options == FlayerUIOptions())
                     #expect(FlayerUIOptions.load() == FlayerUIOptions())
                     #expect(inMemory.isEmpty)
@@ -362,5 +411,36 @@ import Testing
         }
         #expect(UserDefaults.standard.persistentDomain(forName: suite) == nil)
         #expect(!FileManager.default.fileExists(atPath: plist.path))
+    }
+
+    /// The shell fixtures switch the 影视 master switch and the cinema on only to draw the sidebar and the top row: building and laying
+    /// them out must not create the 影视 store or the cinema service.
+    @Test func theShellFixturesCreateNoBackendObject() throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-render-shell-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let root = try FlayerUITestEnvironment.prepareRoot(in: work)
+        let inMemory = FlayerInMemoryDefaults()
+        try FlayerUITestEnvironment.$renderRoot.withValue(root) {
+            try FlayerUITestEnvironment.$renderDefaults.withValue(inMemory) {
+                let preferences = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL)
+                try FlayerPreferencesStore.$scopedStore.withValue(preferences) {
+                    let fixture = try FlayerRenderFixture(work: work)
+                    defer { fixture.library.close() }
+                    let names = ["shell-sidebar-cinema", "shell-narrow-700-cinema", "shell-narrow-520-cinema", "shell-narrow-520-cinema-large-text", "shell-sidebar-hidden"]
+                    for name in names {
+                        let surface = try #require(FlayerRenderSurfaces.all.first { $0.name == name }, "\(name)")
+                        let env = FlayerRenderEnv(fixture: fixture, options: FlayerRenderOptions(), appearance: .light, frame: nil, size: surface.size)
+                        let built = try surface.build(env)
+                        built.view.frame = NSRect(origin: .zero, size: built.size ?? surface.size)
+                        built.view.layoutSubtreeIfNeeded()
+                        let session = try fixture.homeFixture().session
+                        #expect(!session.hasVodLoaded, "\(name): no 影视 store")
+                        #expect(!session.hasCinemaLoaded, "\(name): no cinema service")
+                        #expect(!fixture.session.hasVodLoaded && !fixture.session.hasCinemaLoaded, "\(name): the main session neither")
+                    }
+                }
+            }
+        }
     }
 }

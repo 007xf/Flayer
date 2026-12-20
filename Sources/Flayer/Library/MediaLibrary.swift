@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Observation
 
 /// SQLite backed media library: media index, folders, playlists, play history,
 /// favorites, subtitles, bookmarks, resume positions and thumbnails.
@@ -10,12 +11,26 @@ import AVFoundation
 public final class MediaLibrary: ObservableObject {
     public static let schemaVersion: Int32 = ArtworkSchema.version
 
+    /// Database and filesystem are distinct durability boundaries. A committed result does not
+    /// promise that asynchronous, best-effort thumbnail/remote cache retirement has finished.
+    public enum HistoryClearResult: Equatable, Sendable {
+        case databaseUnavailable, transactionFailed, committed, partial(cacheFailures: [String])
+        public var didCommit: Bool {
+            switch self { case .committed, .partial: return true; default: return false }
+        }
+    }
+    public enum ScanOutcome: Equatable, Sendable { case completed, cancelled, failed }
+    // Count full media aggregates, not bound-row updates; useful for deterministic performance regressions.
+    private(set) var statisticsRefreshCount: Int = 0
+
     // MARK: Published state
 
     @Published public private(set) var recentItems: [LibraryItem] = []
     @Published public private(set) var favoriteItems: [LibraryItem] = []
     @Published public private(set) var items: [LibraryItem] = []
     @Published public private(set) var folders: [LibraryFolder] = []
+    /// Independent of the shared lastError, which may be overwritten by unrelated operations.
+    @Published public private(set) var catalogScanErrors: [Int64: LibraryCatalogError] = [:]
     @Published public private(set) var playlists: [LibraryPlaylistRecord] = []
     @Published public private(set) var history: [LibraryHistoryEntry] = []
     @Published public private(set) var statistics = LibraryStatistics()
@@ -23,6 +38,8 @@ public final class MediaLibrary: ObservableObject {
     @Published public private(set) var scanProgress: Double = 0
     @Published public private(set) var scanStatus: String = ""
     @Published public private(set) var lastError: String?
+
+    private var activeCatalogScans = Set<Int64>()
 
     // MARK: Storage
 
@@ -37,16 +54,37 @@ public final class MediaLibrary: ObservableObject {
     private let webResolutionDirectory: URL?
     private let drives: any RemoteDriveResolving
     lazy var webResolutionCache = WebResolutionCache(directory: webResolutionDirectory)
-    private(set) var historyRevision: UInt64 = 0
+    /// Let Observation readers invalidate their current-item scopes on history clears.
+    @MainActor @Observable fileprivate final class HistoryEpoch {
+        var revision: UInt64 = 0
+    }
+    private let historyEpoch = HistoryEpoch()
+    private(set) var historyRevision: UInt64 {
+        get { historyEpoch.revision }
+        set { historyEpoch.revision = newValue }
+    }
+    var sessionCloudItems: [String: [String: CloudPickedItem]] = [:]
     private var artworkStoreInstance: ArtworkStore?
     private var artworkResolverInstance: ArtworkResolver?
+    private var storesChapterCount = false
+    let chapterBackfill = LibraryChapterBackfill()
     private var trackProbes: [Int64: (token: UUID, task: Task<Void, Never>)] = [:]
+    /// A clear between allocating a target row and committing the catalog must not strand the transfer.
+    private var offlineTransfers: [UUID: Set<OfflineEpisodeIdentity>] = [:]
     var metadataProbe: @MainActor (MediaSource) async throws -> (metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?) = {
         try await MediaProbe.libraryMetadata(for: $0, network: NetworkSettings())
     }
     private let watchReader: MediaLibraryWatchReader
     private var watchStateListeners: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var onVodHistoryCleared: (@MainActor () -> Void)?
+    private var onVodPathsRemoved: (@MainActor ([String]) -> Void)?
     private let fileManager = FileManager.default
+
+    func registerVodHistoryHooks(onClear: @escaping @MainActor () -> Void,
+                                 onRemovePaths: @escaping @MainActor ([String]) -> Void) {
+        onVodHistoryCleared = onClear
+        onVodPathsRemoved = onRemovePaths
+    }
 
     // MARK: Init
 
@@ -149,9 +187,23 @@ public final class MediaLibrary: ObservableObject {
         // An additive table keeps old media rows readable by either version. Missing rows mean the file
         // has not had a track probe, while NULL counts mean the probe could not read that track type.
         try database.execute(Self.trackCountsSchema)
+        // Keep the three-column track table byte-for-byte compatible with v3 positional
+        // inserts. No migration-time probes: an absent row means unknown, never zero.
+        storesChapterCount = (try? database.execute(Self.chapterCountsSchema)) != nil
+        try database.execute(Self.catalogSchema)
         // Per-file manual placement overrides (episode / special / film / standalone) and hand-chosen TMDB refs.
         // Additive without a schema version bump so previous builds still open this database.
         try database.execute(Self.mediaPlacementSchema)
+        // Per-(anchor_key, season) unit split/merge decisions (0.7.0 §1), additive without a version bump.
+        try database.execute(ArtworkSchema.seriesUnitDecisionSchema)
+        // TMDB movie collection side table (0.7.0 §5), additive without a version bump.
+        // Optional metadata must not prevent playback or opening an otherwise readable v3 library.
+        _ = try? database.execute(ArtworkSchema.filmCollectionMemberSchema)
+        // Side table mapping stable flayer-vod:// URLs to source/vod_id/line/episode (additive, schemaVersion stays 3).
+        try database.execute(VodItemStore.schema)
+        try database.execute(CloudPickedItemsStore.schema)
+        // Private Cinema sources, entries, exclusions and title preferences (additive, schemaVersion stays 3).
+        try CinemaSchema.migrate(database)
         // A database written by a newer Flayer keeps its own version number.
         if database.userVersion < MediaLibrary.schemaVersion {
             database.userVersion = MediaLibrary.schemaVersion
@@ -264,6 +316,13 @@ public final class MediaLibrary: ObservableObject {
     );
     """
 
+    private static let chapterCountsSchema = """
+    CREATE TABLE IF NOT EXISTS media_chapter_counts (
+        media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+        chapter_count INTEGER NOT NULL CHECK (chapter_count >= 0)
+    );
+    """
+
     static let mediaPlacementSchema = """
     CREATE TABLE IF NOT EXISTS media_placement (
         path TEXT PRIMARY KEY,
@@ -348,6 +407,7 @@ public final class MediaLibrary: ObservableObject {
     }
 
     public func refreshStatistics() {
+        statisticsRefreshCount += 1
         guard let database else { return }
         var stats = LibraryStatistics()
         if let row = try? database.query("""
@@ -376,6 +436,51 @@ public final class MediaLibrary: ObservableObject {
         queryItems("SELECT * FROM media WHERE path = ? LIMIT 1", [.text(storedPath(for: url))]).first
     }
 
+    /// A lookup never indexes an episode, records playback, or follows a canonicalized URL to another row.
+    func existingOfflineMediaID(for url: URL) -> Int64? {
+        guard OfflinePersonalFileSource.clean(url), storedPath(for: url) == url.absoluteString,
+              let id = mediaID(forPath: url.absoluteString), id > 0 else { return nil }
+        return id
+    }
+
+    /// Materialize only a validated episode selected for transfer, not the entire drive listing.
+    func beginOfflineTransfer(_ ref: OfflineEpisodeRef, source: OfflinePersonalFileSource, jobID: UUID) throws -> OfflineEpisodeIdentity {
+        try Task.checkCancellation()
+        try source.check(ref, allowingPageID: true)
+        var target = ref
+        if ref.mediaID < 0 {
+            guard storedPath(for: ref.url) == ref.url.absoluteString else { throw OfflineEpisodeError.unsupported }
+            if existingOfflineMediaID(for: ref.url) == nil {
+                try upsertBasic(source: MediaSource(url: ref.url, kind: .url), folderID: nil, fileSize: 0, dateModified: nil)
+            }
+            guard let id = existingOfflineMediaID(for: ref.url) else { throw OfflineEpisodeError.storeUnavailable }
+            target = .init(mediaID: id, url: ref.url)
+        }
+        let id = try OfflineEpisodeService.identity(target, source: source)
+        offlineTransfers[jobID, default: []].insert(id)
+        return id
+    }
+
+    func finishOfflineTransfers(_ jobID: UUID) { offlineTransfers.removeValue(forKey: jobID) }
+
+    /// Limit the query to the store, not the library or the whole series. A reused ID with a different path is not a match.
+    func offlineRows(for entries: [OfflineEpisodeIdentity]) throws -> [OfflineEpisodeIdentity: URL] {
+        guard let database else { throw OfflineEpisodeError.storeUnavailable }
+        let byID = Dictionary(grouping: entries, by: \.mediaID), ids = Array(byID.keys)
+        var matches: [OfflineEpisodeIdentity: URL] = [:]
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = ids[start..<min(start + 500, ids.count)]
+            let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            for row in try database.query("SELECT id,path FROM media WHERE id IN (\(marks))", chunk.map(SQLiteValue.integer)) {
+                guard let id = row["id"]?.intValue, let candidates = byID[id], let path = row["path"]?.stringValue,
+                      let url = URL(string: path), OfflinePersonalFileSource.clean(url) else { continue }
+                let locator = offlineHash(path)
+                for entry in candidates where entry.locator == locator { matches[entry] = url }
+            }
+        }
+        return matches
+    }
+
     public func isFavorite(url: URL) -> Bool {
         guard let mediaID = mediaID(for: url) else { return false }
         return (try? database?.scalarInt("SELECT COUNT(*) FROM favorites WHERE media_id = ?", [.integer(mediaID)])) ?? 0 > 0
@@ -387,11 +492,12 @@ public final class MediaLibrary: ObservableObject {
            mediaID(forPath: canonical.absoluteString) != nil {
             return resumePosition(forPath: canonical.absoluteString)
         }
-        return resumePosition(forPath: storedPath(for: url))
+        return resumePosition(forPath: requestedStoragePath(for: url))
     }
 
     /// The coordinator supplies the already-normalized source, including the original drive identity.
     func resumePosition(for source: MediaSource, legacyURL: URL? = nil) -> Double? {
+        guard CloudDriveAddress.matchesDeclaredAccount(of: source) else { return nil }
         let path = Self.playbackPath(for: source)
         if let legacyURL, legacyURL != source.url, mediaID(forPath: path) == nil {
             return resumePosition(forPath: storedPath(for: legacyURL))
@@ -400,8 +506,9 @@ public final class MediaLibrary: ObservableObject {
     }
 
     private func resumePosition(forPath path: String) -> Double? {
-        guard let rows = try? database?.query("SELECT resume_position FROM media WHERE path = ? LIMIT 1",
-                                              [.text(path)]) else { return nil }
+        guard let database, let stored = try? CloudDriveAddress.existingLibraryPath(for: path, in: database),
+              let rows = try? database.query("SELECT resume_position FROM media WHERE path = ? LIMIT 1",
+                                             [.text(stored)]) else { return nil }
         guard let value = rows.first?["resume_position"]?.doubleValue, value > 0 else { return nil }
         return value
     }
@@ -428,52 +535,75 @@ public final class MediaLibrary: ObservableObject {
 
     /// Saves the embedded track counts reported by the engine for an opened local or drive file.
     func recordTrackCounts(for source: MediaSource, tracks: [FlayerTrack]) {
-        guard (source.url.isFileURL || source.driveID != nil), !source.isLiveStream, !source.isImage, !tracks.isEmpty,
+        recordTrackCounts(for: source, tracks: tracks, chapterCount: nil)
+    }
+
+    func recordTrackCounts(for source: MediaSource, tracks: [FlayerTrack], chapterCount: Int?) {
+        guard (source.url.isFileURL || source.driveID != nil), !source.isLiveStream, !source.isImage,
+              !tracks.isEmpty || (storesChapterCount && (chapterCount ?? -1) >= 0),
               let saved = MediaPersistence.source(source), let database,
               let mediaID = mediaID(forPath: Self.playbackPath(for: saved)) else { return }
         let embedded = tracks.lazy.filter { !$0.isExternal }
         if (try? storeTrackCounts(in: database, mediaID: mediaID,
                                   audio: embedded.filter { $0.id.kind == .audio }.count,
-                                  subtitle: embedded.filter { $0.id.kind == .subtitle }.count)) != nil {
+                                  subtitle: embedded.filter { $0.id.kind == .subtitle }.count,
+                                  chapterCount: chapterCount, chaptersOnly: tracks.isEmpty)) != nil {
             notifyWatchStateChanged()
         }
     }
 
     private func recordOpened(_ source: MediaSource) {
         guard let database else { return }
-        let path = Self.playbackPath(for: source)
-        let now = Date()
-        let existingID = mediaID(forPath: path)
+        let requestedPath = Self.playbackPath(for: source)
+        let now = Date().timeIntervalSince1970
+        // Filesystem metadata is only a best-effort hint for a new row, not its identity.
+        // Never stat a volume under an SQLite writer lock, or on the normal repeated-open path.
+        var fileSize: Int64 = 0
+        var modified = now
+        if source.url.isFileURL, mediaID(forPath: requestedPath) == nil,
+           let attributes = try? fileManager.attributesOfItem(atPath: source.url.path) {
+            fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? now
+        }
         do {
-            if let existingID {
-                try database.run("UPDATE media SET last_played = ?, play_count = play_count + 1 WHERE id = ?",
-                                 [.real(now.timeIntervalSince1970), .integer(existingID)])
-            } else {
-                var fileSize: Int64 = 0
-                var modified = now
-                if source.url.isFileURL, let attributes = try? fileManager.attributesOfItem(atPath: source.url.path) {
-                    if let size = attributes[.size] as? NSNumber { fileSize = size.int64Value }
-                    if let date = attributes[.modificationDate] as? Date { modified = date }
+            let record = try database.transaction { () -> (id: Int64, isNew: Bool) in
+                let path = try CloudDriveAddress.existingLibraryPath(for: requestedPath, in: database)
+                // The lookup that decides UPDATE vs INSERT must occur in this write transaction.
+                let existingID = try database.scalarInt("SELECT id FROM media WHERE path = ? LIMIT 1", [.text(path)])
+                let recordID: Int64
+                if let existingID {
+                    try database.run("UPDATE media SET last_played = ?, play_count = play_count + 1 WHERE id = ?",
+                                     [.real(now), .integer(existingID)])
+                    recordID = existingID
+                } else {
+                    try database.run("""
+                        INSERT INTO media (path, title, kind, container, file_size, date_added, date_modified, last_played, play_count)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """, [.text(path), .text(source.displayTitle), .text(source.kind.rawValue),
+                             .text(source.url.pathExtension.lowercased()), .integer(fileSize),
+                             .real(now), .real(modified), .real(now)])
+                    recordID = database.lastInsertRowID
                 }
-                try database.run("""
-                    INSERT INTO media (path, title, kind, container, file_size, date_added, date_modified, last_played, play_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    """, [.text(path), .text(source.displayTitle), .text(source.kind.rawValue),
-                         .text(source.url.pathExtension.lowercased()), .integer(fileSize),
-                         .real(now.timeIntervalSince1970), .real(modified.timeIntervalSince1970),
-                         .real(now.timeIntervalSince1970)])
+                try database.run("INSERT INTO history (media_id, path, title, played_at, position) VALUES (?, ?, ?, ?, 0)",
+                                 [.integer(recordID), .text(requestedPath), .text(source.displayTitle), .real(now)])
+                // Read the existing chronological index and delete only the surplus (usually zero or one),
+                // rather than checking every row against a materialized set of 1,000 retained IDs.
+                try database.run("DELETE FROM history WHERE id IN (SELECT id FROM history ORDER BY played_at DESC LIMIT -1 OFFSET 1000)")
+                return (recordID, existingID == nil)
             }
-            let recordID = existingID ?? database.lastInsertRowID
-            try database.run("INSERT INTO history (media_id, path, title, played_at, position) VALUES (?, ?, ?, ?, 0)",
-                             [.integer(recordID), .text(path), .text(source.displayTitle), .real(now.timeIntervalSince1970)])
-            try database.run("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY played_at DESC LIMIT 1000)")
+            // Publish and launch asynchronous metadata work only after a successful COMMIT.
             refreshRecent()
             refreshHistory()
             refreshStatistics()
             notifyWatchStateChanged()
-            if source.url.isFileURL, recordID > 0, !tracksWereProbed(mediaID: recordID) {
-                let needsMetadata = existingID == nil || duration(for: source.url) <= 0
-                startPlaybackMetadataProbe(source: source, mediaID: recordID, needsMetadata: needsMetadata)
+            if source.url.isFileURL, record.id > 0 {
+                let tracksMissing = !tracksWereProbed(mediaID: record.id)
+                let needsMetadata = record.isNew || duration(for: source.url) <= 0
+                if tracksMissing || needsMetadata {
+                    startPlaybackMetadataProbe(source: source, mediaID: record.id, needsMetadata: needsMetadata, needsTrackCounts: tracksMissing)
+                } else if storesChapterCount && source.isLocalFile && source.driveID == nil && !source.isLiveStream && !source.isImage {
+                    chapterBackfill.enqueue(mediaID: record.id, in: self)
+                }
             }
         } catch {
             lastError = error.localizedDescription
@@ -486,13 +616,16 @@ public final class MediaLibrary: ObservableObject {
         saveResumePosition(path: storedPath(for: url), seconds: seconds)
     }
 
-    /// Runtime metadata supplies duration for network items, which have no local-file probe.
+    /// Runtime metadata supplies duration for both local files and network items, letting the 95 % rule mark local films watched.
     func saveResumePosition(source: MediaSource, seconds: Double, duration: Double? = nil) {
-        saveResumePosition(path: Self.playbackPath(for: source), seconds: seconds, duration: source.url.isFileURL ? nil : duration)
+        guard CloudDriveAddress.matchesDeclaredAccount(of: source) else { return }
+        saveResumePosition(path: Self.playbackPath(for: source), seconds: seconds, duration: duration)
     }
 
-    private func saveResumePosition(path: String, seconds: Double, duration: Double? = nil) {
-        guard seconds.isFinite, let database, let activeID = mediaID(forPath: path) else { return }
+    private func saveResumePosition(path requested: String, seconds: Double, duration: Double? = nil) {
+        guard seconds.isFinite, let database,
+              let path = try? CloudDriveAddress.existingLibraryPath(for: requested, in: database),
+              let activeID = try? database.scalarInt("SELECT id FROM media WHERE path = ?", [.text(path)]) else { return }
         let rows = (try? database.query("SELECT duration, resume_position, watched FROM media WHERE id = ?", [.integer(activeID)])) ?? []
         let previousRow = rows.first
         let previousDuration = previousRow?["duration"]?.doubleValue ?? 0
@@ -542,6 +675,130 @@ public final class MediaLibrary: ObservableObject {
         refreshRecent()
         refreshStatistics()
         if changed > 0 { notifyWatchStateChanged() }
+    }
+
+    /// Detects whether a local file is still being written or downloaded so lazy duration repair never marks an
+    /// incomplete download watched (070-decision §6, F5).
+    ///
+    /// A file is treated as growing when any of the following hold:
+    /// 1. Its own extension is a known partial-download suffix (`.part`, `.crdownload`, `.download`, `.!qb`, `.bc!`, `.tmp`, `.partial`, `.aria2`, `.ytdl`, `.downloading`), or a sibling download marker exists (`<path>.aria2`, `<path>.part`, `<path>.!qb`, `<path>.bc!`, `<path>.crdownload`, `<path>.download`, `<path>.ytdl`).
+    /// 2. Its size is `<= 0` or cannot be stat'd before or after probing.
+    /// 3. Its file size or modification timestamp changed between the pre-probe stat and the post-probe stat.
+    /// 4. Its modification timestamp is within `quietWindow` (10 seconds) of `now` (or in the future), indicating recent writes.
+    struct LocalFileGrowthCheck: Sendable {
+        struct Snapshot: Equatable, Sendable {
+            var size: Int64
+            var modifiedAt: Date
+        }
+
+        static let defaultQuietWindow: TimeInterval = 10.0
+        static let partialDownloadExtensions: Set<String> = [
+            "part", "crdownload", "download", "!qb", "bc!", "tmp", "partial", "aria2", "ytdl", "downloading"
+        ]
+        static let sidecarDownloadSuffixes: [String] = [
+            ".aria2", ".part", ".!qb", ".bc!", ".crdownload", ".download", ".ytdl"
+        ]
+
+        var quietWindow: TimeInterval
+        var now: @Sendable () -> Date
+        var stat: @Sendable (URL) -> Snapshot?
+        var fileExists: @Sendable (String) -> Bool
+
+        init(
+            quietWindow: TimeInterval = defaultQuietWindow,
+            now: @escaping @Sendable () -> Date = { Date() },
+            stat: @escaping @Sendable (URL) -> Snapshot? = Self.liveStat,
+            fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        ) {
+            self.quietWindow = quietWindow
+            self.now = now
+            self.stat = stat
+            self.fileExists = fileExists
+        }
+
+        static func liveStat(_ url: URL) -> Snapshot? {
+            guard url.isFileURL,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value,
+                  let modified = attrs[.modificationDate] as? Date else {
+                return nil
+            }
+            return Snapshot(size: size, modifiedAt: modified)
+        }
+
+        func hasActiveDownloadMarker(for url: URL) -> Bool {
+            guard url.isFileURL else { return true }
+            let ext = url.pathExtension.lowercased()
+            if Self.partialDownloadExtensions.contains(ext) { return true }
+            let base = url.path
+            return Self.sidecarDownloadSuffixes.contains { fileExists(base + $0) }
+        }
+
+        /// Returns a pre-probe snapshot only when the file already looks settled; nil means the file is missing or growing.
+        func preProbeSnapshot(for url: URL) -> Snapshot? {
+            guard url.isFileURL, !hasActiveDownloadMarker(for: url),
+                  let snap = stat(url), snap.size > 0 else {
+                return nil
+            }
+            let age = now().timeIntervalSince(snap.modifiedAt)
+            guard age >= quietWindow else { return nil }
+            return snap
+        }
+
+        /// Confirms the file did not change during the probe and still looks settled afterwards.
+        func isSettledAfterProbe(url: URL, before: Snapshot) -> Bool {
+            guard url.isFileURL, !hasActiveDownloadMarker(for: url),
+                  let after = stat(url), after.size > 0 else {
+                return false
+            }
+            guard after.size == before.size, after.modifiedAt == before.modifiedAt else {
+                return false
+            }
+            let age = now().timeIntervalSince(after.modifiedAt)
+            return age >= quietWindow
+        }
+    }
+
+    /// Lazily repairs a local file row whose stored `duration <= 0` once an off-main probe returns a settled duration (070-decision §6).
+    /// Writes nothing when `persistHistory == false` or when the row already has a positive duration.
+    /// Applies the existing 95 % watched rule (`duration > 30 && previousPosition >= duration * 0.95`).
+    @discardableResult
+    func repairLocalDuration(url: URL, duration measuredDuration: Double, persistHistory: Bool) -> Bool {
+        guard persistHistory, url.isFileURL, measuredDuration.isFinite, measuredDuration > 0,
+              let database else { return false }
+        let path = storedPath(for: url)
+        guard let activeID = mediaID(forPath: path),
+              let row = (try? database.query("SELECT duration, resume_position, watched FROM media WHERE id = ?", [.integer(activeID)]))?.first else {
+            return false
+        }
+        let previousDuration = row["duration"]?.doubleValue ?? 0
+        guard previousDuration <= 0 else { return false }
+        let previousPosition = row["resume_position"]?.doubleValue ?? 0
+        // A settled-looking partial download can yield a shorter duration than a point the user
+        // already reached. Do not throw away that resume position; leave the row eligible for repair.
+        guard previousPosition <= measuredDuration + max(1, measuredDuration * 0.01) else { return false }
+        let markWatchedNow = measuredDuration > 30 && previousPosition >= measuredDuration * 0.95
+        do {
+            if markWatchedNow {
+                try database.run(
+                    "UPDATE media SET duration = ?, watched = 1, resume_position = 0 WHERE id = ?",
+                    [.real(measuredDuration), .integer(activeID)]
+                )
+                lastYieldedResumePosition.removeValue(forKey: path)
+            } else {
+                try database.run(
+                    "UPDATE media SET duration = ? WHERE id = ?",
+                    [.real(measuredDuration), .integer(activeID)]
+                )
+            }
+            refreshRecent()
+            refreshStatistics()
+            notifyWatchStateChanged()
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
     }
 
     // MARK: Batch watch state & marking (B3, B4, B10)
@@ -599,9 +856,12 @@ public final class MediaLibrary: ObservableObject {
 
         let now = Date().timeIntervalSince1970
         let watchedValue: Int64 = watched ? 1 : 0
+        var storedPaths: [String] = []
         do {
             try database.transaction {
-                for (saved, path) in targets {
+                for (saved, requested) in targets {
+                    let path = try CloudDriveAddress.existingLibraryPath(for: requested, in: database)
+                    storedPaths.append(path)
                     try database.run("""
                         INSERT INTO media (path, title, kind, container, file_size, date_added, date_modified,
                                            last_played, play_count, resume_position, watched)
@@ -618,7 +878,7 @@ public final class MediaLibrary: ObservableObject {
             return DriveMarkResult(marked: [], notMarked: allPaths)
         }
 
-        for (_, path) in targets {
+        for path in storedPaths {
             lastYieldedResumePosition.removeValue(forKey: path)
         }
         refreshRecent()
@@ -627,7 +887,7 @@ public final class MediaLibrary: ObservableObject {
         return DriveMarkResult(marked: targets.map(\.path), notMarked: rejected)
     }
 
-    /// A new stream per caller that yields whenever watch state may have changed (marking, `saveResumePosition`, `clearHistory`).
+    /// A new stream per caller for changes to watch state or favorites shared with Cinema.
     func watchStateChanges() -> AsyncStream<Void> {
         let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         let id = UUID()
@@ -643,9 +903,34 @@ public final class MediaLibrary: ObservableObject {
     private static let lastYieldedPositionLimit = 2_000
     private var lastYieldedResumePosition: [String: Double] = [:]
 
-    private func notifyWatchStateChanged() {
+    func notifyWatchStateChanged() {
         watchStateNotificationCount += 1
         for listener in watchStateListeners.values { listener.yield() }
+    }
+
+    /// The organizer's SQLite transaction has committed. Do not manufacture a replacement ID
+    /// by rescanning unrelated files: catalog membership was updated with the SQLite path change.
+    func organizerDidFinish(_ receipt: LocalFileOrganizer.Receipt, root: URL) async {
+        var changed = Set<String>()
+        let base = root.standardizedFileURL.path
+        for (i,e) in receipt.entries.enumerated() {
+            changed.formUnion(OrganizerLibraryIndex.variants(base + "/" + e.from))
+            if let to = e.to { changed.formUnion(OrganizerLibraryIndex.variants(base + "/" + to)) }
+            else { changed.insert("flayer-organizer-trash://local/\(receipt.id.uuidString)/\(i)") }
+        }
+        for p in changed { lastYieldedResumePosition.removeValue(forKey: p) }
+        let marks = Array(repeating:"?",count:changed.count).joined(separator:",")
+        let replacements = Dictionary(uniqueKeysWithValues: queryItems(
+            "SELECT * FROM media WHERE path IN (\(marks))", changed.map(SQLiteValue.text)
+        ).map { ($0.id,$0) })
+        // Unrelated media probes remain active. The same SQLite IDs invalidate only their own probes.
+        for id in replacements.keys { trackProbes.removeValue(forKey:id)?.task.cancel() }
+        let current = items
+        refreshAll()
+        if !current.isEmpty && !replacements.isEmpty { items = current.map { replacements[$0.id] ?? $0 } }
+        notifyWatchStateChanged()
+        // The durable index transaction already reconciled just the selected catalog entries.
+
     }
 
     public func setRating(_ rating: Int, for url: URL) {
@@ -655,13 +940,22 @@ public final class MediaLibrary: ObservableObject {
 
     public func deleteItem(url: URL) {
         guard let database, let mediaID = mediaID(for: url) else { return }
+        let path = storedPath(for: url)
         trackProbes.removeValue(forKey: mediaID)?.task.cancel()
-        try? database.transaction {
-            try database.run("DELETE FROM history WHERE media_id = ?", [.integer(mediaID)])
-            try database.run("DELETE FROM favorites WHERE media_id = ?", [.integer(mediaID)])
-            try database.run("DELETE FROM subtitles WHERE media_id = ?", [.integer(mediaID)])
-            try database.run("DELETE FROM bookmarks WHERE media_id = ?", [.integer(mediaID)])
-            try database.run("DELETE FROM media WHERE id = ?", [.integer(mediaID)])
+        do {
+            try database.transaction {
+                try database.run("DELETE FROM history WHERE media_id = ?", [.integer(mediaID)])
+                try database.run("DELETE FROM favorites WHERE media_id = ?", [.integer(mediaID)])
+                try database.run("DELETE FROM subtitles WHERE media_id = ?", [.integer(mediaID)])
+                try database.run("DELETE FROM bookmarks WHERE media_id = ?", [.integer(mediaID)])
+                if database.tableExists(VodItemStore.tableName) {
+                    try database.run("DELETE FROM vod_item WHERE path = ?", [.text(path)])
+                }
+                try database.run("DELETE FROM media WHERE id = ?", [.integer(mediaID)])
+            }
+            onVodPathsRemoved?([path])
+        } catch {
+            lastError = error.localizedDescription
         }
         refreshAll()
         notifyWatchStateChanged()
@@ -671,22 +965,32 @@ public final class MediaLibrary: ObservableObject {
     /// the finished / play-count marks of every item, and everything the poster wall derived from them
     /// (identification rows, and every artwork record and file that is not an image the user chose).
     /// Keeps media with a reason to exist independently of playback, and deletes playback-only rows.
-    public func clearHistory() {
+    @discardableResult
+    public func clearHistory() -> HistoryClearResult {
         clearHistory(translationCacheDirectory: nil)
     }
 
-    func clearHistory(translationCacheDirectory: URL?) {
+    @discardableResult
+    func clearHistory(translationCacheDirectory: URL?) -> HistoryClearResult {
+        guard let database else {
+            lastError = "Library database unavailable"
+            return .databaseUnavailable
+        }
         historyRevision &+= 1
-        webResolutionCache.clear()
-        liveRecents.clear()
-        DriveFrameCache.clear(in: artworkDirectories)
         cancelPlaybackMetadataProbes()
-        do { try subtitleCaches.clear(translationDirectory: translationCacheDirectory) }
-        catch { lastError = error.localizedDescription }
-        guard let database else { return }
         do {
+            let copies = try OfflineEpisodeDisk.storedIdentities(beside: databaseURL)
             try database.transaction {
+                let rows = try offlineRows(for: copies + offlineTransfers.values.flatMap { $0 })
+                // Only database Int64 primary keys enter the predicate, never paths or catalog text.
+                let ids = Set(rows.keys.map(\.mediaID)).map { String($0) }.joined(separator: ",")
+                let keep = Self.retainedWithoutPlayback + (ids.isEmpty ? "" : " OR media.id IN (\(ids))")
                 try database.run("DELETE FROM history")
+                try SeriesTrackStore.clear(database)
+                if database.tableExists(VodItemStore.tableName) {
+                    try database.run("DELETE FROM vod_item")
+                }
+                try database.run("DELETE FROM cloud_item")
                 // A downloaded subtitle recorded as manual points into a folder that was just cleared: drop the record,
                 // so it neither dangles nor keeps its media row alive. The user's own files are not in these folders.
                 for folder in [subtitleCaches.online, subtitleCaches.classicOnline] {
@@ -698,28 +1002,62 @@ public final class MediaLibrary: ObservableObject {
                 // of deleted media in the same transaction, leaving the actual subtitle files alone.
                 try database.run("""
                     DELETE FROM subtitles WHERE media_id IN (
-                        SELECT id FROM media WHERE NOT (\(Self.retainedWithoutPlayback))
+                        SELECT id FROM media WHERE NOT (\(keep))
                     )
                     """)
-                try database.run("DELETE FROM media WHERE NOT (\(Self.retainedWithoutPlayback))")
+                try database.run("DELETE FROM media WHERE NOT (\(keep))")
                 // Drive track counts come from playback even if the media row survives as a favorite or bookmark.
                 try database.run("DELETE FROM media_track_counts WHERE media_id IN (SELECT id FROM media WHERE path NOT LIKE '/%' AND instr(path, '://') > 0)")
-                try database.run("UPDATE media SET last_played = NULL, resume_position = 0, watched = 0, play_count = 0")
+                if storesChapterCount {
+                    try database.run("DELETE FROM media_chapter_counts WHERE media_id IN (SELECT id FROM media WHERE path NOT LIKE '/%' AND instr(path, '://') > 0)")
+                }
+                try database.run("UPDATE media SET last_played = NULL, resume_position = 0, watched = 0, play_count = 0, thumbnail_path = NULL")
             }
         } catch {
             lastError = error.localizedDescription
+            return .transactionFailed
         }
-        if let store = artworkStore {
-            do { try store.clearAutomatic() } catch { lastError = error.localizedDescription }
-        } else {
-            try? database.run("DELETE FROM media_identity")
-            try? database.run("DELETE FROM artwork WHERE source != 'user'")
+        var failures: [String] = []
+        func clear(_ label: String, _ work: () throws -> Void) {
+            do { try work() } catch { failures.append(label) }
+        }
+        sessionCloudItems.removeAll()
+        clear("thumbnails") {
+            // Only touch the app-owned cache; user-provided thumbnail paths are references, never delete targets.
+            let fm = FileManager.default
+            if (try? fm.attributesOfItem(atPath: thumbnailsDirectory.path)) != nil {
+                try fm.removeItem(at: thumbnailsDirectory)
+            }
+            try fm.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
+        }
+        clear("web") { try webResolutionCache.clearChecked() }
+        clear("live") { try liveRecents.clearChecked() }
+        clear("subtitles") { try subtitleCaches.clear(translationDirectory: translationCacheDirectory) }
+        DriveFrameCache.clear(in: artworkDirectories)
+        clear("artwork") {
+            if let store = artworkStore {
+                try store.clearAutomatic()
+            } else {
+                // The automatic rows can still be cleared if creating the secondary store failed.
+                // Report partial: its files cannot then be certified as removed.
+                try database.transaction {
+                    try database.run("DELETE FROM media_identity")
+                    try database.run("DELETE FROM artwork WHERE source != 'user'")
+                    for table in ["online_match_cache", "film_collection_member", "series_unit_decision"] where database.tableExists(table) {
+                        try database.execute("DELETE FROM " + table)
+                    }
+                }
+                throw SQLiteError.execute("artwork file cache unavailable")
+            }
         }
         lastYieldedResumePosition.removeAll()
         watchReader.clearCachedStates()
+        onVodHistoryCleared?()
         refreshAll()
         items = recentItems   // the default list is the recent list: no stale rows after a clear
         notifyWatchStateChanged()
+        lastError = failures.isEmpty ? nil : "Cache cleanup incomplete: " + failures.joined(separator: ", ")
+        return failures.isEmpty ? .committed : .partial(cacheFailures: failures)
     }
 
     /// 从最近播放中移除: the files leave the recent list and the history, and lose their resume position and watched mark,
@@ -728,17 +1066,30 @@ public final class MediaLibrary: ObservableObject {
     /// An image or a match the user chose for a title is kept.
     public func removeFromRecent(mediaIDs: [Int64], titleKeys: [String] = []) {
         guard let database, !mediaIDs.isEmpty else { return }
-        for id in mediaIDs { trackProbes.removeValue(forKey: id)?.task.cancel() }
-        let marks = Array(repeating: "?", count: mediaIDs.count).joined(separator: ",")
-        let values = mediaIDs.map { SQLiteValue.integer($0) }
+        var removedPaths: [String] = []
+        let ids = Array(Set(mediaIDs)).sorted()
         do {
+            let hasVod = database.tableExists(VodItemStore.tableName)
             try database.transaction {
-                try database.run("DELETE FROM history WHERE media_id IN (\(marks))", values)
-                try database.run("UPDATE media SET last_played = NULL, resume_position = 0, watched = 0, play_count = 0 WHERE id IN (\(marks))", values)
+                for start in stride(from: 0, to: ids.count, by: 500) {
+                    let chunk = ids[start..<min(start + 500, ids.count)]
+                    let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    let values = chunk.map(SQLiteValue.integer)
+                    removedPaths += try database.query("SELECT path FROM media WHERE id IN (\(marks))", values)
+                        .compactMap { $0["path"]?.stringValue }
+                    try database.run("DELETE FROM history WHERE media_id IN (\(marks))", values)
+                    if hasVod {
+                        try database.run("DELETE FROM vod_item WHERE path IN (SELECT path FROM media WHERE id IN (\(marks)))", values)
+                    }
+                    try database.run("UPDATE media SET last_played = NULL, resume_position = 0, watched = 0, play_count = 0 WHERE id IN (\(marks))", values)
+                }
             }
         } catch {
             lastError = error.localizedDescription
+            return
         }
+        for id in ids { trackProbes.removeValue(forKey: id)?.task.cancel() }
+        if !removedPaths.isEmpty { onVodPathsRemoved?(removedPaths) }
         artworkStore?.forget(mediaIDs: mediaIDs, titleKeys: titleKeys)
         refreshRecent()
         refreshHistory()
@@ -751,7 +1102,8 @@ public final class MediaLibrary: ObservableObject {
     public func clearURLHistory() {
         webResolutionCache.clear()
         liveRecents.clear()
-        try? database?.run("DELETE FROM history WHERE path LIKE '%://%'")
+        // An organizer tombstone retains a local file's history for Undo; it is not a network address.
+        try? database?.run("DELETE FROM history WHERE path LIKE '%://%' AND path NOT LIKE 'flayer-organizer-trash:%'")
         refreshHistory()
     }
 
@@ -805,7 +1157,7 @@ public final class MediaLibrary: ObservableObject {
 
     @discardableResult
     public func addFolder(_ url: URL, recursive: Bool = true) -> LibraryFolder? {
-        guard let database else { return nil }
+        guard let database, url.isFileURL else { return nil }
         let path = url.standardizedFileURL.path
         do {
             try database.run("""
@@ -823,6 +1175,7 @@ public final class MediaLibrary: ObservableObject {
     public func removeFolder(id: Int64) {
         try? database?.run("DELETE FROM folders WHERE id = ?", [.integer(id)])
         refreshFolders()
+        if !folders.contains(where: { $0.id == id }) { catalogScanErrors[id] = nil }
     }
 
     /// Scans every configured folder for new/changed media files.
@@ -841,64 +1194,171 @@ public final class MediaLibrary: ObservableObject {
             return
         }
         for (index, folder) in targets.enumerated() {
+            if Task.isCancelled { break }
             scanStatus = "Scanning " + folder.url.lastPathComponent
-            await scanFolder(folder)
+            if await scanFolder(folder) == .cancelled { break }
             scanProgress = Double(index + 1) / Double(targets.count)
         }
         refreshAll()
         notifyWatchStateChanged()
     }
 
-    /// Scans a single library folder with MediaProbe metadata.
-    public func scanFolder(_ folder: LibraryFolder) async {
-        guard let database else { return }
-        // The listing can take long (large or remote-mounted folders): off the calling actor.
-        let (root, recursive) = (folder.url, folder.recursive)
-        let files = await Task.detached(priority: .utility) { PlaylistStore.mediaFiles(in: root, recursive: recursive) }.value
-        var added = 0
-        var updated = 0
-        for (index, file) in files.enumerated() {
-            if Task.isCancelled { break }
-            scanStatus = "Scanning " + file.lastPathComponent
-            scanProgress = files.isEmpty ? 1 : Double(index) / Double(files.count)
-            let path = file.path
-            let attributes = try? fileManager.attributesOfItem(atPath: path)
-            let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-            let modified = (attributes?[.modificationDate] as? Date) ?? Date()
-            let existing = queryItems("SELECT * FROM media WHERE path = ? LIMIT 1", [.text(path)]).first
-            if let existing, existing.fileSize == size, existing.dateModified == modified, existing.duration > 0,
-               tracksWereProbed(mediaID: existing.id) {
-                continue
-            }
-            var source = MediaSource(url: file)
-            source.title = file.deletingPathExtension().lastPathComponent
-            let probe = try? await metadataProbe(source)
-            do {
-                if let probe {
-                    try upsert(metadata: probe.metadata, audioTrackCount: probe.audioTrackCount, subtitleTrackCount: probe.subtitleTrackCount,
-                               for: source, folderID: folder.id, dateModified: modified)
-                } else {
-                    try upsertBasic(source: source, folderID: folder.id, fileSize: size, dateModified: modified)
-                }
-                if existing == nil { added += 1 } else { updated += 1 }
-            } catch {
-                lastError = error.localizedDescription
-            }
+    /// Commit small batches; never hold a database transaction across a metadata await. A cancelled
+    /// or failed scan preserves prior commits and counts but never overwrites the last successful scan.
+    @discardableResult
+    public func scanFolder(_ requested: LibraryFolder) async -> ScanOutcome {
+        if Task.isCancelled { return .cancelled }
+        guard let database else {
+            catalogScanErrors[requested.id] = .databaseUnavailable
+            lastError = LibraryCatalogError.databaseUnavailable.localizedDescription
+            return .failed
         }
-        try? database.run("UPDATE folders SET last_scan = ?, item_count = (SELECT COUNT(*) FROM media WHERE folder_id = ?) WHERE id = ?",
-                          [.real(Date().timeIntervalSince1970), .integer(folder.id), .integer(folder.id)])
-        refreshFolders()
-        refreshStatistics()
-        if added > 0 || updated > 0 { notifyWatchStateChanged() }
-        Log.library.info("Scanned \(folder.url.path, privacy: .public): \(added) added, \(updated) updated")
+        func failed(_ error: Error) -> ScanOutcome {
+            lastError = error.localizedDescription
+            // An in-flight scan must not repopulate an error for a folder removed during its await.
+            if folders.contains(where: { $0.id == requested.id }) {
+                catalogScanErrors[requested.id] = (error as? LibraryCatalogError) ?? .scanIncomplete
+            }
+            return .failed
+        }
+        let folder: LibraryFolder, boundaries: LegacyCatalogBoundaries
+        var stamp: SQLiteDatabase.ObservationStamp
+        do {
+            // Read the stamp first; a concurrent registration during setup forces a recheck.
+            stamp = try database.observationStamp()
+            let scope = try durableScanScope(requested, in: database)
+            folder = scope.folder
+            if let kind = scope.kind {
+                guard activeCatalogScans.insert(folder.id).inserted else { return .failed }
+                defer { activeCatalogScans.remove(folder.id) }
+                try await scanCatalog(folder, kind: kind)
+                catalogScanErrors[folder.id] = nil
+                refreshFolders()
+                refreshStatistics()
+                notifyWatchStateChanged()
+                return .completed
+            }
+            boundaries = try legacyCatalogBoundaries(folder, in: database)
+        } catch is CancellationError { return .cancelled }
+        catch { return failed(error) }
+        let root = folder.url, recursive = folder.recursive
+        let listing = Task.detached(priority: .utility) {
+            try PlaylistStore.checkedMediaFiles(in: root, recursive: recursive, excludingSubtrees: boundaries.excludedSubtrees)
+        }
+        var touched: Set<Int64> = [folder.id]
+        var changed = false
+        defer {
+            for id in touched {
+                _ = try? database.run("UPDATE folders SET item_count = (SELECT COUNT(*) FROM media WHERE folder_id = ?) WHERE id = ?",
+                                      [.integer(id), .integer(id)])
+            }
+            refreshFolders()
+            refreshStatistics()
+            if changed { notifyWatchStateChanged() }
+        }
+        do {
+            let files = try await withTaskCancellationHandler(operation: { try await listing.value }, onCancel: { listing.cancel() })
+            // Compute stable ownership from configured roots, rather than whichever scan ran last.
+            func requireLegacyScope() throws {
+                let now = try database.observationStamp()
+                guard now != stamp else { return }
+                guard try durableScanScope(folder, in: database).kind == nil,
+                      try legacyCatalogBoundaries(folder, in: database) == boundaries else { throw LibraryCatalogError.sourceChanged }
+                stamp = now
+            }
+            try requireLegacyScope()
+            var ownership = LibraryScanOwnership(
+                try durableScanFolders(database).map { ($0.id, $0.url.standardizedFileURL.path, $0.recursive) },
+                fallback: folder.id)
+            // Include old-library chapter availability in the path lookup, not a separate query per file.
+            let lookup = storesChapterCount
+                ? "SELECT m.*, c.media_id AS chapter_id FROM media m LEFT JOIN media_chapter_counts c ON c.media_id=m.id WHERE m.path=? LIMIT 1"
+                : "SELECT * FROM media WHERE path=? LIMIT 1"
+            var pending: [() throws -> Void] = []
+            func flush() throws {
+                guard !pending.isEmpty else { return }
+                try Task.checkCancellation()
+                try database.transaction {
+                    try requireLegacyScope()
+                    for write in pending { try write() }
+                }
+                changed = true
+                pending.removeAll(keepingCapacity: true)
+            }
+            for (index, file) in files.enumerated() {
+                try Task.checkCancellation()
+                scanStatus = "Scanning " + file.lastPathComponent
+                scanProgress = Double(index) / Double(files.count)
+                let path = file.standardizedFileURL.path
+                let owner = ownership.owners(path: path, directory: file.deletingLastPathComponent().standardizedFileURL.path).library
+                let attributes = try fileManager.attributesOfItem(atPath: path)
+                let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                let modified = (attributes[.modificationDate] as? Date) ?? Date()
+                let row = try database.query(lookup, [.text(path)]).first
+                let existing = row.flatMap(Self.item(fromRow:))
+                if let old = existing?.folderID { touched.insert(old) }
+                touched.insert(owner)
+                if let existing, existing.fileSize == size, existing.dateModified == modified,
+                   existing.duration > 0, tracksWereProbed(mediaID: existing.id) {
+                    if storesChapterCount && !boundaries.insideRegisteredMount && row?["chapter_id"]?.intValue == nil {
+                        chapterBackfill.enqueue(mediaID: existing.id, in: self)
+                    }
+                    if existing.folderID != owner {
+                        pending.append { _ = try database.run("UPDATE media SET folder_id = ? WHERE id = ?", [.integer(owner), .integer(existing.id)]) }
+                    }
+                } else {
+                    var source = MediaSource(url: file)
+                    source.title = file.deletingPathExtension().lastPathComponent
+                    let candidate = source
+                    // An externally changed plain folder may now be a metadata-only wall.
+                    // Do not open another payload or commit a stale probe if its registration changed.
+                    try requireLegacyScope()
+                    let probe = boundaries.insideRegisteredMount ? nil : try? await metadataProbe(candidate)
+                    try Task.checkCancellation()
+                    pending.append {
+                        if let probe {
+                            _ = try self.upsert(metadata: probe.metadata, audioTrackCount: probe.audioTrackCount,
+                                    subtitleTrackCount: probe.subtitleTrackCount, for: candidate, folderID: owner,
+                                    dateModified: modified, inScanTransaction: true)
+                        } else {
+                            try self.upsertBasic(source: candidate, folderID: owner, fileSize: size, dateModified: modified)
+                        }
+                    }
+                }
+                if pending.count >= 32 { try flush() }
+                if index % 32 == 31 { await Task.yield() }
+            }
+            try Task.checkCancellation()
+            try flush()
+            try database.transaction {
+                try requireLegacyScope()
+                try database.run("UPDATE folders SET last_scan = ? WHERE id = ?", [.real(Date().timeIntervalSince1970), .integer(folder.id)])
+            }
+            catalogScanErrors[folder.id] = nil
+            return .completed
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return failed(error)
+        }
     }
 
     func cancelPlaybackMetadataProbes() {
+        chapterBackfill.cancel()
         for probe in trackProbes.values { probe.task.cancel() }
         trackProbes.removeAll()
     }
 
-    private func startPlaybackMetadataProbe(source: MediaSource, mediaID: Int64, needsMetadata: Bool) {
+    /// Awaits every in-flight playback metadata probe (used by tests to avoid polling sleeps).
+    func waitForPendingPlaybackMetadataProbes() async {
+        while !trackProbes.isEmpty {
+            let tasks = trackProbes.values.map(\.task)
+            for task in tasks { await task.value }
+        }
+        await chapterBackfill.wait()
+    }
+
+    private func startPlaybackMetadataProbe(source: MediaSource, mediaID: Int64, needsMetadata: Bool, needsTrackCounts: Bool) {
         guard trackProbes[mediaID] == nil else { return }
         let token = UUID()
         let task = Task { [weak self] in
@@ -908,16 +1368,24 @@ public final class MediaLibrary: ObservableObject {
             }
             guard let probe = try? await self.metadataProbe(source),
                   let database, trackProbes[mediaID]?.token == token, self.mediaID(for: source.url) == mediaID,
-                  !tracksWereProbed(mediaID: mediaID), !Task.isCancelled else { return }
-            if needsMetadata {
+                  !Task.isCancelled else { return }
+            let storeTracks = needsTrackCounts && !tracksWereProbed(mediaID: mediaID)
+            let durationStillZero = duration(for: source.url) <= 0
+            // The playback engine may have supplied better counts while this probe ran.
+            // Backfill only the previously unknown chapter fact in that case.
+            let chapters = probe.metadata.probedChapterCount
+            guard storeTracks || (needsMetadata && durationStillZero) || (storesChapterCount && chapters != nil) else { return }
+            if needsMetadata && durationStillZero {
                 if (try? upsert(metadata: probe.metadata, audioTrackCount: probe.audioTrackCount, subtitleTrackCount: probe.subtitleTrackCount,
-                                for: source, folderID: nil, dateModified: nil)) != nil {
+                                for: source, folderID: nil, dateModified: nil, storeTrackCounts: storeTracks)) != nil {
                     refreshRecent()
                     refreshStatistics()
                     notifyWatchStateChanged()
                 }
             } else {
-                if (try? storeTrackCounts(in: database, mediaID: mediaID, audio: probe.audioTrackCount, subtitle: probe.subtitleTrackCount)) != nil {
+                if (try? storeTrackCounts(in: database, mediaID: mediaID, audio: storeTracks ? probe.audioTrackCount : nil,
+                                          subtitle: storeTracks ? probe.subtitleTrackCount : nil, chapterCount: chapters,
+                                          chaptersOnly: !storeTracks, fillMissingChapterOnly: true)) != nil {
                     notifyWatchStateChanged()
                 }
             }
@@ -927,7 +1395,8 @@ public final class MediaLibrary: ObservableObject {
 
     @discardableResult
     private func upsert(metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?,
-                        for source: MediaSource, folderID: Int64?, dateModified: Date?) throws -> Int64 {
+                        for source: MediaSource, folderID: Int64?, dateModified: Date?,
+                        storeTrackCounts shouldStoreTracks: Bool = true, inScanTransaction: Bool = false) throws -> Int64 {
         guard let database else { throw SQLiteError.execute("database unavailable") }
         let path = storedPath(for: source.url)
         let title = metadata.title.isEmpty ? source.displayTitle : metadata.title
@@ -945,10 +1414,10 @@ public final class MediaLibrary: ObservableObject {
             .integer(Int64(video?.width ?? 0)), .integer(Int64(video?.height ?? 0)),
             .text(video?.codec ?? ""), .text(audio?.codec ?? ""),
             .integer(metadata.fileSize), .text(metadata.artist), .text(metadata.album),
-            .real(Self.timestamp(modified)), .integer(folderID ?? 0)
+            .real(Self.timestamp(modified)), folderID.map(SQLiteValue.integer) ?? .null
         ]
         let existingID = mediaID(forPath: path)
-        let id = try database.transaction {
+        func writeRow() throws -> Int64 {
             let id: Int64
             if let existingID {
                 let folderValue = values[11]
@@ -968,10 +1437,18 @@ public final class MediaLibrary: ObservableObject {
                     """, [.text(path), .text(source.kind.rawValue), .real(now.timeIntervalSince1970)] + values)
                 id = database.lastInsertRowID
             }
-            try storeTrackCounts(in: database, mediaID: id, audio: audioTrackCount, subtitle: subtitleTrackCount)
+            if shouldStoreTracks || (storesChapterCount && metadata.probedChapterCount != nil) {
+                try storeTrackCounts(in: database, mediaID: id, audio: shouldStoreTracks ? audioTrackCount : nil,
+                                     subtitle: shouldStoreTracks ? subtitleTrackCount : nil, chapterCount: metadata.probedChapterCount,
+                                     // The engine can publish chapters before its track list. A late playback
+                                     // probe may only fill gaps, even when audio/subtitle counts were missing.
+                                     chaptersOnly: !shouldStoreTracks, fillMissingChapterOnly: !inScanTransaction,
+                                     replaceChapters: inScanTransaction && existingID != nil)
+            }
             return id
         }
-        if existingID == nil { refreshStatistics() }
+        let id = try inScanTransaction ? writeRow() : database.transaction { try writeRow() }
+        if existingID == nil && !inScanTransaction { refreshStatistics() }
         return id
     }
 
@@ -979,59 +1456,109 @@ public final class MediaLibrary: ObservableObject {
         (try? database?.scalarInt("SELECT 1 FROM media_track_counts WHERE media_id = ?", [.integer(mediaID)])) == 1
     }
 
-    private func storeTrackCounts(in database: SQLiteDatabase, mediaID: Int64, audio: Int?, subtitle: Int?) throws {
-        try database.run("""
-            INSERT INTO media_track_counts (media_id, audio_count, subtitle_count) VALUES (?, ?, ?)
-            ON CONFLICT(media_id) DO UPDATE SET
-                audio_count = COALESCE(excluded.audio_count, media_track_counts.audio_count),
-                subtitle_count = COALESCE(excluded.subtitle_count, media_track_counts.subtitle_count)
-            """, [.integer(mediaID), audio.map { .integer(Int64($0)) } ?? .null,
-                  subtitle.map { .integer(Int64($0)) } ?? .null])
+    private func storeTrackCounts(in database: SQLiteDatabase, mediaID: Int64, audio: Int?, subtitle: Int?,
+                                  chapterCount: Int? = nil, chaptersOnly: Bool = false,
+                                  fillMissingChapterOnly: Bool = false, replaceChapters: Bool = false) throws {
+        if !chaptersOnly {
+            try database.run("""
+                INSERT INTO media_track_counts (media_id, audio_count, subtitle_count) VALUES (?, ?, ?)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    audio_count = COALESCE(excluded.audio_count, media_track_counts.audio_count),
+                    subtitle_count = COALESCE(excluded.subtitle_count, media_track_counts.subtitle_count)
+                """, [.integer(mediaID), audio.map { .integer(Int64($0)) } ?? .null,
+                      subtitle.map { .integer(Int64($0)) } ?? .null])
+        }
+        guard storesChapterCount else { return }
+        if let chapterCount, chapterCount >= 0 {
+            let update = fillMissingChapterOnly ? "NOTHING" : "UPDATE SET chapter_count = excluded.chapter_count"
+            try database.run("""
+                INSERT INTO media_chapter_counts (media_id, chapter_count) VALUES (?, ?)
+                ON CONFLICT(media_id) DO \(update)
+                """, [.integer(mediaID), .integer(Int64(chapterCount))])
+        } else if replaceChapters {
+            // A file replaced at the same path cannot inherit its predecessor's chapter count.
+            try database.run("DELETE FROM media_chapter_counts WHERE media_id = ?", [.integer(mediaID)])
+        }
+    }
+
+    /// Discover both optional tables with the original single schema check. This also
+    /// supports read-only pre-upgrade v3 libraries without attempting to create anything.
+    nonisolated static func technicalProjection(_ database: SQLiteDatabase) -> (fields: String, joins: String) {
+        let rows = try? database.query("""
+            SELECT name FROM sqlite_master WHERE type='table'
+            AND name IN ('media_track_counts', 'media_chapter_counts')
+            """)
+        let names = Set((rows ?? []).compactMap { $0["name"]?.stringValue })
+        var fields = "", joins = ""
+        if names.contains("media_track_counts") {
+            fields += ", t.audio_count, t.subtitle_count"
+            joins += " LEFT JOIN media_track_counts t ON t.media_id = m.id"
+        }
+        if names.contains("media_chapter_counts") {
+            fields += ", ch.chapter_count"
+            joins += " LEFT JOIN media_chapter_counts ch ON ch.media_id = m.id"
+        }
+        return (fields, joins)
+    }
+
+    nonisolated static func storedChapterCount(in row: [String: SQLiteValue]) -> Int? {
+        guard case .integer(let count)? = row["chapter_count"], count >= 0 else { return nil }
+        return Int(exactly: count)
     }
 
     private func upsertBasic(source: MediaSource, folderID: Int64?, fileSize: Int64, dateModified: Date?) throws {
         guard let database else { return }
         let path = storedPath(for: source.url)
         let now = Date()
-        if mediaID(forPath: path) != nil { return }
         try database.run("""
             INSERT INTO media (path, title, kind, container, file_size, date_added, date_modified, folder_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET folder_id = COALESCE(excluded.folder_id, media.folder_id)
             """, [.text(path), .text(source.displayTitle), .text(source.kind.rawValue),
                  .text(source.url.pathExtension.lowercased()), .integer(fileSize),
-                 .real(now.timeIntervalSince1970), .real(Self.timestamp(dateModified)), .integer(folderID ?? 0)])
+                 .real(now.timeIntervalSince1970), .real(Self.timestamp(dateModified)), folderID.map(SQLiteValue.integer) ?? .null])
     }
 
     // MARK: Favorites
 
     @discardableResult
     public func toggleFavorite(url: URL) -> Bool {
-        guard let database else { return false }
-        guard let mediaID = mediaID(for: url) else {
-            noteOpened(source: MediaSource(url: url))
-            guard let mediaID = mediaID(for: url) else { return false }
-            try? database.run("INSERT OR IGNORE INTO favorites (media_id, date_added) VALUES (?, ?)",
-                              [.integer(mediaID), .real(Date().timeIntervalSince1970)])
-            refreshFavorites()
-            refreshStatistics()
+        do { return try toggleFavoritePersisted(url: url) }
+        catch { lastError = error.localizedDescription; return isFavorite(url: url) }
+    }
+
+    /// Returns the committed favorite state. No probe, history row, resume point or play-count change.
+    @discardableResult
+    func toggleFavoritePersisted(url: URL) throws -> Bool {
+        guard let database, let source = MediaPersistence.source(forURL: url, drives: drives)
+                ?? MediaPersistence.source(MediaSource(url: url)) else { throw SQLiteError.execute("Favorite unavailable") }
+        let requested = requestedStoragePath(for: source.url)
+        guard requested != "nonpersistent-media" else { throw SQLiteError.execute("Favorite unavailable") }
+        let result = try database.transaction {
+            let path = try CloudDriveAddress.existingLibraryPath(for: requested, in: database)
+            try database.run("""
+                INSERT INTO media (path, title, kind, container, date_added) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO NOTHING
+                """, [.text(path), .text(source.displayTitle), .text(source.kind.rawValue),
+                      .text(source.url.pathExtension.lowercased()), .real(Date().timeIntervalSince1970)])
+            guard let id = try database.scalarInt("SELECT id FROM media WHERE path = ?", [.text(path)])
+                else { throw SQLiteError.execute("Favorite item unavailable") }
+            if try database.run("DELETE FROM favorites WHERE media_id = ?", [.integer(id)]) > 0 { return false }
+            try database.run("INSERT INTO favorites(media_id, date_added) VALUES(?, ?)",
+                             [.integer(id), .real(Date().timeIntervalSince1970)])
             return true
-        }
-        let isFav = (try? database.scalarInt("SELECT COUNT(*) FROM favorites WHERE media_id = ?", [.integer(mediaID)])) ?? 0 > 0
-        if isFav {
-            try? database.run("DELETE FROM favorites WHERE media_id = ?", [.integer(mediaID)])
-        } else {
-            try? database.run("INSERT OR IGNORE INTO favorites (media_id, date_added) VALUES (?, ?)",
-                              [.integer(mediaID), .real(Date().timeIntervalSince1970)])
         }
         refreshFavorites()
         refreshStatistics()
-        return !isFav
+        notifyWatchStateChanged()
+        return result
     }
 
     public func removeFavorite(id: Int64) {
-        try? database?.run("DELETE FROM favorites WHERE id = ?", [.integer(id)])
+        let removed = try? database?.run("DELETE FROM favorites WHERE id = ?", [.integer(id)])
         refreshFavorites()
         refreshStatistics()
+        if (removed ?? 0) > 0 { notifyWatchStateChanged() }
     }
 
     // MARK: History
@@ -1100,6 +1627,7 @@ public final class MediaLibrary: ObservableObject {
         return rows.compactMap { row in
             guard let path = row["path"]?.stringValue else { return nil }
             let url = Self.url(fromStored: path)
+            guard !LocalFileOrganizer.isTrashedLibraryURL(url) else { return nil }
             var source = MediaSource(url: url, kind: url.isFileURL ? .file : .url)
             if let title = row["title"]?.stringValue, !title.isEmpty { source.title = title }
             return source
@@ -1220,12 +1748,12 @@ public final class MediaLibrary: ObservableObject {
     // MARK: Helpers
 
     private func mediaID(for url: URL) -> Int64? {
-        mediaID(forPath: storedPath(for: url))
+        mediaID(forPath: requestedStoragePath(for: url))
     }
 
     private func mediaID(forPath path: String) -> Int64? {
-        guard let database else { return nil }
-        return (try? database.query("SELECT id FROM media WHERE path = ? LIMIT 1", [.text(path)]))?.first?["id"]?.intValue
+        guard let database, let stored = try? CloudDriveAddress.existingLibraryPath(for: path, in: database) else { return nil }
+        return (try? database.query("SELECT id FROM media WHERE path = ? LIMIT 1", [.text(stored)]))?.first?["id"]?.intValue
     }
 
     private func queryItems(_ sql: String, _ bindings: [SQLiteValue] = []) -> [LibraryItem] {
@@ -1260,7 +1788,16 @@ public final class MediaLibrary: ObservableObject {
     }
 
     private func storedPath(for url: URL) -> String {
+        let requested = requestedStoragePath(for: url)
+        guard let database else { return requested }
+        return (try? CloudDriveAddress.existingLibraryPath(for: requested, in: database)) ?? "nonpersistent-media"
+    }
+
+    private func requestedStoragePath(for url: URL) -> String {
         if url.isFileURL { return url.standardizedFileURL.path }
+        let route = url.absoluteString
+        // Locate a saved cloud item even when its account is currently offline; writers still validate the source.
+        if CloudDriveAddress.resourceRoot(for: route) != nil { return route }
         if let legacy = MediaPersistence.source(forURL: url, drives: drives) { return legacy.url.absoluteString }
         let source = MediaSource(url: url, kind: .url)
         return MediaPersistence.resumeSource(source)?.url.absoluteString
@@ -1333,7 +1870,7 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.flayer.library.watch-reader", qos: .userInitiated)
     private let statsLock = NSLock()
     private var database: SQLiteDatabase?
-    private var hasTrackCounts = false
+    private var projection = (fields: "", joins: "")
     private var lastKnownStates: [String: DriveWatchState] = [:]
     private var emittedFailureRecoveryYield = false
     private var onBatchFailure: (@Sendable () -> Void)?
@@ -1383,7 +1920,7 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
             onBatchFailure = nil
             database?.close()
             database = nil
-            hasTrackCounts = false
+            projection = ("", "")
         }
     }
 
@@ -1420,7 +1957,7 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
             do {
                 let opened = try SQLiteDatabase(path: databaseURL.path, readOnly: true)
                 database = opened
-                hasTrackCounts = opened.tableExists("media_track_counts")
+                projection = MediaLibrary.technicalProjection(opened)
                 return opened
             } catch {
                 lastError = error
@@ -1458,8 +1995,7 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
             return cachedResultOnQueue(for: paths)
         }
 
-        let countsFields = hasTrackCounts ? ", t.audio_count, t.subtitle_count" : ""
-        let countsJoin = hasTrackCounts ? " LEFT JOIN media_track_counts t ON t.media_id = m.id" : ""
+        let (countsFields, countsJoin) = projection
         var result: [String: DriveWatchState] = [:]
         result.reserveCapacity(paths.count)
         var anyBatchFailed = false
@@ -1469,13 +2005,17 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
             if cancelled.isCancelled { return [:] }
             let end = min(start + Self.batchSize, paths.count)
             let batch = paths[start..<end]
-            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
-            let sql = """
-                SELECT m.path, m.watched, m.resume_position, m.duration, m.last_played,
-                       m.width, m.height\(countsFields)
-                FROM media m\(countsJoin)
-                WHERE m.path IN (\(placeholders))
-                """
+            let fields = "m.watched, m.resume_position, m.duration, m.last_played, m.width, m.height" + countsFields
+            let sql: String
+            if let aliases = CloudDriveAddress.batchAliases(for: batch, table: .media) {
+                sql = """
+                    \(aliases.cte) SELECT r.lookup AS path, \(fields) FROM requested r
+                    JOIN media m ON m.path = \(aliases.selectedPath)\(countsJoin)
+                    """
+            } else {
+                let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+                sql = "SELECT m.path, \(fields) FROM media m\(countsJoin) WHERE m.path IN (\(placeholders))"
+            }
             let bindings = batch.map(SQLiteValue.text)
 
             var rows: [[String: SQLiteValue]]?
@@ -1553,7 +2093,8 @@ private final class MediaLibraryWatchReader: @unchecked Sendable {
         let subtitle = row["subtitle_count"]?.intValue.flatMap { $0 >= 0 ? Int($0) : nil }
         return DriveWatchState(
             watched: watched, position: position, duration: duration, lastPlayed: lastPlayed,
-            videoWidth: width, videoHeight: height, audioTrackCount: audio, subtitleTrackCount: subtitle)
+            videoWidth: width, videoHeight: height, audioTrackCount: audio, subtitleTrackCount: subtitle,
+            chapterCount: MediaLibrary.storedChapterCount(in: row))
     }
 
     private static func safeErrorSummary(_ error: Error) -> String {

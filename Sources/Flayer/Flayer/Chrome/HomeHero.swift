@@ -66,8 +66,7 @@ struct HomeHero: View {
         .accessibilityLabel(title.displayTitle)
         .accessibilityActions { Button(FL("继续播放")) { clicks.resolver.playNow() } }
         .contextMenu {
-            HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster,
-                          canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
+            HomeTitleMenu(groups: art.menuGroups(for: title, home: home)) { perform($0, title) }
         }
     }
 
@@ -90,36 +89,62 @@ struct HomeHero: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 接着看: the other unfinished titles as posters with their progress bars; one click resumes.
+    /// 接着看: the other unfinished titles as posters with their progress bars; a click opens the page, as on the wall.
     private var strip: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.sm) {
             Text(FL("接着看")).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.OnImage.textSecondary)
             HStack(spacing: FlayerMetrics.homeHeroNextGap) {
                 ForEach(continueWatching.prefix(stripCount)) { next in
-                    HomeArtLoader(title: next, home: home) { art in
-                        Button { perform(.play, next) } label: {
-                            VStack(alignment: .center, spacing: FlayerSpace.xs) {
-                                HomePosterFace(image: art.image, width: FlayerMetrics.homeHeroNextPoster, progress: next.progress, finished: false, shadow: nil)
-                                // The strip's posters have no tile caption of their own: a generated poster carries no text, so the
-                                // title goes under it, one line, in the hero's secondary white.
-                                Text(next.displayTitle).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.OnImage.textSecondary)
-                                    .lineLimit(1).truncationMode(.tail).multilineTextAlignment(.center)
-                                    .frame(width: FlayerMetrics.homeHeroNextPoster, alignment: .center)
-                            }
-                        }
-                        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
-                        .help(next.displayTitle)
-                        .accessibilityLabel(next.displayTitle)
-                        .accessibilityValue(FlayerPosterTile.spokenValue(caption: next.captionText, progress: next.progress, isFinished: false))
-                        .contextMenu {
-                            HomeTitleMenu(title: next, hasUserPoster: art.hasUserPoster,
-                                          canAddToSeries: HomeTitleActions.canAddToSeries(next, home: home)) { perform($0, next) }
-                        }
-                    }
+                    HomeStripPoster(title: next, home: home, perform: perform, openDetail: openDetail)
                 }
             }
         }
         .fixedSize()
+    }
+}
+
+/// One poster of the 接着看 strip. It follows the wall tile's click rule (`HomePosterRule`): a click opens the title's page and arms
+/// the double-click, a double-click and ⌘Return play, Return opens. Every title in the strip has a page.
+struct HomeStripPoster: View {
+    let title: HomeTitle
+    let home: FlayerHomeService
+    let perform: (HomeTitleAction, HomeTitle) -> Void
+    let openDetail: (HomeTitle, _ byClick: Bool) -> Void
+
+    @StateObject private var clicks = HomePosterClicks()
+
+    /// Return opens the page, ⌘Return plays (the wall tile's keys, `HomePosterRule`).
+    static func pressReturn(command: Bool, on resolver: HomePosterClickResolver) {
+        if HomePosterRule.outcome(on: .stripPoster, command ? .commandReturn : .returnKey) == .play { resolver.playNow() } else { resolver.openNow() }
+    }
+
+    var body: some View {
+        clicks.openDetail = { openDetail(title, $0) }
+        clicks.play = { perform(.play, title) }
+        return HomeArtLoader(title: title, home: home) { art in
+            Button { clicks.resolver.press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent)) } label: {
+                VStack(alignment: .center, spacing: FlayerSpace.xs) {
+                    HomePosterFace(image: art.image, width: FlayerMetrics.homeHeroNextPoster, progress: title.progress, finished: false, shadow: nil)
+                    // The strip's posters have no tile caption of their own: a generated poster carries no text, so the
+                    // title goes under it, one line, in the hero's secondary white.
+                    Text(title.displayTitle).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.OnImage.textSecondary)
+                        .lineLimit(1).truncationMode(.tail).multilineTextAlignment(.center)
+                        .frame(width: FlayerMetrics.homeHeroNextPoster, alignment: .center)
+                }
+            }
+            .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
+            .help(title.displayTitle)
+            .onKeyPress(keys: [.return], phases: .down) { press in
+                Self.pressReturn(command: press.modifiers.contains(.command), on: clicks.resolver)
+                return .handled
+            }
+            .accessibilityLabel(title.displayTitle)
+            .accessibilityValue(FlayerPosterTile.spokenValue(caption: title.captionText, progress: title.progress, isFinished: false))
+            .accessibilityActions { Button(FL("继续播放")) { clicks.resolver.playNow() } }
+            .contextMenu {
+                HomeTitleMenu(groups: art.menuGroups(for: title, home: home)) { perform($0, title) }
+            }
+        }
     }
 }
 
@@ -136,8 +161,8 @@ struct HomeHeroButtons<First: View, Second: View>: View {
                 second.fixedSize(horizontal: true, vertical: false)
             }
             VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                first.frame(maxWidth: .infinity)
-                second.frame(maxWidth: .infinity)
+                first.frame(maxWidth: .infinity, alignment: .leading)
+                second.frame(maxWidth: .infinity, alignment: .leading)
             }
             .fixedSize(horizontal: true, vertical: false)
         }

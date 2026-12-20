@@ -20,6 +20,23 @@ struct FlayerLocalizationTablesTests {
         "在菜单栏中显示 Flayer", "菜单栏", "菜单栏 状态栏 menu bar",
     ]
 
+    /// The texts the 0.7.0 shell added to the menu bar (T0).
+    static let shellMenuKeys = [
+        "返回影院", "智能列表…", "跳过", "片头到这里", "片尾从这里", "片中段从这里开始", "片中段到这里结束", "清除本剧跳过点", "语音对齐字幕…",
+        "隐藏侧栏", "显示侧栏", "以货架显示", "以海报墙显示", "全屏浏览影院", "撤销跳过片头", "撤销跳过片尾", "撤销跳过片中段",
+    ]
+
+    @Test(arguments: Language.allCases.filter { $0 != .zhHans })
+    func theShellMenuTextsAreTranslatedAndKeepTheirPlaceholders(language: Language) throws {
+        let strings = try Self.section("strings", of: language.rawValue)
+        for key in Self.shellMenuKeys {
+            let value = try #require(strings[key], "\(language.rawValue): \(key) is not under \"strings\"")
+            #expect(!value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(language.rawValue): empty text for \(key)")
+            #expect(FlayerLocalizationTests.specifiers(key) == FlayerLocalizationTests.specifiers(value), "\(language.rawValue): placeholders of \(key) -> \(value)")
+            if ![.en, .zhHant].contains(language) { #expect(value != key, "\(language.rawValue): \(key) is not translated") }
+        }
+    }
+
     @Test(arguments: Language.allCases.filter { ![.zhHans, .en].contains($0) })
     func everyEnglishKeyIsInTheStringsSectionAndNoSuchKeyIsOnlyInTheCatalogSection(language: Language) throws {
         let english = try Self.section("strings", of: "en")

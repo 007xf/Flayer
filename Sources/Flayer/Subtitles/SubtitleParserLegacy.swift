@@ -6,10 +6,12 @@ import Foundation
 /// carried by the class attribute (<P Class=KRCC>) which mirrors the classic
 /// SAMI multi-language subtitle tracks.
 enum SAMIParser {
+    private static let syncRegex = try? NSRegularExpression(pattern: "<sync\\b[^>]*?start\\s*=\\s*[\"']?(-?\\d+)[\"']?[^>]*>", options: [.caseInsensitive])
+    private static let classAttribute = try? NSRegularExpression(pattern: "<p\\b[^>]*?class\\s*=\\s*[\"']?([^\"'>\\s]+)", options: [.caseInsensitive])
+
     static func parse(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .sami)
-        guard let regex = try? NSRegularExpression(pattern: "<sync\\b[^>]*?start\\s*=\\s*[\"']?(-?\\d+)[\"']?[^>]*>",
-                                                   options: [.caseInsensitive]) else {
+        guard let regex = syncRegex else {
             document.warnings.append("SAMI: parser initialization failed")
             return document
         }
@@ -29,7 +31,7 @@ enum SAMIParser {
             let bodyRange = NSRange(location: bodyStart, length: bodyEnd - bodyStart)
             let body = nsText.substring(with: bodyRange)
             var className = ""
-            if let classRegex = try? NSRegularExpression(pattern: "<p\\b[^>]*?class\\s*=\\s*[\"']?([^\"'>\\s]+)", options: [.caseInsensitive]),
+            if let classRegex = classAttribute,
                let classMatch = classRegex.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)),
                let classRange = Range(classMatch.range(at: 1), in: body) {
                 className = String(body[classRange]).uppercased()
@@ -66,6 +68,8 @@ enum SAMIParser {
 /// MicroDVD parser: {startFrame}{endFrame}text with | line breaks and optional
 /// FPS header line (the first line of the file usually holds the frame rate).
 enum MicroDVDParser {
+    private static let frameLine = try? NSRegularExpression(pattern: "^\\{(\\d+)\\}\\{(\\d+)\\}(.*)$")
+
     static let defaultFPS = 23.976
 
     static func parse(_ text: String) -> SubtitleDocument {
@@ -74,7 +78,7 @@ enum MicroDVDParser {
         var fps = defaultFPS
         var cues: [SubtitleCue] = []
         var consumedFPSLine = false
-        guard let regex = try? NSRegularExpression(pattern: "^\\{(\\d+)\\}\\{(\\d+)\\}(.*)$") else { return document }
+        guard let regex = frameLine else { return document }
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
@@ -105,9 +109,11 @@ enum MicroDVDParser {
 /// MPL2 parser: [start][end]text, times in deciseconds, | for line breaks,
 /// /word/ for italics.
 enum MPL2Parser {
+    private static let cueLine = try? NSRegularExpression(pattern: "^\\[(-?\\d+)\\]\\[(-?\\d+)\\](.*)$")
+
     static func parse(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .mpl2)
-        guard let regex = try? NSRegularExpression(pattern: "^\\[(-?\\d+)\\]\\[(-?\\d+)\\](.*)$") else { return document }
+        guard let regex = cueLine else { return document }
         var cues: [SubtitleCue] = []
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -132,6 +138,9 @@ enum MPL2Parser {
 /// TMP Player parser: HH:MM:SS:Text or MM:SS:Text, end time implied by the
 /// next line. Lines without a timestamp continue the previous cue.
 enum TMPParser {
+    private static let longRegex = try? NSRegularExpression(pattern: "^(\\d{1,2}):(\\d{1,2}):(\\d{1,2})[:,](.*)$")
+    private static let shortRegex = try? NSRegularExpression(pattern: "^(\\d{1,2}):(\\d{1,2})[:,](.*)$")
+
     static func parse(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .tmp)
         struct Raw {
@@ -140,8 +149,6 @@ enum TMPParser {
             var raw: String
         }
         var raws: [Raw] = []
-        let longRegex = try? NSRegularExpression(pattern: "^(\\d{1,2}):(\\d{1,2}):(\\d{1,2})[:,](.*)$")
-        let shortRegex = try? NSRegularExpression(pattern: "^(\\d{1,2}):(\\d{1,2})[:,](.*)$")
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
@@ -186,15 +193,17 @@ enum TMPParser {
 /// SubViewer 1/2 parser (.sub files with comma-separated time ranges, commonly
 /// confused with MicroDVD by extension alone).
 enum SubViewerParser {
+    private static let formatSignature = try? NSRegularExpression(pattern: "(?m)^\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2},\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2}")
+    private static let timeRange = try? NSRegularExpression(pattern: "^(\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2}),(\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2})$")
+
     static func looksLikeSubViewer(_ text: String) -> Bool {
         if text.lowercased().contains("[information]") { return true }
-        let pattern = "(?m)^\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2},\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2}"
-        return text.range(of: pattern, options: .regularExpression) != nil
+        return formatSignature?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     static func parse(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .subViewer)
-        guard let regex = try? NSRegularExpression(pattern: "^(\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2}),(\\d{1,2}:\\d{2}:\\d{2}[.,]\\d{2})$") else { return document }
+        guard let regex = timeRange else { return document }
         var cues: [SubtitleCue] = []
         let lines = text.components(separatedBy: "\n")
         var index = 0
@@ -230,6 +239,9 @@ enum SubViewerParser {
 /// (<tt><p begin end>), which the classic media parse extensions
 /// produce for auto-generated subtitles.
 enum YouTubeXMLParser {
+    private static let textElement = try? NSRegularExpression(pattern: "<text\\b([^>]*)>([\\s\\S]*?)</text>", options: [.caseInsensitive])
+    private static let paragraph = try? NSRegularExpression(pattern: "<p\\b([^>]*)>([\\s\\S]*?)</p>", options: [.caseInsensitive])
+
     static func parse(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .youTubeXML)
         if text.lowercased().contains("<transcript") || text.lowercased().contains("<text") {
@@ -242,15 +254,15 @@ enum YouTubeXMLParser {
 
     private static func parseTranscriptXML(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .youTubeXML)
-        guard let regex = try? NSRegularExpression(pattern: "<text\\b([^>]*)>([\\s\\S]*?)</text>", options: [.caseInsensitive]) else { return document }
+        guard let regex = textElement else { return document }
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
         var cues: [SubtitleCue] = []
         for match in matches {
             let attributes = nsText.substring(with: match.range(at: 1))
             let body = nsText.substring(with: match.range(at: 2))
-            guard let start = attributeValue("start", in: attributes).flatMap(Double.init) else { continue }
-            let duration = attributeValue("dur", in: attributes).flatMap(Double.init)
+            guard let start = attributeValue(.start, in: attributes).flatMap(Double.init) else { continue }
+            let duration = attributeValue(.dur, in: attributes).flatMap(Double.init)
             let display = SubtitleTextSanitizer.stripHTMLTags(body)
             guard !display.isEmpty else { continue }
             cues.append(SubtitleCue(start: start, end: start + (duration ?? 0), text: display, rawText: body))
@@ -265,17 +277,17 @@ enum YouTubeXMLParser {
 
     private static func parseTTML(_ text: String) -> SubtitleDocument {
         var document = SubtitleDocument(format: .youTubeXML)
-        guard let regex = try? NSRegularExpression(pattern: "<p\\b([^>]*)>([\\s\\S]*?)</p>", options: [.caseInsensitive]) else { return document }
+        guard let regex = paragraph else { return document }
         let nsText = text as NSString
         var cues: [SubtitleCue] = []
         for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
             let attributes = nsText.substring(with: match.range(at: 1))
             let body = nsText.substring(with: match.range(at: 2))
-            guard let beginText = attributeValue("begin", in: attributes) ?? attributeValue("t", in: attributes),
+            guard let beginText = attributeValue(.begin, in: attributes) ?? attributeValue(.t, in: attributes),
                   let start = parseTTMLTime(beginText) else { continue }
             var end: Double?
-            if let endText = attributeValue("end", in: attributes) { end = parseTTMLTime(endText) }
-            if end == nil, let durationText = attributeValue("dur", in: attributes) { end = parseTTMLTime(durationText).map { start + $0 } }
+            if let endText = attributeValue(.end, in: attributes) { end = parseTTMLTime(endText) }
+            if end == nil, let durationText = attributeValue(.dur, in: attributes) { end = parseTTMLTime(durationText).map { start + $0 } }
             let display = SubtitleTextSanitizer.stripHTMLTags(body)
             guard !display.isEmpty else { continue }
             cues.append(SubtitleCue(start: start, end: end ?? start + 3, text: display, rawText: body))
@@ -284,9 +296,17 @@ enum YouTubeXMLParser {
         return document
     }
 
-    private static func attributeValue(_ name: String, in attributes: String) -> String? {
-        let pattern = name + "\\s*=\\s*[\"']([^\"']*)[\"']"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    // Whitespace/start of attribute string is required: "data-start" is not "start".
+    private enum Attribute: String, CaseIterable { case start, dur, begin, t, end }
+    private static let attrRegex: [Attribute: NSRegularExpression] = Dictionary(uniqueKeysWithValues:
+        Attribute.allCases.compactMap { attr in
+            (try? NSRegularExpression(pattern: #"(?:^|\s)"# + attr.rawValue + #"\s*=\s*["']([^"']*)["']"#,
+                                      options: [.caseInsensitive])).map { (attr, $0) }
+        }
+    )
+
+    private static func attributeValue(_ name: Attribute, in attributes: String) -> String? {
+        guard let regex = attrRegex[name] else { return nil }
         let nsAttributes = attributes as NSString
         guard let match = regex.firstMatch(in: attributes, range: NSRange(location: 0, length: nsAttributes.length)) else { return nil }
         return nsAttributes.substring(with: match.range(at: 1))

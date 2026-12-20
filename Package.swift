@@ -12,11 +12,14 @@ let package = Package(
             name: "CFlayerMPV",
             path: "Sources/CFlayerMPV",
             publicHeadersPath: "include",
+            cSettings: [.define("GL_SILENCE_DEPRECATION")],
             linkerSettings: [.linkedFramework("OpenGL")]
         ),
+        .target(name: "CVodPublicHTTP", path: "Sources/CVodPublicHTTP",
+                publicHeadersPath: "include", linkerSettings: [.linkedLibrary("curl")]),
         .executableTarget(
             name: "Flayer",
-            dependencies: ["CFlayerMPV"],
+            dependencies: ["CFlayerMPV", "CVodPublicHTTP"],
             path: "Sources/Flayer",
             exclude: ["UISwiftUI"],
             resources: [.copy("Resources")]

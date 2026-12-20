@@ -6,8 +6,9 @@ import SwiftUI
 /// rule of the real window: the designed size, taller when the content needs it (the step list, a status), never above 92 % of the
 /// screen's visible height.
 extension FlayerRenderSurfaces {
-    private static let transcriptionModels = [URL(fileURLWithPath: "ggml-base-q5_1.bin"), URL(fileURLWithPath: "ggml-small-q5_1.bin")]
-    private static let transcriptionSmall = URL(fileURLWithPath: "ggml-small-q5_1.bin")
+    private static let transcriptionFolder = FlayerRenderPath.home.appendingPathComponent("Models", isDirectory: true)
+    private static let transcriptionSmall = transcriptionFolder.appendingPathComponent("ggml-small-q5_1.bin", isDirectory: false)
+    private static let transcriptionModels = [transcriptionFolder.appendingPathComponent("ggml-base-q5_1.bin", isDirectory: false), transcriptionSmall]
     private static let transcriptFile = URL(fileURLWithPath: "/Movies/Alpine Trail.ai.auto.srt")
     private static var translatedFile: URL {
         URL(fileURLWithPath: FlayerRenderSampleText.pick("/Movies/Alpine Trail.ai.auto.zh-Hans.双语.srt", latin: "/Movies/Alpine Trail.ai.auto.zh-Hans.bilingual.srt"))  // l10n-ignore
@@ -16,12 +17,12 @@ extension FlayerRenderSurfaces {
     // MARK: Fixtures of the model list, the sources and the stored result (invented titles; nothing is read)
 
     private static func fixtureHome(_ path: String) -> URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(path, isDirectory: true)
+        FlayerRenderPath.home.appendingPathComponent(path, isDirectory: true)
     }
 
     /// A model of the search result: `folder` nil is Flayer's own folder.
     private static func foundModel(_ file: String, bytes: Int64, folder: URL? = nil, catalogue: Bool) -> WhisperAvailableModel {
-        let root = folder ?? URL(fileURLWithPath: "/Fixture/Models", isDirectory: true)
+        let root = folder ?? transcriptionFolder
         return WhisperAvailableModel(url: root.appendingPathComponent(file), bytes: bytes, source: folder.map { .discovered(folder: $0) } ?? .flayer,
                                      entry: catalogue ? WhisperModelCatalog.entry(forFileName: file) : nil, vadURL: nil)
     }
@@ -262,7 +263,7 @@ extension FlayerRenderSurfaces {
             return .init(models: transcriptionModels, model: transcriptionSmall,
                          message: TranscriptionPipelineMessages.failure(step: .translate, reason: reason, state: state), translates: true, run: state)
         },
-        transcriptionPanel("panel-transcription-models", visibleHeight: 1500, note: "Three models found on this Mac: one verified in Flayer's folder (selected), one unverified in ~/.watch-cli/models, one verified in a whisper.cpp checkout; the download and file buttons under the list.") {
+        transcriptionPanel("panel-transcription-models", visibleHeight: 1500, note: "Three models found on this Mac: one verified in Flayer's folder (selected), one unverified in /Fixture/.watch-cli/models, one verified in a whisper.cpp checkout; the download and file buttons under the list.") {
             let models = severalModels
             return .init(models: models.map(\.url), model: models[0].url, available: models, canDownload: true, source: localSource)
         },

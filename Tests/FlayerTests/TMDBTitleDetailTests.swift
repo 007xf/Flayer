@@ -233,6 +233,61 @@ import Testing
         #expect(decoded.url == nil)
     }
 
+    @Test func movieCollectionReferenceAndCollectionDetailsSendOnlyNumericIDsAndFallBackToEnglishName() async throws {
+        let transport = DetailTransport([
+            .init("/3/movie/701", "zh-CN"): .json([
+                "id": 701,
+                "title": "雾港的回声",
+                "release_date": "1995-05-12",
+                "belongs_to_collection": ["id": 9001, "name": "雾港的回声三部曲"]
+            ]),
+            .init("/3/collection/9001", "zh-CN"): .json([
+                "id": 9001,
+                "name": "",
+                "parts": [
+                    ["id": 701, "title": "雾港的回声", "release_date": "1995-05-12"],
+                    ["id": 702, "title": "灯塔的约定", "release_date": "2004-06-18"]
+                ]
+            ]),
+            .init("/3/collection/9001", "en-US"): .json([
+                "id": 9001,
+                "name": "Harbor Echo Trilogy",
+                "parts": [
+                    ["id": 701, "title": "Harbor Echo", "release_date": "1995-05-12"],
+                    ["id": 702, "title": "Lantern Pier", "release_date": "2004-06-18"]
+                ]
+            ])
+        ])
+        let c = client(transport)
+        let ref = try #require(try await c.movieCollectionReference(movieID: "701", language: "zh-Hans"))
+        #expect(ref.movieID == "701")
+        #expect(ref.collectionID == "9001")
+        #expect(ref.collectionName == "雾港的回声三部曲")
+        #expect(ref.releaseDate == "1995-05-12")
+
+        let details = try #require(try await c.collectionDetails(collectionID: "9001", language: "zh-Hans"))
+        #expect(details.id == "9001")
+        #expect(details.name == "Harbor Echo Trilogy")
+        #expect(details.parts.map(\.id) == ["701", "702"])
+        #expect(details.parts.map(\.releaseDate) == ["1995-05-12", "2004-06-18"])
+
+        await #expect(throws: ArtworkOnlineError.badResponse) {
+            _ = try await c.movieCollectionReference(movieID: "701/Harbor.mkv", language: "zh-Hans")
+        }
+        await #expect(throws: ArtworkOnlineError.badResponse) {
+            _ = try await c.collectionDetails(collectionID: "../9001", language: "zh-Hans")
+        }
+
+        let exchanges = await transport.exchanges
+        #expect(exchanges.map(\.route) == [
+            .init("/3/movie/701", "zh-CN"),
+            .init("/3/collection/9001", "zh-CN"),
+            .init("/3/collection/9001", "en-US")
+        ])
+        let onlyExpectedAPIData = exchanges.allSatisfy { $0.onlyExpectedAPIData }
+        #expect(onlyExpectedAPIData)
+    }
+
     private func client(_ transport: DetailTransport) -> TMDBClient {
         let clock = FakeArtworkClock()
         let service = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))

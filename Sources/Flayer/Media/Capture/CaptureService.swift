@@ -74,9 +74,9 @@ public enum CaptureError: LocalizedError, Equatable {
         case let .readerFailed(reason): return FL("读取媒体失败：\(reason)")
         case .pixelBufferUnavailable: return FL("还没有解码出画面，请稍后再试")
         case .imageConversionFailed: return FL("无法转换当前画面")
-        case .screenCaptureDenied: return FL("没有屏幕录制权限：请在「系统设置 › 隐私与安全性 › 屏幕与系统录音」中允许 Flayer")
+        case .screenCaptureDenied: return FL("没有屏幕录制权限：请在“系统设置 › 隐私与安全性 › 屏幕与系统录音”中允许 Flayer")
         case let .screenCaptureUnavailable(reason): return FL("屏幕采集不可用：\(reason)")
-        case .microphoneDenied: return FL("没有麦克风权限：请在「系统设置 › 隐私与安全性 › 麦克风」中允许 Flayer")
+        case .microphoneDenied: return FL("没有麦克风权限：请在“系统设置 › 隐私与安全性 › 麦克风”中允许 Flayer")
         case .recordingInProgress: return FL("已经在录制中")
         case .notRecording: return FL("当前没有在录制")
         case let .outputDirectoryUnavailable(path): return FL("无法创建输出文件夹：\(path)")
@@ -146,9 +146,14 @@ private enum CaptureOutput {
         return url
     }
 
+}
+
+/// Kept separate from file output so pixel conversion remains independently testable. CIContext is
+/// thread-safe, expensive to construct and lazily shared. Preserve the original sRGB working space.
+enum CaptureFrameConverter {
+    private static let context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB) as Any])
     static func cgImage(from pixelBuffer: CVPixelBuffer) throws -> CGImage {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB) as Any])
         guard let image = context.createCGImage(ciImage, from: ciImage.extent) else {
             throw CaptureError.imageConversionFailed
         }
@@ -861,7 +866,6 @@ public final class CaptureService: ObservableObject {
     private var realtimeRecorder: RealtimeVideoRecorder?
     private var screenRecorder: ScreenRecorder?
     private var videoOutputs: [ObjectIdentifier: AVPlayerItemVideoOutput] = [:]
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
     public init() {}
 
@@ -876,7 +880,7 @@ public final class CaptureService: ObservableObject {
         let url = try CaptureOutput.writePNGorJPEG(image: image, settings: settings)
         lastSnapshotURL = url
         lastOutputURL = url
-        Log.capture.info("Snapshot saved: \(url.path, privacy: .public)")
+        Log.capture.info("Snapshot saved: \(url.path, privacy: .private)")
         return url
     }
 
@@ -898,7 +902,7 @@ public final class CaptureService: ObservableObject {
                 if output.hasNewPixelBuffer(forItemTime: time) {
                     var displayTime = CMTime.zero
                     if let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &displayTime) {
-                        return try CaptureOutput.cgImage(from: pixelBuffer)
+                        return try CaptureFrameConverter.cgImage(from: pixelBuffer)
                     }
                 }
                 if player?.rate == 0 { break }
@@ -999,7 +1003,7 @@ public final class CaptureService: ObservableObject {
             do {
                 let url = try await screenRecorder.stop()
                 lastOutputURL = url
-                Log.capture.info("Screen recording saved: \(url.path, privacy: .public)")
+                Log.capture.info("Screen recording saved: \(url.path, privacy: .private)")
                 return url
             } catch {
                 lastError = error.localizedDescription
@@ -1016,7 +1020,7 @@ public final class CaptureService: ObservableObject {
                 let endTime = lastKnownPlayerTime()
                 let url = try await segmentRecorder.finish(at: endTime)
                 lastOutputURL = url
-                Log.capture.info("Recording saved: \(url.path, privacy: .public)")
+                Log.capture.info("Recording saved: \(url.path, privacy: .private)")
                 return url
             } catch {
                 lastError = error.localizedDescription
@@ -1032,7 +1036,7 @@ public final class CaptureService: ObservableObject {
             do {
                 let url = try await realtimeRecorder.stop()
                 lastOutputURL = url
-                Log.capture.info("Realtime recording saved: \(url.path, privacy: .public)")
+                Log.capture.info("Realtime recording saved: \(url.path, privacy: .private)")
                 return url
             } catch {
                 lastError = error.localizedDescription
@@ -1099,7 +1103,7 @@ public final class CaptureService: ObservableObject {
         let url = try CaptureOutput.writePNGorJPEG(image: image, settings: settings)
         lastSnapshotURL = url
         lastOutputURL = url
-        Log.capture.info("Screen snapshot saved: \(url.path, privacy: .public)")
+        Log.capture.info("Screen snapshot saved: \(url.path, privacy: .private)")
         return url
     }
 

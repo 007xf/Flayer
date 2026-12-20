@@ -93,6 +93,7 @@ final class FlayerRenderHomeFixture {
         coordinator = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
                                           playlist: playlist, library: library, commandDefaults: defaults)
         session = FlayerSession(controller: coordinator)
+        session.handoff = FlayerRenderSurfaces.standInHandoffCoordinator()
         var urls: [String: URL] = [:]
         for spec in Self.many + Self.few + Self.mixedRecents where urls[spec.file] == nil {
             let url = media.appendingPathComponent(spec.file)

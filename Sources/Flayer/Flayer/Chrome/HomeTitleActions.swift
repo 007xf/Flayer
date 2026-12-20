@@ -23,13 +23,13 @@ enum HomeTitleAction: String, CaseIterable, Identifiable {
     }
 
     /// The menu's groups in order, each without the actions that do not apply. 从头播放 only exists for a title with something to
-    /// resume (otherwise 播放 already starts at the beginning), 恢复自动海报 only while the poster is one the user chose,
+    /// resume (otherwise 播放 already starts at the beginning), 恢复自动海报 only while the title is locked (a chosen image or a hand match),
     /// 加入剧集… only for a standalone film when Home has at least one series and history is on, and 在访达中显示 only for files on this Mac.
-    static func groups(for title: HomeTitle, hasUserPoster: Bool, canAddToSeries: Bool = false) -> [[HomeTitleAction]] {
+    static func groups(for title: HomeTitle, isLocked: Bool, canAddToSeries: Bool = false) -> [[HomeTitleAction]] {
         var play: [HomeTitleAction] = [.play]
         if title.isUnfinished { play.append(.playFromStart) }
         var poster: [HomeTitleAction] = [.matchPoster, .chooseImage]
-        if hasUserPoster { poster.append(.restoreAutomatic) }
+        if isLocked { poster.append(.restoreAutomatic) }
         var groups = [play, poster]
         if canAddToSeries && title.kind == .film { groups.append([.addToSeries]) }
         if title.canReveal { groups.append([.reveal]) }
@@ -94,13 +94,11 @@ struct HomeTitleActions {
 
 /// The context menu of a title in SwiftUI.
 struct HomeTitleMenu: View {
-    let title: HomeTitle
-    let hasUserPoster: Bool
-    var canAddToSeries = false
+    /// The menu's groups (`HomeArt.menuGroups(for:home:)` on the wall and the hero, `HomeTitleAction.groups` elsewhere).
+    let groups: [[HomeTitleAction]]
     let perform: (HomeTitleAction) -> Void
 
     var body: some View {
-        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries)
         ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
             if index > 0 { Divider() }
             ForEach(group) { action in
@@ -124,8 +122,7 @@ final class HomeMenuAnchor: ObservableObject {
     }
 
     /// Pops the title's menu up at the tile's centre. Does nothing before the tile has a window.
-    func popUp(_ title: HomeTitle, hasUserPoster: Bool, canAddToSeries: Bool = false, perform: @escaping (HomeTitleAction) -> Void) {
-        let groups = HomeTitleAction.groups(for: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries)
+    func popUp(actions groups: [[HomeTitleAction]], perform: @escaping (HomeTitleAction) -> Void) {
         popUp(groups: groups.map { group in group.map { action in (title: action.title, run: { perform(action) }) } })
     }
 
@@ -135,10 +132,12 @@ final class HomeMenuAnchor: ObservableObject {
     }
 
     /// Pops a rich AppKit menu supporting submenus, checkmarks, and disabled items.
-    func popUp(sections: [[MenuItem]], atTrailingEdge: Bool = false) {
-        guard let view, view.window != nil else { return }
+    /// When dismissed without choosing an item (for example with Esc), restores the prior first responder and invokes `onCancel`.
+    func popUp(sections: [[MenuItem]], atTrailingEdge: Bool = false, onCancel: (() -> Void)? = nil) {
+        guard let view, let window = view.window else { return }
         let nonEmpty = sections.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return }
+        let previousResponder = window.firstResponder
         let menu = NSMenu()
         menu.autoenablesItems = false
         for (index, section) in nonEmpty.enumerated() {
@@ -150,7 +149,70 @@ final class HomeMenuAnchor: ObservableObject {
         let point = atTrailingEdge
             ? NSPoint(x: view.bounds.maxX - 16, y: view.bounds.midY)
             : NSPoint(x: view.bounds.midX, y: view.bounds.midY)
-        menu.popUp(positioning: nil, at: point, in: view)
+        let chosen = menu.popUp(positioning: nil, at: point, in: view)
+        if !chosen {
+            if let previousResponder, window.firstResponder !== previousResponder {
+                _ = window.makeFirstResponder(previousResponder)
+            }
+            onCancel?()
+        }
+    }
+
+    /// Wraps a popover's `isPresented` binding so that when the popover itself dismisses (not when the app clears the
+    /// binding directly), keyboard focus returns to the anchor button only if dismissal was not caused by a pointer click
+    /// and nothing else took focus in the meantime.
+    func popoverPresentation(
+        isPresented: Binding<Bool>,
+        hasOtherFocus: @escaping @MainActor () -> Bool = { false },
+        currentEvent: @escaping @MainActor () -> NSEvent? = { NSApp?.currentEvent },
+        keyWindow: @escaping @MainActor () -> NSWindow? = { NSApp?.keyWindow },
+        isAppActive: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? false },
+        restoreFocus: @escaping @MainActor () -> Void
+    ) -> Binding<Bool> {
+        Binding(
+            get: { isPresented.wrappedValue },
+            set: { [weak self] open in
+                let wasOpen = isPresented.wrappedValue
+                isPresented.wrappedValue = open
+                guard wasOpen, !open, let self else { return }
+                guard Self.allowsPopoverFocusReturn(for: currentEvent()) else { return }
+                let wasActive = isAppActive()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !isPresented.wrappedValue,
+                          !(wasActive && !isAppActive()),
+                          self.canReturnFocusAfterPopover(hasOtherFocus: hasOtherFocus(),
+                                                          keyWindow: keyWindow(),
+                                                          isAppActive: isAppActive()) else { return }
+                    restoreFocus()
+                }
+            }
+        )
+    }
+
+    /// Pointer clicks outside a popover dismiss it in favor of whatever the user clicked, so focus must not jump back.
+    static func allowsPopoverFocusReturn(for event: NSEvent?) -> Bool {
+        guard let event else { return true }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// True only while the anchor's window still owns focus and neither another SwiftUI control, another AppKit control,
+    /// a sheet nor another window has taken it.
+    func canReturnFocusAfterPopover(hasOtherFocus: Bool, keyWindow: NSWindow?, isAppActive: Bool) -> Bool {
+        guard !hasOtherFocus, let view, let window = view.window else { return false }
+        if window.attachedSheet != nil { return false }
+        if let keyWindow, keyWindow !== window { return false }
+        if isAppActive && !window.isKeyWindow { return false }
+        guard let responder = window.firstResponder, responder !== window else { return true }
+        guard let responderView = responder as? NSView else { return false }
+        let isHostContainer = view.isDescendant(of: responderView)
+            && !(responderView is NSControl)
+            && !(responderView is NSTextView)
+        return isHostContainer
     }
 
     private func makeNSMenuItem(_ entry: MenuItem) -> NSMenuItem {

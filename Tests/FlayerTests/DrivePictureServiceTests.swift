@@ -333,7 +333,7 @@ private final class FaultyDriveServer: @unchecked Sendable {
         self.mode = mode
         let params = NWParameters.tcp
         params.requiredInterfaceType = .loopback
-        self.listener = try NWListener(using: params, on: .any)
+        self.listener = try NWListener(using: params, on: SyntheticFixturePorts.nextFramePort())
     }
 
     func start() async throws -> UInt16 {
@@ -412,6 +412,7 @@ private struct TestDriveResolver: RemoteDriveResolving {
     func owns(_ candidate: URL) -> Bool { candidate == url }
     func driveID(of candidate: URL) -> String? { owns(candidate) ? "test-drive" : nil }
     func resolve(_ source: MediaSource) async throws -> MediaSource { source }
+    func resolveIfReady(_ source: MediaSource) async -> MediaSource? { source }
 }
 
 private final class OpenCounter: @unchecked Sendable {
@@ -436,7 +437,7 @@ private final class SimpleRangeOrigin: @unchecked Sendable {
         self.etag = etag
         let params = NWParameters.tcp
         params.requiredInterfaceType = .loopback
-        self.listener = try NWListener(using: params, on: .any)
+        self.listener = try NWListener(using: params, on: SyntheticFixturePorts.nextFramePort())
     }
 
     func start() async throws -> URL {
@@ -492,6 +493,137 @@ private final class SimpleRangeOrigin: @unchecked Sendable {
 
 @Suite("DrivePictureService & Drive Frame Sampling (B5, B6, B7)")
 struct DrivePictureServiceTests {
+
+    // The URL and every HTTP validator can stay identical across helper restarts. Exercise
+    // the real listing, tile identity, JPEG encoder, memory service, failure table and disk index.
+    @Test(.timeLimit(.minutes(1)))
+    func adopted63QuarkFSRelistScopesPicturesAndFailuresButNotWatchHistory() async throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-picture-restart")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let xml = """
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/movie.mkv</D:href><D:propstat><D:prop>
+            <D:resourcetype/><D:getcontentlength>4500000</D:getcontentlength>
+            <D:getlastmodified>Wed, 10 Jun 2026 12:00:00 GMT</D:getlastmodified>
+            <D:getetag>"unchanged"</D:getetag>
+          </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+        </D:multistatus>
+        """
+        let server = try LoopbackHTTPServer { _ in .init(status: 207, body: Data(xml.utf8)) }
+        defer { server.stop() }
+        let base = try await server.start().appendingPathComponent("dav", isDirectory: true)
+        let firstID = "test-helper-13:100:200"
+        let generation = OSAllocatedUnfairLock<String?>(initialState: firstID)
+        var provider = WebDAVDriveProvider(id: "quarkfs", displayName: "Q", baseURL: { base }, isQuarkFS: true)
+        provider.quarkFSGeneration = { generation.withLock { $0 } }
+        let drive = provider
+        func request(passive: Bool) async throws -> DrivePictureRequest {
+            let rows: [NetworkShareEntry]
+            if passive { rows = await drive.listIfReady(drive.rootFolder) ?? [] }
+            else { rows = try await drive.list(drive.rootFolder) }
+            let entry = try #require(rows.first { $0.kind == .media })
+            let stable = drive.stableSource(for: entry)
+            let identity = DriveFileIdentity(entry: entry, stable: stable, source: .remote(driveID: drive.id))
+            return .init(identity: identity, source: stable)
+        }
+
+        let fc = DriveFrameCache(directory: root.appendingPathComponent("frames"))
+        let samples = OSAllocatedUnfairLock(initialState: UInt8(0))
+        let service = LiveDrivePictureService(lookup: nil, frameCache: fc, meteredMonitor: StaticDriveMeteredPathMonitor(),
+            cachedBytesReader: { _, _ in
+                let seed = samples.withLock { n in n += 1; return n }
+                return syntheticOutcome(seed: seed)
+            })
+        defer { service.endSession(); fc.flush() }
+        service.apply(.init(persistHistory: true, onlineMatching: false))
+        let first = try await request(passive: false)
+        let a = await collectStates(service.pictureStates(for: first))
+        let red = try #require(a.last?.extractedPicture)
+        #expect(red.kind == .cachedBytesFrame)
+        #expect(fc.loadFrame(for: first.identity, persistHistory: true)?.imageData == red.imageData)
+        let same = try await request(passive: true)
+        #expect(same.identity.cacheKey == first.identity.cacheKey)
+        #expect(service.cachedState(for: same.identity)?.extractedPicture?.imageData == red.imageData)
+        let encoded = try JSONEncoder().encode(first.identity)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains(firstID))
+        #expect(try JSONDecoder().decode(DriveFileIdentity.self, from: encoded) == first.identity)
+
+        generation.withLock { $0 = "test-helper-13:100:201" }
+        let next = try await request(passive: true)
+        #expect(next.identity.libraryPath == first.identity.libraryPath)
+        #expect(next.identity.modified == first.identity.modified && next.identity.size == first.identity.size)
+        #expect(next.identity.etag == first.identity.etag && next.identity.etag != nil)
+        #expect(next.identity.cacheKey != first.identity.cacheKey)
+        #expect(service.cachedState(for: next.identity) == nil)
+        #expect(fc.loadFrame(for: next.identity, persistHistory: true) == nil)
+        let b = await collectStates(service.pictureStates(for: next))
+        let blue = try #require(b.last?.extractedPicture)
+        #expect(blue.cacheKey != red.cacheKey)
+        #expect(blue.imageData != red.imageData)
+        #expect(samples.withLock { $0 } == 2)
+        #expect(fc.loadFrame(for: next.identity, persistHistory: true)?.imageData == blue.imageData)
+        let failures = DriveFrameCache(directory: root.appendingPathComponent("failures"))
+        failures.recordFailure(.noData, for: first.identity, persistHistory: true)
+        #expect(failures.failure(for: first.identity) == .noData)
+        #expect(failures.failure(for: next.identity) == nil)
+        failures.flush()
+        generation.withLock { $0 = nil }
+        let unknown = try await request(passive: false)
+        let later = try await request(passive: true)
+        #expect(unknown.identity.cacheKey != later.identity.cacheKey)
+        #expect(unknown.identity.libraryPath == later.identity.libraryPath)
+        #expect(!unknown.identity.mayReuseFileFrame)
+        #expect(service.cachedState(for: unknown.identity) == nil)
+        #expect(fc.loadFrame(for: unknown.identity, persistHistory: true) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func adopted63UnverifiedHelperOnlyDeliversOneShotFramesAndFailures() async throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-picture-no-scope")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fc = DriveFrameCache(directory: root.appendingPathComponent("frames"))
+        let source = remoteRequest(driveID: "quarkfs", name: "same.mkv")
+        let calls = OSAllocatedUnfairLock(initialState: UInt8(0))
+        let service = LiveDrivePictureService(lookup: nil, frameCache: fc, meteredMonitor: StaticDriveMeteredPathMonitor(),
+            remoteReader: { _, _, _ in
+                let n = calls.withLock { value in value += 1; return value }
+                if n == 1 {
+                    return .init(outcome: .none(reason: "fixture", candidates: []), failure: .noData, bytesRead: 0)
+                }
+                return .init(outcome: syntheticOutcome(seed: n), failure: nil, bytesRead: 4096)
+            })
+        defer { service.endSession(); fc.flush() }
+        service.apply(.init(persistHistory: true, onlineMatching: false))
+        let failed = await collectStates(service.pictureStates(for: source))
+        #expect(failed.last == .noData)
+        #expect(service.cachedState(for: source.identity) == nil)
+        #expect(fc.failure(for: source.identity) == nil)
+        let a = await collectStates(service.pictureStates(for: source))
+        let b = await collectStates(service.pictureStates(for: source))
+        let imageA = try #require(a.last?.extractedPicture)
+        let imageB = try #require(b.last?.extractedPicture)
+        #expect(imageA.cacheKey != imageB.cacheKey)
+        #expect(imageA.imageData != imageB.imageData)
+        #expect(service.cachedState(for: source.identity) == nil)
+        #expect(fc.loadFrame(for: source.identity, persistHistory: true) == nil)
+        #expect(calls.withLock { $0 } == 3)
+    }
+
+    @Test func adopted63OrdinaryDrivePreservesFrameKeyAndFailurePolicy() throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-picture-other-drive")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fc = DriveFrameCache(directory: root.appendingPathComponent("frames"))
+        var id = remoteRequest(driveID: "ordinary-dav", name: "movie.mkv").identity
+        id.etag = "strong"
+        let oldKey = DriveBrowserHash.sha256Hex(["frame-v2", "remote:ordinary-dav", id.libraryPath,
+                                                 "5000000", "etag:strong"].joined(separator: "\n"))
+        #expect(id.cacheKey == oldKey)
+        #expect(id.mayReuseFileFrame)
+        fc.recordFailure(.noData, for: id, persistHistory: true)
+        #expect(fc.failure(for: id) == .noData)
+        fc.flush()
+    }
+
 
     // MARK: 1. Picture order for every switch combination (spec 10.1)
 
@@ -1106,6 +1238,7 @@ struct DrivePictureServiceTests {
             let url: URL
             func owns(_ candidate: URL) -> Bool { candidate == url }
             func driveID(of candidate: URL) -> String? { owns(candidate) ? "slow-dav" : nil }
+            func resolveIfReady(_ source: MediaSource) async -> MediaSource? { try? await resolve(source) }
             func resolve(_ source: MediaSource) async throws -> MediaSource {
                 try await Task.sleep(for: .seconds(60))
                 return source
@@ -1917,7 +2050,7 @@ struct DrivePictureServiceTests {
             init() throws {
                 let params = NWParameters.tcp
                 params.requiredInterfaceType = .loopback
-                self.listener = try NWListener(using: params, on: .any)
+                self.listener = try NWListener(using: params, on: SyntheticFixturePorts.nextFramePort())
             }
 
             func start() async throws -> UInt16 {
@@ -2173,7 +2306,11 @@ struct DrivePictureServiceTests {
                                                 failure: .unavailable, bytesRead: 0)
             }
         )
-        // Even with frameReading OFF for this drive, cached bytes still produce a picture with 0 upstream requests!
+        // Neither an unknown validator nor a different same-size version may expose the old frame.
+        let sameStamp = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(await readOnlyCache.cachedDriveIdentity(driveID: driveID, stable: stableURL, size: Int64(bytes.count), modified: nil) == nil)
+        #expect(await readOnlyCache.cachedDriveIdentity(driveID: driveID, stable: stableURL, size: Int64(bytes.count), modified: sameStamp, etag: "\"v2-etag\"") == nil)
+        // Even with frameReading OFF, a verified match produces a picture with 0 upstream requests.
         service.apply(DrivePicturePolicy(persistHistory: true, onlineMatching: false,
                                          frameReading: [driveID: false], networkMediaOpen: false))
 
@@ -2182,7 +2319,7 @@ struct DrivePictureServiceTests {
         let id = DriveFileIdentity(source: .remote(driveID: driveID),
                                    libraryPath: DriveFileIdentity.libraryPath(for: source),
                                    size: Int64(bytes.count),
-                                   modified: Date(timeIntervalSince1970: 1_700_000_000))
+                                   modified: Date(timeIntervalSince1970: 1_700_000_000), etag: "\"v1-etag\"")
         let req = DrivePictureRequest(identity: id, source: source, order: 0)
         let states = await collectStates(service.pictureStates(for: req))
         #expect(states.last?.extractedPicture?.kind == .cachedBytesFrame)
@@ -2200,7 +2337,7 @@ struct DrivePictureServiceTests {
         #expect(openCounter.opens == 0)
 
         // core:N-2 / pct:N2: a modified-keyed entry is NOT reused when the file's `modified` date changed
-        // even if the size is identical; only ETag-keyed entries use the fallback.
+        // even if the size is identical; neither date nor ETag lookups cross validators.
         let modURL = URL(string: "https://drive.example/dav/Movies/replaced.mkv")!
         let modT1 = Date(timeIntervalSince1970: 1_700_000_100)
         let modT2 = Date(timeIntervalSince1970: 1_700_000_999)
@@ -4359,7 +4496,7 @@ struct DrivePictureServiceTests {
         service.apply(DrivePicturePolicy(persistHistory: true, onlineMatching: false))
 
         let cachedID = DriveFileIdentity(source: .remote(driveID: driveID), libraryPath: cachedURL.absoluteString,
-                                         size: Int64(payload.count), modified: nil)
+                                         size: Int64(payload.count), modified: nil, etag: "\"v1-deadline\"")
         let cachedReq = DrivePictureRequest(identity: cachedID, source: MediaSource(url: cachedURL, kind: .url), order: 1)
         let cachedStates = await collectStates(service.pictureStates(for: cachedReq))
         #expect(cachedStates.last?.extractedPicture?.kind == .cachedBytesFrame)
@@ -5341,9 +5478,9 @@ struct DrivePictureServiceTests {
         await sleeper.waitForActiveWaiters(2, matching: .seconds(30))
         clock.advance(seconds: 30)
         sleeper.fireAll(matching: .seconds(30))
-        for _ in 0..<2_000 {
+        for _ in 0..<3_000 {
             if x1First.withLock({ $0.last == .generated(.waitedTooLong) }) { break }
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(x1First.withLock { $0 } == [.loading, .generated(.waitedTooLong)])
         #expect(service.status.driveReadsTotal == 2 && service.status.driveReadsFinished == 0)
@@ -5361,9 +5498,9 @@ struct DrivePictureServiceTests {
                 x2States.withLock { $0.append(st) }
             }
         }
-        for _ in 0..<2_000 {
+        for _ in 0..<3_000 {
             if x2States.withLock({ !$0.isEmpty }) { break }
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(x2States.withLock { $0.first } == .generated(.waitedTooLong),
                 "returning provisional tile must receive .waitedTooLong first without .loading flicker")
@@ -5377,9 +5514,9 @@ struct DrivePictureServiceTests {
                 x2ExtraStates.withLock { $0.append(st) }
             }
         }
-        for _ in 0..<2_000 {
+        for _ in 0..<3_000 {
             if x2ExtraStates.withLock({ !$0.isEmpty }) { break }
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(service.status.driveReadsTotal == 2)
         tX2Extra.cancel()
@@ -5409,9 +5546,9 @@ struct DrivePictureServiceTests {
                 x3States.withLock { $0.append(st) }
             }
         }
-        for _ in 0..<2_000 {
+        for _ in 0..<3_000 {
             if x3States.withLock({ !$0.isEmpty }) { break }
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(x3States.withLock { $0.first } == .generated(.waitedTooLong))
         #expect(service.status.driveReadsTotal == 1 && service.status.driveReadsFinished == 0,

@@ -79,6 +79,16 @@ enum DriveMenuAction: Hashable {
     case sortField(DriveBrowserSort.Field)
     case sortOrder(ascending: Bool)
     case toggleSubtitles, toggleFrameReading, readPicturesAgain, refresh
+    /// Chooses this folder as the place cloud downloads land in (hand-off), or forgets it when it already is.
+    case watchForDownloads
+    /// 添加到影院 / 从影院移除… (the second asks first).
+    case addToCinema, removeFromCinema
+}
+
+/// Where an item of the browser stands for the cinema, when its menu has the cinema item at all (nil: no item).
+enum DriveCinemaMenuState: Equatable {
+    case canAdd
+    case isInCinema
 }
 
 struct DriveMenuEntry: Equatable, Identifiable {
@@ -111,16 +121,29 @@ enum DriveMenus {
 
     private static func divider(_ index: Int) -> DriveMenuEntry { DriveMenuEntry(id: "divider-\(index)", role: .divider) }
 
+    /// The cinema item of a folder or a video: 添加到影院, or (already there) the removing title of `CinemaMenuItems`.
+    private static func cinemaItem(_ state: DriveCinemaMenuState, isFolder: Bool) -> DriveMenuEntry {
+        switch state {
+        case .canAdd:
+            return item(CinemaMenuItems.title(isInCinema: false), .addToCinema, help: DriveCinemaRules.help(isFolder: isFolder))
+        case .isInCinema:
+            return item(CinemaMenuItems.title(isInCinema: true), .removeFromCinema)
+        }
+    }
+
     /// The context menu of an item: a video (or audio file), a selection, a folder, a subtitle file.
+    /// `cinema`: nil (the default) leaves the cinema item out; it is never added to a selection or a subtitle file.
     static func context(kind: DriveItemKind, isInSelection: Bool, selectionCount: Int, isResumable: Bool, hasDetail: Bool, isWatched: Bool,
-                        historyOn: Bool) -> [DriveMenuEntry] {
+                        historyOn: Bool, cinema: DriveCinemaMenuState? = nil) -> [DriveMenuEntry] {
         let markHelp = historyOn ? "" : FL("记录播放历史已关闭，无法标记")
         switch kind {
         case .folder:
             let help = FL("只包含这个文件夹里的视频，不包含子文件夹")
-            return [item(FL("打开"), .open), divider(0),
-                    item(FL("将文件夹内全部标记为已看"), .markFolderVideos(watched: true), enabled: historyOn, help: help),
-                    item(FL("将文件夹内全部标记为未看"), .markFolderVideos(watched: false), enabled: historyOn, help: help)]
+            var entries = [item(FL("打开"), .open), divider(0),
+                           item(FL("将文件夹内全部标记为已看"), .markFolderVideos(watched: true), enabled: historyOn, help: help),
+                           item(FL("将文件夹内全部标记为未看"), .markFolderVideos(watched: false), enabled: historyOn, help: help)]
+            if let cinema { entries += [divider(1), cinemaItem(cinema, isFolder: true)] }
+            return entries
         case .video, .audio:
             if isInSelection {
                 let markWatchedTitle = selectionCount == 1 ? FL("标记 1 项为已看") : FL("标记 \(selectionCount) 项为已看")
@@ -135,6 +158,10 @@ enum DriveMenus {
             entries.append(divider(0))
             entries.append(item(isWatched ? FL("标记为未看") : FL("标记为已看"), .mark(watched: !isWatched), enabled: historyOn, help: markHelp))
             entries.append(divider(1))
+            if let cinema {
+                entries.append(cinemaItem(cinema, isFolder: false))
+                entries.append(divider(2))
+            }
             entries.append(item(FL("拷贝文件名"), .copyName))
             return entries
         case .subtitle:
@@ -143,8 +170,9 @@ enum DriveMenus {
     }
 
     /// 更多选项: sort, the switches, marking a whole folder, refresh. The listing entries belong to a folder level; the root and forms only refresh.
+    /// `watchesDownloads`: nil leaves the entry out (no cloud hand-off here); otherwise whether this folder is the chosen one.
     static func options(showsListingControls: Bool, sort: DriveBrowserSort, showsSubtitles: Bool, frameReadingDrive: Bool?, hasFailedPictures: Bool,
-                        historyOn: Bool) -> [DriveMenuEntry] {
+                        historyOn: Bool, watchesDownloads: Bool? = nil) -> [DriveMenuEntry] {
         guard showsListingControls else { return [item(FL("刷新"), .refresh)] }
         let fields: [(DriveBrowserSort.Field, String)] = [(.name, FL("名称")), (.modified, FL("修改日期")), (.size, FL("大小"))]
         var sortEntries = fields.map { check($0.1, sort.field == $0.0, .sortField($0.0)) }
@@ -159,6 +187,7 @@ enum DriveMenus {
         let help = historyOn ? "" : FL("记录播放历史已关闭，无法标记")
         entries.append(item(FL("将本文件夹全部标记为已看"), .markFolder(watched: true), enabled: historyOn, help: help))
         entries.append(item(FL("将本文件夹全部标记为未看"), .markFolder(watched: false), enabled: historyOn, help: help))
+        if let watchesDownloads { entries.append(check(FL("设为云下载的存放文件夹"), watchesDownloads, .watchForDownloads)) }
         entries.append(divider(2))
         entries.append(item(FL("刷新"), .refresh))
         return entries

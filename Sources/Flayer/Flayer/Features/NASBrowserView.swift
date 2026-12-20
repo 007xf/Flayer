@@ -23,6 +23,8 @@ struct NASBrowserEnvironment {
     var savedWebDAVServers: () -> [FlayerWebDAVServer] = { [] }
     /// The browser's timers (listing phases, the finished-reading figure). Tests pass an immediate or a manual one.
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// A short notice on the player window (the on-screen display); tests collect them.
+    var showNotice: (String) -> Void = { _ in }
 
     static func live(session: FlayerSession) -> NASBrowserEnvironment {
         NASBrowserEnvironment(
@@ -45,7 +47,8 @@ struct NASBrowserEnvironment {
             storeWebDAVPassword: { server, password in
                 try MediaServerKeychainStore(service: FlayerWebDAVServer.keychainService).setToken(password, for: server.keychainAccount)
             },
-            savedWebDAVServers: { FlayerPreferencesStore.shared.value.webDAVServers })
+            savedWebDAVServers: { FlayerPreferencesStore.shared.value.webDAVServers },
+            showNotice: { [weak session] in session?.ui.showOSD($0, symbol: "exclamationmark.triangle") })
     }
 }
 
@@ -57,11 +60,15 @@ final class NASBrowserState: ObservableObject {
     struct DriveRow: Identifiable, Equatable { let id: String; let title: String; let availability: RemoteDriveAvailability; var isStarting = false }
     struct Crumb: Hashable { let title: String; let target: Target }
     enum Form { case server, share, webdav }
-    struct WebDAVDraft: Hashable { var name: String; var address: String; var isPikPak: Bool }
+    struct WebDAVDraft: Hashable {
+        var name: String; var address: String; var isPikPak: Bool
+        /// The offline-prefetch switch of the form starts on (pictures; a new form starts off).
+        var allowsOffline = false
+    }
 
     @Published var selection: Place?
     @Published var path: [Crumb] = []
-    @Published private(set) var files: [NetworkShareEntry] = [] { didSet { if files != oldValue { filesChanged() } } }
+    @Published private(set) var files: [NetworkShareEntry] = [] { didSet { if files != oldValue { filesChanged(from: oldValue) } } }
     @Published private(set) var items: [MediaServerItem] = []
     @Published private(set) var resume: [MediaServerItem] = []
     @Published private(set) var totalItems = 0
@@ -170,6 +177,8 @@ final class NASBrowserState: ObservableObject {
     var detailRefreshSequence = 0
     private var lookupTask: Task<Void, Never>?
     var currentLookupTask: Task<Void, Never>? { lookupTask }
+    /// Keep a row's stable URL separate from its current listing revision and image identity.
+    private var listedOffsets: [URL: Int] = [:]
     private var pictureModels: [URL: DriveTilePicture] = [:]
     private var folderPictureModels: [URL: DriveFolderPicture] = [:]
     private var snapshotPictures: [URL: (state: DrivePictureState, image: NSImage?)] = [:]
@@ -209,6 +218,7 @@ final class NASBrowserState: ObservableObject {
     /// The pixel width a tile is decoded at (2x the tile).
     nonisolated static let posterPixelWidth = 264
     private(set) var mountedShares: [UUID: URL] = [:]
+    private var disconnectingShares = Set<UUID>()
 
     init(environment: NASBrowserEnvironment, services: DriveBrowserServices? = nil) {
         self.environment = environment
@@ -235,8 +245,9 @@ final class NASBrowserState: ObservableObject {
                          showsReadingDone: Bool? = nil,
                          filter: String = "", driveNote: String? = nil, pictures: [URL: DrivePictureState] = [:], selected: Set<URL> = [],
                          hovered: URL? = nil, folderFacts: [URL: DriveFolderFacts] = [:], episodeTitles: [Int: String] = [:], failedPictures: Int = 0,
-                         folderBackdrops: [URL: NSImage] = [:]) {
+                         folderBackdrops: [URL: NSImage] = [:], webDAVDraft: WebDAVDraft? = nil) {
         seeding = true; defer { seeding = false }
+        if let webDAVDraft { self.webDAVDraft = webDAVDraft }
         self.snapshotHovered = hovered
         self.folderFacts = folderFacts; self.episodeTitles = episodeTitles; self.episodeTitlesRevision &+= 1; self.invalidateTitleWidthCaches(); self.failedPictures = failedPictures
         self.snapshotFolderBackdrops = folderBackdrops
@@ -303,20 +314,28 @@ final class NASBrowserState: ObservableObject {
 
     func selectDrive(_ id: String) {
         guard let provider = drive(id) else { return }
-        begin(.drive(id))
+        openDriveRoot(provider)
+    }
+
+    private func openDriveRoot(_ provider: any RemoteDriveProvider, root current: RemoteDriveFolder? = nil) {
+        begin(.drive(provider.id))
         switch provider.availability {
         case .hidden: break
         case .needsAttention(let issue): driveIssue = issue
         case .ready:
             footnote = provider.footnote
-            path = [Crumb(title: provider.displayName, target: .remote(provider.rootFolder))]
-            loadRemote(provider, provider.rootFolder)
+            let root = current ?? provider.rootFolder
+            path = [Crumb(title: provider.displayName, target: .remote(root))]
+            loadRemote(provider, root)
         }
     }
 
     // MARK: WebDAV servers
 
     static let pikPakDraft = WebDAVDraft(name: "PikPak", address: FlayerWebDAVServer.pikPakAddress, isPikPak: true)
+
+    /// Tells the person something short on the player window (a failed side step that must not undo what succeeded).
+    func notify(_ text: String) { environment.showNotice(text) }
 
     /// The add-server form, empty or prefilled for PikPak.
     func openWebDAVForm(pikPak: Bool = false) {
@@ -365,7 +384,23 @@ final class NASBrowserState: ObservableObject {
 
     /// 重试: lists the folder again, or checks the drive's state again when no folder is open.
     func retry() {
-        if path.isEmpty, case .drive(let id)? = selection { selectDrive(id) } else { reload() }
+        guard case .drive(let id)? = selection else { reload(); return }
+        if id == "quarkfs", let provider = drive(id) {
+            // Explicit retry may follow a port change. Never make a request to a breadcrumb's
+            // old listener. Trust only the provider's current local root and normal per-request checks.
+            (provider as? WebDAVDriveProvider)?.resetForExplicitBrowserRetry?()
+            let root = provider.rootFolder, fresh = root.url
+            guard fresh.scheme == "http", fresh.host == "127.0.0.1", fresh.port != nil,
+                  fresh.user == nil, fresh.password == nil, fresh.query == nil, fresh.fragment == nil,
+                  fresh.path.isEmpty || fresh.path == "/" else {
+                begin(.drive(id)); error = Self.message(WebDAVClient.outside()); return
+            }
+            if path.isEmpty { openDriveRoot(provider, root: root); return }
+            if case .remote(let old)? = path.first?.target, old.url != fresh {
+                openDriveRoot(provider, root: root); return
+            }
+        }
+        if path.isEmpty { selectDrive(id) } else { reload() }
     }
 
     /// The provider's own fix for the current failure (a re-login, say), then the folder is listed again.
@@ -444,18 +479,28 @@ final class NASBrowserState: ObservableObject {
     }
 
     /// The listed siblings (or the given queue) become the queue (each through the provider) and the chosen file opens.
-    private func playRemote(_ entry: NetworkShareEntry, provider: any RemoteDriveProvider, queue given: [NetworkShareEntry]? = nil, fromStart: Bool = false) {
-        let siblings = (given ?? files).filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }
+    private func playRemote(_ entry: NetworkShareEntry, provider: any RemoteDriveProvider, queue siblings: [NetworkShareEntry], fromStart: Bool) {
         guard PlaylistStore.isPlaylistFile(entry.url) == false else { return }
         task?.cancel()
         loading = true; error = nil
-        let place = selection
+        let place = selection, folder = currentFolderRef, revision = filesRevision
         task = Task { [weak self] in
             do {
+                try Task.checkCancellation()
                 let chosen = try await provider.playbackSource(for: entry)
                 var queue: [MediaSource] = []
-                for sibling in siblings { queue.append(sibling.url == entry.url ? chosen : try await provider.playbackSource(for: sibling)) }
+                for sibling in siblings {
+                    try Task.checkCancellation()
+                    queue.append(sibling.url == entry.url ? chosen : try await provider.playbackSource(for: sibling))
+                }
                 guard let self, !Task.isCancelled, self.selection == place else { return }
+                guard self.currentFolderRef == folder else { self.loading = false; return }
+                // Resolution can suspend. Recheck before changing the playlist or opening media.
+                if self.filesRevision != revision {
+                    guard let rows = self.playbackRows(for: entry, queue: siblings) else { self.loading = false; return }
+                    let retained = Set(rows)
+                    queue = zip(siblings, queue).compactMap { retained.contains($0.0) ? $0.1 : nil }
+                }
                 if !queue.isEmpty {
                     self.environment.playlist.load(sources: queue)
                     if let index = queue.firstIndex(where: { $0.url == chosen.url }) { self.environment.playlist.setCurrent(queue[index]) }
@@ -500,17 +545,28 @@ final class NASBrowserState: ObservableObject {
 
     /// Mounts (or reuses the mount of) a saved share, then lists the folder it names.
     func connect(_ share: FlayerSMBShare) {
+        guard !disconnectingShares.contains(share.id) else { return }
+        let previous = mountedShares[share.id]
         begin(.share(share.id))
         loading = true
         let mounter = environment.mounter
         task = Task { [weak self] in
             do {
-                let mount = try await mounter.mount(share.url, guest: share.guest)
-                guard let self, !Task.isCancelled else { return }
+                let mount: URL
+                if let previous { mount = previous } else { mount = try await mounter.mount(share.url, guest: share.guest) }
+                guard let self, !Task.isCancelled else {
+                    if previous == nil { try? await mounter.unmount(mount) }
+                    return
+                }
                 self.mountedShares[share.id] = mount
                 var folder = mount
                 for component in share.url.pathComponents.filter({ $0 != "/" }).dropFirst() { folder.appendPathComponent(component, isDirectory: true) }
-                if !FileManager.default.fileExists(atPath: folder.path) { folder = mount }
+                if folder != mount {
+                    let candidate = folder
+                    let exists = await Task.detached(priority: .userInitiated) { FileManager.default.fileExists(atPath: candidate.path) }.value
+                    guard !Task.isCancelled else { return }
+                    if !exists { folder = mount }
+                }
                 self.path = [Crumb(title: share.name, target: .folder(folder))]
                 self.loadFolder(folder)
                 self.refreshVolumes()
@@ -524,16 +580,19 @@ final class NASBrowserState: ObservableObject {
     }
 
     func disconnect(_ share: FlayerSMBShare) {
-        guard let mount = mountedShares.removeValue(forKey: share.id) else { return }
+        guard let mount = mountedShares[share.id], disconnectingShares.insert(share.id).inserted else { return }
         if selection == .share(share.id) { begin(nil) }
         let mounter = environment.mounter
         Task { [weak self] in
-            do { try await mounter.unmount(mount) } catch { self?.error = Self.message(error) }
+            defer { self?.disconnectingShares.remove(share.id) }
+            do { try await mounter.unmount(mount); self?.mountedShares.removeValue(forKey: share.id) }
+            catch { self?.error = Self.message(error) }
             self?.refreshVolumes()
         }
     }
 
     func activate(_ entry: NetworkShareEntry) {
+        guard isCurrentActionEntry(entry) else { return }
         if case .drive(let id)? = selection {
             guard let provider = drive(id) else { begin(nil); return }
             switch entry.kind {
@@ -542,7 +601,7 @@ final class NASBrowserState: ObservableObject {
                 let folder = RemoteDriveFolder(url: entry.url, itemID: entry.itemID)
                 path.append(Crumb(title: entry.name, target: .remote(folder)))
                 loadRemote(provider, folder)
-            case .media: playRemote(entry, provider: provider)
+            case .media: playQueue(entry, queue: nil, fromStart: false)
             case .subtitle: loadRemoteSubtitle(entry, provider: provider)
             }
             return
@@ -563,11 +622,16 @@ final class NASBrowserState: ObservableObject {
     /// the coordinator does not rescan the share folder on the main actor. A playlist
     /// file opens as it does from Finder: parsed into the queue (a .cue sheet stays media).
     func play(_ entry: NetworkShareEntry, queue given: [NetworkShareEntry]? = nil, fromStart: Bool = false) {
+        guard let rows = playbackRows(for: entry, queue: given) else { return }
+        playLocal(entry, queue: rows, fromStart: fromStart)
+    }
+
+    private func playLocal(_ entry: NetworkShareEntry, queue: [NetworkShareEntry], fromStart: Bool) {
         if PlaylistStore.isPlaylistFile(entry.url) {
             environment.open(FlayerExternalOpenService.request(forLocal: [entry.url]))
         } else {
             rememberPlaybackIdentity(for: entry, playedURL: entry.url)
-            let siblings = (given ?? files).filter { $0.kind == .media && !PlaylistStore.isPlaylistFile($0.url) }.map { MediaSource(url: $0.url) }
+            let siblings = queue.map { MediaSource(url: $0.url) }
             if !siblings.isEmpty {
                 environment.playlist.load(sources: siblings)
                 if let index = siblings.firstIndex(where: { $0.url == entry.url }) {
@@ -581,12 +645,17 @@ final class NASBrowserState: ObservableObject {
 
     /// Plays `entry` with `queue` (default: the listed siblings) as the queue, from the saved position or from the start.
     func playQueue(_ entry: NetworkShareEntry, queue: [NetworkShareEntry]?, fromStart: Bool) {
+        guard let rows = playbackRows(for: entry, queue: queue) else { return }
+        playValidatedQueue(entry, queue: rows, fromStart: fromStart)
+    }
+
+    private func playValidatedQueue(_ entry: NetworkShareEntry, queue: [NetworkShareEntry], fromStart: Bool) {
         if case .drive(let id)? = selection {
             guard let provider = drive(id) else { begin(nil); return }
             playRemote(entry, provider: provider, queue: queue, fromStart: fromStart)
         } else {
             guard entry.url.isFileURL else { return }
-            play(entry, queue: queue, fromStart: fromStart)
+            playLocal(entry, queue: queue, fromStart: fromStart)
         }
     }
 
@@ -606,9 +675,15 @@ final class NASBrowserState: ObservableObject {
             if !watchStates.isEmpty { watchStates = [:]; watchStatesRevision &+= 1; cachedSummary = nil }
         }
         let generation = navigationGeneration
+        let volumeKey: String
+        switch selection {
+        case .share(let id): volumeKey = mountedShares[id]?.standardizedFileURL.path ?? id.uuidString
+        case .volume(let mount): volumeKey = mount.standardizedFileURL.path
+        default: volumeKey = "volume"
+        }
         task = Task { [weak self] in
             do {
-                let entries = try await NetworkShareBrowser.list(folder)
+                let entries = try await NetworkShareBrowser.list(folder, volumeKey: volumeKey)
                 guard let self, !Task.isCancelled, self.navigationGeneration == generation else { return }
                 self.files = entries; self.loading = false; self.disconnected = false
                 self.lastListing = (key, entries)
@@ -919,8 +994,8 @@ final class NASBrowserState: ObservableObject {
             rebuildEntryOrders(entries)
             return entries
         }
-        if let arranged, arranged.input.filesRevision == filesRevision { return arranged.entries }
-        return []
+        // filesChanged either remaps a compatible order to this listing or discards it.
+        return arranged?.entries ?? []
     }
 
     /// The display order index of `entry` in the current arranged list (O(1), avoiding per-body `enumerated()` allocations).
@@ -1233,27 +1308,81 @@ final class NASBrowserState: ObservableObject {
             let id = DriveFileIdentity(entry: entry, stable: stable, source: folder.source)
             if seen.insert(id.cacheKey).inserted { identities.append(id) }
         }
+        // Drop retired keys even when there is no visible tile. A full navigation reset
+        // here would also orphan unchanged siblings still reading in the current folder.
+        services.pictures.retainFolderBatch(keeping: seen)
         guard !identities.isEmpty else { return }
         services.pictures.recordRememberedFailures(identities, known: known)
     }
 
-    /// The entries changed: drop what is no longer listed (selection, pictures, parsed names).
-    private func filesChanged() {
+    /// A lazy row can be evaluated with a captured pre-refresh value. Never recreate a model
+    /// for a removed row, or replace a new model with an older version of the same URL.
+    func listedEntry(for id: URL) -> NetworkShareEntry? {
+        listedOffsets[id].map { files[$0] }
+    }
+
+    /// Called only when the listing is replaced, never on a failed same-folder reload.
+    private func filesChanged(from previous: [NetworkShareEntry]) {
         filesRevision &+= 1
         cachedSummary = nil
         entryLibraryPaths = [:]
         entryStableURLs = [:]
         detailRefreshTask?.cancel(); detailRefreshTask = nil; detailRefreshSequence &+= 1
-        let valid = Set(files.map(\.id))
-        visibleEntryIDs.formIntersection(valid)
-        if let detail, !valid.contains(detail.entry.id) { self.detail = nil; self.armedDoubleClick = nil }
+        listedOffsets.removeAll(keepingCapacity: !files.isEmpty)
+        listedOffsets.reserveCapacity(files.count)
+        for (index, entry) in files.enumerated() where listedOffsets[entry.id] == nil {
+            listedOffsets[entry.id] = index
+        }
+        carryForwardArrangement(from: previous)
+        if !visibleEntryIDs.isEmpty { visibleEntryIDs.formIntersection(listedOffsets.keys) }
         pruneSelectionForCurrentFilter()
-        if let focusedID, !valid.contains(focusedID) { self.focusedID = nil }
-        for id in pictureModels.keys where !valid.contains(id) { pictureModels[id]?.disappear(); pictureModels[id] = nil }
-        for id in folderPictureModels.keys where !valid.contains(id) { folderPictureModels[id]?.disappear(); folderPictureModels[id] = nil }
-        for id in parsedNames.keys where !valid.contains(id) { parsedNames[id] = nil }
-        failedPictureIDs.formIntersection(valid)
+        if let focusedID, listedOffsets[focusedID] == nil { self.focusedID = nil }
+
+        let folder = currentFolderRef
+        for (id, model) in pictureModels {
+            if let entry = listedEntry(for: id), DriveItemKind(entry).isMedia, let folder,
+               let fresh = services?.listing.identity(for: entry, in: folder),
+               model.request.identity == fresh || model.request.identity.cacheKey == fresh.cacheKey {
+                continue
+            }
+            pictureModels[id] = nil
+            model.disappear()
+            failedPictureIDs.remove(id)
+        }
+        // Leave the browsing URL, focus and watch history alone; discard name-derived data
+        // only for rows whose name/kind changed or disappeared.
+        for old in previous {
+            if let fresh = listedEntry(for: old.id), old.name == fresh.name, old.kind == fresh.kind { continue }
+            folderPictureModels.removeValue(forKey: old.id)?.disappear()
+            parsedNames[old.id] = nil
+        }
+        if !failedPictureIDs.isEmpty { failedPictureIDs.formIntersection(listedOffsets.keys) }
         if failedPictures != failedPictureIDs.count { failedPictures = failedPictureIDs.count }
+        reconcileDetailAfterListingChange(from: previous)
+    }
+
+    /// Rebind a settled order without briefly emptying a large scroll view for a metadata-only
+    /// refresh. If the active sort value changed, show the new rows in their old positions only
+    /// until the normal off-main sort finishes; never present stale entries from another folder.
+    private func carryForwardArrangement(from previous: [NetworkShareEntry]) {
+        guard let old = arranged else { return }
+        guard !seeding, let folder = currentFolderRef, lastListing?.key == folder.url.absoluteString,
+              previous.count == files.count, listedOffsets.count == files.count else {
+            arranged = nil
+            return
+        }
+        var settled = old.input.filesRevision == (filesRevision &- 1)
+        for (a, b) in zip(previous, files) {
+            guard a.id == b.id, a.name == b.name, a.kind == b.kind else {
+                arranged = nil
+                return
+            }
+            if (old.input.sort.field == .modified && a.modified != b.modified)
+                || (old.input.sort.field == .size && a.size != b.size) { settled = false }
+        }
+        var input = old.input
+        if settled { input.filesRevision = filesRevision }
+        arranged = (input, old.entries.compactMap { listedEntry(for: $0.id) })
     }
 
     func pruneSelection(showsSubtitles: Bool = false) {
@@ -1432,7 +1561,9 @@ final class NASBrowserState: ObservableObject {
 
     /// The picture model of a video's tile or row, created when the tile first asks. Nil for anything that is not a video or audio file, or when
     /// the entry has no stable source. `order` is the position in the listing (the service starts visible requests in ascending order).
-    func pictureModel(for entry: NetworkShareEntry, order: Int) -> DriveTilePicture? {
+    func pictureModel(for requested: NetworkShareEntry, order: Int) -> DriveTilePicture? {
+        guard let entry = listedEntry(for: requested.id) else { return nil }
+        // filesChanged has already checked the retained model's image key against this listing.
         if let known = pictureModels[entry.id] { return known }
         let kind = DriveItemKind(entry)
         guard kind.isMedia else { return nil }
@@ -1452,10 +1583,14 @@ final class NASBrowserState: ObservableObject {
                 let key = PosterImageKey(path: picture.cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
                 if let hit = cache.image(for: key) { return hit }
                 let data = picture.imageData
-                guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+                guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value,
+                      !Task.isCancelled else { return nil }
                 let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
                 cache.insert(image, cost: decoded.cost, for: key)
                 return image
+            }, isCurrent: { [weak self] model in
+                // A URL and even the same image key can disappear and return in one render.
+                self?.pictureModels[entryID] === model
             }, changed: { [weak self] next in
                 let failed: Bool
                 switch next {
@@ -1550,6 +1685,11 @@ final class NASBrowserState: ObservableObject {
             return nil
         }()
         guard let match else { return }
+        // A delayed playback notification for an older version must not retry/clear its successor.
+        if let current = listedEntry(for: match.entryID), let folder = currentFolderRef {
+            guard let identity = services.listing.identity(for: current, in: folder),
+                  identity == match.identity || identity.cacheKey == match.identity.cacheKey else { return }
+        }
         let tile = pictureModels[match.entryID]
         let cached = services.pictures.cachedState(for: match.identity)
         let tileHasPicture: Bool = {
@@ -1596,10 +1736,13 @@ final class NASBrowserState: ObservableObject {
     // Clicks and selection
 
     /// The media entries of the shown (ordered, filtered) list: what a range selection runs over.
-    private func selectableIDs(in ordered: [NetworkShareEntry]) -> [URL] { ordered.filter { DriveItemKind($0).isMedia }.map(\.id) }
+    private func selectableIDs(in ordered: [NetworkShareEntry]) -> [URL] {
+        ordered.compactMap { $0.kind == .media && isCurrentActionEntry($0) ? $0.id : nil }
+    }
 
     /// A click on an item: the rule of spec 2.5 decides, this does it.
     func click(_ entry: NetworkShareEntry, command: Bool, shift: Bool, clickCount: Int, in ordered: [NetworkShareEntry], mediaIsOpen: Bool, fromMouse: Bool = false) {
+        guard isCurrentActionEntry(entry) else { return }
         let kind = DriveItemKind(entry)
         let action = DriveClickRule.action(kind: kind, command: command, shift: shift, clickCount: clickCount,
                                            hasDetailPage: openDetail != nil, mediaIsOpen: mediaIsOpen)
@@ -1625,15 +1768,14 @@ final class NASBrowserState: ObservableObject {
 
     /// The selected entries in the order shown.
     func selectedEntries(in ordered: [NetworkShareEntry]) -> [NetworkShareEntry] {
-        let ids = Set(itemSelection.ordered(in: ordered.map(\.id)))
-        return ordered.filter { ids.contains($0.id) }
+        ordered.filter { itemSelection.contains($0.id) && $0.kind == .media && isCurrentActionEntry($0) }
     }
 
     // Playing
 
     /// 播放所选: the selection becomes the queue in listing order and the first video opens.
     func playSelection(in ordered: [NetworkShareEntry]) {
-        let chosen = selectedEntries(in: ordered).filter { $0.kind == .media }
+        let chosen = selectedEntries(in: ordered)
         guard let first = chosen.first else { return }
         itemSelection.clear()
         playQueue(first, queue: chosen, fromStart: false)
@@ -1641,8 +1783,9 @@ final class NASBrowserState: ObservableObject {
 
     /// 从头播放.
     func playFromStart(_ entry: NetworkShareEntry, queue: [NetworkShareEntry]? = nil) {
+        guard let rows = playbackRows(for: entry, queue: queue) else { return }
         itemSelection.clear()
-        playQueue(entry, queue: queue, fromStart: true)
+        playValidatedQueue(entry, queue: rows, fromStart: true)
     }
 
     // Marking
@@ -1650,12 +1793,15 @@ final class NASBrowserState: ObservableObject {
     /// 标记为已看 / 未看 for videos: one call through the seam. Nothing happens with history off (the controls are disabled and the store refuses).
     func mark(_ entries: [NetworkShareEntry], watched: Bool) {
         guard recordsHistory(), let services, let folder = currentFolderRef else { return }
-        let sources = DriveMarkRules.markable(entries).compactMap { services.listing.stableSource(for: $0, in: folder) }
-        guard !sources.isEmpty else { return }
+        let targets = DriveMarkRules.markable(entries).filter { isCurrentActionEntry($0) }
+        guard !targets.isEmpty else { return }
         let generation = navigationGeneration
         Task { [weak self] in
+            guard let self, self.navigationGeneration == generation, self.currentFolderRef == folder, self.recordsHistory() else { return }
+            let sources = targets.compactMap { self.isCurrentActionEntry($0) ? services.listing.stableSource(for: $0, in: folder) : nil }
+            guard !sources.isEmpty else { return }
             let result = await services.watch.setWatched(sources, watched: watched)
-            guard let self, !result.historyOff else { return }
+            guard !result.historyOff else { return }
             if result.marked.isEmpty {
                 if !result.notMarked.isEmpty { self.onMarkRefused?() }
                 return
@@ -1666,20 +1812,30 @@ final class NASBrowserState: ObservableObject {
         }
     }
 
-    /// 标记为已看 / 未看 from a drive detail row (current folder or discovered sibling/unit folder).
-    /// Uses the discovered entry's own `stableSource` when provided and notifies the open detail page to
-    /// re-read discovered files' watch states strictly from the local store without listing the drive again (S2).
-    func markDetailEntry(_ entry: NetworkShareEntry, stableSource: MediaSource?, watched: Bool) {
-        guard recordsHistory(), let services, let folder = currentFolderRef else { return }
-        guard DriveMarkRules.markable([entry]).isEmpty == false else { return }
-        let source = stableSource ?? services.listing.stableSource(for: entry, in: folder)
-        guard let source else { return }
+    /// 标记为已看 / 未看 from a drive detail row or header (current folder, captured binding folder, or discovered unit).
+    /// Uses `capturedFolder` (when provided by the detail binding) before falling back to `currentFolderRef`, and reports
+    /// every refusal via `onMarkRefused` ("无法更新观看状态") instead of returning silently (070-decision §6).
+    func markDetailEntry(_ entry: NetworkShareEntry, in capturedFolder: DriveFolderRef? = nil, stableSource: MediaSource?, watched: Bool) {
+        guard recordsHistory(), let services else {
+            onMarkRefused?()
+            return
+        }
+        guard DriveMarkRules.markable([entry]).isEmpty == false else {
+            onMarkRefused?()
+            return
+        }
+        let folder = capturedFolder ?? currentFolderRef
+        let source = stableSource ?? folder.flatMap { services.listing.stableSource(for: entry, in: $0) }
+        guard let source else {
+            onMarkRefused?()
+            return
+        }
         let generation = navigationGeneration
         Task { [weak self] in
             let result = await services.watch.setWatched([source], watched: watched)
-            guard let self, !result.historyOff else { return }
-            if result.marked.isEmpty {
-                if !result.notMarked.isEmpty { self.onMarkRefused?() }
+            guard let self else { return }
+            if result.historyOff || result.marked.isEmpty {
+                self.onMarkRefused?()
                 return
             }
             guard self.navigationGeneration == generation else { return }
@@ -1689,28 +1845,34 @@ final class NASBrowserState: ObservableObject {
     }
 
     func markSelection(in ordered: [NetworkShareEntry], watched: Bool) {
-        mark(selectedEntries(in: ordered), watched: watched)
+        let targets = selectedEntries(in: ordered)
+        guard !targets.isEmpty else { return }
+        mark(targets, watched: watched)
         itemSelection.clear()
     }
 
     /// 将文件夹内全部标记为已看 / 未看 for a folder of the list: its direct videos (not its subfolders), listed through the seam.
     func markVideos(inFolder entry: NetworkShareEntry, watched: Bool) {
-        guard recordsHistory(), let services, let folder = currentFolderRef, entry.kind == .folder else { return }
+        guard recordsHistory(), let services, let folder = currentFolderRef,
+              entry.kind == .folder, isCurrentActionEntry(entry) else { return }
         let child = folder.child(entry)
         let generation = navigationGeneration
         Task { [weak self] in
-            guard let listed = try? await services.listing.list(child) else { return }
+            guard let self else { return }
+            @MainActor func stillCurrent() -> Bool {
+                self.navigationGeneration == generation && self.currentFolderRef == folder && self.isCurrentActionEntry(entry)
+            }
+            guard stillCurrent(), self.recordsHistory(),
+                  let listed = try? await services.listing.list(child), stillCurrent(), self.recordsHistory() else { return }
             let sources = DriveMarkRules.markable(listed).compactMap { services.listing.stableSource(for: $0, in: child) }
             guard !sources.isEmpty else { return }
             let result = await services.watch.setWatched(sources, watched: watched)
-            guard let self, !result.historyOff else { return }
+            guard stillCurrent(), !result.historyOff else { return }
             if result.marked.isEmpty && !result.notMarked.isEmpty {
                 self.onMarkRefused?()
                 return
             }
-            if !result.marked.isEmpty, self.navigationGeneration == generation {
-                self.refreshWatchStates()
-            }
+            if !result.marked.isEmpty { self.refreshWatchStates() }
             if !result.marked.isEmpty || result.notMarked.isEmpty {
                 let allWatched = watched && result.notMarked.isEmpty && result.marked.count == sources.count
                 self.folderFacts[entry.url] = DriveFolderFacts(videoCount: sources.count, allWatched: allWatched)
@@ -1728,7 +1890,7 @@ final class NASBrowserState: ObservableObject {
     private func markTargets(in ordered: [NetworkShareEntry]) -> [NetworkShareEntry] {
         if let detail { return [detail.entry] }
         if !itemSelection.isEmpty { return selectedEntries(in: ordered) }
-        return ordered.filter { $0.id == focusedID && DriveItemKind($0).isMedia }
+        return ordered.filter { $0.id == focusedID && $0.kind == .media && isCurrentActionEntry($0) }
     }
 
     func markFromMenu(in ordered: [NetworkShareEntry]) {
@@ -1976,11 +2138,19 @@ struct NASAddWebDAVForm: View {
     @StateObject private var address: FlayerLocal<String>
     @StateObject private var userName = FlayerLocal("")
     @StateObject private var password = FlayerLocal("")
+    /// The offline-prefetch grant switch (spec 4.1): off unless the person turns it on.
+    @StateObject private var allowsOffline: FlayerLocal<Bool>
 
     init(state: NASBrowserState, store: FlayerPreferencesStore, draft: NASBrowserState.WebDAVDraft, showsTitle: Bool = true) {
         self.state = state; self.store = store; self.draft = draft; self.showsTitle = showsTitle
         _name = StateObject(wrappedValue: FlayerLocal(draft.name))
         _address = StateObject(wrappedValue: FlayerLocal(draft.address))
+        _allowsOffline = StateObject(wrappedValue: FlayerLocal(draft.allowsOffline))
+    }
+
+    private var offlineState: OfflineGrantRules.FormState {
+        OfflineGrantRules.formState(offlineOn: store.value.allowsLocal(.offlinePrefetch), isPikPak: draft.isPikPak,
+                                    address: address.value, userName: userName.value)
     }
 
     var body: some View {
@@ -1990,6 +2160,7 @@ struct NASAddWebDAVForm: View {
             FlayerTextField(placeholder: FL("服务器地址，例如 https://dav.example.com/dav"), text: $address.value, symbol: "network")
             FlayerTextField(placeholder: draft.isPikPak ? FL("WebDAV 用户名") : FL("用户名（匿名服务器留空）"), text: $userName.value, symbol: "person")
             FlayerTextField(placeholder: draft.isPikPak ? FL("WebDAV 密码") : FL("密码"), text: $password.value, symbol: "key", secure: true, onSubmit: submit)
+            offlineGrantRow
             Text(draft.isPikPak
                  ? FL("用户名和密码是在 PikPak → WebDAV → 添加客户端 里为 Flayer 单独创建的，不是账号密码。PikPak 可能只对会员开放 WebDAV；地址必须使用 https。")
                  : FL("AList / OpenList、rclone serve webdav、pCloud、Yandex 和坚果云等 WebDAV 服务都可以。密码只保存在钥匙串中；公网地址必须使用 https。"))
@@ -2004,12 +2175,48 @@ struct NASAddWebDAVForm: View {
         }
     }
 
+    /// The grant switch and what it says (spec 4.1): there only while offline prefetch is on, never for PikPak; disabled and off with its reason
+    /// when the address cannot be exported from.
+    @ViewBuilder private var offlineGrantRow: some View {
+        let offline = offlineState
+        if offline != .absent {
+            let usable = offline == .available
+            let title = FL("允许把整个文件存到本机（离线预取）")
+            if usable {
+                FlayerToggleRow(title: title, isOn: $allowsOffline.value)
+            } else {
+                // Only the switch is unavailable. Keep its explanation readable, including under Increase Contrast.
+                HStack(spacing: FlayerSpace.md) {
+                    FlayerShortText(text: title, style: .body)
+                        .foregroundStyle(FlayerPalette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: FlayerSpace.sm)
+                    Toggle(title, isOn: .constant(false))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(FlayerPalette.accent)
+                        .disabled(true).accessibilityLabel(title)
+                }
+                .padding(.vertical, FlayerSpace.xs)
+            }
+            Text(usable ? FL("只在你为某部剧打开离线预取后才会下载。只用于你自己的服务器。") : FL("离线预取需要 https 地址。"))
+                .flayerFont(.cardCaption).foregroundStyle(usable ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warningText))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func submit() {
         guard !address.value.isEmpty, !state.loading else { return }
         // The typed password stays in the form until the server accepts it (success closes the form).
-        let store = self.store
+        let store = self.store, state = self.state
+        let wantsGrant = OfflineGrantRules.formWantsGrant(isOn: allowsOffline.value, state: offlineState)
         state.submitWebDAV(name: name.value, address: address.value, userName: userName.value, password: password.value,
-                           save: { server in store.value.webDAVServers.append(server) })
+                           save: { server in
+            store.value.webDAVServers.append(server)
+            // The server stays when the grant cannot be written; the person is told on the player window.
+            guard wantsGrant else { return }
+            do { try store.setOfflineExportPermission(.clearPersonalFileExport, for: server) }
+            catch { state.notify(FL("无法保存离线预取设置：\(verbatim: OfflineGrantRules.reason(error))")) }
+        })
     }
 }
 
@@ -2050,11 +2257,19 @@ struct NASAddShareForm: View {
 
 /// 网络 › NAS 与媒体服务器: signed-in servers, saved shares and progress sync.
 struct NASSettingsSection: View {
-    @Bindable private var store = FlayerPreferencesStore.shared
+    @Bindable private var store: FlayerPreferencesStore
     @StateObject private var status = FlayerLocal<String?>(nil)
+    /// The reason an offline-prefetch switch could not be saved, per server (spec 4.2).
+    @StateObject private var offlineErrors = FlayerLocal<[UUID: String]>([:])
     /// The drives the app has registered, as (id, name); tests and snapshots pass their own.
-    var registeredDrives: () -> [(id: String, title: String)] = {
-        RemoteDriveRegistry.live.providers.filter { $0.availability != .hidden }.map { (id: $0.id, title: $0.displayName) }
+    var registeredDrives: () -> [(id: String, title: String)]
+
+    @MainActor init(store: FlayerPreferencesStore? = nil,
+                    registeredDrives: @escaping () -> [(id: String, title: String)] = {
+                        RemoteDriveRegistry.live.providers.filter { $0.availability != .hidden }.map { (id: $0.id, title: $0.displayName) }
+                    }) {
+        self._store = Bindable(wrappedValue: store ?? .shared)
+        self.registeredDrives = registeredDrives
     }
 
     private var frameRows: [DriveFrameReadingRows.Row] {
@@ -2083,29 +2298,71 @@ struct NASSettingsSection: View {
                         Text(verbatim: share.url.absoluteString).settingsCaption()
                     }
                     Spacer()
-                    Button(FL("移除")) { store.value.smbShares.removeAll { $0.id == share.id } }
+                    SettingsButton(FL("移除")) { store.value.smbShares.removeAll { $0.id == share.id } }
                 }
             }
             ForEach(store.value.webDAVServers) { server in
                 HStack {
                     VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(server.name)
+                        Text(server.name).flayerLayoutProbe("nas.webdav.parent.\(server.id)")
                         Text(verbatim: server.baseURL.absoluteString).settingsCaption()
                     }
                     Spacer()
-                    Button(FL("移除")) { removeWebDAV(server) }
+                    SettingsButton(FL("移除")) { removeWebDAV(server) }
                 }
+                offlineRow(server)
             }
             ForEach(frameRows) { row in
                 Toggle(FL("读取 \(verbatim: row.title) 的视频画面"),
                        isOn: Binding(get: { store.value.readsDriveFrames(driveID: row.id) }, set: { store.value.setReadsDriveFrames($0, driveID: row.id) }))
             }
             if !frameRows.isEmpty {
-                SettingsNote(text: FL("仅用于「NAS 与媒体库」中的网盘文件夹：为每个视频读取一帧画面，每个视频最多读取 12 MB，按流量计费的网络上不读取。浏览时读取的画面保存在应用缓存中，最多保留 30 天（上限 200 MB）；关闭播放历史时不保存；清除播放历史或已下载的海报时会一并删除。"))
+                SettingsNote(text: FL("仅用于“NAS 与媒体库”中的网盘文件夹：为每个视频读取一帧画面，每个视频最多读取 12 MB，按流量计费的网络上不读取。浏览时读取的画面保存在应用缓存中，最多保留 30 天（上限 200 MB）；关闭播放历史时不保存；清除播放历史或已下载的海报时会一并删除。"))
             }
             Toggle(FL("向媒体服务器同步播放进度"), isOn: $store.value.mediaServerReportProgress)
             if let text = status.value { SettingsNote(text: text) }
             SettingsNote(text: FL("Jellyfin / Emby 的访问令牌和 WebDAV 密码只保存在钥匙串中，播放时只通过请求头发送；SMB 密码由 macOS 管理，Flayer 不保存。"))
+        }
+    }
+
+    /// 离线预取 under a saved server (spec 4.2): a switch for the grant, its caption, and the reason when saving failed. Absent while offline
+    /// prefetch is off and for PikPak; disabled and off, with the https note, when the address cannot be exported from.
+    @ViewBuilder private func offlineRow(_ server: FlayerWebDAVServer) -> some View {
+        let granted = store.offlineExportPermission(for: server) == .clearPersonalFileExport
+        switch OfflineGrantRules.rowState(offlineOn: store.value.allowsLocal(.offlinePrefetch), server: server, isGranted: granted) {
+        case .absent:
+            EmptyView()
+        case .switchRow(let isOn):
+            VodSettingsIndent {
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                    Toggle(isOn: Binding(get: { isOn }, set: { setOfflineGrant($0, for: server) })) {
+                        Text(FL("离线预取")).flayerLayoutProbe("nas.webdav.offline.\(server.id)")
+                        Text(FL("关闭后不再存新的集，已存到本机的不会删除。")).settingsCaption()
+                    }
+                    if let message = offlineErrors.value[server.id] {
+                        Text(message).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        case .needsHTTPS:
+            VodSettingsIndent {
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                    Toggle(FL("离线预取"), isOn: .constant(false)).disabled(true)
+                    Text(FL("离线预取需要 https 地址。")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func setOfflineGrant(_ on: Bool, for server: FlayerWebDAVServer) {
+        do {
+            try store.setOfflineExportPermission(on ? .clearPersonalFileExport : .playbackOnly, for: server)
+            offlineErrors.value[server.id] = nil
+        } catch {
+            offlineErrors.value[server.id] = FL("无法保存离线预取设置：\(verbatim: OfflineGrantRules.reason(error))")
         }
     }
 

@@ -14,11 +14,13 @@ extension FlayerRenderSurfaces {
 
     static func homeStage(_ env: FlayerRenderEnv, _ scene: FlayerRenderHomeFixture.Scene, whiteHero: Bool = false, dropTargeted: Bool = false,
                           scrolled: Bool = false, recentsPage: Bool = false, launchProgress: Double? = nil, detail: DetailRequest? = nil,
+                          detailPoster: FlayerSnapshotContext.DetailPosterState? = nil,
                           configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
         guard let fixture = try? env.fixture.homeFixture() else { return FlayerRenderBuilt(view: NSView()) }
         fixture.reset()
         fixture.install(scene)
         fixture.session.ui.navigation.select(.home)   // the session is shared by every surface: start from the home page
+        FlayerPreferencesStore.shared.value.vodEnabled = false
         configure(fixture.session)
         FlayerRenderHome.prepare(fixture.session, whiteHero: whiteHero, keyArt: scene == .many, mixedRecents: scene == .mixedRecents)
         var detailFixture: TitleDetailFixture?
@@ -31,7 +33,7 @@ extension FlayerRenderSurfaces {
         pin(videoLayer(env), in: root)
         let session = fixture.session
         let context = FlayerSnapshotContext(standInGlass: true, legacyMaterials: env.options.legacyMaterials, launchProgress: launchProgress,
-                                            homeScrolled: scrolled, dropTargeted: dropTargeted, homeRecentsPage: recentsPage)
+                                            homeScrolled: scrolled, dropTargeted: dropTargeted, homeRecentsPage: recentsPage, detailPoster: detailPoster)
         let chrome = NSHostingView(rootView: AnyView(PlayerChromeView(session: session)
             .environment(\.flayerKeyboardFocus, session.ui.keyboardFocus)
             .flayerTextScaleRoot()
@@ -63,14 +65,13 @@ extension FlayerRenderSurfaces {
             built.notes.append("Empty library on first launch with the v2 online poster matching notice shown above the opening actions.")
             return built
         },
-        .init(name: "home-first-launch-wrap", group: "home", size: CGSize(width: 968, height: 720)) { env in
+        .init(name: "home-first-launch-wrap", group: "home", size: narrow700) { env in
             var built = homeStage(env, .first)
-            built.notes.append("A 968 pt window, the narrowest one with the sidebar: the caption of one action card wraps to two lines; the three cards keep one height.")
+            built.notes.append("A 700 pt window: the Chinese URL caption wraps to two lines; all three cards stay in one row and share the same height.")
             return built
         },
         .init(name: "home-action-cards-wrap", group: "home", size: CGSize(width: 640, height: 220)) { env in
-            // The real captions fit on one line at every window width in this font, so the wrapping case is built from a
-            // fixture caption (not a user-visible string): the three cards must still share one height.
+            // A separate fixture caption (not a user-visible string) exercises equal heights independently of the language.
             let cards = FlayerEqualHeightRow(spacing: FlayerMetrics.homeCardRowGap) {
                 FlayerActionCard(symbol: "folder", title: "Open", caption: "Short caption", layout: .vertical, fillsHeight: true) {}
                 FlayerActionCard(symbol: "link", title: "Paste", caption: "A caption long enough that it has to wrap onto a second line in a card this narrow", layout: .vertical, fillsHeight: true) {}
@@ -107,9 +108,9 @@ extension FlayerRenderSurfaces {
             built.notes.append("The drag-over state over the stacked hero; the line is centred in the window's content and sits on an opaque capsule.")
             return built
         },
-        .init(name: "home-strip-3", group: "home", size: CGSize(width: 1068, height: 720)) { env in
+        .init(name: "home-strip-3", group: "home", size: CGSize(width: FlayerMetrics.homeContinueStripBreakpoint + FlayerFit.SidebarMaximum.home, height: 720)) { env in
             var built = homeStage(env, .many)
-            built.notes.append("A 860 pt content column: the Up Next strip shows three posters, each with a one-line caption.")
+            built.notes.append("Even the widest sidebar leaves 860 pt for the content: the Up Next strip shows three posters, each with a one-line caption.")
             return built
         },
         .init(name: "home-strip-4", group: "home", size: CGSize(width: 1208, height: 720)) { env in
@@ -155,10 +156,10 @@ extension FlayerRenderSurfaces {
         .init(name: "home-tile-menu", group: "home", size: CGSize(width: 760, height: 420)) { env in
             var built = FlayerRenderBuilt(view: env.host(HomeMenuGallery().flayerTextScaleRoot()))
             // A real menu is as wide as its longest item: the stand-ins are too, and wrap onto a second row (taller picture) when the
-            // four do not fit side by side in 760 pt.
+            // five do not fit side by side in 760 pt.
             let rows = HomeMenuGallery.rowCount(available: 760)
             if rows > 1 { built.size = CGSize(width: 760, height: 420 + CGFloat(rows - 1) * 300) }
-            built.notes.append("The context menu cannot be opened offscreen: this lists what it holds for four kinds of title, each as wide as its longest item (the real menu is an NSMenu and sizes itself).")
+            built.notes.append("The context menu cannot be opened offscreen: this lists what it holds for five kinds of title (a title matched by hand offers the restore item like one with a chosen picture), each as wide as its longest item (the real menu is an NSMenu and sizes itself).")
             return built
         },
         .init(name: "match-dialog-results", group: "home") { env in
@@ -211,7 +212,7 @@ enum HomeMatchFixture {
     }
 }
 
-/// What the tile menu holds for four kinds of title, drawn as lists in the surface style.
+/// What the tile menu holds for five kinds of title, drawn as lists in the surface style.
 private struct HomeMenuGallery: View {
     private struct Case {
         let name: String
@@ -227,11 +228,14 @@ private struct HomeMenuGallery: View {
                          caption: .year(2021), canReveal: local)
     }
 
+    private static let menuCount = 5
+
     private let cases = [
         Case(name: "Unfinished title on this Mac", title: title("a", unfinished: true, local: true), userPoster: false),
         Case(name: "Finished title on this Mac", title: title("b", unfinished: false, local: true), userPoster: false),
         Case(name: "Title with a poster the user chose", title: title("c", unfinished: false, local: true), userPoster: true),
         Case(name: "Title on a remote drive", title: title("d", unfinished: true, local: false), userPoster: false),
+        Case(name: "Title matched by hand", title: { var matched = title("e", unfinished: false, local: true); matched.isUserLocked = true; return matched }(), userPoster: false),
     ]
 
     /// The width of the stand-in menu: as wide as the longest item and its padding, at least the 150 pt of the Chinese menus.
@@ -241,12 +245,12 @@ private struct HomeMenuGallery: View {
         return max(150, ceil(widest) + FlayerSpace.control * 2 + FlayerSpace.xs * 2 + 2)
     }
 
-    /// How many rows the four menus take in `available` points (each a menu wide, `xl` apart, `xl` of margin each side).
+    /// How many rows the five menus take in `available` points (each a menu wide, `xl` apart, `xl` of margin each side).
     static func rowCount(available: CGFloat) -> Int {
         let width = menuWidth()
         let usable = available - FlayerSpace.xl * 2
         let perRow = max(Int((usable + FlayerSpace.xl) / (width + FlayerSpace.xl)), 1)
-        return (4 + perRow - 1) / perRow
+        return (menuCount + perRow - 1) / perRow
     }
 
     var body: some View {
@@ -256,7 +260,7 @@ private struct HomeMenuGallery: View {
                 VStack(alignment: .leading, spacing: FlayerSpace.sm) {
                     Text(item.name).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textTertiary).fixedSize(horizontal: false, vertical: true)
                     VStack(alignment: .leading, spacing: 0) {
-                        let groups = HomeTitleAction.groups(for: item.title, hasUserPoster: item.userPoster)
+                        let groups = HomeArt(source: item.userPoster ? .user : nil).menuGroups(for: item.title, canAddToSeries: false)
                         ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                             if index > 0 { Rectangle().fill(FlayerPalette.hairline).frame(height: 1).padding(.vertical, FlayerSpace.xs) }
                             ForEach(group) { action in

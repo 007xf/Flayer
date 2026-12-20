@@ -39,8 +39,7 @@ struct HomeTile: View {
             }
             .background(HomeMenuAnchorView(anchor: anchor))
             .contextMenu {
-                HomeTitleMenu(title: title, hasUserPoster: art.hasUserPoster,
-                              canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
+                HomeTitleMenu(groups: art.menuGroups(for: title, home: home)) { perform($0, title) }
             }
             .onKeyPress(keys: [.return], phases: .down) { press in
                 if HomePosterRule.outcome(on: .wallTile, press.modifiers.contains(.command) ? .commandReturn : .returnKey) == .play {
@@ -51,8 +50,7 @@ struct HomeTile: View {
                 return .handled
             }
             .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
-                anchor.popUp(title, hasUserPoster: art.hasUserPoster,
-                             canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home)) { perform($0, title) }
+                anchor.popUp(actions: art.menuGroups(for: title, home: home)) { perform($0, title) }
                 return .handled
             }
         }

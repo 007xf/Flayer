@@ -62,30 +62,31 @@ extension FlayerRenderSurfaces {
             }
         },
         .init(name: "dialog-recording-video", group: "dialog") { env in
-            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordVideo, baseName: "Alpine Trail 4K", folder: env.fixture.work, finish: { _ in }) }
+            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordVideo, baseName: "Alpine Trail 4K", folder: FlayerRenderPath.media, finish: { _ in }) }
         },
         .init(name: "dialog-recording-audio", group: "dialog") { env in
-            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordAudio, baseName: "Alpine Trail 4K", folder: env.fixture.work, finish: { _ in }) }
+            dialog(env, width: FlayerMetrics.dialogWidth) { FlayerRecordingDialog(purpose: .recordAudio, baseName: "Alpine Trail 4K", folder: FlayerRenderPath.media, finish: { _ in }) }
         },
         .init(name: "dialog-snapshot", group: "dialog") { env in
             dialog(env, width: FlayerMetrics.dialogWidth) {
-                FlayerSnapshotDialog(renderedDisplay: false, fileName: "Alpine Trail 4K 0-18-42.png", folder: env.fixture.work, includeSubtitles: true, finish: { _ in })
+                FlayerSnapshotDialog(renderedDisplay: false, fileName: "Alpine Trail 4K 0-18-42.png", folder: FlayerRenderPath.media, includeSubtitles: true, finish: { _ in })
             }
         },
         .init(name: "dialog-snapshot-display", group: "dialog") { env in
             dialog(env, width: FlayerMetrics.dialogWidth) {
-                FlayerSnapshotDialog(renderedDisplay: true, fileName: "Alpine Trail 4K 0-18-42.png", folder: env.fixture.work, includeSubtitles: true, finish: { _ in })
+                FlayerSnapshotDialog(renderedDisplay: true, fileName: "Alpine Trail 4K 0-18-42.png", folder: FlayerRenderPath.media, includeSubtitles: true, finish: { _ in })
             }
         },
         .init(name: "dialog-frame-export", group: "dialog") { env in
-            dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerFrameExportDialog(duration: 2650, position: 1122, folder: env.fixture.work, finish: { _ in }) }
+            dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerFrameExportDialog(duration: 2650, position: 1122, folder: FlayerRenderPath.media, finish: { _ in }) }
         },
         .init(name: "dialog-timeline", group: "dialog") { env in
-            dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerTimelineDialog(initial: Array(env.fixture.recentFiles.prefix(3)), finish: { _ in }) }
+            let clips = FlayerRenderFixture.recentTitles.prefix(3).map { FlayerRenderPath.media.appendingPathComponent($0.file, isDirectory: false) }
+            return dialog(env, width: FlayerMetrics.dialogWideWidth) { FlayerTimelineDialog(initial: clips, finish: { _ in }) }
         },
         .init(name: "dialog-subtitle-timing", group: "dialog") { env in
             dialog(env, width: FlayerMetrics.dialogWideWidth) {
-                FlayerSubtitleTimingDialog(destination: env.fixture.work.appendingPathComponent("Alpine Trail 4K.retimed.srt"), finish: { _ in })
+                FlayerSubtitleTimingDialog(destination: FlayerRenderPath.media.appendingPathComponent("Alpine Trail 4K.retimed.srt"), finish: { _ in })
             }
         },
         .init(name: "dialog-skip-ranges", group: "dialog") { env in

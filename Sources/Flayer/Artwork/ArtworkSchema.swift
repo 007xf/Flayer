@@ -43,4 +43,38 @@ public enum ArtworkSchema {
     );
     CREATE INDEX IF NOT EXISTS idx_artwork_used ON artwork(last_used_at);
     """
+
+    /// Additive 0.7.0 table storing sticky per-(anchor_key, season) split/merge decisions (070-decision §1).
+    /// Added in place without bumping `version` (stays 3) so 0.6.2 still opens the database cleanly.
+    public static let seriesUnitDecisionSchema = """
+    CREATE TABLE IF NOT EXISTS series_unit_decision (
+        anchor_key TEXT NOT NULL,
+        season INTEGER NOT NULL,
+        decision TEXT NOT NULL,
+        provider TEXT,
+        provider_id TEXT,
+        media TEXT,
+        matched_title TEXT,
+        matched_year INTEGER,
+        user_locked INTEGER NOT NULL DEFAULT 0,
+        decided_at REAL NOT NULL,
+        PRIMARY KEY (anchor_key, season)
+    );
+    """
+
+    /// Additive 0.7.0 side table storing TMDB film collection membership and negative "checked, no collection" rows (070-decision §5).
+    /// Keyed `(provider, media, member_id)` with no `user_version` bump (stays 3) so 0.6.2 still opens the database cleanly.
+    public static let filmCollectionMemberSchema = """
+    CREATE TABLE IF NOT EXISTS film_collection_member (
+        provider TEXT NOT NULL,
+        media TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL DEFAULT '',
+        collection_name TEXT NOT NULL DEFAULT '',
+        release_date TEXT NOT NULL DEFAULT '',
+        checked_at REAL NOT NULL,
+        PRIMARY KEY (provider, media, member_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_film_collection_id ON film_collection_member(provider, media, collection_id);
+    """
 }

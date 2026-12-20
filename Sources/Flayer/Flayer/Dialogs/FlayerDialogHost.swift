@@ -263,14 +263,23 @@ struct FlayerDialogFrame<Content: View>: View {
     }
 }
 
-/// A validation or status message under a field: the warning token with a leading symbol.
+/// A validation warning by default; neutral status messages have no warning glyph or colour.
 struct FlayerFormMessage: View {
+    enum Tone { case warning, info }
     let text: String
+    var tone: Tone = .warning
+
+    var symbol: String { tone == .info ? "info.circle" : "exclamationmark.triangle.fill" }
+
     var body: some View {
         Label {
-            Text(text).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
+            Text(text)
+                .foregroundStyle(tone == .info ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warningText))
+                .fixedSize(horizontal: false, vertical: true)
         } icon: {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+            Image(systemName: symbol)
+                .foregroundStyle(tone == .info ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warning))
+                .accessibilityHidden(true)
         }
         .flayerFont(.cardCaption)
     }

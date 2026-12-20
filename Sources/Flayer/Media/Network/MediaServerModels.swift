@@ -90,6 +90,7 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
     public let played: Bool
     public let primaryImageTag: String?
     public let seriesName: String?
+    public let seriesID: String?
     public let indexNumber: Int?
     public let parentIndexNumber: Int?
     public let productionYear: Int?
@@ -98,7 +99,7 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", type = "Type", isFolder = "IsFolder", collectionType = "CollectionType"
-        case runTimeTicks = "RunTimeTicks", userData = "UserData", imageTags = "ImageTags", seriesName = "SeriesName"
+        case runTimeTicks = "RunTimeTicks", userData = "UserData", imageTags = "ImageTags", seriesName = "SeriesName", seriesID = "SeriesId"
         case indexNumber = "IndexNumber", parentIndexNumber = "ParentIndexNumber", productionYear = "ProductionYear"
         case genres = "Genres"
     }
@@ -120,6 +121,8 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
         played = user?.Played ?? false
         primaryImageTag = (try? c.decodeIfPresent([String: String].self, forKey: .imageTags))?["Primary"]
         seriesName = try? c.decodeIfPresent(String.self, forKey: .seriesName)
+        let owner = try? c.decodeIfPresent(String.self, forKey: .seriesID)
+        seriesID = type == "Episode" ? owner.flatMap { MediaServerAccount.isSafeIdentifier($0) ? $0 : nil } : nil
         indexNumber = try? c.decodeIfPresent(Int.self, forKey: .indexNumber)
         parentIndexNumber = try? c.decodeIfPresent(Int.self, forKey: .parentIndexNumber)
         productionYear = try? c.decodeIfPresent(Int.self, forKey: .productionYear)
@@ -171,15 +174,20 @@ public struct MediaServerItemRef: Hashable, Sendable {
     public let id: String
     public let title: String
     public let startSeconds: Double?
+    public let seriesID: String?
     /// The item's genres, for picture-effect selection (an animation genre selects the anime chain).
     public let genres: [String]
 
     public init(id: String, title: String, startSeconds: Double? = nil, genres: [String] = []) {
+        self.init(id: id, title: title, startSeconds: startSeconds, genres: genres, seriesID: nil)
+    }
+    public init(id: String, title: String, startSeconds: Double? = nil, genres: [String] = [], seriesID: String?) {
+        self.seriesID = seriesID.flatMap { MediaServerAccount.isSafeIdentifier($0) ? $0 : nil }
         self.id = id; self.title = title; self.startSeconds = startSeconds; self.genres = genres
     }
 
     public init(_ item: MediaServerItem) {
-        self.init(id: item.id, title: item.displayTitle, startSeconds: item.resumeSeconds, genres: item.genres)
+        self.init(id: item.id, title: item.displayTitle, startSeconds: item.resumeSeconds, genres: item.genres, seriesID: item.seriesID)
     }
 }
 

@@ -518,6 +518,8 @@ struct RemoteCacheHandoffPriorityTests {
         host.releaseAll()
         let relayChunk2Arrival = try #require(await arrivals.next())
         #expect(relayChunk2Arrival.range == "bytes=\(4 * Self.mib)-\(8 * Self.mib - 1)")
+        #expect(!host.arrivedRanges.contains { $0.hasPrefix("bytes=\(64 * Self.kib)-") },
+                "Relay's first 4 MiB request must complete without a retry from byte 65536")
         #expect(try await seekTask.value == payload.subdata(in: seekOffset..<(seekOffset + Self.mib)))
         #expect(try await relayTask.value == payload.subdata(in: 0..<(8 * Self.mib)))
         await cache.release(playerLocal)
@@ -592,6 +594,8 @@ struct RemoteCacheHandoffPriorityTests {
         sidecarPermit.release()
         let relayChunk2 = try #require(await arrivals.next())
         #expect(relayChunk2.range == "bytes=\(4 * Self.mib)-\(8 * Self.mib - 1)")
+        #expect(!host.arrivedRanges.contains { $0.hasPrefix("bytes=\(64 * Self.kib)-") },
+                "Relay's first 4 MiB request must complete without a retry from byte 65536")
         host.setGateBodyAfterFirstChunk(false)
         host.releaseAll()
         #expect(try await relayTask.value == payload.subdata(in: 0..<(8 * Self.mib)))
@@ -599,6 +603,156 @@ struct RemoteCacheHandoffPriorityTests {
         playerClient.close()
         await cache.release(playerLocal)
         await cache.release(relayLocal)
+    }
+
+    private enum HookWaitEvent: Sendable, Equatable, CustomStringConvertible {
+        case reachedHook
+        case clientEnded(String)
+
+        var description: String {
+            switch self {
+            case .reachedHook: "reachedHook"
+            case .clientEnded(let reason): "clientEnded(\(reason))"
+            }
+        }
+    }
+
+    @Test func gatedStreamingHostDoesNotPublishArrivalBeforeHeldBodyIsRegistered() async throws {
+        let payload = RemoteCacheWiringTests.payload(0xD203, count: 256 * Self.kib)
+        let hookEvents = AsyncStream<HookWaitEvent>.makeStream()
+        defer { hookEvents.continuation.finish() }
+        let allowRegister = DispatchSemaphore(value: 0)
+        let unblocked = OSAllocatedUnfairLock(initialState: false)
+        let unblockRegister: @Sendable () -> Void = {
+            if unblocked.withLock({ let was = $0; $0 = true; return !was }) {
+                allowRegister.signal()
+            }
+        }
+        let targetRange = "bytes=0-\(payload.count - 1)"
+        let host = GatedStreamingHost(
+            files: ["/movie.mkv": payload],
+            etags: ["/movie.mkv": "\"gate-order-a\""],
+            beforeRegisterHeldBody: { arrival in
+                guard arrival.range == targetRange else { return }
+                hookEvents.continuation.yield(.reachedHook)
+                allowRegister.wait()
+            }
+        )
+        defer { host.stop() }
+        defer { unblockRegister() }
+        let base = try await host.start()
+        let url = base.appendingPathComponent("movie.mkv")
+
+        var arrivals = host.arrivals.makeAsyncIterator()
+        var hookIter = hookEvents.stream.makeAsyncIterator()
+        host.setGateHeaders(false)
+        host.setGateBodyAfterFirstChunk(true)
+
+        let clientTask = Task<Void, Never> {
+            defer { hookEvents.continuation.finish() }
+            do {
+                let client = try await LoopbackStreamClient.open(url, range: targetRange)
+                defer { client.close() }
+                _ = try await client.readExactly(payload.count)
+                hookEvents.continuation.yield(.clientEnded("client read full body without reaching beforeRegisterHeldBody"))
+            } catch {
+                hookEvents.continuation.yield(.clientEnded("client failed before reaching beforeRegisterHeldBody: \(error)"))
+            }
+        }
+        defer { clientTask.cancel() }
+
+        let hookEvent = try #require(await hookIter.next(),
+                                     "Hook event stream ended before host reached beforeRegisterHeldBody")
+        try #require(hookEvent == .reachedHook, "Host did not reach beforeRegisterHeldBody: \(hookEvent)")
+        #expect(host.arrivedRanges == [targetRange],
+                "rangesLog must still record arrivals before heldBodies[id] registration")
+
+        // Close arrivalStream while handle is still blocked before registering heldBodies[id].
+        host.stop()
+        let earlyArrival = await arrivals.next()
+        #expect(earlyArrival == nil, "No arrival may be published before heldBodies[id] is registered")
+
+        unblockRegister()
+        clientTask.cancel()
+        await clientTask.value
+    }
+
+    @Test func gatedStreamingHostSendsFirstChunkBeforeRegistrationAndImmediateReleaseDeliversFullBody() async throws {
+        let payload = RemoteCacheWiringTests.payload(0xD204, count: 256 * Self.kib)
+        let hookEvents = AsyncStream<HookWaitEvent>.makeStream()
+        defer { hookEvents.continuation.finish() }
+        let firstChunkStream = AsyncStream<Result<(Int, Data), Error>>.makeStream()
+        defer { firstChunkStream.continuation.finish() }
+        let allowRegister = DispatchSemaphore(value: 0)
+        let unblocked = OSAllocatedUnfairLock(initialState: false)
+        let unblockRegister: @Sendable () -> Void = {
+            if unblocked.withLock({ let was = $0; $0 = true; return !was }) {
+                allowRegister.signal()
+            }
+        }
+        let targetRange = "bytes=0-\(payload.count - 1)"
+        let host = GatedStreamingHost(
+            files: ["/movie.mkv": payload],
+            etags: ["/movie.mkv": "\"gate-order-b1\""],
+            beforeRegisterHeldBody: { arrival in
+                guard arrival.range == targetRange else { return }
+                hookEvents.continuation.yield(.reachedHook)
+                allowRegister.wait()
+            }
+        )
+        defer { host.stop() }
+        defer { unblockRegister() }
+        let base = try await host.start()
+        let url = base.appendingPathComponent("movie.mkv")
+
+        var arrivals = host.arrivals.makeAsyncIterator()
+        var hookIter = hookEvents.stream.makeAsyncIterator()
+        var firstChunkIter = firstChunkStream.stream.makeAsyncIterator()
+        host.setGateHeaders(false)
+        host.setGateBodyAfterFirstChunk(true)
+
+        let clientTask = Task<Data, Error> {
+            defer {
+                firstChunkStream.continuation.finish()
+                hookEvents.continuation.finish()
+            }
+            do {
+                let client = try await LoopbackStreamClient.open(url, range: targetRange)
+                defer { client.close() }
+                let first = try await client.readExactly(64 * Self.kib)
+                firstChunkStream.continuation.yield(.success((client.status, first)))
+                let remainder = try await client.readExactly(payload.count - 64 * Self.kib)
+                hookEvents.continuation.yield(.clientEnded("client read full body without reaching beforeRegisterHeldBody"))
+                return remainder
+            } catch {
+                firstChunkStream.continuation.yield(.failure(error))
+                hookEvents.continuation.yield(.clientEnded("client failed before reaching beforeRegisterHeldBody: \(error)"))
+                throw error
+            }
+        }
+        defer { clientTask.cancel() }
+
+        // Host is paused right before registering heldBodies[id]; head + first 64 KiB must already be on the wire.
+        let hookEvent = try #require(await hookIter.next(),
+                                     "Hook event stream ended before host reached beforeRegisterHeldBody")
+        try #require(hookEvent == .reachedHook, "Host did not reach beforeRegisterHeldBody: \(hookEvent)")
+
+        let firstChunkResult = try #require(
+            await firstChunkIter.next(),
+            "Client ended before delivering the first 64 KiB while host was blocked at beforeRegisterHeldBody"
+        )
+        let (status, first64K) = try firstChunkResult.get()
+        #expect(status == 206)
+        #expect(first64K == payload.subdata(in: 0..<(64 * Self.kib)))
+
+        // Allow registration + arrival publication, then immediately release the body.
+        unblockRegister()
+        let arrival = try #require(await arrivals.next())
+        #expect(arrival.range == targetRange)
+        host.releaseBody(arrival.id)
+
+        let remainder = try await clientTask.value
+        #expect(first64K + remainder == payload)
     }
 
     @Test func permitEvictionOrderAndUnregisterCancelsGraceImmediately() async throws {
@@ -1056,7 +1210,7 @@ struct RemoteCacheHandoffPriorityTests {
         #expect(w2Part1 + r2 == payload.subdata(in: win2Offset..<(win2Offset + 256 * Self.kib + 3 * Self.mib)))
         #expect(elapsed < .seconds(10), "Two live windows must play concurrently without hitting a 20 s suspension stall")
         let log = drive.snapshotRequests()
-        #expect(log.count == 2, "Both windows must continue on their original two connections (got \(log.count))")
+        try #require(log.count == 2, "Both windows must continue on their original two connections (got \(log.count))")
         #expect(log[0].start == 0 && log[1].start == Int64(win2Offset))
     }
 
@@ -1928,11 +2082,12 @@ struct RemoteCacheHandoffPriorityTests {
     }
 
     private static func waitUntil(_ condition: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw URLError(.timedOut) }
-            await Task.yield()
+        for _ in 0..<3_000 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
+        if condition() { return }
+        throw URLError(.timedOut)
     }
 
     private final class MutableClock: @unchecked Sendable {
@@ -2374,6 +2529,7 @@ struct RemoteCacheHandoffPriorityTests {
 
         private let files: [String: Data]
         private let etags: [String: String]
+        private let beforeRegisterHeldBody: (@Sendable (Arrival) -> Void)?
         private let queue = DispatchQueue(label: "Flayer.Tests.GatedStreamingHost")
         private let lock = NSLock()
         private var listener: NWListener?
@@ -2383,15 +2539,18 @@ struct RemoteCacheHandoffPriorityTests {
         private var connections: [ObjectIdentifier: NWConnection] = [:]
         private var heldHeaders: [UUID: HeldHeader] = [:]
         private var heldBodies: [UUID: HeldBody] = [:]
+        private var releaseAllGeneration = 0
         private var rangesLog: [String] = []
         private let arrivalStream = AsyncStream.makeStream(of: Arrival.self)
 
         var arrivals: AsyncStream<Arrival> { arrivalStream.stream }
         var arrivedRanges: [String] { lock.withLock { rangesLog } }
 
-        init(files: [String: Data], etags: [String: String]) {
+        init(files: [String: Data], etags: [String: String],
+             beforeRegisterHeldBody: (@Sendable (Arrival) -> Void)? = nil) {
             self.files = files
             self.etags = etags
+            self.beforeRegisterHeldBody = beforeRegisterHeldBody
         }
 
         deinit { stop() }
@@ -2420,32 +2579,41 @@ struct RemoteCacheHandoffPriorityTests {
                 connections.removeAll()
                 heldHeaders.removeAll()
                 heldBodies.removeAll()
+                arrivalStream.continuation.finish()
                 return (active, open)
             }
-            arrivalStream.continuation.finish()
             active?.cancel()
             open.forEach { $0.cancel() }
         }
 
-        func releaseBody(_ id: UUID) {
+        func releaseBody(_ id: UUID, sourceLocation: SourceLocation = #_sourceLocation) {
             let held = lock.withLock { heldBodies.removeValue(forKey: id) }
-            guard let held else { return }
-            sendRemainingAndClose(held.remaining, on: held.connection)
+            guard let held else {
+                Issue.record("releaseBody called for unknown or already-released arrival \(id)",
+                             sourceLocation: sourceLocation)
+                return
+            }
+            queue.async { [self] in
+                sendRemainingAndClose(held.remaining, on: held.connection)
+            }
         }
 
         func releaseAll() {
             let (headers, bodies) = lock.withLock { () -> ([HeldHeader], [HeldBody]) in
+                releaseAllGeneration &+= 1
                 let h = Array(heldHeaders.values)
                 let b = Array(heldBodies.values)
                 heldHeaders.removeAll()
                 heldBodies.removeAll()
                 return (h, b)
             }
-            for item in headers {
-                sendRemainingAndClose(item.head + item.body, on: item.connection)
-            }
-            for item in bodies {
-                sendRemainingAndClose(item.remaining, on: item.connection)
+            queue.async { [self] in
+                for item in headers {
+                    sendRemainingAndClose(item.head + item.body, on: item.connection)
+                }
+                for item in bodies {
+                    sendRemainingAndClose(item.remaining, on: item.connection)
+                }
             }
         }
 
@@ -2494,23 +2662,38 @@ struct RemoteCacheHandoffPriorityTests {
                              "Content-Type: video/x-matroska\r\nConnection: close\r\n\r\n").utf8)
             let body = bytes.subdata(in: span)
             let id = UUID()
-            let (holdHeader, holdBody) = lock.withLock { () -> (Bool, Bool) in
+            let arrival = Arrival(id: id, path: request.path, range: rangeHeader)
+            let (holdHeader, holdBody, generation) = lock.withLock { () -> (Bool, Bool, Int) in
                 if let rangeHeader { rangesLog.append(rangeHeader) }
                 if gateHeaders {
-                    heldHeaders[id] = HeldHeader(connection: connection, head: head, body: body)
-                    return (true, false)
+                    if !stopped {
+                        heldHeaders[id] = HeldHeader(connection: connection, head: head, body: body)
+                        arrivalStream.continuation.yield(arrival)
+                    }
+                    return (true, false, releaseAllGeneration)
                 }
-                return (false, gateBodyAfterFirstChunk)
+                return (false, gateBodyAfterFirstChunk && body.count > 64 * 1024, releaseAllGeneration)
             }
-            arrivalStream.continuation.yield(Arrival(id: id, path: request.path, range: rangeHeader))
             if holdHeader { return }
-            if holdBody, body.count > 64 * 1024 {
-                let first = body.prefix(64 * 1024)
-                let rest = body.dropFirst(64 * 1024)
-                lock.withLock { heldBodies[id] = HeldBody(connection: connection, remaining: Data(rest)) }
-                connection.send(content: head + first, completion: .contentProcessed { _ in })
+            if holdBody {
+                let first = head + body.prefix(64 * 1024)
+                let remaining = Data(body.dropFirst(64 * 1024))
+                connection.send(content: first, completion: .contentProcessed { _ in })
+                beforeRegisterHeldBody?(arrival)
+                let releaseNow: Bool = lock.withLock {
+                    if stopped { return false }
+                    if releaseAllGeneration != generation { return true }
+                    heldBodies[id] = HeldBody(connection: connection, remaining: remaining)
+                    arrivalStream.continuation.yield(arrival)
+                    return false
+                }
+                if releaseNow {
+                    sendRemainingAndClose(remaining, on: connection)
+                    arrivalStream.continuation.yield(arrival)
+                }
             } else {
                 sendRemainingAndClose(head + body, on: connection)
+                arrivalStream.continuation.yield(arrival)
             }
         }
 

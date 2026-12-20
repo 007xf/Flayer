@@ -95,7 +95,15 @@ public enum PlaylistCodec {
     // MARK: Read
 
     public static func parse(url: URL) throws -> [PlaylistEntry] {
+        try parse(url: url, shareCodeLine: nil)
+    }
+
+    /// Only the launch path asks for separate codes. They never enter MediaSource or a stored playlist.
+    static func parse(url: URL, shareCodeLine: ((Int, String) -> Void)?) throws -> [PlaylistEntry] {
         guard let data = try? Data(contentsOf: url) else { throw PlaylistError.unreadable(url) }
+        if let shareCodeLine, url.isFileURL, let format = format(for: url), format == .m3u || format == .m3u8 {
+            return parseM3U(ClassicText.decodeText(data: data), sourceURL: url, shareCodeLine: shareCodeLine)
+        }
         return try parse(data: data, sourceURL: url)
     }
 
@@ -139,7 +147,8 @@ public enum PlaylistCodec {
 
     // MARK: M3U / M3U8
 
-    private static func parseM3U(_ rawText: String, sourceURL: URL?) -> [PlaylistEntry] {
+    private static func parseM3U(_ rawText: String, sourceURL: URL?,
+                                 shareCodeLine: ((Int, String) -> Void)? = nil) -> [PlaylistEntry] {
         let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         // A real HLS media/master playlist is itself a single streamable item,
         // not a list of media files (classic players forward it to the HLS demuxer).
@@ -157,7 +166,8 @@ public enum PlaylistCodec {
         var pendingReferer: String?
         var pendingHeaders: [String: String] = [:]
 
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (index, rawLine) in lines.enumerated() {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
             if line.hasPrefix("#EXTINF:") {
@@ -181,17 +191,26 @@ public enum PlaylistCodec {
                 }
             } else if line.hasPrefix("#") {
                 continue
-            } else if var source = makeSource(line, sourceURL: sourceURL) {
+            } else {
+                // Every location consumes these options, including a row declined by the hand-off guard.
+                defer {
+                    pendingTitle = nil
+                    pendingDuration = nil
+                    pendingUserAgent = nil
+                    pendingReferer = nil
+                    pendingHeaders = [:]
+                }
+                guard var source = makeSource(line, sourceURL: sourceURL) else { continue }
                 if let pendingTitle, !pendingTitle.isEmpty { source.title = ClassicText.resolve(pendingTitle) }
                 if let pendingUserAgent { source.userAgent = pendingUserAgent }
                 if let pendingReferer { source.referer = pendingReferer }
                 if !pendingHeaders.isEmpty { source.headers.merge(pendingHeaders) { _, new in new } }
+                if let shareCodeLine, !source.url.isFileURL, source.url.host?.lowercased() == HandoffRecogniser.shareHost,
+                   index + 1 < lines.count {
+                    let next = String(lines[index + 1])
+                    if HandoffRecogniser.isExtractionCodeLine(next) { shareCodeLine(entries.count, next) }
+                }
                 entries.append(PlaylistEntry(source: source, duration: pendingDuration))
-                pendingTitle = nil
-                pendingDuration = nil
-                pendingUserAgent = nil
-                pendingReferer = nil
-                pendingHeaders = [:]
             }
         }
         return entries
@@ -426,7 +445,15 @@ public enum PlaylistCodec {
 
     /// Builds a MediaSource from a playlist location (URL, absolute path,
     /// relative path or Windows path in a Windows-authored playlist).
+    /// A magnet link and a `.torrent` file are never a playlist source: the hand-off takes them (see `PlaylistHandoffGuard`).
     public static func makeSource(_ location: String, sourceURL: URL?) -> MediaSource? {
+        guard !PlaylistHandoffGuard.isRecognised(location: location),
+              let source = makeUnguardedSource(location, sourceURL: sourceURL),
+              !PlaylistHandoffGuard.isRecognised(source.url) else { return nil }
+        return source
+    }
+
+    private static func makeUnguardedSource(_ location: String, sourceURL: URL?) -> MediaSource? {
         var text = ClassicText.resolve(location).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if text.contains("://") {

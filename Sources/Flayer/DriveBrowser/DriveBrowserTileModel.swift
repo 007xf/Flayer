@@ -571,6 +571,7 @@ final class DriveTilePicture: ObservableObject {
     private let service: any DrivePictureService
     private let sleep: (Duration) async throws -> Void
     private let decode: @MainActor (DrivePicture) async -> NSImage?
+    private let isCurrent: @MainActor (DriveTilePicture) -> Bool
     private let changed: (DrivePictureState) -> Void
     /// The browser's slots in the service's queue (60): a tile past its stay-visible delay waits here when they are all taken.
     private let gate: DriveRequestGate?
@@ -582,7 +583,9 @@ final class DriveTilePicture: ObservableObject {
 
     init(request: DrivePictureRequest, service: any DrivePictureService, sleep: @escaping (Duration) async throws -> Void,
          decode: @escaping @MainActor (DrivePicture) async -> NSImage?, fixed: (state: DrivePictureState, image: NSImage?)? = nil,
+         isCurrent: @escaping @MainActor (DriveTilePicture) -> Bool = { _ in true },
          changed: @escaping (DrivePictureState) -> Void = { _ in }, gate: DriveRequestGate? = nil) {
+        self.isCurrent = isCurrent
         self.request = request; self.service = service; self.sleep = sleep; self.decode = decode; self.changed = changed; self.gate = gate
         if let fixed {
             state = fixed.state; image = fixed.image; isFixed = true
@@ -602,12 +605,15 @@ final class DriveTilePicture: ObservableObject {
     /// a provisional state (`.loading` or `.generated(.waitedTooLong)`) adopts a final cached state if the background
     /// read finished while off screen, otherwise subscribes after the stay-visible delay.
     func appear() {
+        guard isCurrent(self) else { return }
         isVisible = true
         guard task == nil, !isFixed else { return }
         let token = UUID()
         if state == .generated(.waitedTooLong),
            let cached = service.cachedState(for: request.identity), cached.isFinal {
             state = cached
+            guard isCurrent(self) else { return }
+            changed(cached)
         }
         if state.isFinal {
             if let failure = Self.countableFailure(in: state) {
@@ -703,14 +709,14 @@ final class DriveTilePicture: ObservableObject {
         // live:F4: never flicker back to `.loading` when re-subscribing to a tile already showing provisional generated.
         if next == .loading && state == .generated(.waitedTooLong) { return }
         if case .picture(let picture) = next { await show(picture, token: token) }
-        guard !Task.isCancelled, taskToken == token else { return }
+        guard !Task.isCancelled, taskToken == token, isCurrent(self) else { return }
         state = next
-        if next.isFinal { changed(next) }
+        if next.isFinal, isCurrent(self) { changed(next) }
     }
 
     private func show(_ picture: DrivePicture, token: UUID) async {
         let decoded = await decode(picture)
-        guard !Task.isCancelled, taskToken == token else { return }
+        guard !Task.isCancelled, taskToken == token, isCurrent(self) else { return }
         image = decoded
     }
 }

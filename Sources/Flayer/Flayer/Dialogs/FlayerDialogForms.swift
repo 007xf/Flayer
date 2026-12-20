@@ -126,7 +126,7 @@ struct FlayerRecordingDialog: View {
 
     var body: some View {
         let title = purpose == .recordAudio ? FL("录制音频") : purpose == .recordPackets ? FL("录制原始流") : FL("录制视频")
-        FlayerDialogFrame(title: title, symbol: "record.circle", message: FL("从当前位置开始录制，再次选择「停止录制」结束。"), confirmTitle: FL("开始录制"),
+        FlayerDialogFrame(title: title, symbol: "record.circle", message: FL("从当前位置开始录制，再次选择“停止录制”结束。"), confirmTitle: FL("开始录制"),
                           onCancel: { finish(nil) },
                           onConfirm: { finish(PlaybackRecordingRequest(destination: destination.value, format: format.value)) }) {
             FlayerDialogRow(label: FL("格式")) {

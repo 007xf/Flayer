@@ -83,6 +83,8 @@ struct FlayerUIOptions: Codable, Equatable {
     var quickSearchRightPane = true
     var quickSearchPreview = true
     var quickSearchLargeItems = false
+    /// The user dismissed the 影视 page's offer of the recommended features (the notice does not come back).
+    var vodPresetPromptDismissed = false
 
     init() {}
 
@@ -106,6 +108,7 @@ struct FlayerUIOptions: Codable, Equatable {
         windowOpacity = v(.windowOpacity, d.windowOpacity); customWindowSize = v(.customWindowSize, d.customWindowSize)
         quickSearchLeftPane = v(.quickSearchLeftPane, d.quickSearchLeftPane); quickSearchRightPane = v(.quickSearchRightPane, d.quickSearchRightPane)
         quickSearchPreview = v(.quickSearchPreview, d.quickSearchPreview); quickSearchLargeItems = v(.quickSearchLargeItems, d.quickSearchLargeItems)
+        vodPresetPromptDismissed = v(.vodPresetPromptDismissed, d.vodPresetPromptDismissed)
     }
 
     private static let key = "flayer.ui.options.v1"

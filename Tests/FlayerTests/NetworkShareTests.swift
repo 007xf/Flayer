@@ -32,6 +32,67 @@ struct NetworkShareTests {
         }
     }
 
+    @Test func coreIOSMBLeasesNeverUnmountBorrowedOrReplacedVolumesAndRetryBusy() async throws {
+        let pool = SMBMountLeasePool(), volume = URL(fileURLWithPath: "/synthetic-volume"), log = IOCount()
+        let stable: @Sendable (URL) -> String? = { _ in "mount-1" }
+        for owned in [false, true] {
+            let op: @Sendable () async throws -> SMBMountAcquisition = {
+                SMBMountAcquisition(volume: volume, stamp: "mount-1", created: owned)
+            }
+            let first = try await pool.acquire("alice", current: stable, operation: op)
+            let second = try await pool.acquire("alice", current: stable) { Issue.record("duplicate mount"); return try await op() }
+            try await pool.release(first, current: stable) { _ in await log.increment() }
+            #expect(await log.value == 0)
+            if owned {
+                await #expect(throws: POSIXError.self) {
+                    try await pool.release(second, current: stable) { _ in throw POSIXError(.EBUSY) }
+                }
+            }
+            try await pool.release(second, current: stable) { _ in await log.increment() }
+            #expect(await log.value == (owned ? 1 : 0))
+        }
+        let reference = try await pool.acquire("alice", current: stable) {
+            SMBMountAcquisition(volume: volume, stamp: "mount-1", created: true)
+        }
+        try await pool.release(reference, current: { _ in "replacement" }) { _ in await log.increment() }
+        #expect(await log.value == 1)
+        let a = URL(string: "smb://alice@fixture.test:445/Video")!
+        #expect(NetFSShareMounter.matches(a, request: URL(string: "smb://alice@fixture.test/video/sub")!, guest: false))
+        #expect(!NetFSShareMounter.matches(a, request: URL(string: "smb://alice@fixture.test:1445/video")!, guest: false))
+        #expect(!NetFSShareMounter.matches(a, request: URL(string: "smb://bob@fixture.test/video")!, guest: false))
+        #expect(!NetFSShareMounter.matches(a, request: a, guest: true))
+        #expect(!NetFSShareMounter.matches(a, request: URL(string: "smb://fixture.test/video")!, guest: false))
+    }
+    @Test func coreIORemoteMetadataCannotStatAnUnrelatedLocalPath() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([1,2,3]).write(to: root); defer { try? FileManager.default.removeItem(at: root) }
+        var url = URLComponents(); url.scheme = "https"; url.host = "fixture.invalid"; url.path = root.path
+        #expect(MediaProbe.localFileSize(for: root) == 3)
+        #expect(MediaProbe.localFileSize(for: try #require(url.url)) == nil)
+    }
+
+    private actor IOCount { var value = 0; func increment() { value += 1 } }
+    @Test func coreIOCancelledSMBNavigationDoesNotRunQueuedDirectoryCalls() async throws {
+        let gate = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
+        let key = UUID().uuidString, file = URL(fileURLWithPath: "/synthetic-volume/file")
+        let first = Task { try await NetworkShareBrowser.list(file, volumeKey: key) { _ in
+            started.signal(); _ = gate.wait(timeout: .now() + 3)
+            return []
+        } }
+        try #require(started.wait(timeout: .now() + 2) == .success)
+        let stale = (1...10).map { _ in Task {
+            try await NetworkShareBrowser.list(file, volumeKey: key) { _ in
+                Issue.record("cancelled directory read reached enumerator"); return []
+            }
+        } }
+        for task in stale { task.cancel() }
+        let latest = Task { try await NetworkShareBrowser.list(file, volumeKey: key) { _ in [] } }
+        for task in stale { await #expect(throws: CancellationError.self) { try await task.value } }
+        gate.signal()
+        #expect(try await first.value.isEmpty)
+        #expect(try await latest.value.isEmpty)
+    }
+
     @Test func netFSOptionsUseTheLiteralKeys() {
         let guest = NetFSShareMounter.openOptions(guest: true)
         #expect(guest.count == 2 && guest["UIOption"] as? String == "AllowUI" && guest["Guest"] as? Bool == true)

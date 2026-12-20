@@ -8,7 +8,7 @@ private actor ScriptedHelper: LiveToolRunning {
     private var outputs: [LiveToolOutput]
     private(set) var runs: [Run] = []
     init(_ outputs: [LiveToolOutput]) { self.outputs = outputs }
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         let list = arguments.firstIndex(of: "--batch-file").map { arguments[$0 + 1] }
         let urlLine = list.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let jar = arguments.firstIndex(of: "--cookies").map { arguments[$0 + 1] }
@@ -266,7 +266,7 @@ struct LinkFailureAndCookieTests {
         let library = MediaLibrary(databaseURL: directory.appendingPathComponent("library.sqlite"))
         let playlist = PlaylistStore(fileURL: directory.appendingPathComponent("playlist.json"), persistHistory: false)
         let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: false),
-                                               playlist: playlist, library: library, commandDefaults: .standard)
+                                               playlist: playlist, library: library, commandDefaults: TemporaryDefaults.make())
         defer { library.close() }
         let first = coordinator.generation
         let warning = BrowserCookieReadFailure.keychainAccess

@@ -84,6 +84,11 @@ struct TitleDetailScreen: View {
         !model.isFixture && HomeTitleActions.canAddToSeries(title, home: home)
     }
 
+    /// The tile is locked: a poster the user chose, or a hand match of the title or one of its units (0.7.0).
+    private var tileLocked: Bool {
+        title.isUserLocked || home.posters.cachedUpdate(for: title, pixelWidth: FlayerMetrics.posterPixelWidth)?.source == .user
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             wash.animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: sticky.value)
@@ -92,7 +97,14 @@ struct TitleDetailScreen: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: loadKey) { await model.run() }
+        .onReceive(model.$local) { page in
+            guard snapshot == nil, !model.isFixture else { return }
+            session.rememberOfflineSeries(page)
+        }
         .onDisappear { model.stop() }
+        // A merged-back unit's page was replaced by this one: the season it was is selected once the page has it. Read after the page
+        // changed (not from the publisher, which fires before the new value is stored).
+        .onChange(of: pendingSeasonID, initial: true) { _, id in applyPendingSeason(id) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refreshMissing() }
         }
@@ -140,14 +152,14 @@ struct TitleDetailScreen: View {
         let inner = layout.innerWidth
         let pres = cardPresentation
         let standaloneFilmMenu = !model.isFixture && model.drive == nil && title.kind == .film
-        let hasUserPoster = home.posters.cachedUpdate(for: title, pixelWidth: FlayerMetrics.posterPixelWidth)?.source == .user
+        let isLocked = tileLocked
         // The card is not lazy: its button row reports where it is, which decides the sticky title and button of the top row.
         VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
             if let failure = session.openFailure { ErrorCard(error: failure, session: session) }
             TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
                                 toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
                                 primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
-                                play: { model.play($0, session: session) },
+                                play: { TitleDetailOfflinePlay.play($0, model: model, session: session) },
                                 matchPoster: { HomeTitleActions(session: session).perform(.matchPoster, on: title) },
                                 presentation: pres,
                                 matchFilm: {
@@ -161,10 +173,12 @@ struct TitleDetailScreen: View {
                                 openRelatedStandalone: { unitKey in
                                     openRelatedStandalonePage(for: unitKey)
                                 },
-                                addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil)
+                                addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil,
+                                tileLocked: tileLocked,
+                                posterAction: { performPosterAction($0) }, toolsSession: session)
                 .contextMenu {
                     if standaloneFilmMenu {
-                        HomeTitleMenu(title: title, hasUserPoster: hasUserPoster, canAddToSeries: canAddToSeries) {
+                        HomeTitleMenu(groups: HomeTitleAction.groups(for: title, isLocked: isLocked, canAddToSeries: canAddToSeries)) {
                             HomeTitleActions(session: session).perform($0, on: title)
                         }
                     }
@@ -182,17 +196,116 @@ struct TitleDetailScreen: View {
         let primary = pres?.primary ?? self.primary
         let stickyTitle = TitleDetailCard.stickyTitle(presentation: pres, local: model.local)
         let continueReq = pres?.continueRequest ?? model.local.continueRequest
+        let backLabels = TitleDetailBackLabel.labels(from: page)
         let bar = HomeTopRow.DetailBar(
-            backTitle: page == .home ? FL("首页") : FL("最近播放"),
-            backLabel: page == .home ? FL("返回首页") : FL("返回最近播放"),
+            backTitle: backLabels.title,
+            backLabel: backLabels.label,
             back: { withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() } },
             stickyTitle: showsSticky ? stickyTitle : nil,
             play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) {
-                if let request = continueReq { model.play(request, session: session) }
+                if let request = continueReq { TitleDetailOfflinePlay.play(request, model: model, session: session) }
             } : nil)
         return HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
                           openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
+    }
+
+    // MARK: Poster menu
+
+    private func performPosterAction(_ action: TitleDetailPosterMenu.Action) {
+        let onUnitPage = model.local.splitUnitScope != nil
+        switch action {
+        case .play, .playFromStart:
+            break   // the card plays these itself
+        case .matchPoster:
+            if onUnitPage { presentUnitMatch() } else { HomeTitleActions(session: session).perform(.matchPoster, on: title) }
+        case .matchSeason:
+            presentUnitMatch()
+        case .matchRelated:
+            if let key = cardPresentation?.relatedUnitKey { presentRelatedSeriesMatch(for: key) }
+        case .matchFilm:
+            if let film = model.selectedFilm { TitleDetailFilmActions.presentMatch(for: film, model: model, session: session) }
+        case .chooseImage:
+            HomeTitleActions(session: session).perform(.chooseImage, on: title)
+        case .restoreAutomatic:
+            if onUnitPage { restoreUnit() } else { HomeTitleActions(session: session).perform(.restoreAutomatic, on: title) }
+        case .restoreSeason:
+            restoreUnit()
+        case .addToSeries:
+            HomeTitleActions(session: session).perform(.addToSeries, on: title)
+        }
+    }
+
+    /// `匹配本季…` (a folder season N, a split unit's related group) and `匹配海报…` on a split unit's own page: the season-scoped dialog.
+    private func presentUnitMatch() {
+        guard !model.isFixture, let context = model.unitMatchContext() else { return }
+        let isUnitPage = model.local.splitUnitScope != nil
+        let unitKey = title.key
+        Task { @MainActor in
+            await HomeMatchDialog.presentForUnit(home: session.home, context: context, isUnitPage: isUnitPage,
+                                                 window: NSApp.keyWindow ?? NSApp.mainWindow) { candidate, isAnchor in
+                guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
+                // The unit's page may vanish from the library while the choice is written: the home page must not take that for a stale page.
+                if isUnitPage { session.ui.navigation.beginReplacingTitle() }
+                let result = await model.matchSelectedUnit(candidate, isAnchorCandidate: isAnchor)
+                switch result {
+                case .failure(let error):
+                    session.ui.navigation.endReplacingTitle()
+                    return .failure(error)
+                case .success(let outcome):
+                    if isUnitPage { await leaveUnitPage(unitKey: unitKey, after: outcome) }
+                    return .success(())
+                }
+            }
+        }
+    }
+
+    /// `恢复本季自动识别`: gives the unit's hand match up. On a split unit's own page the unit goes back into its anchor.
+    private func restoreUnit() {
+        guard !model.isFixture, session.home.preferences.value.persistHistory else { return }
+        let isUnitPage = model.local.splitUnitScope != nil
+        let unitKey = title.key
+        Task { @MainActor in
+            if isUnitPage { session.ui.navigation.beginReplacingTitle() }
+            switch await model.restoreSelectedUnit() {
+            case .failure(let error):
+                session.ui.navigation.endReplacingTitle()
+                session.ui.showOSD(error.message, symbol: "exclamationmark.triangle")
+            case .success(let outcome): if isUnitPage { await leaveUnitPage(unitKey: unitKey, after: outcome) }
+            }
+        }
+    }
+
+    /// A split unit's own page is gone once the unit is merged back: the anchor's page takes its place on the navigation stack with the
+    /// unit's season selected (the back pill still returns to where the user came from). A unit that stays split keeps its page.
+    private func leaveUnitPage(unitKey: String, after outcome: UnitMatchOutcome) async {
+        guard case .mergedIntoAnchor(let anchorKey, let season) = outcome else {
+            session.ui.navigation.endReplacingTitle()   // the unit stays split: its page stays
+            return
+        }
+        if session.home.model.model.title(forKey: anchorKey) == nil { await session.home.model.refreshAndWait() }
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) {
+            if session.home.model.model.title(forKey: anchorKey) != nil {
+                session.ui.navigation.replaceTitle(ifShowing: unitKey, with: anchorKey, selectingSeason: season)
+            } else {
+                // The anchor is not there to open: back to where the unit's page was opened from, if that page is still the one shown.
+                let showsUnit = session.ui.navigation.route.titleKey == unitKey
+                session.ui.navigation.endReplacingTitle()
+                if showsUnit { _ = session.ui.navigation.back() }
+            }
+        }
+    }
+
+    /// The group the pending season request of this page names, once the page has it.
+    private var pendingSeasonID: TitleDetailSeason.ID? {
+        guard let pending = session.ui.navigation.pendingSeason, pending.key == title.key else { return nil }
+        return TitleDetailModel.seasonID(forFolderSeason: pending.season, in: model.local)
+    }
+
+    private func applyPendingSeason(_ id: TitleDetailSeason.ID?) {
+        guard let id else { return }
+        _ = session.ui.navigation.takePendingSeason(for: title.key)
+        model.select(season: id)
     }
 
     private func presentRelatedSeriesMatch(for unitKey: String) {
@@ -338,6 +451,12 @@ struct TitleDetailCardView: View {
     var matchRelated: ((String) -> Void)? = nil
     var openRelatedStandalone: ((String) -> Void)? = nil
     var addToSeries: (() -> Void)? = nil
+    /// The tile is locked by the user (an image or a hand match): the poster menu offers 恢复自动海报.
+    var tileLocked = false
+    /// Runs a poster menu item other than the two play ones (the card plays those itself). Nil on pages that have no such items.
+    var posterAction: ((TitleDetailPosterMenu.Action) -> Void)? = nil
+    /// The session the "…" menu works on (the offline prefetch popover and the episode patterns window). Nil: the card has no such menu.
+    var toolsSession: FlayerSession? = nil
 
     @FocusState private var focus: Focus?
     @Bindable private var preferences = FlayerPreferencesStore.shared
@@ -369,6 +488,33 @@ struct TitleDetailCardView: View {
         return model.poster ?? model.backdrop
     }
 
+    /// What the header's primary button, 从头播放 and the poster play: one function (UI spec 3).
+    private var resumeTarget: TitleDetailCard.ResumeTarget {
+        TitleDetailCard.resumeTarget(local: local, presentation: presentation, primary: primary, isDrive: model.drive != nil,
+                                     selectedGroup: model.selectedSeason, selectedFilm: model.selectedFilm)
+    }
+
+    /// The one play function of the card: the header's buttons, the poster and the poster's menu all play through it.
+    private func playTarget(_ kind: TitleDetailCard.ResumeTarget.Play) {
+        if let request = resumeTarget.request(kind) { play(request) }
+    }
+
+    /// The poster is a button with a menu (UI spec 3).
+    private func poster(name: String) -> some View {
+        // Observe preferences so toggling persistHistory redraws the menu's artwork items at once.
+        let _ = preferences.value.persistHistory
+        let facts = TitleDetailPosterMenu.facts(model: model, presentation: presentation, primary: primary, tileLocked: tileLocked,
+                                                canAddToSeries: addToSeries != nil)
+        return TitleDetailPosterView(image: posterImage, width: TitleDetailLayout.posterWidth(compact: compact), target: resumeTarget,
+                                     pageTitle: name, groups: TitleDetailPosterMenu.groups(facts), play: { playTarget($0) }) { action in
+            switch action {
+            case .play: playTarget(.resume)
+            case .playFromStart: playTarget(.fromStart)
+            default: posterAction?(action)
+            }
+        }
+    }
+
     var body: some View {
         let pad = TitleDetailLayout.cardPadding(compact: compact)
         let eyebrow = presentation?.eyebrow
@@ -379,8 +525,7 @@ struct TitleDetailCardView: View {
         let cardA11y = presentation?.accessibilityLabel ?? (eyebrow.isEmpty ? name : name + ", " + eyebrow)
         ZStack(alignment: .leading) {
             HStack(alignment: compact ? .top : .center, spacing: TitleDetailLayout.cardGap(compact: compact)) {
-                HomePosterFace(image: posterImage, width: TitleDetailLayout.posterWidth(compact: compact), progress: nil, finished: false, shadow: .heroPoster)
-                    .accessibilityHidden(true)
+                poster(name: name)
                 texts(name: name, eyebrow: eyebrow)
             }
             .id(transitionKey)
@@ -522,79 +667,204 @@ struct TitleDetailCardView: View {
                           action: { if sticky.value != $0 { sticky.value = $0 } })
     }
 
+    /// The items of the "…" menu (library-tools 7.1); none when the card has no session or no condition holds.
+    private var toolItems: [TitleDetailToolsMenu.Item] {
+        guard let toolsSession else { return [] }
+        let preferences = (toolsSession.attachedPreferences ?? .shared).value
+        return TitleDetailToolsMenu.items(facts: TitleDetailToolsMenu.facts(
+            preferences: preferences, local: local, selected: model.selectedSeason, isDrive: model.drive != nil,
+            episodeURL: resumeTarget.targetFile?.url))
+    }
+
+    @ViewBuilder private var moreButton: some View {
+        let items = toolItems
+        if let toolsSession, !items.isEmpty {
+            TitleDetailMoreButton(session: toolsSession, items: items, local: local, target: resumeTarget.targetFile, group: model.selectedSeason)
+        }
+    }
+
     @ViewBuilder private var buttonRow: some View {
+        let target = resumeTarget
         if let drive = model.drive {
             // A drive item (spec 5.2, S5): when the active group contains the clicked file, target the
             // clicked file (`local.playbackFile`); use `presentation.targetFile` only for another group.
-            let target = TitleDetailCard.driveButtonTarget(
-                local: local,
-                presentation: presentation,
-                selectedGroup: model.selectedSeason,
-                selectedFilm: model.selectedFilm
-            )
-            let continueReq = target.continueRequest
-            let startReq = target.playFromStartRequest
             let targetFile = target.targetFile
-            let watched = targetFile?.watched == true
+            let watched = TitleDetailCard.isHeaderWatched(file: targetFile)
             let mark = DriveDetailText.markButton(watched: watched)
             // Observe preferences so toggling persistHistory redraws the marking button immediately.
             let _ = preferences.value.persistHistory
             let historyOn = drive.historyOn()
             DriveHeroButtons {
                 FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
-                    if let request = continueReq { play(request) }
+                    playTarget(.resume)
                 }
                 .focused($focus, equals: .primary)
-                .accessibilityLabel((target.usesGroupTarget ? presentation?.primaryAccessibilityLabel : nil) ?? primary.title)
+                .accessibilityLabel(target.primaryLabel)
             } second: {
                 if primary.showsFromStart {
                     FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
-                        if let request = startReq { play(request) }
+                        playTarget(.fromStart)
                     }
-                    .accessibilityLabel((target.usesGroupTarget ? presentation?.fromStartAccessibilityLabel : nil) ?? TitleDetailText.playFromStart)
+                    .accessibilityLabel(target.fromStartLabel)
                 }
             } third: {
-                FlayerCapsuleButton(title: mark.title, symbol: mark.symbol, style: .onImageSecondary, isEnabled: historyOn && targetFile != nil) {
-                    if let file = targetFile { drive.setWatched(file, !watched) }
+                HStack(spacing: FlayerSpace.control) {
+                    FlayerCapsuleButton(title: mark.title, symbol: mark.symbol, style: .onImageSecondary, isEnabled: historyOn && targetFile != nil) {
+                        if let file = targetFile { drive.setWatched(file, !watched) }
+                    }
+                    .help(historyOn ? "" : DriveDetailText.historyOffHelp)
+                    moreButton
                 }
-                .help(historyOn ? "" : DriveDetailText.historyOffHelp)
             }
         } else if let addToSeries {
-            let continueReq = presentation?.continueRequest ?? local.continueRequest
-            let startReq = presentation?.playFromStartRequest ?? local.playFromStartRequest
             DriveHeroButtons {
                 FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
-                    if let request = continueReq { play(request) }
+                    playTarget(.resume)
                 }
                 .focused($focus, equals: .primary)
-                .accessibilityLabel(presentation?.primaryAccessibilityLabel ?? primary.title)
+                .accessibilityLabel(target.primaryLabel)
             } second: {
                 if primary.showsFromStart {
                     FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
-                        if let request = startReq { play(request) }
+                        playTarget(.fromStart)
                     }
-                    .accessibilityLabel(presentation?.fromStartAccessibilityLabel ?? TitleDetailText.playFromStart)
+                    .accessibilityLabel(target.fromStartLabel)
                 }
             } third: {
-                FlayerCapsuleButton(title: FL("加入剧集…"), style: .onImageSecondary, action: addToSeries)
+                HStack(spacing: FlayerSpace.control) {
+                    FlayerCapsuleButton(title: FL("加入剧集…"), style: .onImageSecondary, action: addToSeries)
+                    moreButton
+                }
             }
-        } else {
-            let continueReq = presentation?.continueRequest ?? local.continueRequest
-            let startReq = presentation?.playFromStartRequest ?? local.playFromStartRequest
-            HomeHeroButtons {
+        } else if !toolItems.isEmpty {
+            // The "…" button follows the last button; it is the third slot of the row.
+            DriveHeroButtons {
                 FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
-                    if let request = continueReq { play(request) }
+                    playTarget(.resume)
                 }
                 .focused($focus, equals: .primary)
-                .accessibilityLabel(presentation?.primaryAccessibilityLabel ?? primary.title)
+                .accessibilityLabel(target.primaryLabel)
             } second: {
                 if primary.showsFromStart {
                     FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
-                        if let request = startReq { play(request) }
+                        playTarget(.fromStart)
                     }
-                    .accessibilityLabel(presentation?.fromStartAccessibilityLabel ?? TitleDetailText.playFromStart)
+                    .accessibilityLabel(target.fromStartLabel)
+                }
+            } third: {
+                moreButton
+            }
+        } else {
+            HomeHeroButtons {
+                FlayerCapsuleButton(title: primary.title, symbol: primary.symbol, style: .onImagePrimary, isEnabled: primary.isEnabled) {
+                    playTarget(.resume)
+                }
+                .focused($focus, equals: .primary)
+                .accessibilityLabel(target.primaryLabel)
+            } second: {
+                if primary.showsFromStart {
+                    FlayerCapsuleButton(title: TitleDetailText.playFromStart, style: .onImageSecondary, isEnabled: primary.isEnabled) {
+                        playTarget(.fromStart)
+                    }
+                    .accessibilityLabel(target.fromStartLabel)
                 }
             }
+        }
+    }
+}
+
+/// The "…" button at the end of the card's button row (library-tools 7.1): a round menu button of the on-image secondary look with the
+/// items of `TitleDetailToolsMenu`. 离线预取… opens the prefetch popover on the button; 检测片头片尾… opens the window of the patterns tool.
+struct TitleDetailMoreButton: View {
+    let session: FlayerSession
+    let items: [TitleDetailToolsMenu.Item]
+    let local: TitleDetailLocal
+    /// The episode the card plays next: the one the prefetch popover is about.
+    let target: TitleDetailFile?
+    let group: TitleDetailSeason.ID?
+
+    @StateObject private var popover = FlayerLocal(false)
+    @StateObject private var hovering = FlayerLocal(false)
+    @StateObject private var anchor = HomeMenuAnchor()
+    @FocusState private var focused: Bool
+    @Environment(\.flayerHoverOverride) private var hoverOverride
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    private var isHovering: Bool { hoverOverride ?? hovering.value }
+
+    var body: some View {
+        // A SwiftUI Menu flattens its label to the glyph and cannot carry the circle, so the button pops an AppKit menu up at itself
+        // (as the "…" button of the episode rows does).
+        Button {
+            anchor.popUp(sections: [items.map { item in HomeMenuAnchor.MenuItem(title: item.title, run: { run(item) }) }],
+                         onCancel: { focused = true })
+        } label: {
+            Image(systemName: "ellipsis").font(.flayerGlyph(FlayerGlyph.md, weight: .semibold))
+                .foregroundStyle(FlayerPalette.OnImage.text)
+                .frame(width: FlayerMetrics.capsuleHeight, height: FlayerMetrics.capsuleHeight)
+                .background(Circle().fill(isHovering ? FlayerPalette.OnImage.secondaryFillHover : FlayerPalette.OnImage.secondaryFill))
+                .overlay(Circle().strokeBorder(FlayerPalette.OnImage.secondaryStroke, lineWidth: FlayerMetrics.outlineWidth))
+                .contentShape(Circle())
+        }
+        .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
+        .focused($focused)
+        .background(HomeMenuAnchorView(anchor: anchor))
+        .onHover { hovering.value = $0 }
+        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isHovering)
+        .help(FL("更多"))
+        .accessibilityLabel(FL("更多"))
+        .popover(isPresented: anchor.popoverPresentation(
+            isPresented: $popover.value,
+            restoreFocus: { focused = true }
+        ), arrowEdge: .bottom) {
+            if let target {
+                OfflinePrefetchPopoverLive(session: session, title: local, target: target, close: { popover.value = false })
+                    .flayerFamilyRoot(.surface)
+            }
+        }
+        .onChange(of: (session.attachedPreferences ?? .shared).value.allowsLocal(.offlinePrefetch)) { _, allowed in
+            if !allowed { popover.value = false }
+        }
+    }
+
+    private func run(_ item: TitleDetailToolsMenu.Item) {
+        switch item {
+        case .offlinePrefetch: if target != nil { popover.value = true }
+        case .episodePatterns: EpisodePatternsPanel.present(session: session, title: local, group: group)
+        }
+    }
+}
+
+/// Playing from the title page when the episode has a copy on this Mac (library-tools 7.2): the copy opens in place of the address, which stays
+/// the identity of the play record. Only a current request can fall back; superseded or cancelled opens stop.
+@MainActor
+enum TitleDetailOfflinePlay {
+    /// The file of the page whose address (or alternate copy's address) the request names, with the id of its library row.
+    static func mediaID(of url: URL, in local: TitleDetailLocal, library: MediaLibrary? = nil) -> Int64? {
+        for file in local.files {
+            if file.url == url { return file.id > 0 ? file.id : library?.existingOfflineMediaID(for: url) }
+            if let alternate = file.alternateSources.first(where: { $0.url == url }) {
+                return alternate.id > 0 ? alternate.id : library?.existingOfflineMediaID(for: url)
+            }
+        }
+        return nil
+    }
+
+    /// Whether a stored copy is worth asking for: offline prefetch is on, and the address is inside a saved WebDAV server.
+    static func mayHaveCopy(of url: URL, preferences: FlayerPreferences) -> Bool {
+        preferences.allowsLocal(.offlinePrefetch) && OfflineGrantRules.server(containing: url, in: preferences.webDAVServers) != nil
+    }
+
+    @discardableResult
+    static func play(_ request: FlayerOpenRequest, model: TitleDetailModel, session: FlayerSession) -> Task<Void, Never>? {
+        guard case .url(let url) = request.source, !model.isFixture,
+              mayHaveCopy(of: url, preferences: (session.attachedPreferences ?? .shared).value),
+              let mediaID = mediaID(of: url, in: model.local, library: session.controller.library) else {
+            model.play(request, session: session)
+            return nil
+        }
+        return session.openTitleCopy(url, mediaID: mediaID, startTime: request.startTime) {
+            model.play(request, session: session)
         }
     }
 }

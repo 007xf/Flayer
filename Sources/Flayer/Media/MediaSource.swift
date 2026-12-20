@@ -79,6 +79,9 @@ public struct MediaMetadata: Hashable {
     public var audioTracks: [MediaTrack] = []
     public var subtitleTracks: [MediaTrack] = []
     public var chapters: [MediaChapter] = []
+    /// A failed chapter query also leaves an empty array. Only a successful query proves zero.
+    var didReadChapters = false
+    var probedChapterCount: Int? { didReadChapters || !chapters.isEmpty ? chapters.count : nil }
     public var container: String = ""
     public var fileSize: Int64 = 0
     public var creationDate: Date?

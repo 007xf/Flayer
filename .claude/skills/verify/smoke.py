@@ -569,6 +569,14 @@ class Smoke:
             self.cleanup_problems += 1
             emit(f"note: window frame preferences of {bundle_id} not fully restored: {'; '.join(problems)}")
 
+    def opengl_errors(self) -> list[str]:
+        """The OpenGL errors in the mpv log of the window step; empty when the app wrote no log."""
+        try:
+            text = self.mpv_log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        return [one_line(line, 200) for line in text.splitlines() if "[e]" in line and "OpenGL error" in line]
+
     def observe(self, process: subprocess.Popen, state_file: Path, launched: float) -> str:
         def read() -> dict | None:
             try:
@@ -604,6 +612,10 @@ class Smoke:
         frames = later.get("nativeRenderedFrames")
         if isinstance(frames, bool) or not isinstance(frames, (int, float)) or frames <= 0:
             raise StepFailure(f"mpv is playing but no frame reached the window (nativeRenderedFrames {frames!r})")
+        problems = self.opengl_errors()
+        if problems:
+            # A draw without a usable framebuffer still counts as a frame: the position advances over a black picture.
+            raise StepFailure(f"mpv reported {len(problems)} OpenGL errors, the picture may be black: {problems[0]}")
         if later.get("playlistCount") != 1:
             raise StepFailure(f"the queue holds {later.get('playlistCount')} items, expected 1")
         window_at = first.get("firstWindowTimestampUnix")

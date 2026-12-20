@@ -1,0 +1,26 @@
+extension FlayerRenderExpected {
+    static let vodPage: [String] = [
+        "vod-modes-search-first",
+        "vod-modes-narrow-640",
+        "vod-search-full",
+        "vod-search-streaming",
+        "vod-search-variant",
+        "vod-search-no-results-upcoming",
+        "vod-charts",
+        "vod-charts-posters",
+        "vod-charts-loading",
+        "vod-charts-failed",
+        "vod-charts-stale",
+        "vod-charts-narrow-640",
+        "vod-search-results-charts-link",
+        "vod-browse-grid",
+        "vod-browse-loading",
+        "vod-browse-empty",
+        "vod-browse-cooldown",
+        "vod-browse-error",
+        "vod-browse-narrow-640",
+        "vod-empty-first",
+        "vod-empty-no-usable-sources",
+        "vod-empty-first-no-import",
+    ]
+}

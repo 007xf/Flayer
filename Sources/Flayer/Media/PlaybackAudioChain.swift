@@ -2,7 +2,7 @@ import Foundation
 
 /// The labelled instances of the audio-effect feature (`AudioFilterChain`), written through the one composer:
 /// every change re-composes the whole `af` value (base graph of the existing producers, slots, then the
-/// instances in chain order) and writes it through `applyComposedAudioFilters`, the same gated path the
+/// instances in chain order) and writes it through `mutateAudioFilters`, the same gated path the
 /// other producers use. mpv keeps an entry whose label and arguments are unchanged, so a stateful instance survives a change to any
 /// other that comes after it in the chain. mpv also re-creates a stateful instance when the audio format reaching it changes (observed
 /// in lab report fu-40-meter; the mechanism is inferred from experiments, not read from mpv's source), which a write in front of it
@@ -25,59 +25,70 @@ import Foundation
 /// (the audio-effect controller, in a later stage) writes it again after a core is created, as the owners of the
 /// existing slots do.
 extension PlaybackCoordinator {
-    /// Sets or replaces one labelled instance (an empty graph removes it).
+    /// Stage after taking the same FIFO gate as every other af writer, then publish only on
+    /// native success. An older failure cannot roll back a more recent edit/transport reset.
+    func mutateAudioFilters<T>(_ edit: (inout AudioFilterChain, inout [String: String]) -> (T, Bool)) async throws -> T {
+        let token = generation, epoch = audioChainEpoch, originalCore = mpv
+        return try await audioFilterGate.run {
+            @MainActor func check() throws {
+                try Task.checkCancellation()
+                guard token == generation, epoch == audioChainEpoch, originalCore === mpv else { throw CancellationError() }
+            }
+            try check()
+            var chain = audioChain, slots = auxiliaryAudioFilters
+            let (result, write) = edit(&chain, &slots)
+            guard write else { return result }
+            if (model.engine == .mpv && originalCore != nil) || scriptedAudioFilterWrite != nil {
+                guard !currentAudioSettings.passthrough else {
+                    throw FlayerError(category: .unsupportedFormat, message: FL("音频直通时无法进行 PCM 音效处理"))
+                }
+                let filters = try advancedMedia.composedAudioFilters(base: currentAudioSettings, chain: chain, auxiliary: slots)
+                if let write = scriptedAudioFilterWrite { try await write(filters) }
+                else if let core = originalCore { try await core.setProperty("af", string: filters) }
+                // A cancelled caller must not undo an already successful write to this same
+                // live graph. Transport reset, however, owns the newer graph.
+                guard token == generation, epoch == audioChainEpoch, originalCore === mpv else { throw CancellationError() }
+            }
+            audioChain = chain
+            auxiliaryAudioFilters = slots
+            return result
+        }
+    }
+
     public func setAudioInstance(_ label: AudioChainLabel, graph: String) async throws {
-        let previous = audioChain[label]
-        audioChain.set(label, graph: graph)
-        do { try await applyComposedAudioFilters() }
-        catch { audioChain.restore(label, to: previous); throw error }
+        try await mutateAudioFilters { chain, _ in chain.set(label, graph: graph); return ((), true) }
     }
 
-    /// Removes one instance. A stateful instance in live playback is bypassed instead: removing a filter that
-    /// holds buffered audio makes mpv re-seek, which a live source cannot do (audio-08 section 5.3).
     @discardableResult
-    /// `live` defaults to whether the open source is a live stream.
     public func removeAudioInstance(_ label: AudioChainLabel, live: Bool? = nil) async throws -> AudioChainRemoval {
-        let previous = audioChain[label]
-        let result = audioChain.remove(label, live: live ?? (model.live != nil))
-        guard result != .notPresent else { return result }
-        do { try await applyComposedAudioFilters() }
-        catch { audioChain.restore(label, to: previous); throw error }
-        return result
+        try await mutateAudioFilters { chain, _ in
+            let result = chain.remove(label, live: live ?? (self.model.live != nil))
+            return (result, result != .notPresent)
+        }
     }
 
-    /// Several instances in one write: the controller's way to move from one plan to the next. The `af` value is composed once, so
-    /// mpv sees one change and keeps every entry whose label and text are unchanged. `force` writes even when nothing differs (a
-    /// new core, a new file). A failed write puts every touched label back. Returns what each removal did.
     @discardableResult
     func updateAudioInstances(set graphs: [AudioChainLabel: String], remove labels: [AudioChainLabel], live: Bool? = nil,
                               force: Bool = false) async throws -> [AudioChainLabel: AudioChainRemoval] {
-        let isLive = live ?? (model.live != nil)
-        var previous: [AudioChainLabel: AudioChainInstance?] = [:]
-        for label in Set(graphs.keys).union(labels) { previous[label] = audioChain[label] }
-        let before = audioChain
-        var removals: [AudioChainLabel: AudioChainRemoval] = [:]
-        for label in labels { removals[label] = audioChain.remove(label, live: isLive) }
-        for (label, graph) in graphs { audioChain.set(label, graph: graph) }
-        guard force || audioChain != before else { return removals }
-        do { try await applyComposedAudioFilters() }
-        catch {
-            for (label, instance) in previous { audioChain.restore(label, to: instance) }
-            throw error
+        try await mutateAudioFilters { chain, _ in
+            let before = chain
+            var removals: [AudioChainLabel: AudioChainRemoval] = [:]
+            for label in labels { removals[label] = chain.remove(label, live: live ?? (self.model.live != nil)) }
+            for (label, graph) in graphs { chain.set(label, graph: graph) }
+            return (removals, force || chain != before)
         }
-        return removals
     }
 
-    /// Forgets every instance without writing. Passthrough and the system engine have no `af` chain to write; the next
-    /// write composes the base graph alone.
-    func clearAudioInstancesInMemory() { audioChain = AudioFilterChain() }
+    func clearAudioInstancesInMemory() {
+        audioChainEpoch &+= 1
+        audioChain = AudioFilterChain()
+    }
 
-    /// Bypasses (or re-enables) one instance without removing it from the list.
     public func setAudioInstanceBypassed(_ label: AudioChainLabel, _ bypassed: Bool = true) async throws {
-        guard let previous = audioChain[label], previous.bypassed != bypassed else { return }
-        audioChain.setBypassed(label, bypassed)
-        do { try await applyComposedAudioFilters() }
-        catch { audioChain.restore(label, to: previous); throw error }
+        try await mutateAudioFilters { chain, _ in
+            guard let previous = chain[label], previous.bypassed != bypassed else { return ((), false) }
+            chain.setBypassed(label, bypassed); return ((), true)
+        }
     }
 
     /// `af-command <label> <command> <argument> [<target>]`: changes a parameter of a running filter inside the

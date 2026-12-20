@@ -75,9 +75,15 @@ final class WebResolutionCache {
     }
 
     func clear() {
+        try? clearChecked()
+    }
+
+    func clearChecked() throws {
         revision &+= 1
         entries.removeAll()
-        if let file { try? FileManager.default.removeItem(at: file) }
+        guard let file else { return }
+        do { try FileManager.default.removeItem(at: file) }
+        catch let e as CocoaError where e.code == .fileNoSuchFile { }
     }
 
     private func remember(_ entry: Entry, key: String) {

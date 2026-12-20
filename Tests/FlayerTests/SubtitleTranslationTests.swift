@@ -23,6 +23,15 @@ private struct SlowSubtitleTranslator: SubtitleTextTranslating {
 
 @Suite("Style-preserving subtitle translation")
 struct SubtitleTranslationTests {
+    @Test func whitespaceOnlyStyleFragmentPreservesEachSpaceAndTiming() async throws {
+        let srt = "1\n00:00:00,000 --> 00:00:04,000\n<i>x</i><b>y</b><u>z</u>\n"
+        let t = RecordingSubtitleTranslator(replacement: "a     b")
+        let r = try await SubtitleTranslationService.translate(text: srt, format: .srt, targetLanguage: "de", mode: .translatedOnly,
+            options: .init(translateWholeCue: true), using: t)
+        #expect(r.text == "1\n00:00:00,000 --> 00:00:04,000\n<i>a  </i><b>   </b><u>b</u>\n")
+        #expect(await t.requests.count == 1)
+    }
+
     @Test func equalSRTCuesAreWrittenOnceAndCountedWhileCaseDifferencesRemainBilingual() async throws {
         let prefix = "1\n00:00:01,000 --> 00:00:02,000\nSame\n\n2\n00:00:03,000 --> 00:00:04,000\nSame\n\n"
         let lastCue = "3\n00:00:05,000 --> 00:00:06,000\nsame"

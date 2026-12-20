@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import Flayer
 
@@ -52,9 +53,41 @@ import Testing
                 leadingCallers.append(url.path.replacingOccurrences(of: flayerRoot.path + "/", with: ""))
             }
         }
-        #expect(leadingCallers == ["Features/DriveTiles.swift"], "only drive tiles opt into leading alignment")
+        // The VOD page draws its poster grid and its chart shelves like the drive browser (UI specs 1.2 and 3.2), so both opt in too.
+        #expect(leadingCallers.sorted() == ["Features/DriveTiles.swift", "Features/Vod/VodChartsView.swift", "Features/Vod/VodPageView.swift"],
+                "only drive tiles and the VOD page with its charts opt into leading alignment")
         let hero = try String(contentsOf: Self.root.appendingPathComponent("Sources/Flayer/Flayer/Chrome/HomeHero.swift"), encoding: .utf8)
         #expect(hero.contains("alignment: .center)") && hero.contains(".multilineTextAlignment(.center)"))
+    }
+
+    @Test func posterTileRendersTitleCentredByDefaultAndFlushLeadingWhenRequested() throws {
+        func titleFrame(alignment: HorizontalAlignment) throws -> (tileWidth: CGFloat, frame: CGRect) {
+            final class Box: @unchecked Sendable { var frame: CGRect? }
+            let box = Box()
+            let width: CGFloat = 180
+            let tile = FlayerPosterTile(title: "时轨之门", textAlignment: alignment, action: {}) // l10n-ignore
+                .frame(width: width)
+                .environment(\.flayerReportPosterFrames, true)
+                .onPreferenceChange(FlayerPosterTitleFrameKey.self) { dict in
+                    if let rect = dict["时轨之门"] { box.frame = rect } // l10n-ignore
+                }
+                .flayerTextScaleRoot()
+                .flayerHostedRoot()
+            let host = NSHostingView(rootView: tile)
+            host.frame = NSRect(x: 0, y: 0, width: width, height: max(host.fittingSize.height, 300))
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            for _ in 0..<4 {
+                host.layoutSubtreeIfNeeded()
+                _ = RunLoop.main.run(mode: .default, before: .distantPast)
+            }
+            return (width, try #require(box.frame))
+        }
+        let centred = try titleFrame(alignment: .center)
+        let leading = try titleFrame(alignment: .leading)
+        #expect(abs(centred.frame.midX - centred.tileWidth / 2) <= 2, "default poster tile title should be centred (midX \(centred.frame.midX) in \(centred.tileWidth))")
+        #expect(leading.frame.minX <= 3, "leading poster tile title should start at the leading edge (minX \(leading.frame.minX))")
+        #expect(centred.frame.minX > leading.frame.minX + 10)
     }
 
     // MARK: Sign-in window loading state

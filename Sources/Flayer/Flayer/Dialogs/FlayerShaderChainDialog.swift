@@ -69,7 +69,7 @@ struct FlayerShaderChainDialog: View {
         FlayerDialogFrame(title: title, symbol: "wand.and.stars", message: FL("从上到下依次处理。仅 mpv 内核可用；每个着色器作用在哪个画面阶段由它自身决定。"),
                           confirmTitle: FL("应用"), onCancel: { finish(nil) }, onConfirm: { finish(FlayerShaderChainEdit(ids: chain.value.shaderIDs, levels: shownLevels())) }) {
             if links.isEmpty {
-                FlayerShortText(text: FL("链中还没有着色器。用下方「添加着色器」或「载入预设」开始。"), style: .surfaceBody)
+                FlayerShortText(text: FL("链中还没有着色器。用下方“添加着色器”或“载入预设”开始。"), style: .surfaceBody)
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, minHeight: FlayerMetrics.shaderEmptyHeight)

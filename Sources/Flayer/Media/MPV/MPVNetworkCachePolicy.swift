@@ -37,10 +37,22 @@ struct MPVNetworkCachePolicy: Equatable, Sendable {
     static let defaultNetworkTimeout: TimeInterval = 15
     static let remoteFileNetworkTimeout: TimeInterval = 60
     static let remoteFileReadyTimeout: TimeInterval = 150
+    static let cachedDefaultForwardMiB = 64
+    static let cachedDefaultBackwardMiB = 32
+    static let cachedDefaultCacheSeconds = 60
+    static let cachedTargetSeconds = 120
 
     static func isHTTP(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return scheme == "http" || scheme == "https"
+    }
+
+    /// Average bitrate in bits per second from known file size and duration; nil when either is unknown or invalid.
+    static func estimatedBitrateBitsPerSecond(fileBytes: Int64?, durationSeconds: Double?) -> Double? {
+        guard let fileBytes, fileBytes > 0,
+              let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
+        let bitrate = Double(fileBytes) * 8.0 / durationSeconds
+        return bitrate.isFinite && bitrate > 0 ? bitrate : nil
     }
 
     /// Per-file 60 s network timeout applies to http(s) drive and remote files only.
@@ -62,23 +74,60 @@ struct MPVNetworkCachePolicy: Equatable, Sendable {
     let backwardMiB: Int
     let cacheSeconds: Int?
 
-    init?(source: Source, availableMemory: UInt64, isHTTP: Bool = true) {
+    private static func memoryTier(for availableMemory: UInt64) -> (forwardMiB: Int, backwardMiB: Int) {
+        // mpv defaults to 150 MiB ahead and 50 MiB back. Keep the total at 256 MiB under
+        // pressure, at 512 MiB with 4 GiB reclaimable and at 1 GiB with 12 GiB reclaimable.
+        switch availableMemory {
+        case (12 * gibibyte)...: return (768, 256)
+        case (4 * gibibyte)...: return (384, 128)
+        default: return (192, 64)
+        }
+    }
+
+    private static func bitrateForwardMiB(bitrateBitsPerSecond: Double?,
+                                          minimumMiB: Int,
+                                          maximumMiB: Int,
+                                          targetSeconds: Int) -> Int? {
+        guard let bitrate = bitrateBitsPerSecond, bitrate.isFinite, bitrate > 0 else { return nil }
+        let bytesPerSecond = bitrate / 8.0
+        let targetMiB = (bytesPerSecond * Double(targetSeconds)) / Double(mebibyte)
+        // A positive bitrate so small that its target underflows to zero needs the floor, not the largest tier; only an infinite target is the ceiling.
+        guard !targetMiB.isNaN else { return nil }
+        if targetMiB.isInfinite || targetMiB >= Double(maximumMiB) { return maximumMiB }
+        guard targetMiB > 0 else { return minimumMiB }
+        return max(minimumMiB, min(maximumMiB, Int(targetMiB.rounded(.up))))
+    }
+
+    init?(source: Source, availableMemory: UInt64, isHTTP: Bool = true,
+          estimatedBitrateBitsPerSecond: Double? = nil) {
         guard source != .unchanged else { return nil }
         self.source = source
+        let tier = Self.memoryTier(for: availableMemory)
         switch source {
         case .unchanged:
             return nil
         case .cachedRemoteFile:
-            // Flayer's persistent byte cache holds the disk copy, so mpv keeps a compact bounded buffer.
-            (forwardMiB, backwardMiB, cacheSeconds) = (64, 32, 60)
-        case .remoteFile, .onDemandStream:
-            // mpv defaults to 150 MiB ahead and 50 MiB back. Keep the total at 256 MiB under
-            // pressure, at 512 MiB with 4 GiB reclaimable and at 1 GiB with 12 GiB reclaimable.
-            switch availableMemory {
-            case (12 * Self.gibibyte)...: (forwardMiB, backwardMiB) = (768, 256)
-            case (4 * Self.gibibyte)...: (forwardMiB, backwardMiB) = (384, 128)
-            default: (forwardMiB, backwardMiB) = (192, 64)
+            // Flayer's persistent byte cache holds the disk copy. Without a bitrate estimate keep
+            // the compact 64 MiB / 60 s default; with an estimate scale the forward budget to cover
+            // the target window, clamped between 64 MiB and the remote-file memory tier.
+            if let derived = Self.bitrateForwardMiB(bitrateBitsPerSecond: estimatedBitrateBitsPerSecond,
+                                                    minimumMiB: Self.cachedDefaultForwardMiB,
+                                                    maximumMiB: tier.forwardMiB,
+                                                    targetSeconds: Self.cachedTargetSeconds) {
+                forwardMiB = derived
+                backwardMiB = Self.cachedDefaultBackwardMiB
+                cacheSeconds = derived > Self.cachedDefaultForwardMiB
+                    ? Self.cachedTargetSeconds
+                    : Self.cachedDefaultCacheSeconds
+            } else {
+                (forwardMiB, backwardMiB, cacheSeconds) = (
+                    Self.cachedDefaultForwardMiB,
+                    Self.cachedDefaultBackwardMiB,
+                    Self.cachedDefaultCacheSeconds
+                )
             }
+        case .remoteFile, .onDemandStream:
+            (forwardMiB, backwardMiB) = tier
             cacheSeconds = (source == .remoteFile && isHTTP) ? 120 : nil
         }
     }
@@ -115,6 +164,34 @@ struct MPVNetworkCachePolicy: Equatable, Sendable {
         }
         guard result == KERN_SUCCESS else { return 0 }
         return (UInt64(stats.free_count) + UInt64(stats.inactive_count)) * UInt64(vm_kernel_page_size)
+    }
+}
+
+/// One refinement per loaded item. Native demuxers need not have duration, size or bitrate at FILE_LOADED.
+struct MPVCacheBudgetRefinement {
+    enum State: Equatable { case beforeLoad, observing(until: TimeInterval), unchanged, updated, expired }
+    private(set) var state: State = .beforeLoad
+    let generation: UInt64
+    let applied: MPVNetworkCachePolicy
+    let availableMemory: UInt64
+    let isHTTP: Bool
+
+    mutating func begin(generation: UInt64, now: TimeInterval) {
+        guard self.generation == generation, state == .beforeLoad else { return }
+        state = .observing(until: now + 8)
+    }
+
+    /// A nil observation leaves the original budget untouched. Use a monotonic time supplied by the caller;
+    /// once closed, a late notification (including one from another item) cannot reconfigure the player.
+    mutating func observe(generation: UInt64, now: TimeInterval, bitrate: Double?) -> MPVNetworkCachePolicy? {
+        guard self.generation == generation, case let .observing(deadline) = state else { return nil }
+        guard now < deadline else { state = .expired; return nil }
+        guard let bitrate, bitrate.isFinite, bitrate > 0,
+              let policy = MPVNetworkCachePolicy(source: applied.source, availableMemory: availableMemory,
+                                                 isHTTP: isHTTP, estimatedBitrateBitsPerSecond: bitrate) else { return nil }
+        guard policy != applied else { state = .unchanged; return nil }
+        state = .updated
+        return policy
     }
 }
 

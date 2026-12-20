@@ -168,7 +168,10 @@ extension FlayerSession {
             ui.options.playlistStyle = value
             ui.inspectorTab = .playlist; ui.inspectorVisible = true
         case .clearThumbnailCache:
-            home.clearThumbnailCaches(); ui.showOSD(FL("已清除缩略图缓存，将重新生成"), symbol: "photo")
+            switch home.clearThumbnailCaches() {
+            case .success: ui.showOSD(FL("已清除缩略图缓存，将重新生成"), symbol: "photo")
+            case .failure: ui.showOSD(FL("后端操作失败，请重试"), symbol: "exclamationmark.triangle")
+            }
             ui.inspectorTab = .playlist; ui.inspectorVisible = true
         case .option(let option):
             option.toggle(ui)

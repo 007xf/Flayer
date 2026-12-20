@@ -315,6 +315,12 @@ public enum SeriesFilmMatcher {
         return needed
     }
 
+    /// Ambiguity belongs to the original season, before runtime or title filters discard rows.
+    static func unambiguousSpecials(_ episodes: [TMDBEpisodeDetails]) -> [TMDBEpisodeDetails] {
+        let counts = Dictionary(episodes.map { ($0.number, 1) }, uniquingKeysWith: +)
+        return episodes.filter { counts[$0.number] == 1 }
+    }
+
     /// Runs the length fallback rule (Decision 3) across episode files that have no manual placement:
     /// - Files with duration ≥ max(60 min, 2.2 × median episode length) matching a unique unclaimed candidate film
     ///   are promoted to `剧场版` with `.byLengthFilm` (only when `allowFilmLengthTier` is true).
@@ -412,7 +418,7 @@ public enum SeriesFilmMatcher {
 
         // 2. Special promotion by length for undecided non-special files.
         if !season0Episodes.isEmpty {
-            let eligibleSpecials = season0Episodes.filter { ep in
+            let eligibleSpecials = unambiguousSpecials(season0Episodes).filter { ep in
                 guard !claimedSpecialNumbers.contains(ep.number),
                       let runtime = ep.runtimeMinutes, runtime > 0 else { return false }
                 if let median = medianEpisodeSeconds, median > 0 {

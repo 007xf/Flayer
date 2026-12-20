@@ -51,7 +51,7 @@ struct YouTubeSignInStatusTests {
     }
 
     private struct Instant: LiveToolRunning {
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             LiveToolOutput(stdout: Data(YouTubeBrowserSessionCheck.successMarker.utf8), exitCode: 0)
         }
     }
@@ -91,7 +91,7 @@ struct YouTubeSignInStatusTests {
         private(set) var calls = 0
         private var release: CheckedContinuation<Void, Never>?
         private var started: CheckedContinuation<Void, Never>?
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             calls += 1
             started?.resume(); started = nil
             await withCheckedContinuation { release = $0 }
@@ -373,6 +373,15 @@ struct OpenAIModelListSettingsTests {
         await rig.model.waitForModelList()
         #expect(!String(describing: rig.model.modelList).contains(fakeKey) && !rig.model.keyText.contains(fakeKey))
     }
+
+    @Test func youtubeSignInTimeTextFollowsAppLanguageLocale() {
+        let sample = Date(timeIntervalSince1970: 1_700_000_000)
+        for language in [FlayerL10n.Language.zhHans, .en, .de] {
+            let formatted = FlayerL10n.$override.withValue(language) { YouTubeSignInStatus.defaultTimeText(sample) }
+            let expected = sample.formatted(.dateTime.month().day().hour().minute().locale(FlayerL10n.locale(for: language, system: .current)))
+            #expect(formatted == expected, "\(language): expected \(expected), got \(formatted)")
+        }
+    }
 }
 
 // MARK: - Strings
@@ -380,7 +389,7 @@ struct OpenAIModelListSettingsTests {
 @Suite("Accounts and model list strings")
 struct AccountsModelsStringsTests {
     static let keys = ["将检测 %@ 中的 Google 登录。", "检测于 %@", "从列表选择模型", "刷新模型列表", "正在获取模型列表…",
-                       "此端点提供 %@ 个模型，可从列表选择，也可以直接输入。", "此端点没有这个模型", "此端点不提供模型列表，请直接填写模型名。",
+                       "此端点提供 %@ 个模型，可从列表选择，也可以直接输入。", "此端点没有这个模型。", "此端点不提供模型列表，请直接填写模型名。",
                        "此端点返回的模型列表是空的，请直接填写模型名。", "未开启", "未选择浏览器", "解析器不可用"]
 
     @Test(arguments: ["de", "en", "es", "fr", "ja", "ko", "pt-BR", "ru", "zh-Hant"])

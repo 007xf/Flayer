@@ -12,7 +12,7 @@ extension FlayerRenderSurfaces {
         func cancel() {}
     }
 
-    private static let modelsFolder = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/Flayer/Models", isDirectory: true)
+    private static let modelsFolder = FlayerRenderPath.home.appendingPathComponent("Library/Application Support/Flayer/Models", isDirectory: true)
 
     private static func consentRequirement(needsModel: Bool, vadMissing: Bool = true) -> WhisperDownloadRequirement {
         if needsModel {
@@ -111,11 +111,11 @@ extension FlayerRenderSurfaces {
                       height: 520, note: "The search found models elsewhere on this Mac: Flayer's own copy carries its verified badge, the ones outside the folder are listed read only with where they were found and have no Delete button.",
                       found: [WhisperAvailableModel(url: modelsFolder.appendingPathComponent("ggml-small-q5_1.bin"), bytes: 190_085_487, source: .flayer,
                                                     entry: WhisperModelCatalog.entry(forFileName: "ggml-small-q5_1.bin"), vadURL: nil),
-                              WhisperAvailableModel(url: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".watch-cli/models/ggml-large-v3-turbo.bin"), bytes: 1_624_555_275,
-                                                    source: .discovered(folder: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".watch-cli/models")),
+                              WhisperAvailableModel(url: FlayerRenderPath.home.appendingPathComponent(".watch-cli/models/ggml-large-v3-turbo.bin", isDirectory: false), bytes: 1_624_555_275,
+                                                    source: .discovered(folder: FlayerRenderPath.home.appendingPathComponent(".watch-cli/models", isDirectory: true)),
                                                     entry: nil, vadURL: nil),
-                              WhisperAvailableModel(url: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("whisper.cpp/models/ggml-base-q5_1.bin"), bytes: 59_707_625,
-                                                    source: .discovered(folder: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("whisper.cpp/models")),
+                              WhisperAvailableModel(url: FlayerRenderPath.home.appendingPathComponent("whisper.cpp/models/ggml-base-q5_1.bin", isDirectory: false), bytes: 59_707_625,
+                                                    source: .discovered(folder: FlayerRenderPath.home.appendingPathComponent("whisper.cpp/models", isDirectory: true)),
                                                     entry: WhisperModelCatalog.entry(forFileName: "ggml-base-q5_1.bin"), vadURL: nil)]),
     ]
 }

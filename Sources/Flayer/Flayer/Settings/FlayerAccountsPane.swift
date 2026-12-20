@@ -194,8 +194,9 @@ struct AccountsPaneDisplay: Equatable {
             return FL("还没有读取过。读取时 macOS 可能会请求权限。")
         case .reading(let browser):
             // Safari and Firefox keep no cookie key in the Keychain, so no Keychain prompt is announced for them.
-            return browser.usesKeychainKey ? FL("正在读取 \(verbatim: browser.displayName)… 如果出现钥匙串提示，请点“允许”。")
+            let raw = browser.usesKeychainKey ? FL("正在读取 \(verbatim: browser.displayName)… 如果出现钥匙串提示，请点“允许”。")
                 : FL("正在读取 \(verbatim: browser.displayName)…")
+            return FlayerAppNameSpacing.format(raw, appName: browser.displayName)
         case .read(let at, _, _, _):
             return FL("上次读取：\(verbatim: AccountsReadTime.text(at, now: now))")
         case .failed(let at, _):
@@ -215,15 +216,17 @@ struct AccountsPaneDisplay: Equatable {
             break
         case .read(_, let browser, let names, let problems):
             if names.isEmpty {
-                result.append(.init(tone: .warning, main: FL("浏览器里没有找到可用的登录。先在 \(verbatim: browser) 中登录要用的平台，再读取一次。")))
+                let raw = FL("浏览器里没有找到可用的登录。先在 \(verbatim: browser) 中登录要用的平台，再读取一次。")
+                result.append(.init(tone: .warning, main: FlayerAppNameSpacing.format(raw, appName: browser)))
             } else {
                 let list = names.joined(separator: FL("、"))
                 // One platform has its own sentence: the count forms of many languages are not the plural of the word.
                 result.append(.init(tone: .success, main: names.count == 1 ? FL("已登录 1 个平台：\(verbatim: list)")
                                     : FL("已登录 \(names.count) 个平台：\(verbatim: list)")))
             }
-            if !problems.isEmpty {
-                let detail = problems.map { FL("\(verbatim: $0.name)：\(verbatim: $0.reason)。") }.joined(separator: " ")
+            let reasons = problems.map { FL("\(verbatim: $0.name)：\(verbatim: $0.reason)。") }
+            if let first = reasons.first {
+                let detail = reasons.dropFirst().reduce(first) { LocalToolErrorCopy.sentences($0, $1) }
                 result.append(.init(tone: .warning, main: problems.count == 1 ? FL("1 个平台没有登录") : FL("\(problems.count) 个平台没有登录"),
                                     detail: detail))
             }
@@ -247,14 +250,18 @@ struct AccountsPaneDisplay: Equatable {
             return .init(tone: .warning, main: FL("Safari 的登录数据受系统保护"),
                          detail: FL("请在“隐私与安全性 › 完全磁盘访问权限”中打开 Flayer，然后再读取一次。"), opensFullDiskAccess: true)
         case .keychainDenied(let browser):
+            let raw = FL("读取 \(verbatim: browser) 的登录需要钥匙串里的“\(verbatim: browser) Safe Storage”。再按一次“读取”，在提示中点“允许”。")
             return .init(tone: .warning, main: FL("没有获得钥匙串访问权限"),
-                         detail: FL("读取 \(verbatim: browser) 的登录需要钥匙串里的“\(verbatim: browser) Safe Storage”。再按一次“读取”，在提示中点“允许”。"))
+                         detail: FlayerAppNameSpacing.format(raw, appName: browser))
         case .browserMissing(let browser):
-            return .init(tone: .warning, main: FL("这台 Mac 上没有找到 \(verbatim: browser)"), detail: FL("请选择其他浏览器。"))
+            return .init(tone: .warning, main: FlayerAppNameSpacing.format(FL("这台 Mac 上没有找到 \(verbatim: browser)"), appName: browser),
+                         detail: FL("请选择其他浏览器。"))
         case .noProfile(let browser):
-            return .init(tone: .warning, main: FL("\(verbatim: browser) 里没有可用的个人资料"), detail: FL("打开一次这个浏览器并登录后再读取。"))
+            return .init(tone: .warning, main: FlayerAppNameSpacing.format(FL("\(verbatim: browser) 里没有可用的个人资料"), appName: browser),
+                         detail: FL("打开一次这个浏览器并登录后再读取。"))
         case .generic(let browser, let reason):
-            return .init(tone: .warning, main: FL("未能读取 \(verbatim: browser)"), detail: reason.isEmpty ? nil : reason)
+            return .init(tone: .warning, main: FlayerAppNameSpacing.format(FL("未能读取 \(verbatim: browser)"), appName: browser),
+                         detail: reason.isEmpty ? nil : reason)
         }
     }
 
@@ -295,12 +302,15 @@ struct AccountsPaneDisplay: Equatable {
             switch state {
             case .signedIn:
                 if case .some(.imported) = results[row.id], let lastBrowser, let lastReadAt {
-                    help = FL("从 \(verbatim: lastBrowser.displayName) 读取于 \(verbatim: AccountsReadTime.text(lastReadAt, now: now))")
+                    let raw = FL("从 \(verbatim: lastBrowser.displayName) 读取于 \(verbatim: AccountsReadTime.text(lastReadAt, now: now))")
+                    help = FlayerAppNameSpacing.format(raw, appName: lastBrowser.displayName)
                 }
             case .hasLoginInfo:
                 help = FL("这个平台无法确认登录是否仍然有效")
             case .browserSignedIn:
-                help = effective.map { FL("播放时读取 \(verbatim: $0.displayName) 中的 Google 登录，Flayer 不保存") }
+                help = effective.map {
+                    FlayerAppNameSpacing.format(FL("播放时读取 \(verbatim: $0.displayName) 中的 Google 登录，Flayer 不保存"), appName: $0.displayName)
+                }
             case .signedOut, .needsSignIn:
                 help = nil
             }
@@ -331,7 +341,10 @@ struct AccountsPaneDisplay: Equatable {
         } else {
             phase = .neverRead
         }
-        if let youTubeBrowserMissing { notices.append(.init(tone: .warning, main: FL("这台 Mac 上没有找到 \(verbatim: youTubeBrowserMissing)"))) }
+        if let youTubeBrowserMissing {
+            let main = FlayerAppNameSpacing.format(FL("这台 Mac 上没有找到 \(verbatim: youTubeBrowserMissing)"), appName: youTubeBrowserMissing)
+            notices.append(.init(tone: .warning, main: main))
+        }
         return AccountsPaneDisplay(isEnabled: model.isEnabled, phase: phase, browserSelection: model.chosenBrowser?.rawValue ?? "",
                                    defaultInfo: defaultInfo, installed: installed, effectiveBrowser: effective, rows: rows,
                                    notices: notices, now: now)
@@ -476,7 +489,9 @@ struct AccountsSettingsPane: View {
                     SettingsButton(BrowserAccountsNoticeText.readTitle, prominent: display.phase == .neverRead) { read() }
                         .disabled(!display.canRead)
                         .fixedSize()
-                        .accessibilityHint(display.effectiveBrowser.map { FL("读取 \(verbatim: $0.displayName) 中的登录状态") } ?? "")
+                        .accessibilityHint(display.effectiveBrowser.map {
+                            FlayerAppNameSpacing.format(FL("读取 \(verbatim: $0.displayName) 中的登录状态"), appName: $0.displayName)
+                        } ?? "")
                         .accessibilityValue(display.isReading ? FL("正在读取") : "")
                 }
             } label: {
@@ -642,7 +657,8 @@ struct AccountsSettingsPane: View {
             // Flayer holds no Google sign-in: "signing out" of YouTube stops the per-resolve browser read.
             let browser = display.effectiveBrowser?.displayName ?? FL("浏览器")
             alert.messageText = FL("停止为 YouTube 使用浏览器登录？")
-            alert.informativeText = FL("Flayer 没有保存 Google 的登录，无法替你退出 Google 账号。停止后，播放 YouTube 时不再读取浏览器。要退出 Google，请在 \(verbatim: browser) 中退出。")
+            let raw = FL("Flayer 没有保存 Google 的登录，无法替你退出 Google 账号。停止后，播放 YouTube 时不再读取浏览器。要退出 Google，请在 \(verbatim: browser) 中退出。")
+            alert.informativeText = FlayerAppNameSpacing.format(raw, appName: browser)
             alert.addButton(withTitle: FL("停止使用"))
         } else {
             let reimports = display.isEnabled && BrowserCookieImport.supportedPlatforms.contains { $0.id == row.id }

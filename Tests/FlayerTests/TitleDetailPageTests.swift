@@ -96,12 +96,13 @@ struct PosterClickRuleTests {
         for gesture: Rule.Gesture in [.click, .returnKey, .spaceKey] {
             #expect(Rule.outcome(on: .wallTile, gesture) == .openDetail)
             #expect(Rule.outcome(on: .heroPoster, gesture) == .openDetail)
+            #expect(Rule.outcome(on: .stripPoster, gesture) == .openDetail)
         }
         for gesture: Rule.Gesture in [.doubleClick, .hoverPlayButton, .commandReturn] {
             #expect(Rule.outcome(on: .wallTile, gesture) == .play)
             #expect(Rule.outcome(on: .heroPoster, gesture) == .play)
+            #expect(Rule.outcome(on: .stripPoster, gesture) == .play)
         }
-        for gesture: Rule.Gesture in [.click, .doubleClick, .returnKey, .commandReturn] { #expect(Rule.outcome(on: .stripPoster, gesture) == .play) }
     }
 
     @MainActor private final class Rig {

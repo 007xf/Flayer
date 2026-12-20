@@ -33,6 +33,11 @@ enum FlayerShortcutsDocument {
         out.append("")
         out.append(english(FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。")))
         out.append("⌘1, ⌘2 and ⌘R belong to the drive browser while it is on screen; with the classic layout on, these menu items take precedence over the classic ascending, descending and sharpen bindings.")
+        out.append("On the 影视 page (when that section is switched on), ⌘F puts the focus in the page's search field instead of opening Quick Search; Return searches and Esc clears the field.")  // l10n-ignore: document text, not interface
+        out.append("⌘1 and ⌘2 belong to the 影院 page while it is on screen (shelves and poster wall), as they do for the drive browser.")  // l10n-ignore: document text, not interface
+        out.append("On the 影院 page the arrow keys move between posters and Esc leaves the detail layer or full-screen browsing; ⌘[ also goes back.")  // l10n-ignore: document text, not interface
+        out.append("While a skip can be undone, ⌘Z undoes it (Edit › 撤销跳过片头, 撤销跳过片尾 or 撤销跳过片中段).")  // l10n-ignore: document text, not interface
+        out.append("Menu items that belong to features that are switched off are not in the menus; this table lists them all.")
         out.append("")
 
         out.append("## 1. Menu bar")

@@ -745,6 +745,34 @@ struct RemoteCacheWiringTests {
 
     // MARK: Expired links
 
+    @Test func review63RenewalMustNotSpliceAReplacementIntoAnOpenDriveRoute() async throws {
+        try await withHarness { h in
+            let old = Self.payload(), replacement = Self.payload(Self.seed ^ 0x63)
+            h.origin.put("/drive/expired.mkv", old, forbidden: true)
+            h.origin.put("/drive/new.mkv", replacement)
+            let drive = CacheDrive(stable: Self.driveFile, target: h.base.appendingPathComponent("drive/expired.mkv"),
+                                   version: .init(size: Int64(old.count), etag: "\"original\""),
+                                   refreshed: h.base.appendingPathComponent("drive/new.mkv"))
+            h.c.drives = drive
+            h.engine.reads = false
+            try await h.c.open(.init(source: .url(Self.driveFile), autoplay: false))
+            let route = try #require(h.c.remoteCacheRoute)
+            drive.setVersion(.init(size: Int64(replacement.count), etag: "\"replacement\""))
+            let reply = try await Self.read(route.source.url, range: "bytes=1024-2047")
+            #expect(reply.status >= 400 && reply.body.isEmpty)
+            #expect(!h.origin.requests.contains { $0.path == "/drive/new.mkv" && $0.method == "GET" })
+            #expect(await route.cache.coveredRanges(for: route.identity).isEmpty)
+            await h.closeAndRelease()
+
+            // Only a new registration may use the new version, and it must remain playable.
+            h.engine.reads = true
+            try await h.c.open(.init(source: .url(Self.driveFile), autoplay: false))
+            #expect(h.c.remoteCacheRoute?.identity != route.identity)
+            #expect(h.engine.bodies.last == replacement)
+            await h.closeAndRelease()
+        }
+    }
+
     @Test func anExpiredDriveLinkIsResolvedAgainForTheSameVersion() async throws {
         try await withHarness { h in
             let bytes = Self.payload()
@@ -963,13 +991,13 @@ struct RemoteCacheWiringTests {
             try await h.c.open(request)
             let previous = try #require(h.c.remoteCacheRoute?.source.url)
             var adopted: URL?
-            // This open notification runs after route adoption, while cancelOpen still owns the open task.
-            h.c.onArtworkPlaybackOpened = { _ in
+            // The last point before the open is accepted: the route is adopted and cancelOpen still owns the open task.
+            h.c.willCommitOpen = {
                 adopted = h.c.remoteCacheRoute?.source.url
                 #expect(h.c.hasOpenInFlight)
                 h.c.cancelOpen()
             }
-            defer { h.c.onArtworkPlaybackOpened = nil }
+            defer { h.c.willCommitOpen = nil }
             await #expect(throws: CancellationError.self) { try await h.c.open(request) }
             await h.c.waitForRemoteCacheReleases()
 
@@ -1653,6 +1681,12 @@ struct RemoteCacheWiringTests {
     private nonisolated(unsafe) static var nextListenerPort: UInt16 = {
         let base: UInt16 = 12_000
         let span: UInt16 = 7_000
+        // Optional deterministic seed for runners with an explicit loopback-port allowlist.
+        // Normal tests retain randomized allocation. Occupied candidates are still skipped.
+        if let value = ProcessInfo.processInfo.environment["FLAYER_TEST_LOOPBACK_PORT_SEED"],
+           let seed = UInt16(value), (base..<(base + span)).contains(seed) {
+            return seed
+        }
         var rng = SystemRandomNumberGenerator()
         return base + UInt16.random(in: 0..<span, using: &rng)
     }()

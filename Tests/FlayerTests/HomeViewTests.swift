@@ -54,18 +54,107 @@ struct HomeViewTests {
         #expect(HomeLayout.neighbor(of: 0, count: 0, columns: 3, direction: .down) == nil)
     }
 
+    @MainActor @Test func homeFixtureWidthsExerciseTheStripAndTheWrappingCaption() throws {
+        let strip = try #require(FlayerRenderSurfaces.all.first { $0.name == "home-strip-3" }?.size)
+        for sidebar in [FlayerMetrics.homeSidebarWidth, FlayerFit.SidebarMaximum.home] {
+            let layout = HomeLayout.frame(windowWidth: strip.width, sidebarWidth: sidebar)
+            #expect(layout.showsContinueStrip && layout.stripCount == 3)
+        }
+
+        let launch = try #require(FlayerRenderSurfaces.all.first { $0.name == "home-first-launch-wrap" }?.size)
+        let width = HomeLayout.frame(windowWidth: launch.width).innerWidth
+        #expect(width >= FlayerMetrics.homeFirstLaunchCardsWidth * 0.75)
+        let cardWidth = FlayerEqualHeightRow.childWidth(total: min(width, FlayerMetrics.homeFirstLaunchCardsWidth),
+                                                      count: HomeOpenAction.cards.count, spacing: FlayerMetrics.homeCardRowGap)
+        try FlayerL10n.$override.withValue(.zhHans) {
+            let caption = try #require(HomeOpenAction.url.card?.caption)
+            let text = FlayerShortText(text: caption, style: .cardCaption).fixedSize(horizontal: false, vertical: true)
+            let tight = text.frame(width: cardWidth - 2 * FlayerMetrics.actionCardPaddingStacked)
+            let wrapped = NSHostingView(rootView: tight.flayerTextScaleRoot().flayerHostedRoot()).fittingSize
+            let single = NSHostingView(rootView: text.fixedSize().flayerTextScaleRoot().flayerHostedRoot()).fittingSize
+            #expect(wrapped.height > single.height)
+        }
+    }
+
+    // MARK: Home control edges
+
+    /// Read layout coordinates in a hosting view, without opening a window or waiting for a display pass.
+    private struct EdgeProbe: NSViewRepresentable {
+        let marker: NSView
+        func makeNSView(context: Context) -> NSView { marker }
+        func updateNSView(_ nsView: NSView, context: Context) {}
+    }
+
+    @MainActor private func frames<V: View>(_ view: V, width: CGFloat, markers: [NSView]) -> [CGRect] {
+        let root = view.frame(width: width, height: 120).flayerTextScaleRoot().flayerHostedRoot()
+        let host = NSHostingView(rootView: root)
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 120)
+        host.layoutSubtreeIfNeeded()
+        return markers.map { marker in
+            #expect(marker.isDescendant(of: host))
+            return marker.convert(marker.bounds, to: host)
+        }
+    }
+
+    @MainActor @Test func hidingTheSidebarPinsBothGroupsAndCentresOnlyTheCappedField() {
+        for form in [HomeTopRow.CompactForm.fieldAndSwitch, .iconAndSwitch, .iconAndMenu] {
+            let wide = form == .fieldAndSwitch
+            let width: CGFloat = wide ? 1280 : 520
+            let left = NSView(), right = NSView(), field = NSView()
+            let row = HomeTopRow.compactLayout(form, showsSidebarButton: wide) {
+                Color.clear.frame(width: wide ? 68 : 28, height: 28).background(EdgeProbe(marker: left))
+            } field: {
+                Color.clear.frame(maxWidth: FlayerMetrics.homeSearchWidth).frame(height: 28).background(EdgeProbe(marker: field))
+            } trailing: {
+                Color.clear.frame(width: 288, height: 28).background(EdgeProbe(marker: right))
+            }
+            let positions = frames(row.padding(.horizontal, FlayerSpace.md), width: width, markers: wide ? [left, right, field] : [left, right])
+            #expect(abs(positions[0].minX - FlayerMetrics.trafficLightClearance) <= 0.5)
+            #expect(abs(width - positions[1].maxX - (wide ? FlayerMetrics.homeMargin : FlayerSpace.md)) <= 0.5)
+            if wide {
+                let middle = (positions[0].maxX + positions[1].minX) / 2
+                #expect(abs(positions[2].width - 420) <= 0.5)
+                #expect(abs(positions[2].midX - middle) <= 0.5)
+            }
+        }
+    }
+
+    @MainActor @Test func stackedHeroButtonsWithDifferentWidthsShareTheirLeadingEdge() {
+        let first = NSView(), second = NSView()
+        let buttons = HomeHeroButtons {
+            Color.clear.frame(width: 92, height: 40).background(EdgeProbe(marker: first))
+        } second: {
+            Color.clear.frame(width: 184, height: 40).background(EdgeProbe(marker: second))
+        }
+        let positions = frames(buttons, width: 220, markers: [first, second])
+        #expect(abs(positions[0].midY - positions[1].midY) >= 40)
+        #expect(abs(positions[0].minX - positions[1].minX) <= 0.5)
+    }
+
+    @MainActor @Test func theAllSeriesLinkTextEndsAtTheDismissButtonColumn() {
+        let data = FlayerRenderSurfaces.shellHomeFollowRows(count: 5)
+        #expect(data.totalRows > data.rows.count)
+        let section = HomeFollowUpdatesSection(data: data, layout: HomeLayout.frame(windowWidth: 1180))
+        let flush = FlayerPillButton(title: FL("全部 \(data.totalRows) 部"), style: .ghost, size: .compact) {}
+            .environment(\.flayerGhostPillAlignsText, true)
+        let button = NSHostingView(rootView: section.showAllButton.fixedSize().flayerTextScaleRoot().flayerHostedRoot())
+        let reference = NSHostingView(rootView: flush.fixedSize().flayerTextScaleRoot().flayerHostedRoot())
+        let inset = button.fittingSize.width - reference.fittingSize.width
+        #expect(abs(inset - FlayerMetrics.homeLiveRowPadding) <= 0.5)
+    }
+
     // MARK: Title menu
 
     @Test func theMenuLeavesOutWhatDoesNotApply() {
         let unfinished = HomeFixtures.title("Night Shift S02E05.mkv", position: 1500)
         let finished = HomeFixtures.title("Harbor Lights (2021).mkv", watched: true)
-        let all = HomeTitleAction.groups(for: unfinished, hasUserPoster: true).flatMap { $0 }
+        let all = HomeTitleAction.groups(for: unfinished, isLocked: true).flatMap { $0 }
         #expect(all == [.play, .playFromStart, .matchPoster, .chooseImage, .restoreAutomatic, .reveal, .remove])
-        let plain = HomeTitleAction.groups(for: finished, hasUserPoster: false).flatMap { $0 }
+        let plain = HomeTitleAction.groups(for: finished, isLocked: false).flatMap { $0 }
         #expect(plain == [.play, .matchPoster, .chooseImage, .reveal, .remove], "no 从头播放 without something to resume, no restore without a chosen poster")
         var remote = finished
         remote.canReveal = false
-        #expect(!HomeTitleAction.groups(for: remote, hasUserPoster: false).flatMap { $0 }.contains(.reveal))
+        #expect(!HomeTitleAction.groups(for: remote, isLocked: false).flatMap { $0 }.contains(.reveal))
     }
 
     // MARK: Open actions

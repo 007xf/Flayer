@@ -111,7 +111,8 @@ struct BrowserCookieImportTests {
             let info = try call.file(after: "--load-info-json")
             let directory = dump.deletingLastPathComponent().standardizedFileURL
             #expect(directory.deletingLastPathComponent().path == root.standardizedFileURL.path)
-            #expect(info.deletingLastPathComponent().path == directory.path)
+            #expect(info.deletingLastPathComponent().standardizedFileURL.path == directory.path)
+            #expect(call.privateDirectory?.standardizedFileURL.path == directory.path)
             #expect(call.arguments == ["--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--cookies-from-browser",
                                        "chrome", "--cookies", dump.path, "--simulate", "--load-info-json", info.path])
             #expect(try Self.permissions(directory) == 0o700)
@@ -391,6 +392,7 @@ struct BrowserCookieImportTests {
         let executable: URL
         let arguments: [String]
         let timeout: TimeInterval
+        let privateDirectory: URL?
 
         func file(after flag: String) throws -> URL {
             let index = try #require(arguments.firstIndex(of: flag)) + 1
@@ -404,9 +406,9 @@ struct BrowserCookieImportTests {
 
         init(_ runScript: @escaping @Sendable (Call) throws -> LiveToolOutput) { self.runScript = runScript }
 
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             callCount += 1
-            return try runScript(Call(executable: executable, arguments: arguments, timeout: timeout))
+            return try runScript(Call(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: privateDirectory))
         }
     }
 

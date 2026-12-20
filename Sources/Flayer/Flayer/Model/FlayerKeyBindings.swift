@@ -110,8 +110,20 @@ final class FlayerKeyBindings {
     private(set) var revision = 0
     private static let defaultsKey = "flayer.keybindings.v1"
 
-    private init() {
-        if let data = (FlayerUITestEnvironment.defaults ?? .standard).data(forKey: Self.defaultsKey),
+    @ObservationIgnored private let defaults: UserDefaults
+
+    private init() { defaults = FlayerUITestEnvironment.defaults ?? .standard; readStored() }
+
+    /// Bindings stored in `defaults` (tests pass their own suite; the app uses `shared`).
+    init(defaults: UserDefaults) { self.defaults = defaults; readStored() }
+
+    /// True while the stored value is being read: assigning it must not write it back (nor count as a change).
+    @ObservationIgnored private var isLoading = false
+
+    private func readStored() {
+        isLoading = true
+        defer { isLoading = false }
+        if let data = defaults.data(forKey: Self.defaultsKey),
            let stored = try? JSONDecoder().decode(Stored.self, from: data) {
             custom = stored.custom; unbound = stored.unbound; useClassicLayout = stored.useClassicLayout
         }
@@ -168,6 +180,32 @@ final class FlayerKeyBindings {
         return ids.sorted().map(FlayerCommandID.init(rawValue:))
     }
 
+    /// The built-in key (Space, an arrow, F, M …) `chord` would take over, or nil. Reported apart from `conflicts(for:excluding:)`:
+    /// `bind` removes whatever that returns, and a built-in key is not a command that can be unbound.
+    func builtInConflict(for chord: FlayerKeyChord) -> FlayerBuiltInKey? {
+        guard !chord.command, !chord.option, !chord.control else { return nil }
+        return FlayerBuiltInKey.allCases.first { $0.chordKeys.contains(chord.key) }
+    }
+
+    /// No custom or unbound keys and the classic layout off: what a new install has (停用内置单键快捷键 is interface state, see `resetKeyboardSettings`).
+    var isDefaultLayout: Bool { custom.isEmpty && unbound.isEmpty && !useClassicLayout }
+
+    /// The bindings back to the defaults: no custom or unbound keys, the catalog's classic layout off.
+    func restoreDefaultLayout() {
+        custom = [:]; unbound = []
+        useClassicLayout = false
+        save()
+    }
+
+    /// True when the key settings differ from a new install's: any binding change, the classic layout, or the built-in keys switched off.
+    func differsFromDefaults(builtInKeysOff: Bool) -> Bool { !isDefaultLayout || builtInKeysOff }
+
+    /// 重置键盘设置: custom and unbound keys cleared, classic layout off, 停用内置单键快捷键 off. The hold-arrow and trackpad switches stay as they are.
+    func resetKeyboardSettings(ui: FlayerUIState) {
+        restoreDefaultLayout()
+        ui.options.ignoreDefaultShortcuts = false
+    }
+
     /// Assigns `chord`, removing it from any other command so one key never triggers two commands.
     func bind(_ chord: FlayerKeyChord, to id: FlayerCommandID) {
         for other in conflicts(for: chord, excluding: id) {
@@ -211,9 +249,10 @@ final class FlayerKeyBindings {
     }
 
     private func save() {
+        guard !isLoading else { return }
         revision += 1
         let stored = Stored(custom: custom, unbound: unbound, useClassicLayout: useClassicLayout)
-        if let data = try? JSONEncoder().encode(stored) { (FlayerUITestEnvironment.defaults ?? .standard).set(data, forKey: Self.defaultsKey) }
+        if let data = try? JSONEncoder().encode(stored) { defaults.set(data, forKey: Self.defaultsKey) }
     }
 }
 

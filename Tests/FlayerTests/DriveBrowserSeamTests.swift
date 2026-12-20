@@ -42,9 +42,17 @@ private func collect<S: AsyncSequence & Sendable>(_ sequence: S) async throws ->
             #expect(!base.cacheKey.localizedCaseInsensitiveContains(fragment))
             #expect(!base.source.storageHash.localizedCaseInsensitiveContains(fragment))
         }
-        // Sub-second changes of the date do not make a new version.
+        // The listing and playback use one validator representation, including fractional mtime.
         var jitter = base; jitter.modified = Date(timeIntervalSince1970: 1_700_000_000.4)
-        #expect(jitter.cacheKey == base.cacheKey)
+        #expect(jitter.cacheKey != base.cacheKey)
+        var unverified = base; unverified.modified = nil
+        #expect(!unverified.mayReuseFileFrame)
+        unverified.etag = "W/\"weak\""; #expect(!unverified.mayReuseFileFrame)
+        unverified.etag = "\"strong\""; #expect(unverified.mayReuseFileFrame)
+        var old = base; old.etag = "old"; var fresh = base; fresh.etag = "new"
+        #expect(old.cacheKey != fresh.cacheKey)
+        var same = old; same.modified = jitter.modified
+        #expect(same.cacheKey == old.cacheKey)
     }
 
     @Test func libraryPathMatchesWhatPlaybackStores() {
@@ -71,7 +79,8 @@ private func collect<S: AsyncSequence & Sendable>(_ sequence: S) async throws ->
 
     @Test func watchPhaseFollowsTheHomeRules() {
         #expect(DriveWatchState.unplayed.phase == .unwatched)
-        #expect(DriveWatchState(watched: true, position: 600, duration: 1_200).phase == .watched)
+        #expect(DriveWatchState(watched: true, position: 0, duration: 1_200).phase == .watched)
+        #expect(DriveWatchState(watched: true, position: 600, duration: 1_200).phase == .inProgress)
         #expect(DriveWatchState(position: 600, duration: 1_200).phase == .inProgress)
         #expect(DriveWatchState(position: 3, duration: 1_200).phase == .unwatched)
         #expect(DriveWatchState(position: 1_196, duration: 1_200).phase == .unwatched)

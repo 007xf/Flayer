@@ -53,7 +53,9 @@ extension FlayerRenderSurfaces {
         .init(name: "player-audio-only", group: "player", usesWindowSize: true) { mainStage($0, .audioOnly) },
         .init(name: "player-live", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .live) },
         .init(name: "player-live-reconnecting", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .liveReconnecting) },
-        .init(name: "player-loading", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .opening) },
+        .init(name: "player-loading", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.model.phase = .loading }
+        },
         .init(name: "player-buffering", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .buffering) },
         .init(name: "player-ended", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .ended) },
         .init(name: "player-ended-single", group: "player", usesWindowSize: true, overVideo: true) { env in
@@ -125,7 +127,9 @@ extension FlayerRenderSurfaces {
         .init(name: "overlay-palette", group: "overlay", usesWindowSize: true, overVideo: true) { mainStage($0, .playing, recents: true) { $0.ui.overlay = .palette } },
         .init(name: "overlay-palette-home", group: "overlay", usesWindowSize: true) { homeStage($0, .many) { $0.ui.overlay = .palette } },
         .init(name: "overlay-quick-search-files-home", group: "overlay", usesWindowSize: true) { env in
-            homeStage(env, .many) { $0.ui.overlay = .quickSearch(.files) }
+            let built = homeStage(env, .many) { $0.ui.overlay = .quickSearch(.files) }
+            try env.fixture.useOverlayPaths(home: true)
+            return built
         },
         .init(name: "overlay-quick-search-live-home", group: "overlay", usesWindowSize: true) { env in
             homeStage(env, .many) { $0.ui.overlay = .quickSearch(.live) }
@@ -161,7 +165,9 @@ extension FlayerRenderSurfaces {
             }
         },
         .init(name: "overlay-quick-search-files", group: "overlay", usesWindowSize: true, overVideo: true) { env in
-            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.files) }
+            let built = mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.files) }
+            try env.fixture.useOverlayPaths()
+            return built
         },
         .init(name: "overlay-quick-search-menus", group: "overlay", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.menus) }
@@ -170,7 +176,10 @@ extension FlayerRenderSurfaces {
             mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.live) }
         },
         .init(name: "overlay-quick-search-playing", group: "overlay", usesWindowSize: true, overVideo: true) { env in
-            mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.playing) }
+            mainStage(env, .playing, recents: true) { session in
+                env.fixture.useOverlayPlaylist()
+                session.ui.overlay = .quickSearch(.playing)
+            }
         },
         .init(name: "overlay-quick-search-remote", group: "overlay", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .playing, recents: true) { $0.ui.overlay = .quickSearch(.remote) }

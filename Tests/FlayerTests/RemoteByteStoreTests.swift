@@ -34,6 +34,78 @@ import Testing
         #expect(modified.matches(etag: "\"fixture-v1\"", lastModified: nil) == nil)
     }
 
+    @Test func agyDisplaySnapshotDoesNotWaitForPublication() async throws {
+        let folder = try scratch()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let gate = HeldWriteGate(offset: 0)
+        defer { gate.release() }
+        let store = RemoteByteStore(root: folder, capacity: 1024, blockSize: 16, minimumFreeSpace: 0,
+            freeSpace: { _ in 2048 }, onWriteSync: { await gate.hold($0) })
+        let id = fixture("display", length: 16), bytes = payload(16)
+        #expect(store.displayRangesIfLoaded(for: id) == nil)
+        let lease = await store.pin(id)
+        let writing = Task { await store.write(bytes, at: 0, for: id, lease: lease) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !gate.entered && .now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        try #require(gate.entered)
+        #expect(store.displayRangesIfLoaded(for: id) == [])
+        #expect(store.displayBytesIfLoaded(for: id) == 0)
+        gate.release()
+        try #require(await writing.value)
+        #expect(store.displayRangesIfLoaded(for: id) == [0..<16])
+        #expect(store.displayBytesIfLoaded(for: id) == 16)
+        await store.remove(id)
+        #expect(store.displayRangesIfLoaded(for: id) == [])
+    }
+
+    @Test func agyTransientCacheReadDoesNotDiscardOrReviveBytes() async throws {
+        let folder = try scratch()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let gate = HeldWriteGate(offset: 0)
+        defer { gate.release() }
+        actor Attempts { var value = 0; func next() -> Int { value += 1; return value } }
+        let tries = Attempts(), bytes = payload(16)
+        let store = RemoteByteStore(root: folder, capacity: 1024, blockSize: 16, minimumFreeSpace: 0,
+            freeSpace: { _ in 2048 }, diskRead: { _,_,_,_ in
+                switch await tries.next() {
+                case 1: return .unavailable
+                case 2: return .bytes(bytes)
+                default: await gate.hold(0); return .bytes(bytes)
+                }
+            })
+        let id = fixture("read-transient", length: 16)
+        try #require(await store.write(bytes, at: 0, for: id))
+        #expect(await store.read(0..<16, for: id).isEmpty)
+        #expect(await store.bytesPresent(for: id) == 16)
+        #expect(await store.read(0..<16, for: id) == bytes)
+        let read = Task { await store.read(0..<16, for: id) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !gate.entered && .now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        try #require(gate.entered)
+        await store.remove(id)
+        gate.release()
+        #expect(await read.value.isEmpty)
+        #expect(await store.bytesPresent(for: id) == 0)
+    }
+
+    @Test func agyColdIndexWithoutReadPermissionSurvivesAndRetries() async throws {
+        let folder = try scratch()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let id = fixture("cold-unreadable-index", length: 16), data = payload(16)
+        let original = cache(folder)
+        try #require(await original.write(data, at: 0, for: id))
+        let index = folder.appendingPathComponent(id.key).appendingPathComponent("index.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: index.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: index.path) }
+        try #require(!FileManager.default.isReadableFile(atPath: index.path), "Run as a non-root macOS account")
+        let fresh = cache(folder)
+        #expect(await fresh.read(0..<16, for: id).isEmpty)
+        try #require(FileManager.default.fileExists(atPath: index.path), "Unavailability must not erase otherwise-valid bytes")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: index.path)
+        #expect(await fresh.read(0..<16, for: id) == data)
+        #expect(await fresh.bytesPresent(for: id) == 16)
+    }
+
     @Test func sparseBlocksSurviveReopenWithExactPrefixesAndShortFinalBlock() async throws {
         let folder = try scratch()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -438,6 +510,79 @@ import Testing
         release.signal()
         #expect(await busy.value == true)
     }
+
+    @Test func coreIOHistoryBarrierDrainsApprovedBytesAndRejectsLaterPhysicalWrites() async throws {
+        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let id = fixture("barrier", length: 48), bytes = payload(48), gate = HeldWriteGate(offset: 16)
+        defer { gate.release() }
+        let store = RemoteByteStore(root: dir, capacity: 1024, blockSize: 16, minimumFreeSpace: 0,
+            freeSpace: { _ in 2048 }, onWriteSync: { await gate.hold($0) })
+        try #require(await store.write(bytes.subdata(in: 0..<16), at: 0, for: id))
+        let writing = Task { await store.write(bytes.subdata(in: 16..<32), at: 16, for: id) }
+        for _ in 0..<3_000 {
+            if gate.entered { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(gate.entered)
+        let done = GateFlag()
+        let closing = Task { await store.setWritable(false); await done.mark() }
+        // Check actor-visible admission, not a sleep or scheduling assumption.
+        for _ in 0..<3_000 {
+            if await !store.acceptingWritesForTesting { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await !store.acceptingWritesForTesting)
+        #expect(await !done.value)
+        #expect(await !store.write(bytes.subdata(in: 32..<48), at: 32, for: id))
+        gate.release()
+        #expect(await writing.value)
+        await closing.value
+        let physical = try Data(contentsOf: dir.appendingPathComponent(id.key).appendingPathComponent("data"))
+        #expect(physical == bytes.subdata(in: 0..<32) + Data(repeating: 0, count: 16))
+        let reopened = cache(dir)
+        #expect(await reopened.coveredRanges(for: id) == [0..<32])
+    }
+    @Test func coreIOAbortedUnpublishedBlockDoesNotRemainInAnExistingSparseFile() async throws {
+        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let id = fixture("aborted-hole", length: 48), bytes = payload(48), gate = HeldWriteGate(offset: 16)
+        defer { gate.release() }
+        let store = RemoteByteStore(root: dir, capacity: 1024, blockSize: 16, minimumFreeSpace: 0,
+            freeSpace: { _ in 2048 }, onWriteSync: { await gate.hold($0) })
+        let lease = await store.pin(id)
+        try #require(await store.write(bytes.subdata(in: 0..<16), at: 0, for: id, lease: lease))
+        let w = Task { await store.write(bytes.subdata(in: 16..<32), at: 16, for: id, lease: lease) }
+        for _ in 0..<3_000 {
+            if gate.entered { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(gate.entered)
+        await store.unpin(lease)
+        gate.release()
+        #expect(await !w.value)
+        let physical = try Data(contentsOf: dir.appendingPathComponent(id.key).appendingPathComponent("data"))
+        #expect(physical == bytes.subdata(in: 0..<16) + Data(repeating: 0, count: 32))
+        let reopened = cache(dir)
+        #expect(await reopened.coveredRanges(for: id) == [0..<16])
+    }
+
+    @Test func coreIOCachedFrameRequiresCurrentValidatorWithoutAnyTransport() async throws {
+        let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = URL(string: "https://fixture.invalid/dav/movie.mkv")!
+        let stamp = Date(timeIntervalSince1970: 1000)
+        let v = try #require(RemoteCacheRouting.driveIdentity(driveID: "fixture", stable: url,
+              version: RemoteDriveVersion(size: 16, etag: "\"A\"", modified: stamp)))
+        let seed = cache(root)
+        try #require(await seed.write(payload(16), at: 0, for: v))
+        let reader = RemoteMediaCache(root: root, capacity: 1024, blockSize: 16, minimumFreeSpace: 0,
+            freeSpace: { _ in 2048 }, transport: RemoteCacheHTTPTransport { _ in
+                Issue.record("cache-only lookup unexpectedly opened transport"); throw URLError(.unsupportedURL)
+            })
+        #expect(await reader.cachedDriveIdentity(driveID: "fixture", stable: url, size: 16, modified: stamp, etag: "\"A\"") == v)
+        #expect(await reader.cachedDriveIdentity(driveID: "fixture", stable: url, size: 16, modified: stamp, etag: "\"B\"") == nil)
+        #expect(await reader.cachedDriveIdentity(driveID: "fixture", stable: url, size: 16, modified: nil) == nil)
+    }
+
+    private actor GateFlag { var value = false; func mark() { value = true } }
 
     /// Holds the `onWriteSync` call of one block offset until released.
     private final class HeldWriteGate: @unchecked Sendable {

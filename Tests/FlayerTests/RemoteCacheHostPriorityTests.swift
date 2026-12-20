@@ -366,11 +366,12 @@ struct RemoteCacheHostPriorityTests {
     }
 
     private static func waitUntil(_ condition: @Sendable () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw URLError(.timedOut) }
-            await Task.yield()
+        for _ in 0..<3_000 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
+        if condition() { return }
+        throw URLError(.timedOut)
     }
 
     private final class StepClock: @unchecked Sendable {

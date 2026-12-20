@@ -45,6 +45,10 @@ struct OverlayHostView: View {
                 FilePropertiesView(session: session, url: url).transition(pop)
             case .nasBrowser:
                 DriveBrowserView(session: session, host: .overlay).transition(pop)
+            case .vodDetail:
+                if (session.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled {
+                    VodLinePanel(session: session).transition(pop)
+                }
             }
         }
         .focusSection()
@@ -157,8 +161,10 @@ struct LiveOpenSheet: View {
 
             HStack(spacing: FlayerSpace.sm) {
                 FlayerPillButton(title: FL("在网页中浏览"), symbol: "safari", style: .secondary) {
-                    let url = LinkExtractor.url(in: ui.pendingURLText)
+                    let text = ui.pendingURLText
                     ui.overlay = .none
+                    if session.takeHandoffText(text) { return }
+                    let url = LinkExtractor.url(in: text)
                     LiveBrowserWindowController.show(session: session, url: url)
                 }
                 Spacer()
@@ -171,6 +177,11 @@ struct LiveOpenSheet: View {
 
     private func submit() {
         guard session.ui.overlay == .live else { return }
+        let text = session.ui.pendingURLText
+        if session.takeHandoffText(text) {
+            session.ui.overlay = .none
+            return
+        }
         switch LinkExtractor.extract(from: session.ui.pendingURLText) {
         case .address(let url):
             session.ui.overlay = .none

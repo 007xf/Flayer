@@ -202,7 +202,7 @@ enum HelperArchive {
                 let name = String(decoding: bytes, as: UTF8.self)
                 let trimmed = name.hasSuffix("/") ? String(name.dropLast()) : name
                 names.append(trimmed)
-                if madeBy >> 8 == 3 {
+                if [3, 19].contains(madeBy >> 8) {
                     let mode = external >> 16
                     guard [0, 0o100000, 0o040000, 0o120000].contains(mode & 0o170000), mode & 0o6000 == 0 else { throw HelperUpdateError.unsafeArchive }
                     if mode & 0o170000 == 0o120000 { symlinks.insert(folded(trimmed)) }
@@ -658,7 +658,11 @@ public actor HelperComponentUpdater {
     private func smokeTest(_ executable: URL, _ descriptor: HelperComponentDescriptor, expected: String) async throws {
         let result: BackendProcess.Result
         do {
-            result = try await BackendProcess.run(executable: executable, arguments: descriptor.versionArguments, timeout: 30, outputLimit: 64 * 1024)
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-helper-probe-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: temp) }
+            result = try await BackendProcess.run(executable: executable, arguments: descriptor.versionArguments, timeout: 30, outputLimit: 64 * 1024,
+                                                  environment: ["PATH": "/usr/bin:/bin", "HOME": temp.path, "TMPDIR": temp.path, "LC_ALL": "C"])
         } catch is CancellationError { throw CancellationError()
         } catch { throw HelperUpdateError.smokeTestFailed }
         guard result.status == 0 else { throw HelperUpdateError.smokeTestFailed }

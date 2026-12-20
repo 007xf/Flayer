@@ -36,6 +36,9 @@ public final class FlayerExternalOpenService: NSObject {
     /// neither is set, every link that needs a decision is refused with a message.
     public static var defaultConfirmer: Confirmer?
     public var onError: ((FlayerError) -> Void)?
+    /// Receives magnet links that arrive from outside the app (a flayer:// link, the Services menu). They are handed to another
+    /// application and always ask first. While nil (the classic window), such links are refused as before.
+    var handoff: HandoffCoordinator?
 
     /// Strings for the confirmation dialog and the remembered-sources list in Settings.
     public enum Labels {
@@ -98,10 +101,29 @@ public final class FlayerExternalOpenService: NSObject {
     func enqueue(_ urls: [URL], fromServicesMenu: Bool) -> Task<Void, Never> {
         var requests: [PreparedOpen] = [], local: [URL] = [], localAt: Int?
         var errors: [FlayerError] = []
+        var handoffItems: [HandoffItem] = []
         var gatedCount = 0
         var overflowed = false
         for url in urls {
             do {
+                // A flayer:// link whose target is a magnet link (or a share link, while the cloud mode is available) is a hand-off, not
+                // an open: the router would refuse that scheme, or would ask about a page that is not played.
+                // Text that mentions a magnet link (invalid, or with other words around it) is never an address either:
+                // the router would pick the tracker's http address out of it.
+                if let value = HandoffRecogniser.flayerLinkValue(url) {
+                    let found = HandoffRecogniser.recognise(in: value, cloudAvailable: cloudAvailable(for: value))
+                    if HandoffRecogniser.mentionsMagnet(in: value) || !found.isEmpty {
+                        guard let handoff, !found.isEmpty else {
+                            throw FlayerError(category: .unsupportedFormat,
+                                              message: found.isEmpty ? FL("这不是有效的磁力链接") : FL("不支持此链接格式"))
+                        }
+                        // Like every other outside link, only so many wait for an answer at once.
+                        for item in found {
+                            if handoff.waitingCount + handoffItems.count < Self.maximumPendingLinks { handoffItems.append(item) } else { overflowed = true }
+                        }
+                        continue
+                    }
+                }
                 guard let scheme = url.scheme?.lowercased(),
                       ["flayer", "file", "https", "http", "rtsp", "rtmp", "rtmps", "srt", "udp", "rtp"].contains(scheme),
                       url.user == nil, url.password == nil else {
@@ -155,7 +177,13 @@ public final class FlayerExternalOpenService: NSObject {
         if let id { lastGatedBatch = (id, task) }
         for error in errors { onError?(error) }
         if overflowed { reportLinkOverflow() }
+        if !handoffItems.isEmpty { handoff?.submit(handoffItems, origin: .external) }
         return task
+    }
+
+    /// Whether share links count in `text`: only when it names the share host and the cloud mode is available.
+    private func cloudAvailable(for text: String) -> Bool {
+        HandoffRecogniser.mentionsShareHost(text) && (handoff?.cloudAvailable ?? false)
     }
 
     func reportLinkOverflow() {
@@ -236,6 +264,20 @@ public final class FlayerExternalOpenService: NSObject {
     }
 
     @objc public func openFlayerLink(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let handoff, let text = pasteboard.string(forType: .string), text.utf8.count <= 16384 {
+            // Text from the Services menu that holds a magnet link: handed off (it always asks), never opened as a link.
+            let magnets = HandoffRecogniser.recognise(in: text, cloudAvailable: cloudAvailable(for: text))
+            if !magnets.isEmpty {
+                let room = max(0, Self.maximumPendingLinks - handoff.waitingCount)
+                if magnets.count > room { reportLinkOverflow() }
+                handoff.submit(Array(magnets.prefix(room)), origin: .external)
+                return
+            }
+        }
+        // A magnet link that could not be handed off (invalid, or without a hand-off target) is not an address: its tracker is not a link to open.
+        if let raw = pasteboard.string(forType: .string), HandoffRecogniser.mentionsMagnet(in: raw) {
+            error.pointee = FL("这不是有效的磁力链接") as NSString; return
+        }
         guard let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty, text.utf8.count <= 16384,
               let url = FlayerURLRouter.target(of: text), let scheme = url.scheme?.lowercased(),

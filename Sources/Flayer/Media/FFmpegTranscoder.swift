@@ -29,6 +29,57 @@ public enum FFmpegTranscoder {
     }
     private struct Manifest: Codable { let key: String; let bytes: Int64 }
     private static let publisher = CachePublisher()
+    private static let conversions = ConversionPool()
+    private struct FlightKey: Hashable, Sendable { let output: URL; let timeout: UInt64 }
+
+    /// One local converter per output fingerprint, destination and process timeout.
+    /// Cancellation releases only that subscriber, and terminates the process when nobody needs it.
+    private actor ConversionPool {
+        struct Flight {
+            let id: UUID
+            let job: Task<Void, Never>
+            var waiters: [UUID: CheckedContinuation<Result, Error>]
+        }
+        private var flights: [FlightKey: Flight] = [:]
+        func subscribers(for key: FlightKey) -> Int { flights[key]?.waiters.count ?? 0 }
+
+        func value(for key: FlightKey, operation: @escaping @Sendable () async throws -> Result) async throws -> Result {
+            let waiter = UUID()
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    if flights[key] != nil {
+                        flights[key]?.waiters[waiter] = continuation
+                        return
+                    }
+                    let id = UUID()
+                    let job = Task {
+                        let result: Swift.Result<Result, Error>
+                        do { try Task.checkCancellation(); result = .success(try await operation()) }
+                        catch { result = .failure(error) }
+                        finish(key, id: id, result: result)
+                    }
+                    flights[key] = Flight(id: id, job: job, waiters: [waiter:continuation])
+                }
+            } onCancel: { Task { await self.withdraw(waiter, from: key) } }
+        }
+
+        private func withdraw(_ waiter: UUID, from key: FlightKey) {
+            guard let continuation = flights[key]?.waiters.removeValue(forKey: waiter) else { return }
+            if flights[key]?.waiters.isEmpty == true { flights.removeValue(forKey: key)?.job.cancel() }
+            continuation.resume(throwing: CancellationError())
+        }
+        private func finish(_ key: FlightKey, id: UUID, result: Swift.Result<Result, Error>) {
+            guard flights[key]?.id == id, let flight = flights.removeValue(forKey:key) else { return }
+            for continuation in flight.waiters.values { continuation.resume(with: result) }
+        }
+    }
+
+    // A boring, read-only count keyed by a test's unique output lets a cancellation test
+    // synchronize both independent subscribers without wall-clock sleeps.
+    static func subscriberCount(output: URL, timeout: TimeInterval) async -> Int {
+        await conversions.subscribers(for: FlightKey(output: output.standardizedFileURL, timeout: timeout.bitPattern))
+    }
 
     public static func shouldTranscode(url: URL, metadata: MediaMetadata?) -> Bool {
         guard url.isFileURL else { return false }
@@ -61,18 +112,29 @@ public enum FFmpegTranscoder {
         let key = try cacheKey(source: source.url, audioOnly: audioOnly, ffmpegPath: ffmpegPath)
         let output = base.appendingPathComponent(key + (audioOnly ? ".m4a" : ".mp4"))
         let manifestURL = base.appendingPathComponent(key + ".json")
-        if source.url.isFileURL, validCached(output, manifestURL, key: key) {
+        if validCached(output, manifestURL, key: key) {
+            return Result(outputURL: output, cached: true, audioOnly: audioOnly)
+        }
+        let flight = FlightKey(output: output.standardizedFileURL, timeout: timeout.bitPattern)
+        return try await conversions.value(for: flight) {
+            try await convertLocal(source: source, ffmpegPath: ffmpegPath, audioOnly: audioOnly,
+                                   base: base, output: output, manifestURL: manifestURL, key: key, timeout: timeout)
+        }
+    }
+
+    private static func convertLocal(source: MediaSource, ffmpegPath: String, audioOnly: Bool,
+                                     base: URL, output: URL, manifestURL: URL, key: String, timeout: TimeInterval) async throws -> Result {
+        // A previous job may have published between the caller's lookup and registration.
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        if validCached(output, manifestURL, key: key) {
             return Result(outputURL: output, cached: true, audioOnly: audioOnly)
         }
         let staging = base.appendingPathComponent(".partial-" + UUID().uuidString + (audioOnly ? ".m4a" : ".mp4"))
         defer { try? fm.removeItem(at: staging) }
         var arguments = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
-        if !source.url.isFileURL {
-            arguments += ["-rw_timeout", "30000000"]
-            let headerText = try requestHeaders(source)
-            if !headerText.isEmpty { arguments += ["-headers", headerText] }
-        }
-        arguments += ["-i", source.url.isFileURL ? source.url.path : source.url.absoluteString]
+        // The outer guard rejects remote/live sources before creating any job or output.
+        arguments += ["-i", source.url.path]
         if audioOnly {
             arguments += ["-vn", "-map", "0:a?", "-c:a", "aac", "-b:a", "256k"]
         } else {

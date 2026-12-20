@@ -130,6 +130,7 @@ extension FlayerMetrics {
     static let volumeSliderCompactWidth: CGFloat = 60
     static let speedMenuMinWidth: CGFloat = 36
     static let scrubPreviewWidth: CGFloat = 180
+    static let scrubSkipPreviewMaxWidth: CGFloat = 260
     static let scrubPreviewImageWidth: CGFloat = 172
     static let scrubPreviewImageHeight: CGFloat = 97
     static let scrubPreviewShortHeight: CGFloat = 30
@@ -155,6 +156,11 @@ extension FlayerMetrics {
     static let osdLevelWidth: CGFloat = 90
     static let osdLevelHeight: CGFloat = 4
     static let osdMinHeight: CGFloat = 36
+    /// An actionable notice narrower than this is not shown (⌘Z still undoes).
+    static let actionNoticeMinWidth: CGFloat = 220
+    /// The band under the timeline that marks what the series skips by itself, and its gap to the track.
+    static let scrubSkipBandHeight: CGFloat = 2
+    static let scrubSkipBandGap: CGFloat = FlayerSpace.xxs
     static let pausedPlayButton: CGFloat = 76
     static let errorCardMaxWidth: CGFloat = 460
     static let translationRingDiameter: CGFloat = 14
@@ -277,6 +283,8 @@ extension FlayerPalette {
     static let chapterMarker = OnVideo.canvas.opacity(0.55)
     /// The A-B loop range on the timeline.
     static let loopRange = info.opacity(0.45)
+    /// What the series skips by itself, as a thin band under the timeline.
+    static func skipRange(increasedContrast: Bool) -> Color { OnVideo.text.opacity(increasedContrast ? 0.72 : 0.45) }
     /// The live "timeline": a full bar in the live colour.
     static let liveTrack = live.opacity(0.7)
 }

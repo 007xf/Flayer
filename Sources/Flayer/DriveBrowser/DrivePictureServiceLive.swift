@@ -609,6 +609,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     private let lookup: (any DriveOnlineLookup)?
     private let frameCache: DriveFrameCache
     private let remoteCache: RemoteMediaCache?
+    private let drives: any RemoteDriveResolving
     private let hostScheduler: RemoteCacheHostScheduler?
     private let policyBox: DriveLivePolicyBox?
     private let driveCoordinator: RemoteDrivePictureCoordinator
@@ -673,6 +674,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         self.lookup = lookup
         self.frameCache = frameCache
         self.remoteCache = remoteCache
+        self.drives = drives
         self.hostScheduler = resolvedScheduler
         self.policyBox = policyBox
         self.driveCoordinator = driveCoordinator ?? RemoteDrivePictureCoordinator(clock: clock, sleep: sleep)
@@ -779,7 +781,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         lock.lock()
         let oldStatus = state.status
         syncCacheGenerationLocked()
-        if let hit = validMemoryStateLocked(forKey: key) {
+        if let hit = validMemoryStateLocked(forKey: key, allowFileFrame: request.identity.mayReuseFileFrame) {
             immediate = hit
             if request.identity.source.isRemote, let failure = Self.countableFailure(in: hit) {
                 recordBatchFailureLocked(failure, forKey: key, countAsFinishedRead: true)
@@ -872,7 +874,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     func cachedState(for identity: DriveFileIdentity) -> DrivePictureState? {
         lock.withLock {
             syncCacheGenerationLocked()
-            return validMemoryStateLocked(forKey: identity.cacheKey)
+            return validMemoryStateLocked(forKey: identity.cacheKey, allowFileFrame: identity.mayReuseFileFrame)
         }
     }
 
@@ -1050,6 +1052,33 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
     var countedFailureCacheKeys: Set<String> {
         lock.withLock { Set(state.countedFailureKeys.keys) }
+    }
+
+    func retainFolderBatch(keeping keys: Set<String>) {
+        let update: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+            // A relist is not navigation. Keep surviving requests (including queued ones) in
+            // the batch so they finish exactly once. Retired reads may still fill their own
+            // cache or report session bytes, but must not affect the new folder summary.
+            let previous = state.folderBatchEpoch
+            guard !state.countedFinishedKeys.isSubset(of: keys) || state.entries.values.contains(where: {
+                $0.folderBatchEpoch == previous && $0.isRemote && !keys.contains($0.key)
+            }) else { return nil }
+            let old = state.status
+            state.folderBatchEpoch &+= 1
+            state.countedFinishedKeys.formIntersection(keys)
+            state.countedFailureKeys = state.countedFailureKeys.filter { keys.contains($0.key) }
+            rebuildReadFailuresLocked()
+            var pending = 0
+            for entry in state.entries.values where entry.folderBatchEpoch == previous {
+                guard !entry.isRemote || keys.contains(entry.key) else { continue }
+                entry.folderBatchEpoch = state.folderBatchEpoch
+                if entry.countedInBatch && !state.countedFinishedKeys.contains(entry.key) { pending += 1 }
+            }
+            state.status.driveReadsFinished = state.countedFinishedKeys.count
+            state.status.driveReadsTotal = state.countedFinishedKeys.count + pending
+            return statusBroadcastIfChangedLocked(since: old)
+        }
+        broadcast(update)
     }
 
     func resetFolderBatch() {
@@ -1320,8 +1349,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         }
     }
 
-    private func validMemoryStateLocked(forKey key: String) -> DrivePictureState? {
-        if let pic = state.memoryPictures.get(key) { return .picture(pic) }
+    private func validMemoryStateLocked(forKey key: String, allowFileFrame: Bool = true) -> DrivePictureState? {
+        if let pic = state.memoryPictures.get(key) {
+            if !allowFileFrame, pic.kind == .cachedBytesFrame || pic.kind == .driveFrame || pic.kind == .shareFrame { return nil }
+            return .picture(pic)
+        }
         guard let cached = state.memorySmallStates[key] else { return nil }
         if case .generated(.waitedTooLong) = cached.state {
             state.memorySmallStates[key] = nil
@@ -1685,7 +1717,8 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             } else if let remoteCache, let driveID = request.identity.source.driveID,
                       let cacheIdentity = await remoteCache.cachedDriveIdentity(
                           driveID: driveID, stable: request.source.url,
-                          size: request.identity.size, modified: request.identity.modified
+                          size: request.identity.size, modified: request.identity.modified, etag: request.identity.etag,
+                          helperGeneration: driveID == "quarkfs" ? drives.cachedVersion(of: request.source)?.helperGeneration : nil
                       ),
                       let total = cacheIdentity.totalLength {
                 let covered = await remoteCache.coveredRanges(for: cacheIdentity)
@@ -1727,7 +1760,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
            let encoded = DriveFrameEncoder.encodeJPEG(choice.frame) {
             let picture = DrivePicture(kind: .cachedBytesFrame, imageData: encoded.data,
                                        pixelWidth: encoded.width, pixelHeight: encoded.height,
-                                       cacheKey: "cached-bytes:" + entryKey)
+                                       cacheKey: "cached-bytes:" + (request.identity.hasUsableFrameScope ? entryKey : UUID().uuidString))
             let latestPolicy = lock.withLock { state.policy }
             if latestPolicy.persistHistory {
                 frameCache.storeFrame(picture, for: request.identity, persistHistory: true,
@@ -1982,7 +2015,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             if stillSameSession, entry.folderBatchEpoch == state.folderBatchEpoch, let rememberedFailure {
                 recordBatchFailureLocked(rememberedFailure, forKey: entryKey, countAsFinishedRead: true)
             }
-            if storeInMemory {
+            if storeInMemory && entry.request.identity.hasUsableFrameScope {
                 // core:S-5 / pct:S1 & core:B-2: compare against live `state.sessionEpoch`; never retain
                 // `.picture` bytes in memory after `endSession()`, and never retain small states after
                 // `endSession()` when `persistHistory == false`.
@@ -2096,7 +2129,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
            let encoded = DriveFrameEncoder.encodeJPEG(choice.frame) {
             let picture = DrivePicture(kind: .driveFrame, imageData: encoded.data,
                                        pixelWidth: encoded.width, pixelHeight: encoded.height,
-                                       cacheKey: "drive-frame:" + entryKey)
+                                       cacheKey: "drive-frame:" + (request.identity.hasUsableFrameScope ? entryKey : UUID().uuidString))
             if liveCanPersistFrame(for: source) {
                 frameCache.storeFrame(picture, for: request.identity, persistHistory: true,
                                       ifVersion: cacheVersion,
@@ -2154,7 +2187,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                         recordBatchFailureLocked(recordedFailure, forKey: entryKey, countAsFinishedRead: false)
                     }
                 }
-                if readsFrames {
+                if readsFrames && request.identity.hasUsableFrameScope {
                     if case .picture = finalState {
                         if stillSameSession {
                             storeMemoryStateLocked(finalState, forKey: entryKey,
@@ -2165,7 +2198,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                                                sourceHash: source.storageHash, driveID: driveID)
                     }
                 }
-                if let recordedFailure {
+                if let recordedFailure, request.identity.hasUsableFrameScope {
                     let lifetime = recordedFailure == .timedOut
                         ? Self.timeoutMemoryLifetime
                         : DriveFrameCache.failureLifetime

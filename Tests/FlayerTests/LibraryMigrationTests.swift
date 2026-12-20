@@ -43,6 +43,29 @@ struct LibraryMigrationTests {
         return snapshot
     }
 
+    @Test func integerAffinityRejectsDamagedRealsWithoutChangingFractionTruncation() throws {
+        let db = try SQLiteDatabase(path: ":memory:")
+        defer { db.close() }
+        try db.execute("CREATE TABLE sample(item_count INTEGER); INSERT INTO sample VALUES(1.0e30),(-1.0e30)")
+        let rows = try db.query("SELECT item_count FROM sample")
+        #expect(rows.count == 2)
+        for row in rows {
+            let count = try #require(row["item_count"])
+            #expect(count.intValue == nil)
+            #expect(count.boolValue == nil)
+        }
+        #expect(SQLiteValue.integer(Int64.max).intValue == Int64.max)
+        #expect(SQLiteValue.real(Double(Int64.max)).intValue == nil)
+        #expect(SQLiteValue.real(Double(Int64.max).nextDown).intValue == Int64.max - 1_023)
+        #expect(SQLiteValue.real(Double(Int64.min)).intValue == Int64.min)
+        #expect(SQLiteValue.real(Double(Int64.min).nextDown).intValue == nil)
+        #expect(SQLiteValue.real(.nan).intValue == nil)
+        #expect(SQLiteValue.real(.infinity).intValue == nil)
+        #expect(SQLiteValue.real(-.infinity).intValue == nil)
+        #expect(SQLiteValue.real(3.9).intValue == 3)
+        #expect(SQLiteValue.real(-3.9).intValue == -3)
+    }
+
     @Test func versionTwoDatabaseOpensWithRowsIntactAndNewTablesPresent() throws {
         let folder = try ArtworkTestSupport.scratchFolder("migrate")
         defer { try? FileManager.default.removeItem(at: folder) }

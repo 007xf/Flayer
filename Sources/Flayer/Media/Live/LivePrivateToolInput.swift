@@ -12,8 +12,7 @@ public final class LivePrivateToolInput: @unchecked Sendable {
         _ = try LiveURLPolicy.validatedURL(url.absoluteString)
         let browser = provider == .ytDLP && GoogleBrowserLogin.appliesTo(url) ? browserCookies : nil
         let jarCookies = browser == nil ? cookies : []
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-live-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        directory = try LiveHelperWorkspace.create(.live)
         do {
             let file = directory.appendingPathComponent(provider == .streamlink ? "request.conf" : "request.urls")
             let content: String

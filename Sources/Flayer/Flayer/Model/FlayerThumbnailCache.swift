@@ -43,6 +43,7 @@ final class FlayerThumbnailCache {
         self.persistsThumbnails = persistsThumbnails
         self.extractFrame = extractFrame ?? { await Self.extract(url: $0, at: $1, width: $2) }
         memory.countLimit = 300
+        memory.totalCostLimit = 64 * 1024 * 1024
         let folder = self.directory
         if persistsThumbnails() {
             Self.diskQueue.async { Self.prune(directory: folder, limit: Self.diskLimitBytes) }
@@ -66,7 +67,16 @@ final class FlayerThumbnailCache {
 
     /// Puts a ready-made image where `image(for:at:width:)` will find it (offscreen snapshots use generated posters).
     func seed(_ image: NSImage, for url: URL, at seconds: Double?, width: Int) {
-        memory.setObject(image, forKey: Self.cacheKey(url, seconds: seconds, width: width) as NSString)
+        memory.setObject(image, forKey: Self.cacheKey(url, seconds: seconds, width: width) as NSString, cost: Self.imageMemoryCost(image))
+    }
+
+    private nonisolated static func imageMemoryCost(_ image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return rep.pixelsWide * rep.pixelsHigh * 4
+        }
+        let width = max(1, Int(image.size.width.rounded()))
+        let height = max(1, Int(image.size.height.rounded()))
+        return width * height * 4
     }
 
     /// Poster for `url` near `seconds` (defaults to 10% into short files / 60 s otherwise).
@@ -124,7 +134,7 @@ final class FlayerThumbnailCache {
         waiting[key]?.remove(token)
         if waiting[key]?.isEmpty == true { waiting[key] = nil }
         if inflight[key] == task { inflight[key] = nil }
-        if let image, !task.isCancelled { memory.setObject(image, forKey: key as NSString) }
+        if let image, !task.isCancelled { memory.setObject(image, forKey: key as NSString, cost: Self.imageMemoryCost(image)) }
         return Task.isCancelled || task.isCancelled ? nil : image
     }
 

@@ -280,6 +280,21 @@ struct FlayerHomeServiceTests {
         await again.finish()
     }
 
+    @Test func failedThumbnailCacheClearDoesNotReportSuccessOrDropPriorPicture() async throws {
+        let r = try rig(noOnline: true)
+        defer { finish(r) }
+        let loaded = try ArtworkImageNormalizer.normalize(ArtworkTestSupport.jpeg(width: 128, height: 160))
+        try r.artwork.store(loaded, key: "fixture", source: .sidecar)
+        let previous = try #require(r.artwork.record(forKey: "fixture"))
+        let file = try #require(r.artwork.fileURL(for: previous))
+        let db = try #require(r.library.library.database)
+        try db.execute("CREATE TRIGGER prevent_thumbnail_clear BEFORE DELETE ON artwork BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;")
+        if case .success = r.service.clearThumbnailCaches() { Issue.record("reported success after database rejection") }
+        #expect(r.thumbnailClears.values.isEmpty)
+        #expect(r.artwork.record(forKey: "fixture") == previous)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func theCatalogCommandThatClearsTheThumbnailCacheGoesThroughTheService() async throws {
         let r = try rig(noOnline: true)
         defer { finish(r) }

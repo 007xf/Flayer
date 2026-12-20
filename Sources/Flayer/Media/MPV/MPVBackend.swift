@@ -51,6 +51,8 @@ public struct MPVBackendConfiguration: Sendable {
     /// variable; an explicit path lets a test enable the log for one backend without changing the
     /// environment that every other test in the process reads.
     public var logFile: String?
+    // Relative waits and position throttling must not observe changes to calendar time.
+    var monotonicNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var initialVolume = 100.0
     var initiallyMuted = false
     public init(libraryPath: String? = nil, audioEnabled: Bool = true,
@@ -95,12 +97,40 @@ public struct MPVTrack: Sendable, Equatable, Identifiable {
     public let channels: Int?
     /// Dolby Vision profile from the stream's configuration record (5, 7, 8…); nil when none.
     public var dolbyVisionProfile: Int? = nil
+    var hearingImpaired = false
+    var visualImpaired = false
 }
 
 public struct MPVChapter: Sendable, Equatable, Identifiable {
     public let id: Int
     public let title: String
     public let time: Double
+}
+
+/// Stored by the backend actor for the lifetime of one observed chapter-list value. Never
+/// cache translated fallback titles: per-task language/catalog overrides can differ between reads.
+struct MPVObservedChapters {
+    private let base: [MPVChapter]
+    private let untitled: [Int]
+
+    init(_ value: MPVPropertyValue = .null) {
+        var missing: [Int] = []
+        base = (value.items ?? []).enumerated().map { index, item in
+            let title = item["title"].text
+            if title == nil { missing.append(index) }
+            return MPVChapter(id: index, title: title ?? "", time: item["time"].double ?? 0)
+        }
+        untitled = missing
+    }
+
+    func snapshot() -> [MPVChapter] {
+        guard !untitled.isEmpty else { return base }
+        var result = base
+        for index in untitled {
+            result[index] = MPVChapter(id: index, title: FL("章节 \(index + 1)"), time: base[index].time)
+        }
+        return result
+    }
 }
 
 public struct MPVPlaybackSnapshot: Sendable, Equatable {
@@ -147,6 +177,12 @@ public struct MPVPlaybackSnapshot: Sendable, Equatable {
     public let avSyncSeconds: Double?
     public let videoBitrate: Double?
     public let audioBitrate: Double?
+    public let forwardCacheBytes: Int64?
+    public let rawInputBytesPerSecond: Double?
+    public let fileSizeBytes: Int64?
+    public let cacheEOF: Bool
+    /// An absent chapter-list property is not evidence that a file contains zero chapters.
+    var didReadChapters = false
 }
 
 public struct MPVSoftwareFrame: Sendable {
@@ -182,6 +218,19 @@ public actor MPVBackend {
         "/opt/homebrew/lib/libmpv.2.dylib", "/opt/homebrew/lib/libmpv.dylib",
         "/usr/local/lib/libmpv.2.dylib", "/usr/local/lib/libmpv.dylib"
     ]
+    static let defaultUserAgent = "Flayer/" + ((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? AppInfo.version)
+
+    // The project-bundled OpenSSL runtime can have a build-machine default CA directory.
+    // Do not replace the trust source of third-party runtimes or an explicitly configured OpenSSL.
+    static func bundledFallbackCA(library: URL, frameworks: URL?, hasTrustOverride: Bool,
+                                  isReadable: (String) -> Bool) -> String? {
+        let path = "/etc/ssl/cert.pem"
+        guard !hasTrustOverride, let frameworks,
+              library.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path == frameworks.resolvingSymlinksInPath().standardizedFileURL.path,
+              isReadable(path) else { return nil }
+        return path
+    }
+
     public let libraryPath: String
     public let configuration: MPVBackendConfiguration
     private var handle: OpaquePointer?
@@ -189,21 +238,37 @@ public actor MPVBackend {
     public nonisolated let renderer: MPVRenderer
     private var eventSignal: MPVCallbackSignal?
     private var properties: [String: MPVPropertyValue] = [:]
+    // Immutable value storage shared with snapshots; replaced only when the native list changes.
+    private var observedTracks: [MPVTrack] = []
+    private var observedChapters = MPVObservedChapters()
     private var eventContinuations: [UUID: AsyncStream<MPVBackendEvent>.Continuation] = [:]
     private var snapshotContinuations: [UUID: AsyncStream<MPVPlaybackSnapshot>.Continuation] = [:]
     private var lastPublishedSnapshot: MPVPlaybackSnapshot?
-    private var lastPositionPublication = Date.distantPast
+    private var lastPositionPublication: TimeInterval?
     private var deferredPublication: Task<Void, Never>?
     private var pumpStarted = false
     private var generation: UInt64 = 0
     private var propertyTransactionRevisions: [String: UInt64] = [:]
     private var readyGeneration: UInt64?
     private var commandID: UInt64 = 0
-    private var pending: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    private struct PendingCommand {
+        let continuation: CheckedContinuation<Void, Error>
+        let timeout: Task<Void, Never>
+        func finish(_ result: Result<Void, Error>) {
+            timeout.cancel()
+            continuation.resume(with: result)
+        }
+    }
+    private var pending: [UInt64: PendingCommand] = [:]
+    var outstandingCommandDeadlines: Int { pending.count }
+    // Deterministic seam for deadline lifetime. Production defaults to a cancellable 20s sleep.
+    var commandDeadlineSleep: @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 20_000_000_000) }
+    func setCommandDeadlineSleep(_ sleep: @escaping @Sendable () async throws -> Void) { commandDeadlineSleep = sleep }
     private var pendingArtworkFrame: (id: UInt64, continuation: CheckedContinuation<RGBFrame?, Never>)?
     private var state: MPVPlaybackSnapshot.State = .idle
     private var sourceURL: URL?
     private var networkCacheAtOpen: (policy: MPVNetworkCachePolicy, directory: URL)?
+    private var bitrateCacheAtOpen: MPVCacheBudgetRefinement?
     private var usesRemoteFileOptions = false
     private var commandObserver: (@Sendable ([String]) -> Void)?
     private var desiredAutoplay = true
@@ -245,9 +310,19 @@ public actor MPVBackend {
                 ("vo", "libmpv"), ("hwdec", MPVDecoderPolicy.hwdec(enabled: configuration.hardwareDecoding, renderMode: configuration.renderMode, needsSoftwareFrames: false)), ("volume-max", "200"), ("idle", "yes"),
                 ("volume", String(configuration.initialVolume)), ("mute", configuration.initiallyMuted ? "yes" : "no"),
                 ("keep-open", "always"), ("pause", "yes"), ("network-timeout", "15"),
-                ("audio-client-name", "Flayer"), ("sub-auto", "no")
+                ("tls-verify", "yes"), ("audio-client-name", "Flayer"), ("sub-auto", "no")
             ] {
                 let status = flayer_mpv_option(opened, key, value)
+                guard status >= 0 else { throw MPVBackendError.operation(FL("初始化选项 \(key): \(String(cString: flayer_mpv_error(opened, status)))")) }
+            }
+            let env = ProcessInfo.processInfo.environment
+            let hasTrustOverride = ["SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF"].contains { !(env[$0] ?? "").isEmpty }
+            if let ca = Self.bundledFallbackCA(library: URL(fileURLWithPath: selected),
+                                               frameworks: Bundle.main.privateFrameworksURL,
+                                               hasTrustOverride: hasTrustOverride,
+                                               isReadable: FileManager.default.isReadableFile(atPath:)) {
+                let key = "tls-ca-file"
+                let status = flayer_mpv_option(opened, key, ca)
                 guard status >= 0 else { throw MPVBackendError.operation(FL("初始化选项 \(key): \(String(cString: flayer_mpv_error(opened, status)))")) }
             }
             if !configuration.audioEnabled { _ = flayer_mpv_option(opened, "ao", "null") }
@@ -279,6 +354,7 @@ public actor MPVBackend {
     @discardableResult
     func load(url: URL, headers: [String: String], autoplay: Bool, startPosition: Double? = nil,
               networkCache: MPVNetworkCachePolicy.Source = .unchanged,
+              confirmedDirectLive: Bool = false, estimatedBitrateBitsPerSecond: Double? = nil,
               openingPlaybackIntent intent: PlaybackOpenIntent?) async throws -> UInt64 {
         guard url.isFileURL || ["https", "http", "rtsp", "rtmp", "rtmps", "srt", "udp", "rtp", "ftp", "ftps", "sftp", "dav", "davs", "av", "bd", "bluray"].contains(url.scheme?.lowercased() ?? "") else {
             throw MPVBackendError.invalidInput(FL("不支持的媒体地址协议"))
@@ -313,7 +389,7 @@ public actor MPVBackend {
             try setString("ab-loop-a", "no"); try setString("ab-loop-b", "no")
             let ordinary = headers.filter { !["user-agent", "referer"].contains($0.key.lowercased()) }
             try setStringList("http-header-fields", ordinary.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" })
-            try setString("user-agent", headers.first { $0.key.lowercased() == "user-agent" }?.value ?? "Flayer/0.2")
+            try setString("user-agent", headers.first { $0.key.lowercased() == "user-agent" }?.value ?? Self.defaultUserAgent)
             try setString("referrer", headers.first { $0.key.lowercased() == "referer" }?.value ?? "")
             try setString("sub-fonts-dir", fontsDirectory(near: url.isFileURL ? [url] : [])?.path ?? "")
             initialFrameRevision = frameRevision()
@@ -321,10 +397,17 @@ public actor MPVBackend {
             try setFlag("pause", !desiredAutoplay)
             sourceURL = url
             var fileOptions: [String] = []
+            let availableMemory = MPVNetworkCachePolicy.availableMemory()
+            let isHTTP = MPVNetworkCachePolicy.isHTTP(url)
             if networkCache != .unchanged,
-               let policy = MPVNetworkCachePolicy(source: networkCache, availableMemory: MPVNetworkCachePolicy.availableMemory(),
-                                                  isHTTP: MPVNetworkCachePolicy.isHTTP(url)) {
+               let policy = MPVNetworkCachePolicy(source: networkCache, availableMemory: availableMemory,
+                                                  isHTTP: isHTTP,
+                                                  estimatedBitrateBitsPerSecond: estimatedBitrateBitsPerSecond) {
                 fileOptions = policy.loadOptions
+                if networkCache == .cachedRemoteFile {
+                    bitrateCacheAtOpen = MPVCacheBudgetRefinement(generation: token, applied: policy,
+                                                                  availableMemory: availableMemory, isHTTP: isHTTP)
+                }
                 if networkCache == .remoteFile, let directory = MPVNetworkCacheSession.app.directory {
                     networkCacheAtOpen = (policy, directory)
                     let path = directory.path
@@ -335,6 +418,19 @@ public actor MPVBackend {
             if MPVNetworkCachePolicy.usesExtendedNetworkTimeout(url: url, source: networkCache) {
                 usesRemoteFileOptions = true
                 fileOptions.append("network-timeout=\(Int(MPVNetworkCachePolicy.remoteFileNetworkTimeout))")
+            }
+            // Only a confirmed direct live GET may restart a non-seekable stream. A finite VOD
+            // must never restart from byte zero, and a drive/cache proxy owns its own retries.
+            if confirmedDirectLive, isHTTP, networkCache == .unchanged,
+               !["m3u", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
+               nativeValue("curl-enabled").bool != true {
+                // 0.41 uses FFmpeg. 0.42+ can select curl instead, where lavf HTTP
+                // options are ineffective. Keep the user's transport and its trust defaults.
+                // FFmpeg lumps TLS failures together with initial TCP errors. Keep that retry off:
+                // only match 5xx on open, honor Retry-After, never retry 4xx, never retry normal EOF.
+                // -add keeps unrelated stream options; quote the nested comma-separated map.
+                let retry = "reconnect=1,reconnect_streamed=1,reconnect_on_http_error=5xx,reconnect_max_retries=1,reconnect_delay_max=2,reconnect_delay_total_max=2"
+                fileOptions.append("stream-lavf-o-add=%\(retry.utf8.count)%\(retry)")
             }
             if let start { fileOptions.append("start=" + String(format: "%.3f", start)) }
             // loadfile <url> <flags> <index> <options>; the index applies to insertions only.
@@ -396,7 +492,7 @@ public actor MPVBackend {
             try Task.checkCancellation()
             try setString("ab-loop-a", "no"); try setString("ab-loop-b", "no")
             try setStringList("http-header-fields", [])
-            try setString("user-agent", "Flayer/0.2"); try setString("referrer", "")
+            try setString("user-agent", Self.defaultUserAgent); try setString("referrer", "")
             try setString("sub-fonts-dir", fontsDirectory(near: [url])?.path ?? "")
             initialFrameRevision = frameRevision()
             desiredAutoplay = intent?.wantsPlayback ?? autoplay
@@ -517,8 +613,9 @@ public actor MPVBackend {
     /// running while this async function sleeps. A new load or stop invalidates it.
     public func waitUntilReady(timeout: TimeInterval = 15) async throws {
         let token = generation
-        let deadline = Date().addingTimeInterval(max(0.1, timeout))
-        while Date() < deadline {
+        let start = configuration.monotonicNow()
+        let budget = timeout.isFinite ? max(0.1, timeout) : 15
+        while configuration.monotonicNow() - start < budget {
             try Task.checkCancellation()
             guard token == generation else { throw MPVBackendError.superseded }
             if state == .playing || state == .paused || (state == .ended && readyGeneration == token) { return }
@@ -578,6 +675,22 @@ public actor MPVBackend {
         let flags = (precision == .keyframe && usesRemoteFileOptions) ? "absolute+keyframes" : "absolute+exact"
         try await command(["seek", String(target), flags])
     }
+    /// Last decoded end on a *real seekable* demux interval, not 100% of a rolling
+    /// duration. Scope the command to this loaded item and avoid rounding onto EOF.
+    func seekToLatestLiveWindow(generation expected: UInt64) async throws -> Bool {
+        consumeEvents()
+        guard expected == generation, !Task.isCancelled else { throw CancellationError() }
+        let snapshot = playbackSnapshot()
+        guard snapshot.seekable, let window = snapshot.bufferedRanges.filter({
+            $0.lowerBound.isFinite && $0.upperBound.isFinite && $0.upperBound > $0.lowerBound
+        }).max(by: { $0.upperBound < $1.upperBound }) else { return false }
+        let target = max(window.lowerBound, window.upperBound - 0.25)
+        initialFrameRevision = frameRevision()
+        try await command(["seek", String(target), "absolute+exact"])
+        guard generation == expected, !Task.isCancelled else { throw CancellationError() }
+        return true
+    }
+
     /// Relative shortcuts can race a native seekability change after the model was published.
     func seekIfSeekable(to seconds: Double) async throws -> Bool {
         guard flag("seekable"), state != .loading else { return false }
@@ -815,7 +928,7 @@ public actor MPVBackend {
         if let handle { flayer_mpv_set_event_callback(handle, nil, nil) }
         eventSignal = nil
         let continuations = pending.values; pending.removeAll()
-        for continuation in continuations { continuation.resume(throwing: MPVBackendError.closed) }
+        for command in continuations { command.finish(.failure(MPVBackendError.closed)) }
         if let handle { self.handle = nil; flayer_mpv_close(handle) }
         stagedSubtitles.removeAll()
         for continuation in snapshotContinuations.values { continuation.yield(buildSnapshot()); continuation.finish() }
@@ -830,7 +943,7 @@ public actor MPVBackend {
         "hwdec-current", "ab-loop-a", "ab-loop-b", "sub-delay", "audio-delay", "estimated-vf-fps",
         "frame-drop-count", "decoder-frame-drop-count", "avsync", "video-bitrate", "audio-bitrate",
         "media-title", "width", "height", "vid", "aid", "sid", "secondary-sid", "idle-active", "eof-reached",
-        "video-codec", "audio-codec-name", "path", "current-tracks/video/decoder"
+        "video-codec", "audio-codec-name", "path", "current-tracks/video/decoder", "file-size"
     ]
     private func startPump() {
         guard !pumpStarted, let handle else { return }
@@ -864,8 +977,8 @@ public actor MPVBackend {
                     let id = event.reply_id
                     withUnsafePointer(to: &event) { finishArtworkFrame(id: id, reply: $0) }
                 } else if let continuation = pending.removeValue(forKey: event.reply_id) {
-                    if event.error < 0 { continuation.resume(throwing: MPVBackendError.operation(String(cString: flayer_mpv_error(handle, event.error)))) }
-                    else { continuation.resume() }
+                    if event.error < 0 { continuation.finish(.failure(MPVBackendError.operation(String(cString: flayer_mpv_error(handle, event.error))))) }
+                    else { continuation.finish(.success(())) }
                 }
             case 25:
                 // load() and adoptPreloaded() clear activeEntry and set .loading before their command,
@@ -888,6 +1001,8 @@ public actor MPVBackend {
                     state = desiredAutoplay ? .playing : .paused
                     failure = nil
                     Self.observedProperties.forEach(refreshProperty)
+                    bitrateCacheAtOpen?.begin(generation: generation, now: ProcessInfo.processInfo.systemUptime)
+                    refineNetworkCachePolicyIfUseful()
                     enableNetworkDiskCacheIfUseful()
                 }
             case 7:
@@ -921,12 +1036,36 @@ public actor MPVBackend {
             }
         }
         if sourceURL != nil, (state == .playing || state == .paused), properties["eof-reached"]?.bool == true { state = .ended }
+        // Property notifications are coalesced by mpv. Read the cached values once per batch, not once
+        // per property or snapshot, and never reuse metadata from the generation we just stopped.
+        if readyGeneration == generation, state == .paused || state == .playing,
+           case .observing = bitrateCacheAtOpen?.state,
+           !changed.isDisjoint(with: Self.bitrateMetadataProperties) {
+            refineNetworkCachePolicyIfUseful()
+        }
         publishSnapshot(changed: changed)
     }
+    private static let bitrateMetadataProperties: Set<String> = ["file-size", "duration", "audio-bitrate", "video-bitrate"]
     private func matchesCurrentPath() -> Bool {
         guard let sourceURL, let path = string("path") else { return false }
         if ["ftp", "ftps"].contains(sourceURL.scheme?.lowercased() ?? "") { return (try? Self.ftpMediaAddress(sourceURL)) == path }
         return path == (sourceURL.isFileURL ? sourceURL.path : sourceURL.absoluteString)
+    }
+    private func refineNetworkCachePolicyIfUseful() {
+        guard case .observing = bitrateCacheAtOpen?.state else { return }
+        let size = properties["file-size"]?.double ?? 0
+        let length = size.isFinite && size > 0 && size < Double(Int64.max) ? Int64(size.rounded()) : nil
+        let fromSize = MPVNetworkCachePolicy.estimatedBitrateBitsPerSecond(fileBytes: length, durationSeconds: properties["duration"]?.double)
+        let video = properties["video-bitrate"]?.double ?? 0, audio = properties["audio-bitrate"]?.double ?? 0
+        // An audio bitrate alone isn't representative of a file with an active video track.
+        let streams = (video > 0 || properties["vid"]?.double == nil) ? max(0, video) + max(0, audio) : 0
+        guard let refined = bitrateCacheAtOpen?.observe(generation: generation, now: ProcessInfo.processInfo.systemUptime,
+                                                        bitrate: fromSize ?? (streams > 0 ? streams : nil)) else { return }
+        try? setString("file-local-options/demuxer-max-bytes", "\(refined.forwardMiB)MiB")
+        try? setString("file-local-options/demuxer-max-back-bytes", "\(refined.backwardMiB)MiB")
+        if let secs = refined.cacheSeconds {
+            try? setString("file-local-options/cache-secs", "\(secs)")
+        }
     }
     private func enableNetworkDiskCacheIfUseful() {
         guard let (policy, directory) = networkCacheAtOpen else { return }
@@ -948,18 +1087,21 @@ public actor MPVBackend {
         commandObserver?(arguments)
         try await withTaskCancellationHandler(operation: {
           try Task.checkCancellation()
-          try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
+          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let pointers = arguments.map { strdup($0) }
             defer { pointers.forEach { free($0) } }
             let list = pointers.map { UnsafePointer<CChar>($0) } + [nil]
             let result = list.withUnsafeBufferPointer { flayer_mpv_command(handle, id, $0.baseAddress) }
-            if result < 0 { pending.removeValue(forKey: id)?.resume(throwing: MPVBackendError.operation(String(cString: flayer_mpv_error(handle, result)))) }
-            else {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if result < 0 {
+                continuation.resume(throwing: MPVBackendError.operation(String(cString: flayer_mpv_error(handle, result))))
+            } else {
+                let sleep = commandDeadlineSleep
+                let timeout = Task { [weak self] in
+                    do { try Task.checkCancellation(); try await sleep(); try Task.checkCancellation() }
+                    catch { return }
                     await self?.expireCommand(id)
                 }
+                pending[id] = PendingCommand(continuation: continuation, timeout: timeout)
             }
           }
         }, onCancel: { [weak self] in Task { await self?.cancelCommand(id) } })
@@ -967,12 +1109,12 @@ public actor MPVBackend {
     private func expireCommand(_ id: UInt64) {
         guard let continuation = pending.removeValue(forKey: id) else { return }
         if let handle { flayer_mpv_abort_command(handle, id) }
-        continuation.resume(throwing: MPVBackendError.timedOut)
+        continuation.finish(.failure(MPVBackendError.timedOut))
     }
     private func cancelCommand(_ id: UInt64) {
         guard let continuation = pending.removeValue(forKey: id) else { return }
         if let handle { flayer_mpv_abort_command(handle, id) }
-        continuation.resume(throwing: CancellationError())
+        continuation.finish(.failure(CancellationError()))
     }
     private func advanceGeneration() {
         // stop/reload may reach this actor before the coordinator's cleanup.
@@ -981,13 +1123,14 @@ public actor MPVBackend {
             refreshProperty("speed")
         }
         playbackHold = nil
-        generation &+= 1; readyGeneration = nil; openingPlaybackIntent = nil; networkCacheAtOpen = nil; usesRemoteFileOptions = false
+        deferredPublication?.cancel(); deferredPublication = nil; lastPositionPublication = nil
+        generation &+= 1; readyGeneration = nil; openingPlaybackIntent = nil; networkCacheAtOpen = nil; bitrateCacheAtOpen = nil; usesRemoteFileOptions = false
         if let request = pendingArtworkFrame { finishArtworkFrame(id: request.id) }
         propertyTransactionRevisions.removeAll()
         let old = pending; pending.removeAll()
         for (id, continuation) in old {
             if let handle { flayer_mpv_abort_command(handle, id) }
-            continuation.resume(throwing: MPVBackendError.superseded)
+            continuation.finish(.failure(MPVBackendError.superseded))
         }
     }
     /// Synchronous, for a command that must land before a pending hook continues.
@@ -1029,8 +1172,8 @@ public actor MPVBackend {
         guard handle != nil else { return false }; var value: Int32 = 0
         return flayer_mpv_get_flag(handle, key, &value) >= 0 && value != 0
     }
-    private func tracks() -> [MPVTrack] {
-        (properties["track-list"]?.items ?? []).compactMap { item in
+    private static func decodeTracks(_ value: MPVPropertyValue) -> [MPVTrack] {
+        (value.items ?? []).compactMap { item in
             guard let id = item["id"].double else { return nil }
             return MPVTrack(id: Int(id), kind: item["type"].text ?? "", title: item["title"].text ?? "",
                 language: item["lang"].text ?? "", codec: item["codec"].text ?? "",
@@ -1039,24 +1182,21 @@ public actor MPVBackend {
                 ffIndex: item["ff-index"].double.map(Int.init), externalFilename: item["external-filename"].text,
                 width: item["demux-w"].double.map(Int.init), height: item["demux-h"].double.map(Int.init),
                 channels: item["audio-channels"].double.map(Int.init),
-                dolbyVisionProfile: item["dolby-vision-profile"].double.map(Int.init))
+                dolbyVisionProfile: item["dolby-vision-profile"].double.map(Int.init),
+                hearingImpaired: item["hearing-impaired"].bool ?? false, visualImpaired: item["visual-impaired"].bool ?? false)
         }
     }
     /// mpv's track list as it is now. The observed copy follows mpv's change notification,
     /// which mpv may deliver after the reply of the command that changed the list.
-    private func currentTracks() -> [MPVTrack] { refreshProperty("track-list"); return tracks() }
+    private func currentTracks() -> [MPVTrack] { refreshProperty("track-list"); return observedTracks }
     /// The current track list, read from mpv rather than the observed copy.
     public func currentTrackList() throws -> [MPVTrack] { try requireOpen(); return currentTracks() }
-    private func chapters() -> [MPVChapter] {
-        (properties["chapter-list"]?.items ?? []).enumerated().map { index, item in
-            MPVChapter(id: index, title: item["title"].text ?? FL("章节 \(index + 1)"), time: item["time"].double ?? 0)
-        }
-    }
     public func frameRevision() -> Int64 { renderer.frameRevision() }
     public func waitForFrame(after revision: Int64, timeout: TimeInterval = 3) async throws -> Int64 {
         let token = generation
-        let deadline = Date().addingTimeInterval(timeout.isFinite ? max(0.05, timeout) : 3)
-        while Date() < deadline {
+        let start = configuration.monotonicNow()
+        let budget = timeout.isFinite ? max(0.05, timeout) : 3
+        while configuration.monotonicNow() - start < budget {
             try Task.checkCancellation()
             guard token == generation else { throw MPVBackendError.superseded }
             try requireOpen()
@@ -1068,6 +1208,23 @@ public actor MPVBackend {
     }
     /// Additive low-level escape hatches. Names/arguments are validated and passed
     /// through libmpv typed APIs, never through a shell or command-string parser.
+    /// FFmpeg's HTTP and TLS transports only recognize the literal http:// proxy scheme.
+    /// Reject unsupported explicit routes before a native HTTP(S) media load; never echo the address.
+    func configureAppMediaProxy(_ raw: String, for target: URL) throws {
+        try requireOpen()
+        var value = raw
+        if !value.isEmpty, MPVNetworkCachePolicy.isHTTP(target) {
+            guard value.prefix(7).lowercased() == "http://",
+                  value.utf8.allSatisfy({ $0 >= 32 && $0 != 127 }),
+                  let parts = URLComponents(string: value), let host = parts.host, !host.isEmpty else {
+                throw FlayerError(category: .permissionDenied,
+                                  message: FL("mpv 不支持此代理，未连接媒体。请在网络设置中使用 http:// 类型的代理。"))
+            }
+            value = "http://" + value.dropFirst(7)
+        }
+        if value.isEmpty, (string("http-proxy") ?? "").isEmpty { return }
+        try setString("http-proxy", value)
+    }
     public func setProperty(_ name: String, string value: String) throws { try validate(name, value); try guardSoftwareGeometry(name, value: value); try setString(name, value) }
     public func setProperty(_ name: String, double value: Double) throws {
         try validate(name, ""); guard value.isFinite else { throw MPVBackendError.invalidInput(FL("属性数值无效")) }; try guardSoftwareGeometry(name, value: String(value)); try setDouble(name, value)
@@ -1331,16 +1488,20 @@ public actor MPVBackend {
     }
     private func refreshProperty(_ key: String) {
         let value = nativeValue(key)
-        let old = properties.updateValue(value, forKey: key)
+        let didChange = properties.updateValue(value, forKey: key) != value
+        if didChange {
+            if key == "track-list" { observedTracks = Self.decodeTracks(value) }
+            else if key == "chapter-list" { observedChapters = MPVObservedChapters(value) }
+        }
         if !stagedSubtitles.isEmpty {
             if key == "track-list", case .array = value {
-                let activePaths = tracks().filter { $0.kind == "sub" && $0.external }.compactMap(\.externalFilename)
+                let activePaths = observedTracks.filter { $0.kind == "sub" && $0.external }.compactMap(\.externalFilename)
                 StagedSubtitleFile.releaseMissing(from: &stagedSubtitles, activePaths: Set(activePaths))
             } else if key == "idle-active", value.bool == true {
                 stagedSubtitles.removeAll()
             }
         }
-        if old != value { for sink in eventContinuations.values { sink.yield(.propertyChanged(key, value)) } }
+        if didChange { for sink in eventContinuations.values { sink.yield(.propertyChanged(key, value)) } }
     }
     private func buildSnapshot(positionOverride: Double? = nil) -> MPVPlaybackSnapshot {
         func number(_ key: String) -> Double { properties[key]?.double ?? 0 }
@@ -1349,15 +1510,30 @@ public actor MPVBackend {
         func text(_ key: String) -> String { properties[key]?.text ?? "" }
         let video = properties["video-params"] ?? .null, audio = properties["audio-params"] ?? .null
         let decoder = text("hwdec-current")
+        let didReadChapters: Bool
+        if readyGeneration == generation, case .array? = properties["chapter-list"] {
+            didReadChapters = true
+        } else {
+            didReadChapters = false
+        }
         let hardware = MPVDecoderPolicy.decoderDescription(hwdec: decoder, decoder: properties["current-tracks/video/decoder"]?.text)
-        let ranges = (properties["demuxer-cache-state"]?["seekable-ranges"].items ?? []).compactMap { item -> ClosedRange<Double>? in
+        let cacheState = properties["demuxer-cache-state"]
+        let ranges = (cacheState?["seekable-ranges"].items ?? []).compactMap { item -> ClosedRange<Double>? in
             guard let start = item["start"].double, let end = item["end"].double, end >= start else { return nil }; return start...end
         }
+        let forwardCacheBytes = cacheState?["fw-bytes"].double.flatMap {
+            $0.isFinite && $0 >= 0 && $0 < Double(Int64.max) ? Int64($0.rounded()) : nil
+        }
+        let rawInputRate = cacheState?["raw-input-rate"].double.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let fileSizeBytes = properties["file-size"]?.double.flatMap {
+            $0.isFinite && $0 > 0 && $0 < Double(Int64.max) ? Int64($0.rounded()) : nil
+        }
+        let cacheEOF = cacheState?["eof"].bool ?? false
         let reportedState = playbackHold?.direction == .backward && state == .paused ? .playing : state
         return MPVPlaybackSnapshot(state: reportedState, generation: generation, title: text("media-title"),
             position: positionOverride ?? number("time-pos"), duration: number("duration"), seekable: flag("seekable"),
             buffering: flag("paused-for-cache"), volume: number("volume"), rate: playbackHold?.savedRate ?? number("speed"),
-            width: Int(number("width")), height: Int(number("height")), tracks: tracks(), chapters: chapters(),
+            width: Int(number("width")), height: Int(number("height")), tracks: observedTracks, chapters: observedChapters.snapshot(),
             error: failure, renderer: configuration.renderMode == .openGL ? "libmpv OpenGL / \(hardware)" : "libmpv software RGB0 / CPU decode",
             nativeIdle: handle == nil || flag("idle-active"), muted: flag("mute"),
             cacheBufferingPercent: optional("cache-buffering-state"), cacheSeconds: optional("demuxer-cache-duration"),
@@ -1370,7 +1546,10 @@ public actor MPVBackend {
             abLoopStart: optional("ab-loop-a"), abLoopEnd: optional("ab-loop-b"), chapterIndex: optional("chapter").map(Int.init),
             secondarySubtitleID: optional("secondary-sid").map(Int.init), displayFPS: optional("estimated-vf-fps"),
             droppedFrames: Int(number("frame-drop-count")), decoderDroppedFrames: Int(number("decoder-frame-drop-count")),
-            avSyncSeconds: optional("avsync"), videoBitrate: optional("video-bitrate"), audioBitrate: optional("audio-bitrate"))
+            avSyncSeconds: optional("avsync"), videoBitrate: optional("video-bitrate"), audioBitrate: optional("audio-bitrate"),
+            forwardCacheBytes: forwardCacheBytes, rawInputBytesPerSecond: rawInputRate,
+            fileSizeBytes: fileSizeBytes, cacheEOF: cacheEOF,
+            didReadChapters: didReadChapters)
     }
     private func bitDepth(video: MPVPropertyValue, decoded: MPVPropertyValue) -> Int? {
         for parameters in [video, decoded] {
@@ -1382,28 +1561,61 @@ public actor MPVBackend {
         }
         return nil
     }
+    static func positionDelay(last: TimeInterval?, now: TimeInterval) -> TimeInterval? {
+        guard let last else { return nil }
+        let elapsed = max(0, now - last)
+        return elapsed < 0.05 ? max(0.001, 0.05 - elapsed) : nil
+    }
     private func publishSnapshot(changed: Set<String> = []) {
-        let raw = buildSnapshot()
-        var value = raw
-        let elapsed = Date().timeIntervalSince(lastPositionPublication)
+        let now = configuration.monotonicNow()
+        let rawPosition = properties["time-pos"]?.double ?? 0
+        var positionOverride: Double?
         if state == .playing, let previous = lastPublishedSnapshot, previous.state == .playing,
-           raw.position != previous.position, elapsed < 0.05 {
+           rawPosition != previous.position, let delay = Self.positionDelay(last: lastPositionPublication, now: now) {
             // Other property changes may publish immediately, but they must not
             // smuggle an unthrottled position update into the frontend model.
-            value = buildSnapshot(positionOverride: previous.position)
+            positionOverride = previous.position
             if deferredPublication == nil {
+                let token = generation
                 deferredPublication = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(max(0.001, 0.05 - elapsed) * 1_000_000_000))
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     guard !Task.isCancelled else { return }
-                    await self?.publishDeferred()
+                    await self?.publishDeferred(generation: token)
                 }
             }
         }
+        let value = buildSnapshot(positionOverride: positionOverride)
         guard value != lastPublishedSnapshot else { return }
-        if state == .playing, value.position != lastPublishedSnapshot?.position { lastPositionPublication = Date() }
+        if state == .playing, value.position != lastPublishedSnapshot?.position { lastPositionPublication = now }
         lastPublishedSnapshot = value
         for sink in snapshotContinuations.values { sink.yield(value) }
         for sink in eventContinuations.values { sink.yield(.snapshot(value)) }
     }
-    private func publishDeferred() { deferredPublication = nil; publishSnapshot() }
+    private func publishDeferred(generation token: UInt64) {
+        guard token == generation else { return }
+        deferredPublication = nil; publishSnapshot()
+    }
+}
+
+extension MPVBackend {
+    /// Native-generation and user-intent check on the same actor immediately before a synchronous file-local write.
+    /// Marking aid/sid file-local prevents track numbers (and "off") leaking into a different show on loadfile.
+    func selectSeriesFileTrack(_ kind: FlayerTrackKind, id: FlayerTrackID?, expected: UInt64,
+                               fence: MPVPropertyTransactionFence, restore: SeriesTrackChoice? = nil) throws -> SeriesTrackChoice? {
+        guard generation == expected, !fence.isCancelled, !Task.isCancelled else { throw CancellationError() }
+        guard kind == .audio || kind == .subtitle else { throw MPVBackendError.superseded }
+        let list = try currentTrackList().compactMap(SeriesTrackCandidate.init)
+        let signature: SeriesTrackSignature?
+        if let id {
+            guard let track=list.first(where:{ $0.id == id && $0.id.kind == kind }) else { throw MPVBackendError.superseded }
+            signature=track.signature
+            if case .match(let desired) = restore {
+                guard desired == signature, SeriesTrackCandidate.uniqueMatch(desired,kind:kind,in:list) == id else { throw MPVBackendError.superseded }
+            }
+        } else { signature=nil }
+        guard !fence.isCancelled, !Task.isCancelled else { throw CancellationError() }
+        try setString("file-local-options/" + (kind == .audio ? "aid" : "sid"), id?.raw ?? "no")
+        if id == nil { return .off }
+        return signature.map(SeriesTrackChoice.match)
+    }
 }

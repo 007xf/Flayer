@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 
 // The title detail page as plain values: what each region says, in which order, and the arithmetic of its layout. The views
 // (`TitleDetailView`, `TitleDetailRows`) only draw what is built here, so every rule below is tested without a window.
@@ -104,20 +105,31 @@ enum TitleDetailFormat {
         return year
     }
 
+    private static let dateCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        return calendar
+    }()
+
+    // Episode rows share formatters by locale. Keep mutable formatters inside the lock.
+    private static let dateFormatters = OSAllocatedUnfairLock(initialState: [Locale: DateFormatter]())
+
     /// A TMDB date ("2019-03-29") in the language in use; nil when it is not a date.
     static func date(_ text: String?, locale: Locale = FlayerL10n.locale) -> String? {
         guard let text, text.count >= 10 else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC") ?? .gmt
         let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3, let date = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateStyle = .long
-        formatter.timeStyle = .none
-        return formatter.string(from: date)
+        guard parts.count == 3, let date = dateCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
+        return dateFormatters.withLock { formatters in
+            if let cached = formatters[locale] { return cached.string(from: date) }
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.calendar = dateCalendar
+            formatter.timeZone = dateCalendar.timeZone
+            formatter.dateStyle = .long
+            formatter.timeStyle = .none
+            formatters[locale] = formatter
+            return formatter.string(from: date)
+        }
     }
 
     static func resolution(_ facts: TitleDetailTechnicalFacts) -> String? {
@@ -233,7 +245,7 @@ enum TitleDetailCard {
         var parts: [String] = []
         switch local.kind {
         case .film: parts.append(FL("电影"))
-        case .series: parts.append(FL("剧集"))
+        case .series: parts.append(FL("剧集", context: "series"))
         case .other: break
         }
         if let year = TitleDetailFormat.year(of: tmdb?.releaseDate) ?? local.year { parts.append(String(year)) }
@@ -444,6 +456,12 @@ enum TitleDetailCard {
             return false
         }
         return group.episodes.contains(where: { $0.id == playbackID })
+    }
+
+    /// Watched state for the detail header's mark button (both Home films and drive pages),
+    /// routed through the single watched predicate (`watched && !isResumable`, 070-decision §6).
+    static func isHeaderWatched(file: TitleDetailFile?) -> Bool {
+        file?.isWatched == true
     }
 
     /// Resolves the action targets for a drive detail header's Play, From Start, and Mark buttons (S5):
@@ -713,7 +731,7 @@ enum TitleDetailCard {
             let eyebrow = [FL("剧集", context: "series"), folderLabel, totalCount > 0 ? TitleDetailFormat.count(totalCount) : nil]
                 .compactMap { $0 }.joined(separator: " · ")
             let area = OverviewArea.hint(Hint(
-                text: FL("还没有「\(verbatim: folderLabel)」的在线资料。"),
+                text: FL("还没有“\(verbatim: folderLabel)”的在线资料。"),
                 offersMatch: !local.isDrive,
                 matchButtonTitle: FL("匹配…")
             ))
@@ -894,14 +912,14 @@ enum TitleDetailPlacementFormat {
     static func tooltip(for note: TitleDetailPlacementNote) -> String {
         switch note {
         case .byLengthFilm(let folderLabel, let fileMinutes, let episodeMinutes):
-            return FL("这个文件在「\(verbatim: folderLabel)」文件夹里，但长 \(fileMinutes) 分钟，远超本季每集的 \(episodeMinutes) 分钟，所以归为剧场版。")
+            return FL("这个文件在“\(verbatim: folderLabel)”文件夹里，但长 \(fileMinutes) 分钟，远超本季每集的 \(episodeMinutes) 分钟，所以归为剧场版。")
         case .byLengthSpecial(let folderLabel, let fileMinutes, let episodeMinutes, _):
             if episodeMinutes > 0 {
-                return FL("这个文件在「\(verbatim: folderLabel)」文件夹里，长 \(fileMinutes) 分钟，与本季每集的 \(episodeMinutes) 分钟不同且符合特别篇时长，所以归为特别篇。")
+                return FL("这个文件在“\(verbatim: folderLabel)”文件夹里，长 \(fileMinutes) 分钟，与本季每集的 \(episodeMinutes) 分钟不同且符合特别篇时长，所以归为特别篇。")
             }
-            return FL("这个文件在「\(verbatim: folderLabel)」文件夹里，长 \(fileMinutes) 分钟，符合特别篇时长，所以归为特别篇。")
+            return FL("这个文件在“\(verbatim: folderLabel)”文件夹里，长 \(fileMinutes) 分钟，符合特别篇时长，所以归为特别篇。")
         case .manual:
-            return FL("你手动把它归到了这里。可以在菜单里「恢复自动判断」。")
+            return FL("你手动把它归到了这里。可以在菜单里“恢复自动判断”。")
         }
     }
 }
@@ -965,6 +983,14 @@ enum TitleDetailInfo {
 // MARK: - Files
 
 enum TitleDetailFiles {
+    enum PictureSource: Equatable, Sendable {
+        case backdrop(TMDBDetailImage)
+        case drivePicture(fileID: Int64, order: Int)
+        case localFrame(URL)
+        case poster
+        case none
+    }
+
     struct Row: Identifiable, Equatable {
         var id: Int64
         var name: String
@@ -976,10 +1002,37 @@ enum TitleDetailFiles {
         var isDrive = false
         var isWatched = false
         var canRemoveFromRecent = false
+        var still: TMDBDetailImage? = nil
+        var localFrame: URL? = nil
+        var progress: Double? = nil
+        var status: TitleDetailEpisodes.Status = .none
+        var isResumable = false
+        var caption: String? = nil
+        var order = 0
+    }
+
+    /// Decides which picture source a film file row should display (070-decision §6, UI spec §1):
+    /// matched 16:9 backdrop -> extracted frame (local thumbnail cache or drive picture) -> poster -> none.
+    static func pictureSource(
+        for row: Row,
+        hasBackdropImage: Bool,
+        hasDrivePicture: Bool,
+        hasLocalFrameImage: Bool,
+        hasPosterImage: Bool
+    ) -> PictureSource {
+        if let still = row.still, hasBackdropImage { return .backdrop(still) }
+        if row.isDrive {
+            if hasDrivePicture { return .drivePicture(fileID: row.id, order: row.order) }
+        } else if let frame = row.localFrame, hasLocalFrameImage {
+            return .localFrame(frame)
+        }
+        if hasPosterImage { return .poster }
+        return .none
     }
 
     static func rows(local: TitleDetailLocal, tmdb: TMDBTitleDetails? = nil, missing: Set<Int64>,
-                     drives: any RemoteDriveResolving = RemoteDriveRegistry.live) -> [Row] {
+                     drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
+                     driveName: String? = nil) -> [Row] {
         let singleFileMatchedName: String? = {
             guard !local.isDrive, local.kind != .series, local.files.count == 1,
                   let locked = local.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !locked.isEmpty else {
@@ -990,15 +1043,62 @@ enum TitleDetailFiles {
             }
             return locked
         }()
-        return local.files.map { file in
+        let playbackID = local.playbackFile?.id
+        let orderedFiles: [TitleDetailFile] = {
+            guard local.files.count > 1 else { return local.files }
+            return local.files.enumerated().sorted { lhs, rhs in
+                let lhsPlayback = playbackID != nil && lhs.element.id == playbackID
+                let rhsPlayback = playbackID != nil && rhs.element.id == playbackID
+                if lhsPlayback != rhsPlayback { return lhsPlayback }
+                switch (lhs.element.lastPlayed, rhs.element.lastPlayed) {
+                case let (a?, b?) where a != b:
+                    return a > b
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    break
+                }
+                let lhsPath = lhs.element.url.isFileURL ? lhs.element.url.standardizedFileURL.path : lhs.element.url.absoluteString
+                let rhsPath = rhs.element.url.isFileURL ? rhs.element.url.standardizedFileURL.path : rhs.element.url.absoluteString
+                if lhsPath != rhsPath { return lhsPath < rhsPath }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+        }()
+        let resolvedDriveCaption = driveName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return orderedFiles.enumerated().map { index, file in
+            let isMissing = missing.contains(file.id)
             let hasLibraryState = !file.allMediaIDs.isEmpty || file.watched || file.isResumable || file.lastPlayed != nil
             let name = singleFileMatchedName ?? (local.isDrive ? file.title : TitleDetailFormat.displayFileName(of: file))
+            let folder = local.isDrive ? nil : TitleDetailFormat.secondaryLocation(of: file.url, drives: drives)
+            let caption: String? = local.isDrive
+                ? ((resolvedDriveCaption?.isEmpty == false) ? resolvedDriveCaption : drives.displayName(of: file.url))
+                : folder
+            let remaining = TitleDetailFormat.remaining(of: file)
+            let status: TitleDetailEpisodes.Status = file.isWatched
+                ? .watched
+                : (remaining.map(TitleDetailEpisodes.Status.remaining) ?? .none)
+            let progress: Double? = (file.isResumable && file.duration > 0) ? min(file.resumePosition / file.duration, 1) : nil
+            let localFrame: URL? = {
+                guard !local.isDrive else { return nil }
+                if let thumb = file.frameThumbnailFile { return thumb }
+                if file.url.isFileURL && !isMissing { return file.url }
+                return nil
+            }()
             return Row(id: file.id, name: name,
-                       folder: local.isDrive ? nil : TitleDetailFormat.secondaryLocation(of: file.url, drives: drives),
-                       badges: TitleDetailFormat.badges(file, skipsUnknown: true), isMissing: missing.contains(file.id),
-                       canReveal: !local.isDrive && file.url.isFileURL && !missing.contains(file.id),
-                       isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: file.watched && !file.isResumable,
-                       canRemoveFromRecent: !local.isDrive && hasLibraryState)
+                       folder: folder,
+                       badges: TitleDetailFormat.badges(file, skipsUnknown: true), isMissing: isMissing,
+                       canReveal: !local.isDrive && file.url.isFileURL && !isMissing,
+                       isPinned: local.pinnedFileID == file.id, isDrive: local.isDrive, isWatched: file.isWatched,
+                       canRemoveFromRecent: !local.isDrive && hasLibraryState,
+                       still: tmdb?.backdrop,
+                       localFrame: localFrame,
+                       progress: progress,
+                       status: status,
+                       isResumable: file.isResumable,
+                       caption: caption,
+                       order: index)
         }
     }
 
@@ -1507,7 +1607,7 @@ enum TitleDetailEpisodes {
                 overview = .none
             }
             let remaining = TitleDetailFormat.remaining(of: file)
-            let status: Status = file.watched && !file.isResumable ? .watched : (remaining.map(Status.remaining) ?? .none)
+            let status: Status = file.isWatched ? .watched : (remaining.map(Status.remaining) ?? .none)
             // A drive page marks the clicked file with an outline instead of 接着看.
             let nextUp = !local.isDrive && local.nextUp?.id == file.id
             var value: [String] = []
@@ -1657,7 +1757,7 @@ enum TitleDetailEpisodes {
             let label = resolvedName.map { FL("特别篇 \(verbatim: frac) · \(verbatim: $0)") } ?? baseLabel
             let isMissing = missing.contains(file.id)
             let remaining = TitleDetailFormat.remaining(of: file)
-            let status: Status = file.watched && !file.isResumable ? .watched : (remaining.map(Status.remaining) ?? .none)
+            let status: Status = file.isWatched ? .watched : (remaining.map(Status.remaining) ?? .none)
             let alternates: [TitleDetailRowMenu.Alternate] = file.alternateSources.map { alt in
                 TitleDetailRowMenu.Alternate(
                     url: alt.url,
@@ -1759,7 +1859,7 @@ enum TitleDetailFilms {
                 hasProgress: file.isResumable,
                 fraction: frac,
                 remainingText: rem,
-                isAllWatched: file.watched && !file.isResumable,
+                isAllWatched: file.isWatched,
                 partialMissingCount: 0,
                 isDisabledMissing: isMiss
             )
@@ -1767,10 +1867,10 @@ enum TitleDetailFilms {
         let totalDuration = files.reduce(0.0) { $0 + max($1.duration, 0) }
         let missingCount = files.filter { missing.contains($0.id) }.count
         let last = files[files.count - 1]
-        let isAllWatched = last.watched && !last.isResumable
+        let isAllWatched = last.isWatched
         let currentIndex: Int = {
             if let resumableIdx = files.firstIndex(where: \.isResumable) { return resumableIdx }
-            if let unwatchedIdx = files.firstIndex(where: { !$0.watched }) { return unwatchedIdx }
+            if let unwatchedIdx = files.firstIndex(where: { !$0.isWatched }) { return unwatchedIdx }
             return 0
         }()
         let currentPart = files[currentIndex]
@@ -1825,9 +1925,9 @@ enum TitleDetailFilms {
     static func summary(films: [TitleDetailMemberFilm]) -> String {
         let watched = films.filter { film in
             if film.files.count > 1 {
-                return film.files.last?.watched == true && !(film.files.last?.isResumable ?? false)
+                return film.files.last?.isWatched == true
             }
-            return film.file.watched
+            return film.file.isWatched
         }.count
         return FL("\(films.count) 部 · 已看 \(watched) 部")
     }
@@ -2114,19 +2214,20 @@ enum TitleDetailSpecialMatcher {
         manualMatches: [Int64: Int] = [:],
         tiers: [Tier] = defaultTiers
     ) -> [Int64: TMDBEpisodeDetails] {
+        // Removing conflicting rows must never turn the last valid number into "the only special".
+        let originalCount = episodes.count
+        let episodes = SeriesFilmMatcher.unambiguousSpecials(episodes)
         guard !files.isEmpty, !episodes.isEmpty else { return [:] }
         let context = Context(
             files: files,
             episodes: episodes,
-            expectedSeasonCount: expectedSeasonCount,
+            expectedSeasonCount: episodes.count < originalCount
+                ? max(originalCount, expectedSeasonCount ?? 0) : expectedSeasonCount,
             seriesTitles: seriesTitles,
             medianEpisodeSeconds: medianEpisodeSeconds,
             manualMatches: manualMatches
         )
-        var episodesByNumber: [Int: TMDBEpisodeDetails] = [:]
-        for episode in episodes where episodesByNumber[episode.number] == nil {
-            episodesByNumber[episode.number] = episode
-        }
+        let episodesByNumber = Dictionary(uniqueKeysWithValues: episodes.map { ($0.number, $0) })
         var state = State()
         for tier in tiers {
             let edges = tier.candidates(context, state)
@@ -2748,5 +2849,256 @@ enum TitleDetailSpecialMatcher {
             }
         }
         return bestFuzzy
+    }
+}
+
+// MARK: - Film Collection Detail (070-decision §5, UI spec §7)
+
+enum TitleDetailCollection {
+    /// Localized label for the menu item that keeps a film or whole collection out of collection folding.
+    static var keepOutOfCollectionTitle: String { FL("不并入合集") }
+
+    struct Part: Identifiable, Equatable {
+        var id: String
+        var title: String
+        var year: Int?
+        var releaseDate: String?
+        var tmdbMovieID: String?
+        var film: TitleDetailMemberFilm
+        var isUserLocked: Bool
+        var isResumable: Bool
+        var isWatched: Bool
+        var fileCount: Int
+        var playbackFile: TitleDetailFile
+        var remainingText: String?
+    }
+
+    struct PartOption: Identifiable, Hashable {
+        var id: String
+        var title: String
+        var tooltip: String
+        var accessibilityLabel: String
+    }
+
+    /// Builds owned collection parts ordered by release date ascending (tie-break year, title, id).
+    static func parts(from local: TitleDetailLocal, movieDetails: [String: TMDBTitleDetails] = [:]) -> [Part] {
+        guard local.isCollection else { return [] }
+        let rawParts: [Part] = local.films.map { film in
+            let details = film.lockedTMDBMovieID.flatMap { movieDetails[$0] }
+            let title: String = {
+                if let t = details?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+                if let t = film.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+                return film.file.title
+            }()
+            let releaseDate: String? = {
+                if let d = details?.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return d }
+                if let d = film.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return d }
+                return nil
+            }()
+            let year = TitleDetailFormat.year(of: releaseDate) ?? film.matchedYear
+            let files = film.files.isEmpty ? [film.file] : film.files
+            let resumable = files.first(where: \.isResumable)
+            let playback = resumable ?? files.first(where: { $0.id == film.file.id }) ?? files[0]
+            let isResumable = resumable != nil
+            let isWatched = !isResumable && files.contains(where: \.isWatched)
+            let remainingText = resumable.flatMap(TitleDetailFormat.remaining(of:))
+            return Part(
+                id: film.id,
+                title: title,
+                year: year,
+                releaseDate: releaseDate,
+                tmdbMovieID: film.lockedTMDBMovieID,
+                film: film,
+                isUserLocked: film.isUserLocked,
+                isResumable: isResumable,
+                isWatched: isWatched,
+                fileCount: files.count,
+                playbackFile: playback,
+                remainingText: remainingText
+            )
+        }
+        return rawParts.sorted { lhs, rhs in
+            let aDate = sortDate(for: lhs)
+            let bDate = sortDate(for: rhs)
+            if aDate != bDate { return aDate < bDate }
+            let aTitle = lhs.title.lowercased()
+            let bTitle = rhs.title.lowercased()
+            if aTitle != bTitle { return aTitle < bTitle }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func sortDate(for part: Part) -> String {
+        if let rd = part.releaseDate, !rd.isEmpty { return rd }
+        if let y = part.year { return String(format: "%04d-99-99", y) }
+        return "9999-99-99"
+    }
+
+    /// Default selected part on opening a collection page (070-decision §5, UI spec §7):
+    /// the resumable part (preferring `initialKey` if it is resumable), else the first unwatched part by release date, else the first part.
+    static func defaultPartKey(in parts: [Part], initialKey: String? = nil) -> String? {
+        if let initialKey, let hit = parts.first(where: { $0.id == initialKey && $0.isResumable }) {
+            return hit.id
+        }
+        if let resumable = parts.first(where: \.isResumable) {
+            return resumable.id
+        }
+        if let firstUnwatched = parts.first(where: { !$0.isWatched }) {
+            return firstUnwatched.id
+        }
+        return parts.first?.id
+    }
+
+    /// Segment options for the trailing part picker (UI spec §7): part display title, disambiguated with ` · <year>` when two parts share a title.
+    static func partOptions(parts: [Part]) -> [PartOption] {
+        var titleCounts: [String: Int] = [:]
+        for part in parts { titleCounts[part.title, default: 0] += 1 }
+        return parts.map { part in
+            let label: String
+            if (titleCounts[part.title] ?? 0) > 1, let year = part.year {
+                label = "\(part.title) · \(year)"
+            } else {
+                label = part.title
+            }
+            let spoken: String
+            if let year = part.year {
+                spoken = part.title + FL("，") + String(year)
+            } else {
+                spoken = part.title
+            }
+            return PartOption(id: part.id, title: label, tooltip: spoken, accessibilityLabel: spoken)
+        }
+    }
+
+    /// Eyebrow for a collection detail page (UI spec §7): `合集 · <collection name> · <year> · <runtime>` (missing parts left out).
+    static func eyebrow(collectionName: String?, part: Part, details: TMDBTitleDetails?) -> String {
+        var pieces: [String] = [FL("合集")]
+        if let name = collectionName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            pieces.append(name)
+        }
+        if let year = TitleDetailFormat.year(of: details?.releaseDate) ?? part.year {
+            pieces.append(String(year))
+        }
+        if let minutes = details?.runtimeMinutes, let text = TitleDetailFormat.duration(minutes: minutes) {
+            pieces.append(text)
+        } else if let text = TitleDetailFormat.duration(seconds: part.playbackFile.duration) {
+            pieces.append(text)
+        }
+        return pieces.joined(separator: " · ")
+    }
+
+    /// Summary line under the `电影` heading on a collection page (UI spec §7):
+    /// `<year> · <N 个 (only if > 1)> · <已看完 | 剩余 N 分钟>`.
+    static func summary(part: Part) -> String {
+        var pieces: [String] = []
+        if let year = part.year { pieces.append(String(year)) }
+        if let countText = TitleDetailFiles.countText(part.fileCount) { pieces.append(countText) }
+        if part.isWatched {
+            pieces.append(FL("已看完"))
+        } else if let remaining = part.remainingText {
+            pieces.append(remaining)
+        }
+        return pieces.joined(separator: " · ")
+    }
+
+    /// Projects the selected collection part into a single-film `TitleDetailLocal` so views can reuse existing film header,
+    /// `TitleDetailFiles.rows`, `TitleDetailCard.primary`/`resume`/`metaLine`, cast, and details without enabling `.series` paths.
+    static func selectedPartLocal(from local: TitleDetailLocal, part: Part) -> TitleDetailLocal {
+        let files = part.film.files.isEmpty ? [part.film.file] : part.film.files
+        return TitleDetailLocal(
+            titleKey: part.id,
+            displayTitle: part.title,
+            year: part.year,
+            kind: .film,
+            posterFile: part.film.posterFile,
+            files: files,
+            preferredFileID: part.playbackFile.id,
+            pinnedFileID: nil,
+            isDrive: false,
+            matchedTitle: part.isUserLocked ? part.film.matchedTitle : nil,
+            isUserLocked: part.isUserLocked,
+            fileExists: { _ in true }
+        )
+    }
+}
+
+// MARK: - The "more" menu of the card (library-tools 7.1)
+
+/// The two items of the card's "…" menu as plain values: which of them exist, and the data the condition reads. The button is absent when
+/// there is none (the card is then what it was).
+enum TitleDetailToolsMenu {
+    enum Item: Hashable, CaseIterable {
+        case offlinePrefetch, episodePatterns
+
+        var title: String {
+            switch self {
+            case .offlinePrefetch: return FL("离线预取…")
+            case .episodePatterns: return FL("检测片头片尾…")
+            }
+        }
+    }
+
+    /// What the conditions read.
+    struct Facts: Equatable {
+        /// The offline prefetch item exists (`OfflinePrefetchPopoverRules.isOffered`).
+        var offlineOffered = false
+        var patternsOn = false
+        var isSeries = false
+        /// The page is a drive page (the episode patterns read local files only).
+        var isDrive = false
+        /// The episodes of the selected group.
+        var groupFiles: [TitleDetailFile] = []
+    }
+
+    /// The window needs this many episodes without chapters.
+    static let minimumEpisodes = 3
+
+    static func items(facts: Facts) -> [Item] {
+        var items: [Item] = []
+        if facts.offlineOffered { items.append(.offlinePrefetch) }
+        if facts.patternsOn, facts.isSeries, !facts.isDrive, knownNoChapterCount(in: facts.groupFiles) >= minimumEpisodes {
+            items.append(.episodePatterns)
+        }
+        return items
+    }
+
+    /// The distinct local files of the group whose chapter count is known to be 0. An unknown count (nil) is not 0, and a file that is not
+    /// on this Mac or has chapters does not count. Two rows of one file count once (the path decides; the disk is not touched).
+    static func knownNoChapterCount(in files: [TitleDetailFile]) -> Int {
+        var seen: Set<String> = []
+        for file in files where file.url.isFileURL && file.technical.chapterCount == 0 {
+            seen.insert(file.url.standardizedFileURL.path)
+        }
+        return seen.count
+    }
+
+    /// The episodes of the group the page shows: the season, related group or unnumbered list that is selected; every file when none is.
+    /// The films group holds no episodes.
+    static func groupFiles(of local: TitleDetailLocal, selected: TitleDetailSeason.ID?) -> [TitleDetailFile] {
+        guard let selected else { return local.files }
+        if selected == .films { return [] }
+        return local.seasons.first { $0.id == selected }?.episodes ?? []
+    }
+
+    static func facts(preferences: FlayerPreferences, local: TitleDetailLocal, selected: TitleDetailSeason.ID?, isDrive: Bool,
+                      episodeURL: URL?) -> Facts {
+        Facts(offlineOffered: OfflinePrefetchPopoverRules.isOffered(preferences: preferences, kind: local.kind, episodeURL: episodeURL),
+              patternsOn: preferences.allowsLocal(.episodePatterns), isSeries: local.kind == .series, isDrive: isDrive,
+              groupFiles: groupFiles(of: local, selected: selected))
+    }
+}
+
+// MARK: - The back pill of a title page
+
+/// The text of the back pill of a title page and its spoken label, by the page the title was opened from (library-tools 7.3).
+enum TitleDetailBackLabel {
+    static func labels(from page: HomePage) -> (title: String, label: String) {
+        switch page {
+        case .home: return (FL("首页"), FL("返回首页"))
+        case .recents: return (FL("最近播放"), FL("返回最近播放"))
+        case .cinema: return (FL("影院"), FL("返回影院"))
+        case .vod: return (FL("影视"), FL("返回影视"))
+        case .drives: return (FL("NAS 与媒体库"), FL("返回 NAS 与媒体库"))
+        }
     }
 }

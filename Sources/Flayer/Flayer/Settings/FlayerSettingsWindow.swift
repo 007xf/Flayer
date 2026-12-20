@@ -53,6 +53,12 @@ final class FlayerSettingsState {
     var focus: FlayerSettingsFocus?
     /// Snapshots only: stand-ins for the accounts pane's stores and for the system's browser registry.
     @ObservationIgnored var accountsFixture: AccountsPaneFixture?
+    /// Snapshots only: the sources the 影视 page lists, in place of the session's store.
+    @ObservationIgnored var vodFixture: VodSourceManagerFixture?
+    /// Snapshots only: the 影视 page's feature switches and rows, in place of the live preferences.
+    @ObservationIgnored var vodSettingsFixture: VodSettingsFixture?
+    /// Snapshots only: the boss-key rows of the keyboard pane, in place of the live state.
+    @ObservationIgnored var bossKeyFixture: BossKeySettingsFixture?
     /// Snapshots only: stand-ins for the audio pane's surround state and remembered devices (no real output device is read).
     @ObservationIgnored var audioFixture: AudioSettingsEnvironment?
     /// Snapshots only: stand-in for the network cache section's usage provider (no real cache folder is read).
@@ -64,6 +70,8 @@ final class FlayerSettingsState {
 enum FlayerSettingsFocus: Hashable {
     /// Scroll Settings › Accounts to its 从浏览器登录 section.
     case browserSignIn
+    /// Scroll Settings › 影视 to one of its sections.
+    case vod(VodSettingsAnchor)
 }
 
 extension FlayerSettingsPane {
@@ -116,17 +124,44 @@ extension FlayerSettingsPane {
         case .engine: return FL("mpv avfoundation 内核 解码 硬件解码 videotoolbox 着色器 shader 着色器链 glsl 我的着色器 预设 锐化 放大 anime4k artcnn ravu fsrcnnx cfl nlmeans denoise ssim 画质 画质预设 画质优先 均衡 性能优先 ewa lanczos 画面效果 智能 轻量 动画 锐利 电池 降档")
         case .video: return FL("反交错 插帧 显示重采样 色调映射 色彩 hdr icc 显示器 视频输出 宽高比 比例 分辨率 图像缩放 屏幕边距 3d 立体 红蓝 左右 上下 图像处理 去色带 edr 原生显示 杜比视界")
         case .audio: return FL("输出设备 均衡器 eq 直通 标准化 声道 低音 高音 回放增益 音频处理 纯音频 可视化 频谱 封面 专辑") + " " + FL("音效 模式 音量标准化 夜间 人声 耳机环绕 环绕声 空间音频 airpods 已记住的设备 设备延迟 响度")
-        case .subtitles: return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles")
+        case .subtitles: return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles") + " " + FL("登录令牌 简体 繁体 语音对齐")
         case .translation: return FL("deeplx apple 翻译 双语 排版 词汇表 术语表 令牌 token")
         case .live: return FL("画质 清晰度 网页视频 youtube 线路 弹幕 字号 密度 屏蔽 屏蔽词 正则 弹幕文件 xml ass 不透明度 登录 浏览器 直播间 cookie 解析 组件 ffmpeg yt-dlp streamlink 版本 deno 检查更新 回退")
-        case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索") + " " + FL("手动归类 归类 剧场版 特别篇")
+        case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索") + " " + FL("手动归类 归类 剧场版 特别篇") + " " + FL("磁力 种子 torrent magnet 转交 下载 下载文件夹 分享链接 云下载")
         case .capture: return FL("截图 录制 格式 文件夹 剪贴板")
-        case .network: return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache")
-        case .input: return FL("快捷键 键位 经典 手势 触控板")
+        case .network: return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache") + " " + FL("离线预取")
+        case .input: return FL("快捷键 键位 经典 手势 触控板") + " " + FL("老板键 全局快捷键 隐藏窗口 boss")
         case .appearance: return FL("osd 自动隐藏 进度条 缩略图 透明度 置顶 光标 窗口 信息 文字大小 字号 界面字体 键盘导航 焦点 tab 辅助功能")
         case .extensions: return FL("在线字幕 opensubtitles whisper ai 字幕识别 语音识别 弹弹play 弹幕 识别")
         case .advanced: return FL("设置文件 导出 导入 重置 诊断 日志 配置")
         }
+    }
+
+    /// Keywords active under `scope`: matches every switch visible on the pane (on or off) and hides only sections that are absent.
+    func keywords(for scope: FlayerSettingsSearchScope) -> String {
+        switch self {
+        case .subtitles:
+            if scope.subtitleSync { return keywords }
+            return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles")
+                + " " + FL("登录令牌") + " " + FL("简体") + " " + FL("繁体")
+        case .network:
+            if scope.offlinePrefetch { return keywords }
+            return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache")
+        case .input:
+            if scope.vodEnabled { return keywords + " " + FL("全局老板键") }
+            return FL("快捷键 键位 经典 手势 触控板")
+        default:
+            return keywords
+        }
+    }
+
+    func keywords(for preferences: FlayerPreferences) -> String {
+        keywords(for: FlayerSettingsSearchScope(preferences))
+    }
+
+    private func helpTexts(for scope: FlayerSettingsSearchScope) -> [String] {
+        if self == .input && !(scope.vodEnabled && scope.bossKey) { return [] }
+        return SettingsHelpText.texts(for: self)
     }
 
     /// The text a pane is found by: its title, keywords and moved note texts as the language in use shows them, and always also the
@@ -136,6 +171,17 @@ extension FlayerSettingsPane {
         var languages: [FlayerL10n.Language] = []
         for language in [FlayerL10n.current, .zhHans, .en] where !languages.contains(language) { languages.append(language) }
         return languages.map { language in FlayerL10n.$override.withValue(language) { text() } }.joined(separator: " ")
+    }
+
+    func searchText(for scope: FlayerSettingsSearchScope) -> String {
+        func text() -> String { title + " " + keywords(for: scope) + " " + helpTexts(for: scope).joined(separator: " ") }
+        var languages: [FlayerL10n.Language] = []
+        for language in [FlayerL10n.current, .zhHans, .en] where !languages.contains(language) { languages.append(language) }
+        return languages.map { language in FlayerL10n.$override.withValue(language) { text() } }.joined(separator: " ")
+    }
+
+    func searchText(for preferences: FlayerPreferences) -> String {
+        searchText(for: FlayerSettingsSearchScope(preferences))
     }
 
     /// Panes whose title, keywords or moved note texts contain every space-separated word of the query. Case, diacritics and
@@ -148,23 +194,132 @@ extension FlayerSettingsPane {
             return words.allSatisfy(haystack.contains)
         }
     }
+
+    /// Scope-aware sidebar matcher: excludes gated feature keywords and help texts whose sections are hidden.
+    static func matching(_ query: String, scope: FlayerSettingsSearchScope) -> [FlayerSettingsPane] {
+        let words = FlayerL10n.searchKey(query).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return allCases }
+        return allCases.filter { pane in
+            let haystack = FlayerL10n.searchKey(pane.searchText(for: scope))
+            return words.allSatisfy(haystack.contains)
+        }
+    }
+
+    /// Preference-aware sidebar matcher: excludes gated feature keywords and help texts whose switches are off.
+    static func matching(_ query: String, preferences: FlayerPreferences) -> [FlayerSettingsPane] {
+        matching(query, scope: FlayerSettingsSearchScope(preferences))
+    }
 }
 
-/// A page of the settings sidebar: one of the contract's panes, or 账号 (a page of this window only, because the
+/// The exact subset of preference switches that settings sidebar search depends on.
+struct FlayerSettingsSearchScope: Equatable {
+    var vodEnabled: Bool
+    var sourceImport: Bool
+    var seriesSubscriptions: Bool
+    var hlsEdits: Bool
+    var skipPoints: Bool
+    var cinema: Bool
+    var offlinePrefetch: Bool
+    var subtitleSync: Bool
+    var bossKey: Bool
+
+    init(_ p: FlayerPreferences) {
+        vodEnabled = p.vodEnabled
+        sourceImport = p.allowsVod(.sourceImport)
+        seriesSubscriptions = p.allowsVod(.seriesSubscriptions)
+        hlsEdits = p.allowsVod(.hlsEdits)
+        skipPoints = p.allowsVod(.skipPoints)
+        cinema = p.allowsLocal(.cinema)
+        offlinePrefetch = p.allowsLocal(.offlinePrefetch)
+        subtitleSync = p.allowsLocal(.subtitleSync)
+        bossKey = p.allowsVod(.bossKey)
+    }
+
+    /// Reconstructs the switch states needed by `VodFeatureSettingsRules.visibleRows`.
+    var preferences: FlayerPreferences {
+        var p = FlayerPreferences()
+        p.vodEnabled = vodEnabled
+        p.setVodOptIn(.sourceImport, to: sourceImport)
+        p.setVodOptIn(.seriesSubscriptions, to: seriesSubscriptions)
+        p.setVodOptIn(.hlsEdits, to: hlsEdits)
+        p.setVodOptIn(.skipPoints, to: skipPoints)
+        p.setVodOptIn(.bossKey, to: bossKey)
+        p.setLocalFeature(.cinema, to: cinema)
+        p.setLocalFeature(.offlinePrefetch, to: offlinePrefetch)
+        p.setLocalFeature(.subtitleSync, to: subtitleSync)
+        return p
+    }
+}
+
+/// Observes a preferences store and publishes only when `FlayerSettingsSearchScope` changes,
+/// preventing unrelated preference edits from invalidating the settings sidebar.
+@MainActor
+final class FlayerSettingsSearchScopeObserver: ObservableObject {
+    @Published private(set) var scope: FlayerSettingsSearchScope
+    private weak var store: FlayerPreferencesStore?
+    private var active = false
+
+    init(store: FlayerPreferencesStore, initialScope: FlayerSettingsSearchScope) {
+        self.store = store
+        self.scope = initialScope
+    }
+
+    convenience init(store: FlayerPreferencesStore) {
+        self.init(store: store, initialScope: FlayerSettingsSearchScope(store.value))
+        start()
+    }
+
+    func attach(to store: FlayerPreferencesStore) {
+        let storeChanged = self.store !== store
+        self.store = store
+        let next = FlayerSettingsSearchScope(store.value)
+        if next != scope { scope = next }
+        if storeChanged || !active { start() }
+    }
+
+    func stop() {
+        active = false
+    }
+
+    private func start() {
+        active = true
+        observe()
+    }
+
+    private func observe() {
+        guard active, let store else { return }
+        withObservationTracking {
+            _ = store.value
+        } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.active, let store = self.store else { return }
+                    let next = FlayerSettingsSearchScope(store.value)
+                    if next != self.scope { self.scope = next }
+                    self.observe()
+                }
+            }
+        }
+    }
+}
+
+/// A page of the settings sidebar: one of the contract's panes, or 账号 and 影视 (pages of this window only, because the
 /// contract's pane list is fixed). Pages other than the panes are not reachable through the command catalog's pane parameter.
 enum FlayerSettingsPage: Hashable {
     case pane(FlayerSettingsPane)
     case accounts
+    case vod
 
-    /// The sidebar order: the panes in their order, 账号 right after 直播.
+    /// The sidebar order: the panes in their order, 账号 right after 直播 and 影视 right after 账号.
     static let all: [FlayerSettingsPage] = FlayerSettingsPane.allCases.flatMap { pane -> [FlayerSettingsPage] in
-        pane == .live ? [.pane(pane), .accounts] : [.pane(pane)]
+        pane == .live ? [.pane(pane), .accounts, .vod] : [.pane(pane)]
     }
 
     var rawValue: String {
         switch self {
         case .pane(let pane): return pane.rawValue
         case .accounts: return "accounts"
+        case .vod: return "vod"
         }
     }
 
@@ -172,6 +327,7 @@ enum FlayerSettingsPage: Hashable {
         switch self {
         case .pane(let pane): return pane.title
         case .accounts: return FL("账号")
+        case .vod: return FL("影视")
         }
     }
 
@@ -179,6 +335,7 @@ enum FlayerSettingsPage: Hashable {
         switch self {
         case .pane(let pane): return pane.symbol
         case .accounts: return "person.crop.circle"
+        case .vod: return "film.stack"
         }
     }
 
@@ -186,18 +343,74 @@ enum FlayerSettingsPage: Hashable {
         switch self {
         case .pane(let pane): return pane.keywords
         case .accounts: return FL("登录 退出登录 账号 帐号 哔哩哔哩 抖音 youtube google 谷歌 浏览器 cookie 登录状态 读取 从浏览器登录")
+        case .vod: return FL("影视 片源 源 接口 苹果CMS maccms 资源站 搜索 线路 换源 换线路") + " " + FL("TVBox 导入 源列表 订阅 健康度 自动停用 选线 清晰度 码率 网络 代理 DoH User-Agent 流式 翻页 简繁 繁体 成人 分类 榜单 放送 Bangumi 热门 追更 追剧 追番 剧集更新 系统通知 检查间隔 广告 去广告 片头 片尾 片中段 跳过点 连播 下一集 倍速 Anime4K 音轨 网盘 PanSou PanSou鉴权 夸克 创作者 RSS 订阅链接 影院 货架 海报墙 整理 语音对齐 智能列表 离线 预取 推荐")
         }
+    }
+
+    func keywords(for scope: FlayerSettingsSearchScope) -> String {
+        switch self {
+        case .pane(let pane): return pane.keywords(for: scope)
+        case .accounts: return keywords
+        case .vod:
+            // When 启用影视 is off, keep the page findable by 影视 / VOD / TVBox and its own master switch;
+            // when on, index every row visible on the page (on or off) so exact switch titles match in every language.
+            var parts: [String] = [
+                FL("在侧栏显示“影视”"),
+                FL("影视 片源 源 接口 苹果CMS maccms 资源站 搜索 线路 换源 换线路"),
+                "TVBox",
+            ]
+            if scope.vodEnabled {
+                parts.append(FL("推荐功能"))
+                let rows = VodFeatureSettingsRules.visibleRows(scope.preferences)
+                for row in rows {
+                    if !row.title.isEmpty { parts.append(row.title) }
+                    if let help = row.help, !help.isEmpty { parts.append(help) }
+                }
+                if scope.cinema {
+                    parts.append(FL("货架"))
+                    parts.append(FL("海报墙"))
+                }
+            }
+            return parts.joined(separator: " ")
+        }
+    }
+
+    func keywords(for preferences: FlayerPreferences) -> String {
+        keywords(for: FlayerSettingsSearchScope(preferences))
     }
 
     /// The page's title, keywords and moved help texts in the language in use, the Chinese source and English (see `FlayerSettingsPane.searchText`).
     var searchText: String {
         switch self {
         case .pane(let pane): return pane.searchText
-        case .accounts:
+        case .accounts, .vod:
             var languages: [FlayerL10n.Language] = []
             for language in [FlayerL10n.current, .zhHans, .en] where !languages.contains(language) { languages.append(language) }
-            return languages.map { language in FlayerL10n.$override.withValue(language) { title + " " + keywords } }.joined(separator: " ")
+            return languages.map { language in
+                FlayerL10n.$override.withValue(language) {
+                    // The 影视 page is also found by the notes behind its info buttons (as the panes are).
+                    title + " " + keywords + (self == .vod ? " " + VodSettingsHelpTexts.all.joined(separator: " ") : "")
+                }
+            }.joined(separator: " ")
         }
+    }
+
+    func searchText(for scope: FlayerSettingsSearchScope) -> String {
+        switch self {
+        case .pane(let pane): return pane.searchText(for: scope)
+        case .accounts, .vod:
+            var languages: [FlayerL10n.Language] = []
+            for language in [FlayerL10n.current, .zhHans, .en] where !languages.contains(language) { languages.append(language) }
+            return languages.map { language in
+                FlayerL10n.$override.withValue(language) {
+                    title + " " + keywords(for: scope)
+                }
+            }.joined(separator: " ")
+        }
+    }
+
+    func searchText(for preferences: FlayerPreferences) -> String {
+        searchText(for: FlayerSettingsSearchScope(preferences))
     }
 
     /// Pages whose title or keywords contain every space-separated word of the query, ignoring case, diacritics and character width.
@@ -209,19 +422,43 @@ enum FlayerSettingsPage: Hashable {
             return words.allSatisfy(haystack.contains)
         }
     }
+
+    /// Scope-aware page matcher: finds every page by the name of every visible switch (on or off) and hides absent sections.
+    static func matching(_ query: String, scope: FlayerSettingsSearchScope) -> [FlayerSettingsPage] {
+        let words = FlayerL10n.searchKey(query).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return all }
+        return all.filter { page in
+            let haystack = FlayerL10n.searchKey(page.searchText(for: scope))
+            return words.allSatisfy(haystack.contains)
+        }
+    }
+
+    /// Preference-aware page matcher: finds every page by the name of every visible switch (on or off) and hides absent sections.
+    static func matching(_ query: String, preferences: FlayerPreferences) -> [FlayerSettingsPage] {
+        matching(query, scope: FlayerSettingsSearchScope(preferences))
+    }
 }
 
 struct FlayerSettingsRoot: View {
     @Bindable var state: FlayerSettingsState
+    /// Holds the sidebar's search-scope observer without observing it in `FlayerSettingsRoot.body`,
+    /// and computes its initial scope in `init` (outside any SwiftUI `body` observation pass).
+    @StateObject private var scopeBox: FlayerLocal<FlayerSettingsSearchScopeObserver>
 
-    private var panes: [FlayerSettingsPage] { FlayerSettingsPage.matching(state.search) }
     /// The sidebar is as wide as its widest entry in the language in use (G6).
     private let sidebarWidths = FlayerSettingsSidebarMetrics.current
+
+    init(state: FlayerSettingsState) {
+        self.state = state
+        let store = state.session.attachedPreferences ?? FlayerPreferencesStore.shared
+        let initial = FlayerSettingsSearchScope(store.value)
+        _scopeBox = StateObject(wrappedValue: FlayerLocal(FlayerSettingsSearchScopeObserver(store: store, initialScope: initial)))
+    }
 
     // The sidebar is always shown: the visibility is a constant, so neither the toolbar nor a drag can collapse it.
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            FlayerSettingsSidebar(state: state)
+            FlayerSettingsSidebar(state: state, scopeObserver: scopeBox.value)
                 .background(FlayerSidebarBackground())
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: sidebarWidths.min, ideal: sidebarWidths.ideal, max: sidebarWidths.max)
@@ -234,6 +471,8 @@ struct FlayerSettingsRoot: View {
         }
         .tint(FlayerPalette.accent)
         .onChange(of: state.search) {
+            let store = state.session.attachedPreferences ?? FlayerPreferencesStore.shared
+            let panes = FlayerSettingsPage.matching(state.search, scope: FlayerSettingsSearchScope(store.value))
             if let first = panes.first, !panes.contains(state.selection) { state.selection = first }
         }
     }
@@ -267,6 +506,8 @@ private struct FlayerSettingsDetail: View {
             } else {
                 AccountsSettingsPane(session: session, focus: Bindable(state).focus)
             }
+        case .vod:
+            VodSettingsPane(session: session, fixture: state.vodFixture, settingsFixture: state.vodSettingsFixture, focus: Bindable(state).focus)
         case .pane(.general): GeneralSettingsPane(session: session)
         case .pane(.playback): PlaybackSettingsPane(session: session)
         case .pane(.engine): EngineSettingsPane(session: session)
@@ -278,7 +519,7 @@ private struct FlayerSettingsDetail: View {
         case .pane(.library): LibrarySettingsPane(session: session)
         case .pane(.capture): CaptureSettingsPane(session: session)
         case .pane(.network): NetworkSettingsPane(session: session, cacheEnvironment: state.networkCacheFixture)
-        case .pane(.input): InputSettingsPane(session: session)
+        case .pane(.input): InputSettingsPane(session: session, bossKeyFixture: state.bossKeyFixture)
         case .pane(.appearance): AppearanceSettingsPane(session: session)
         case .pane(.extensions): ExtensionsSettingsPane(session: session)
         case .pane(.advanced): AdvancedSettingsPane(session: session)

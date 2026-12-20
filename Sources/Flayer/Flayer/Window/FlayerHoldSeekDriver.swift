@@ -97,6 +97,11 @@ final class FlayerHoldSeekDriver {
         apply(machine.cancel(reason))
     }
 
+    /// The preferences changed: with 长按 → / ← 变速播放 off, a pending or running press is cleared at once.
+    func preferencesChanged() {
+        if machine.isActive, !preferences().holdArrowScrub { apply(machine.cancel(.disabled)) }
+    }
+
     // MARK: - Resolving the tap
 
     /// The tap of a bare arrow: the same step the key has without the hold. nil when the key is not a plain seek
@@ -194,6 +199,8 @@ final class FlayerHoldSeekDriver {
     private func delayFired() {
         delayCancel = nil
         delayStart = nil
+        // The switch may have been turned off while the delay ran (nothing observable changed, so nothing re-ran the check).
+        preferencesChanged()
         guard let key = machine.trackedKey, machine.isPending else { return }
         if keyStateTrusted, !environment.isKeyDown(key) {
             apply(machine.cancel(.missedKeyUp))
@@ -203,6 +210,7 @@ final class FlayerHoldSeekDriver {
     }
 
     private func watchdogFired() {
+        preferencesChanged()
         guard let key = machine.trackedKey, machine.isHolding else { return }
         if keyStateTrusted, !environment.isKeyDown(key) { apply(machine.cancel(.missedKeyUp)) }
     }

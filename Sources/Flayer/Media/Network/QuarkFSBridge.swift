@@ -88,15 +88,15 @@ public struct QuarkFSBridge: Sendable {
     final class LookupCache: @unchecked Sendable {
         static let lifetime: TimeInterval = 2
         private let lock = NSLock()
-        private let now: @Sendable () -> Date
+        private let now: @Sendable () -> TimeInterval
         private var generation: UInt64 = 0
-        private var port: (Int, Date)?
-        private var configured: (Bool, Date)?
-        init(now: @escaping @Sendable () -> Date) { self.now = now }
+        private var port: (Int, TimeInterval)?
+        private var configured: (Bool, TimeInterval)?
+        init(now: @escaping @Sendable () -> Date) { self.now = { now().timeIntervalSinceReferenceDate } }
         func port(_ compute: () -> Int) -> Int {
             let current = now()
             lock.lock()
-            if let port, current.timeIntervalSince(port.1) < Self.lifetime {
+            if let port, current >= port.1, current - port.1 < Self.lifetime {
                 let value = port.0; lock.unlock(); return value
             }
             let gen = generation
@@ -111,7 +111,7 @@ public struct QuarkFSBridge: Sendable {
         func configured(_ compute: () -> Bool) -> Bool {
             let current = now()
             lock.lock()
-            if let configured, current.timeIntervalSince(configured.1) < Self.lifetime {
+            if let configured, current >= configured.1, current - configured.1 < Self.lifetime {
                 let value = configured.0; lock.unlock(); return value
             }
             let gen = generation
@@ -137,10 +137,10 @@ public struct QuarkFSBridge: Sendable {
                 applicationRunning: @escaping @Sendable () -> Bool = {
                     !NSRunningApplication.runningApplications(withBundleIdentifier: QuarkFSBridge.bundleID).isEmpty
                 },
-                processFacts: @escaping @Sendable (Int32) -> ProcessFacts? = QuarkFSBridge.systemProcessFacts,
-                loopbackListeners: @escaping @Sendable (Int) -> [LoopbackListener] = QuarkFSBridge.systemLoopbackListeners,
+                processFacts: @escaping @Sendable (Int32) -> ProcessFacts? = { QuarkFSBridge.systemProcessFacts($0) },
+                loopbackListeners: @escaping @Sendable (Int) -> [LoopbackListener] = { QuarkFSBridge.systemLoopbackListeners(port: $0) },
                 readSettings: (@Sendable () -> Data?)? = nil,
-                now: @escaping @Sendable () -> Date = { Date() }) {
+                now: @escaping @Sendable () -> Date = { Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime) }) {
         self.credentialsURL = credentialsURL
         self.engineRecordURL = engineRecordURL ?? credentialsURL.deletingLastPathComponent().appendingPathComponent("Runtime/WebDAV-engine.json")
         self.settingsDomain = settingsDomain
@@ -215,7 +215,7 @@ public struct QuarkFSBridge: Sendable {
         self.version(version, isAtLeast: (1, 1, 3))
     }
 
-    /// True when the QuarkFS version parses as < 1.2.0 or cannot be parsed (pre-1.2.0 QuarkFS hits code 23018 on large files).
+    /// Show legacy help on old or unknown versions; this is not a per-file capability check.
     static func hasLargeFileLimitation(_ version: String?) -> Bool {
         !self.version(version, isAtLeast: (1, 2, 0))
     }
@@ -268,7 +268,7 @@ public struct QuarkFSBridge: Sendable {
         case .none: return (.webDAVStopped, nil)
         case .insideBundle:
             guard let credentials else { return (.availableLegacy(Self.baseURL(port: port)), nil) }
-            guard let pid = verifiedEnginePID(bundlePrefix: bundlePrefix),
+            guard let pid = verifiedEngine(bundlePrefix: bundlePrefix)?.pid,
                   listeners.contains(where: { $0.loopbackOnly && $0.pid == pid }) else { return (.notRunning, nil) }
             return (.available(Self.baseURL(port: port)), credentials)
         }
@@ -301,7 +301,7 @@ public struct QuarkFSBridge: Sendable {
     }
 
     /// Checks the record against a live process inside the installed bundle, including its start time.
-    private func verifiedEnginePID(bundlePrefix: String) -> Int32? {
+    private func verifiedEngine(bundlePrefix: String) -> (pid: Int32, seconds: UInt64, micros: UInt64)? {
         guard let data = Self.readPrivateFile(engineRecordURL, limit: 4096),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let pid = (object["pid"] as? NSNumber)?.int32Value, pid > 1,
@@ -311,7 +311,25 @@ public struct QuarkFSBridge: Sendable {
               facts.startSeconds == seconds, facts.startMicroseconds == microseconds,
               let path = facts.path, !path.isEmpty else { return nil }
         let executable = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-        return executable.hasPrefix(bundlePrefix) ? pid : nil
+        return executable.hasPrefix(bundlePrefix) ? (pid, seconds, microseconds) : nil
+    }
+
+    /// rclone can issue the same DAV validators for different files with the same path, time and size.
+    /// Namespace cached bytes by a live helper, never by a password, account, or signed URL. This check
+    /// is for cache validity only: every request still goes through the full listener / credential checks.
+    private func cacheGenerationID() -> String? {
+        guard let bundle = installedApplication() else { return nil }
+        let prefix = Self.bundlePrefix(bundle)
+        if let engine = verifiedEngine(bundlePrefix: prefix) {
+            return "\(engine.pid):\(engine.seconds):\(engine.micros)"
+        }
+        // Old installations without a process record can only use an unambiguous, in-bundle listener.
+        guard !Self.isAuthenticatedVersion(installedVersion()), case .missing = credentialFileState() else { return nil }
+        let listeners = loopbackListeners(port)
+        guard listeners.count == 1, let listener = listeners.first,
+              Self.listenerMatch(listeners, bundlePrefix: prefix) == .insideBundle,
+              let facts = processFacts(listener.pid), !facts.isZombie, facts.path == listener.path else { return nil }
+        return "legacy:\(listener.pid):\(facts.startSeconds):\(facts.startMicroseconds)"
     }
 
     private static func bundlePrefix(_ bundle: URL) -> String {
@@ -437,9 +455,31 @@ public struct QuarkFSBridge: Sendable {
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
               (info.st_mode & 0o077) == 0, info.st_size > 0, info.st_size <= limit else { return nil }
-        var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
-        guard read(fd, &bytes, bytes.count) == bytes.count else { return nil }
-        return Data(bytes)
+        let size = Int(info.st_size)
+        guard let bytes = readExactly(size, using: { Darwin.read(fd, $0.baseAddress, $0.count) }) else { return nil }
+        // Never accept a truncated or growing record as if it were complete.
+        var after = stat()
+        guard fstat(fd, &after) == 0, after.st_size == info.st_size, after.st_mode == info.st_mode,
+              after.st_uid == info.st_uid, after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else { return nil }
+        return bytes
+    }
+
+    static func readExactly(_ size: Int, using read: (UnsafeMutableRawBufferPointer) -> Int) -> Data? {
+        guard size > 0 else { return nil }
+        var data = Data(count: size)
+        let complete = data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> Bool in
+            var offset = 0, interrupts = 0
+            while offset < size {
+                let next = read(UnsafeMutableRawBufferPointer(rebasing: buffer[offset...]))
+                if next < 0, errno == EINTR, interrupts < 4 { interrupts += 1; continue }
+                guard next > 0, next <= size - offset else { return false }
+                offset += next
+            }
+            return true
+        }
+        return complete ? data : nil
+
     }
 
     private static func isPlain(_ text: String) -> Bool {
@@ -473,7 +513,33 @@ public struct QuarkFSBridge: Sendable {
         FlayerError(category: .fileNotFound, message: FL("没有安装 QuarkFS"), detail: "quarkfs.notInstalled")
     }
     static var limitationFootnote: String {
-        FL("说明：夸克拒绝通过此接口读取超大文件（错误码 23018）。更新到 QuarkFS 1.2.0 或更高版本后可读取。")
+        FL("说明：如果 QuarkFS 运行记录中本次请求的错误码为 23018，表示夸克限制了这次下载的文件大小。")
+    }
+
+    // The caller must have verified this first-hop request through the bridge's request-time
+    // credentials check. A local 403 describes only this GET, not a particular upstream error.
+    private static let readRefusalDetail = "QuarkFS WebDAV GET · HTTP 403"
+
+    typealias ReadScope = @Sendable (URL) -> Bool
+
+    static func readRefusal(for request: URLRequest, status: Int) -> FlayerError? {
+        guard status == 403, request.httpMethod == "GET",
+              let url = request.url, url.scheme == "http", url.host == "127.0.0.1",
+              let port = url.port, (1...65535).contains(port), url.user == nil, url.password == nil,
+              let authorization = request.value(forHTTPHeaderField: "Authorization"),
+              authorization.hasPrefix("Basic "), authorization.count > 6 else { return nil }
+        return deniedReadError
+    }
+
+    static var deniedReadError: FlayerError {
+        FlayerError(category: .permissionDenied,
+                    message: FL("QuarkFS 拒绝了这次读取（HTTP 403）。请在 QuarkFS 中检查登录状态和运行记录。"),
+                    detail: readRefusalDetail)
+    }
+
+    static func isReadRefusal(_ error: Error) -> Bool {
+        guard let error = error as? FlayerError else { return false }
+        return error.category == .permissionDenied && error.detail == readRefusalDetail
     }
 
     // MARK: Provider
@@ -482,7 +548,7 @@ public struct QuarkFSBridge: Sendable {
     public func provider(starter: QuarkFSStarter? = nil) -> WebDAVDriveProvider {
         let bridge = self
         let starter = starter ?? QuarkFSStarter(bridge: self)
-        return WebDAVDriveProvider(
+        var provider = WebDAVDriveProvider(
             id: "quarkfs", displayName: FL("夸克网盘（QuarkFS）"), baseURL: { bridge.baseURL },
             requestCredentials: { try bridge.credentials(forRequest: $0) },
             availability: { bridge.installedApplication() == nil ? .hidden : .ready },
@@ -508,6 +574,9 @@ public struct QuarkFSBridge: Sendable {
             owning: { bridge.isConfigured },
             issue: { error in
                 if DriveFileBodyFailure.isBodyFailure(error) { return nil }
+                if Self.isReadRefusal(error) {
+                    return .init(message: error.message, openApplicationBundleID: Self.bundleID)
+                }
                 switch error.detail {
                 case "quarkfs.notRunning", "quarkfs.webDAVStopped", "quarkfs.portTaken", "quarkfs.needsSetup":
                     return .init(message: error.message, openApplicationBundleID: Self.bundleID)
@@ -522,7 +591,8 @@ public struct QuarkFSBridge: Sendable {
                     case .webDAVStopped: return .init(message: bridge.webDAVStoppedError().message, openApplicationBundleID: Self.bundleID)
                     case .needsSetup: return .init(message: bridge.needsSetupError().message, openApplicationBundleID: Self.bundleID)
                     case .notInstalled: return .init(message: Self.notInstalledError().message)
-                    case .notRunning, .available, .availableLegacy:
+                    case .available, .availableLegacy: return nil // Keep the upstream network error.
+                    case .notRunning:
                         return .init(message: bridge.notRunningError().message, openApplicationBundleID: Self.bundleID)
                     }
                 case .permissionDenied:
@@ -533,6 +603,9 @@ public struct QuarkFSBridge: Sendable {
             isQuarkFS: true,
             quarkFSVersion: { bridge.version },
             isReadyPassively: { bridge.isRunning })
+        provider.resetForExplicitBrowserRetry = { bridge.refresh() }
+        provider.quarkFSGeneration = { bridge.cacheGenerationID() }
+        return provider
     }
 }
 
@@ -547,8 +620,8 @@ public final class QuarkFSStarter: @unchecked Sendable {
     private let timeout: TimeInterval
     private let interval: TimeInterval
     private let lock = NSLock()
-    private var inFlight: Task<Void, Error>?
-    private var waiters = 0
+    private var inFlight: Task<Void, Never>?
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var launchedWithoutCredentials = false
 
     public init(bridge: QuarkFSBridge,
@@ -570,51 +643,75 @@ public final class QuarkFSStarter: @unchecked Sendable {
     /// an already-running app is still starting WebDAV.
     /// A 1.1.3+ installation with no credential file triggers at most one background launch per Flayer run.
     public func ensureReady(probe: @escaping @Sendable () async throws -> Void) async throws {
+        try Task.checkCancellation()
         let status = bridge.status()
         switch status {
         case .notInstalled: throw QuarkFSBridge.notInstalledError()
         case .available, .availableLegacy: return
         case .portTaken: throw bridge.portTakenError()
-        case .needsSetup:
-            if bridge.isAppRunning { throw bridge.needsSetupError() }
-            lock.lock()
-            let again = launchedWithoutCredentials
-            launchedWithoutCredentials = true
-            lock.unlock()
-            if again { throw bridge.needsSetupError() }
-        case .notRunning, .webDAVStopped: break
+        case .notRunning, .webDAVStopped, .needsSetup: break
         }
-        let (task, id) = join(probe, allowLaunch: status != .webDAVStopped)
-        try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { self.leave(id) })
+        let id = UUID()
+        let setupRunning = status == .needsSetup && bridge.isAppRunning
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                join(id, continuation, probe: probe, status: status, setupRunning: setupRunning)
+            }
+        } onCancel: { self.leave(id) }
+        try Task.checkCancellation()
     }
 
     private var generation = 0
 
-    private func join(_ probe: @escaping @Sendable () async throws -> Void, allowLaunch: Bool) -> (Task<Void, Error>, Int) {
-        lock.lock(); defer { lock.unlock() }
-        if let inFlight { waiters += 1; return (inFlight, generation) }
-        generation += 1
-        let id = generation
-        let task = Task { [self] in
-            defer { finish(id) }
-            try await run(probe, allowLaunch: allowLaunch)
-        }
-        inFlight = task; waiters = 1
-        return (task, id)
-    }
-
-    private func finish(_ id: Int) {
-        lock.lock(); if generation == id { inFlight = nil; waiters = 0 }; lock.unlock()
-    }
-
-    private func leave(_ id: Int) {
+    /// Register atomically with the first-run launch budget. A second caller may observe the
+    /// app running before the first caller's launch has created credentials; share that attempt.
+    private func join(_ id: UUID, _ waiter: CheckedContinuation<Void, Error>,
+                      probe: @escaping @Sendable () async throws -> Void,
+                      status: QuarkFSBridge.Status, setupRunning: Bool) {
         lock.lock()
-        guard generation == id else { lock.unlock(); return }
-        waiters -= 1
-        let task = waiters <= 0 ? inFlight : nil
-        if task != nil { inFlight = nil; waiters = 0 }
+        guard !Task.isCancelled else {
+            lock.unlock(); waiter.resume(throwing: CancellationError()); return
+        }
+        if inFlight != nil {
+            waiters[id] = waiter
+            lock.unlock(); return
+        }
+        if status == .needsSetup {
+            guard !setupRunning && !launchedWithoutCredentials else {
+                lock.unlock(); waiter.resume(throwing: bridge.needsSetupError()); return
+            }
+            launchedWithoutCredentials = true
+        }
+        generation &+= 1
+        let ticket = generation
+        waiters[id] = waiter
+        inFlight = Task { [self] in
+            do {
+                try Task.checkCancellation()
+                try await run(probe, allowLaunch: status != .webDAVStopped)
+                finish(ticket, .success(()))
+            } catch { finish(ticket, .failure(error)) }
+        }
+        lock.unlock()
+    }
+
+    private func finish(_ ticket: Int, _ result: Result<Void, Error>) {
+        lock.lock()
+        guard ticket == generation else { lock.unlock(); return }
+        let pending = waiters
+        inFlight = nil; waiters.removeAll()
+        lock.unlock()
+        for waiter in pending.values { waiter.resume(with: result) }
+    }
+
+    private func leave(_ id: UUID) {
+        lock.lock()
+        guard let waiter = waiters.removeValue(forKey: id) else { lock.unlock(); return }
+        let task = waiters.isEmpty ? inFlight : nil
+        if task != nil { inFlight = nil; generation &+= 1 }
         lock.unlock()
         task?.cancel()
+        waiter.resume(throwing: CancellationError())
     }
 
     private func run(_ probe: @Sendable () async throws -> Void, allowLaunch: Bool) async throws {
@@ -624,12 +721,15 @@ public final class QuarkFSStarter: @unchecked Sendable {
         var last: Error?
         while true {
             try Task.checkCancellation()
+            bridge.refresh()
             switch bridge.status() {
             case .available, .availableLegacy:
-                bridge.refresh()
                 do { try await probe(); return }
                 catch is CancellationError { throw CancellationError() }
-                catch let error as FlayerError where error.detail == "quarkfs.portTaken" { throw error }
+                catch let error as FlayerError where error.detail == "quarkfs.portTaken" || error.category == .permissionDenied {
+                    // An explicit refusal is not a transient launch race. Let the user retry after fixing setup.
+                    throw error
+                }
                 catch { last = error }
             case .portTaken:
                 throw bridge.portTakenError()
@@ -647,7 +747,10 @@ public final class QuarkFSStarter: @unchecked Sendable {
         case .portTaken: throw bridge.portTakenError()
         case .webDAVStopped: throw bridge.webDAVStoppedError()
         case .needsSetup: throw bridge.needsSetupError()
-        case .notRunning, .available, .availableLegacy:
+        case .available, .availableLegacy:
+            if let last { throw last }
+            throw FlayerError(category: .timeout, message: FL("连接服务器超时"), recoveries: [.retry])
+        case .notRunning:
             if let denied = last as? FlayerError, denied.category == .permissionDenied { throw denied }
             throw bridge.notRunningError()
         }

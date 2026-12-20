@@ -72,7 +72,7 @@ public enum AudioEffectReason: Equatable, Sendable {
         case .noLoudnessVoice: return FL("不调音量和人声")
         case .musicNeedsNoEffect: return FL("音乐通常不需要")
         case .delayOnly: return FL("只保留这台设备的延迟设置")
-        case .loudnessFellBack: return FL("音量标准化改用「强」")
+        case .loudnessFellBack: return FL("音量标准化改用“强”")
         case .liveCannotAnalyse: return FL("直播不能提前分析")
         }
     }
@@ -92,17 +92,17 @@ extension AudioEffectPolicy {
     /// The text of the disabled reason under the headphone-surround toggle (every block has a line).
     public static func surroundBlockText(_ block: AudioSurroundBlock, deviceName: String) -> String? {
         switch block {
-        case .systemSpatial: return FL("已在设置里打开「允许系统空间音频」，耳机环绕随之关闭。")
+        case .systemSpatial: return FL("已在设置里打开“允许系统空间音频”，耳机环绕随之关闭。")
         case .notHeadphones: return FL("只在耳机上可用。现在的输出是 \(verbatim: deviceName)。")
         case .stereoSource: return FL("当前是立体声，不需要环绕。")
-        case .noProvider: return FL("缺少环绕数据文件，详见「设置 › 音频」。")
+        case .noProvider: return FL("缺少环绕数据文件，详见“设置 › 音频”。")
         case .unsupportedLayout: return FL("这个声道布局用不了环绕。")
         case .userChannels: return FL("你指定了声道输出，环绕已停用。")
         }
     }
 
     /// The caption under the loudness row while a live stream plays.
-    public static var liveLoudnessCaption: String { FL("直播用不了「精确」。你的选择留着，看普通视频时恢复。") }
+    public static var liveLoudnessCaption: String { FL("直播用不了“精确”。你的选择留着，看普通视频时恢复。") }
 
     // MARK: HUD
 

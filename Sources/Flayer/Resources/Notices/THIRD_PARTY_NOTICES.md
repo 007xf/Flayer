@@ -768,3 +768,11 @@ AI 字幕转写所用的语音检测模型 Silero VAD v5.1.2（Silero Team，MIT
 源代码：本版本的源代码是仓库中对应发布标签的内容；应用内各库与程序的对应源代码、补丁与构建脚本见
 [docs/SOURCES.md](docs/SOURCES.md)。如无法获取，可在 <https://github.com/007xf/Flayer/issues> 提交标题为 "Source request <version>" 的 Issue。
 本承诺自每个版本发布之日起三年内有效，并在该版本仍可下载期间持续有效。
+
+
+### System networking (macOS)
+
+The optional read-only VOD source-import metadata transport links the system libcurl.
+Flayer does not bundle a curl executable or a separate copy of libcurl. See [curl's
+license](https://curl.se/docs/copyright.html). No third-party media-source lists, scraper
+plugins, crawlers, fixtures, or source code from reference applications are bundled.

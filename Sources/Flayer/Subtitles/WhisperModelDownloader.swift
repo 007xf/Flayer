@@ -102,6 +102,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
         let progress: @Sendable (WhisperDownloadProgress) -> Void
         var task: URLSessionDownloadTask?
         var meter = WhisperSpeedMeter()
+        var redirects = 0
         var refusedRedirect = false
         var status: Int?
         var moved = false
@@ -117,6 +118,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
     private let now: @Sendable () -> TimeInterval
     private let lock = NSLock()
     private var active: Active?
+    private var invalidated = false
     private var session: URLSession!
 
     init(modelsFolder: URL, sessionConfiguration: URLSessionConfiguration = .ephemeral,
@@ -127,7 +129,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
         self.now = now
         super.init()
         let configuration = sessionConfiguration
-        configuration.httpCookieStorage = nil
+        configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -137,13 +139,50 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "Flayer.WhisperModelDownloader"
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        session = URLSession(configuration: configuration, delegate: Delegate(owner: self), delegateQueue: queue)
+    }
+
+    /// URLSession retains its delegate until invalidation. Keep an idle downloader releasable
+    /// even when a client does not explicitly call invalidate after the last verified download.
+    private final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        weak var owner: WhisperModelDownloader?
+        init(owner: WhisperModelDownloader) { self.owner = owner }
+        func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+            owner?.urlSession(session, didBecomeInvalidWithError: error)
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let owner else { completionHandler(nil); return }
+            owner.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
+        }
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytes: Int64,
+                        totalBytesWritten total: Int64, totalBytesExpectedToWrite expected: Int64) {
+            owner?.urlSession(session, downloadTask: downloadTask, didWriteData: bytes, totalBytesWritten: total, totalBytesExpectedToWrite: expected)
+        }
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            owner?.urlSession(session, downloadTask: downloadTask, didFinishDownloadingTo: location)
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            owner?.urlSession(session, task: task, didCompleteWithError: error)
+        }
     }
 
     deinit { session?.invalidateAndCancel() }
 
     /// Ends the session (a URLSession keeps its delegate alive until it is invalidated). The downloader cannot be used afterwards.
-    func invalidate() { session.invalidateAndCancel() }
+    func invalidate() {
+        lock.withLock { invalidated = true; active?.cancelRequested = true }
+        session.invalidateAndCancel()
+    }
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let pending = lock.withLock {
+            invalidated = true
+            let continuation = active?.continuation
+            active?.continuation = nil
+            return continuation
+        }
+        pending?.resume(throwing: WhisperDownloadError.cancelled)
+    }
 
     /// The free space of the volume that holds `url` (or its nearest existing parent), as the system reports it for important uses.
     static let availableSpace: FreeSpace = { url in
@@ -172,32 +211,33 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
             throw WhisperDownloadError.notEnoughSpace(needed: needed, available: available)
         }
         let partial = partialURL(for: entry)
-        try? FileManager.default.removeItem(at: partial)
-
         let id = try begin(entry: entry, partial: partial, progress: progress)
-        let downloaded: URL
+        defer { end(id) }
+        // The owner is retained through verification and cleanup. A second job rejected
+        // as busy must never remove the owner's partial file.
+        try? FileManager.default.removeItem(at: partial)
         do {
-            downloaded = try await withTaskCancellationHandler(operation: { try await transfer(id: id, entry: entry) },
-                                                               onCancel: { [weak self] in self?.cancel() })
-        } catch {
-            end(id)
-            try? FileManager.default.removeItem(at: partial)
-            throw Self.mapped(error)
-        }
-        end(id)
-        do {
-            return try verifyAndPublish(partial: downloaded, entry: entry)
+            return try await withTaskCancellationHandler {
+                let file = try await transfer(id: id, entry: entry)
+                return try await withCheckedThrowingContinuation { continuation in
+                    DispatchQueue.global(qos: .utility).async {
+                        continuation.resume(with: Result { try self.verifyAndPublish(partial: file, entry: entry, id: id) })
+                    }
+                }
+            } onCancel: { [weak self] in self?.cancel(id: id) }
         } catch {
             try? FileManager.default.removeItem(at: partial)
             throw Self.mapped(error)
         }
     }
 
-    func cancel() {
-        lock.lock()
-        active?.cancelRequested = true
-        let task = active?.task
-        lock.unlock()
+    func cancel() { cancel(id: nil) }
+    private func cancel(id: UUID?) {
+        let task = lock.withLock { () -> URLSessionDownloadTask? in
+            guard id == nil || active?.id == id else { return nil }
+            active?.cancelRequested = true
+            return active?.task
+        }
         task?.cancel()
     }
 
@@ -228,6 +268,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
 
     private func begin(entry: WhisperModelEntry, partial: URL, progress: @escaping @Sendable (WhisperDownloadProgress) -> Void) throws -> UUID {
         lock.lock(); defer { lock.unlock() }
+        guard !invalidated else { throw WhisperDownloadError.cancelled }
         guard active == nil else { throw WhisperDownloadError.busy }
         let state = Active(entry: entry, partial: partial, progress: progress)
         active = state
@@ -244,9 +285,11 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
             var request = URLRequest(url: entry.url)
             request.httpShouldHandleCookies = false
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let task = session.downloadTask(with: request)
             lock.lock()
-            guard active?.id == id else { lock.unlock(); continuation.resume(throwing: WhisperDownloadError.cancelled); return }
+            guard !invalidated, active?.id == id, active?.cancelRequested == false else {
+                lock.unlock(); continuation.resume(throwing: WhisperDownloadError.cancelled); return
+            }
+            let task = session.downloadTask(with: request)
             active?.task = task
             active?.continuation = continuation
             let cancelled = active?.cancelRequested ?? false
@@ -260,12 +303,14 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, WhisperModelCatalog.isAllowedDownloadHost(url) else {
-            lock.lock(); active?.refusedRedirect = true; lock.unlock()
-            task.cancel()
-            completionHandler(nil)
-            return
+        let allowed = lock.withLock { () -> Bool in
+            guard let state = active, state.task === task, !state.cancelRequested else { return false }
+            guard let url = request.url, WhisperModelCatalog.isAllowedDownloadHost(url), state.redirects < 6 else {
+                active?.refusedRedirect = true; return false
+            }
+            active?.redirects += 1; return true
         }
+        guard allowed else { task.cancel(); completionHandler(nil); return }
         var next = request
         next.httpShouldHandleCookies = false
         completionHandler(next)
@@ -274,7 +319,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         lock.lock()
-        guard active?.task === downloadTask, var state = active else { lock.unlock(); return }
+        guard active?.task === downloadTask, var state = active, !state.cancelRequested else { lock.unlock(); return }
         // The catalogue's size is the only size a file may have: a server that declares another size, or sends more than the catalogue
         // says, is stopped while it transfers, not after a whole disk of it has arrived.
         let declared = totalBytesExpectedToWrite
@@ -295,7 +340,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         lock.lock()
-        guard active?.task === downloadTask, let state = active else { lock.unlock(); return }
+        guard active?.task === downloadTask, let state = active, !state.cancelRequested else { lock.unlock(); return }
         let refused = state.refusedRedirect
         lock.unlock()
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode
@@ -320,6 +365,7 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
         active?.continuation = nil
         lock.unlock()
         guard let continuation = state.continuation else { return }
+        if state.cancelRequested { continuation.resume(throwing: WhisperDownloadError.cancelled); return }
         if state.refusedRedirect { continuation.resume(throwing: WhisperDownloadError.redirectRefused); return }
         if let size = state.wrongSize { continuation.resume(throwing: WhisperDownloadError.wrongSize(expected: state.entry.bytes, actual: size)); return }
         if let error {
@@ -336,12 +382,14 @@ final class WhisperModelDownloader: NSObject, WhisperModelDownloading, URLSessio
     // MARK: Verification
 
     /// Checks the finished partial file against the catalogue (size, then streamed SHA-256) and renames it to its final name.
-    private func verifyAndPublish(partial: URL, entry: WhisperModelEntry) throws -> URL {
+    private func verifyAndPublish(partial: URL, entry: WhisperModelEntry, id: UUID) throws -> URL {
         let size = ((try? FileManager.default.attributesOfItem(atPath: partial.path)[.size]) as? NSNumber)?.int64Value ?? -1
         guard size == entry.bytes else { throw WhisperDownloadError.wrongSize(expected: entry.bytes, actual: size) }
         let digest: String
-        do { digest = try Self.sha256Hex(of: partial, shouldContinue: { !Task.isCancelled }) } catch let error as WhisperDownloadError { throw error } catch { throw WhisperDownloadError.cannotWrite }
+        do { digest = try Self.sha256Hex(of: partial, shouldContinue: { self.lock.withLock { self.active?.id == id && self.active?.cancelRequested == false } }) } catch let error as WhisperDownloadError { throw error } catch { throw WhisperDownloadError.cannotWrite }
         guard digest == entry.sha256.lowercased() else { throw WhisperDownloadError.checksumMismatch }
+        lock.lock(); defer { lock.unlock() }
+        guard active?.id == id, active?.cancelRequested == false else { throw WhisperDownloadError.cancelled }
         let final = modelsFolder.appendingPathComponent(entry.fileName)
         do {
             if FileManager.default.fileExists(atPath: final.path) {

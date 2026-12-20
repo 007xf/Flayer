@@ -12,6 +12,8 @@ enum FlayerRenderDetail {
         case series, series60, seriesSources, seriesFilms, seriesSeason, seriesSpecialsCard, seriesFilmsUnnumbered
         case seriesRelated, seriesRelatedLoading, seriesRelatedUnmatched, seriesRelatedMany, seriesFilmUnits
         case noMatch, matchingOff, loading, stale, unavailable, noArt, missingPlaybackFile, scrolled, contrast
+        /// 0.7.0: a predecessor's page with a split-off unit selected, and the unit's own page (`FlayerRenderSurfaces+DetailUnits`).
+        case splitRelated, splitUnitPage
     }
 
     private static var folder: String { SampleText.pick("/Volumes/Shelf/影片", latin: "/Volumes/Shelf/Films") }  // l10n-ignore
@@ -49,6 +51,8 @@ enum FlayerRenderDetail {
         case .seriesRelatedUnmatched: return chronoGateSeries(title, variant: .relatedUnmatched)
         case .seriesRelatedMany: return chronoGateSeries(title, variant: .relatedMany)
         case .seriesFilmUnits: return chronoGateSeries(title, variant: .filmUnits)
+        case .splitRelated: return splitUnits(title, unitPage: false)
+        case .splitUnitPage: return splitUnits(title, unitPage: true)
         case .noMatch: return localOnly(title, state: .none(.noMatch))
         case .matchingOff: return localOnly(title, state: .none(.matchingOff))
         case .unavailable: return localOnly(title, state: .unavailable)

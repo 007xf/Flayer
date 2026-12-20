@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import os
+import Darwin
 
 /// On-disk entries contain only AES-GCM sealed translations. Source sentences
 /// exist only as SHA-256 lookup keys; the encryption key is held in Keychain.
@@ -64,15 +65,23 @@ public actor TranslationCacheStore {
     }
     public func put(_ text: String, for key: String) throws {
         guard Self.validKey(key), !text.isEmpty, text.utf8.count <= 128 * 1024 else { throw SubtitleTranslationError.invalidTranslation }
+        let initialGeneration = jobGeneration ?? Self.generation(directory: directory)
         let sealed = try AES.GCM.seal(Data(text.utf8), using: encryptionKey, authenticating: Data(key.utf8))
         guard let combined = sealed.combined else { throw SubtitleTranslationError.invalidResponse }
         let url = file(key)
         let data = try JSONEncoder().encode(Entry(created: Date(), sealed: combined))
-        let (directory, jobGeneration) = (self.directory, self.jobGeneration)
+        let directory = self.directory
+        let staged = directory.appendingPathComponent(Self.stagePrefix + UUID().uuidString)
+        guard FileManager.default.createFile(atPath: staged.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        else { throw SubtitleTranslationError.invalidDestination }
+        defer { try? FileManager.default.removeItem(at: staged) }
+        let output = try FileHandle(forWritingTo: staged)
+        do { try output.write(contentsOf: data); try output.close() }
+        catch { try? output.close(); throw error }
+        // Only the atomic rename and the generation check share the clear lock.
         try Self.clearGenerations.withLock { generations in
-            guard jobGeneration.map({ $0 == generations[directory, default: 0] }) ?? true else { throw CancellationError() }
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            guard initialGeneration == generations[directory, default: 0] else { throw CancellationError() }
+            guard rename(staged.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
         writes += 1
         if writes == 1 || writes % 64 == 0 { try prune() }
@@ -105,6 +114,10 @@ public actor TranslationCacheStore {
     /// thousands of unlinks (the caller may be the main actor). Tests replace it to observe the tombstone.
     nonisolated(unsafe) static var tombstoneRemover: @Sendable (URL) -> Void = { url in
         DispatchQueue.global(qos: .utility).async { removeTombstones(for: url) }
+    }
+    private static let stagePrefix = ".flayer-translation-stage-"
+    private static func isStage(_ name: String) -> Bool {
+        name.hasPrefix(stagePrefix) && UUID(uuidString: String(name.dropFirst(stagePrefix.count))) != nil
     }
     private static let tombstoneMarker = ".retired-"
 
@@ -139,7 +152,7 @@ public actor TranslationCacheStore {
         guard let tombstone else { return }
         let manager = FileManager.default
         for url in (try? manager.contentsOfDirectory(at: tombstone, includingPropertiesForKeys: nil)) ?? []
-        where !(url.pathExtension == "cache" && validKey(url.deletingPathExtension().lastPathComponent)) {
+        where !isStage(url.lastPathComponent) && !(url.pathExtension == "cache" && validKey(url.deletingPathExtension().lastPathComponent)) {
             try? manager.moveItem(at: url, to: directory.appendingPathComponent(url.lastPathComponent))
         }
         tombstoneRemover(tombstone)
@@ -147,6 +160,7 @@ public actor TranslationCacheStore {
     private func prune() throws {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
             .filter { $0.pathExtension == "cache" }
+        guard files.count > maximumEntries else { return }
         let ordered = files.sorted {
             ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
                 < ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
@@ -168,6 +182,7 @@ public actor CachedGlossarySubtitleTranslator: SubtitleBatchTranslating {
     private let batchUnderlying: (any SubtitleBatchTranslating)?
     /// Equal to the underlying translator's limits, nil when it has none: this wrapper then behaves as it always did.
     public nonisolated let batchLimits: SubtitleBatchLimits?
+    public nonisolated let maximumConcurrentBatches: Int
     public init(underlying: any SubtitleTextTranslating, cache: TranslationCacheStore? = nil,
                 engineIdentity: String, glossary: [SubtitleGlossaryEntry] = []) throws {
         guard glossary.count <= 256, glossary.allSatisfy({ !$0.source.isEmpty && $0.source.count <= 256 && !$0.target.isEmpty
@@ -177,6 +192,7 @@ public actor CachedGlossarySubtitleTranslator: SubtitleBatchTranslating {
         self.underlying = underlying; self.cache = cache; self.engineIdentity = engineIdentity
         self.glossary = glossary.sorted { $0.source.count > $1.source.count }
         let batcher = (underlying as? any SubtitleBatchTranslating).flatMap { $0.batchLimits == nil ? nil : $0 }
+        self.maximumConcurrentBatches = batcher?.maximumConcurrentBatches ?? 1
         self.batchUnderlying = batcher
         self.batchLimits = batcher?.batchLimits
     }

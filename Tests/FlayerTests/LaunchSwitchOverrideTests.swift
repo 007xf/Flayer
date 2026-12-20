@@ -423,7 +423,7 @@ import Testing
                 self.end_headers()
                 try: self.wfile.write(media[start:end+1])
                 except (BrokenPipeError, ConnectionResetError): pass
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 24911 if __import__('os').environ.get('FLAYER_TEST_BOUNDED_RELAYS') == '1' else 0), Handler)
         # The port file appears only once it is complete: the test waits for the file, then reads it.
         ready = pathlib.Path(sys.argv[2]); pending = ready.with_name(ready.name + '.part')
         pending.write_text(str(server.server_port)); pending.replace(ready)

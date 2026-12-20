@@ -50,7 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.installSettingsObserver(arguments: arguments)
             self.installOpenMediaObserver(arguments: arguments)
             self.installPlayInfoObserver()
-            if SettingsWindowKind.forLaunch(arguments: arguments) == .classic {
+            // The legacy key monitor: one decision for both frontends, made from the real launch mode (the new interface routes every key
+            // itself; the monitor is not even built there).
+            let classicLaunch = SettingsWindowKind.forLaunch(arguments: arguments) == .classic
+            HotkeyManager.installAtLaunch(classicUI: classicLaunch, enabled: app.settings.settings.hotkeys.enabled, monitor: app.hotkeyManager)
+            if classicLaunch {
                 let external = self.makeExternalOpenService { request in
                     // The classic UI retains its existing engine.
                     switch request.source {
@@ -96,11 +100,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try await session.openForBatch(request)
             }
             flayerExternal.onError = { session.ui.showOSD($0.message, symbol: "exclamationmark.triangle") }
+            // Magnet links from flayer:// links and the Services menu are handed to another application (always after asking).
+            flayerExternal.handoff = session.handoff
+            session.startHandoffWatching()
             self.externalOpenService = flayerExternal
             NSApp.servicesProvider = flayerExternal
             InstanceCoordinator.shared.openHandler = { options in
                 self.showMainWindow()
-                session.applyLaunchActions(options, openedMedia: session.openLaunchFiles(options))
+                session.applyLaunchActions(options, openedMedia: session.openLaunchFiles(options, handoffOrigin: .external), handoffOrigin: .external)
             }
             // The home screen's launch moment is skipped when this launch brings something to open.
             FlayerLaunchState.launchCarriesItems = FlayerLaunchMoment.launchCarriesItems(
@@ -167,6 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try await session.openForBatch(request)
         }
         external.onError = { [weak session] in session?.ui.showOSD($0.message, symbol: "exclamationmark.triangle") }
+        // As in a normal launch: links and the Services menu hand magnet links off, and the sheet can appear.
+        external.handoff = session.handoff
+        session.startHandoffWatching()
         externalOpenService = external; NSApp.servicesProvider = external
         let window = FlayerWindowController(session: session)
         flayerWindowController = window

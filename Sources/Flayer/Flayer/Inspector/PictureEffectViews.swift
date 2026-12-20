@@ -46,6 +46,7 @@ struct PictureEffectInspectorSection: View {
                 }
             }
             InspectorStatusLine(text: Self.status(effects.mode, supported: supported, plan: video?.pictureEffects.statusLine))
+            VodAnime4KRowLive(session: session)
             if effects.mode == .anime {
                 InspectorMenuRow(label: FL("动画方案"), title: effects.animeChain.title, symbol: "sparkles.tv") {
                     ForEach(PictureEffectAnimeChain.allCases, id: \.self) { chain in
@@ -117,6 +118,99 @@ struct PictureEffectSettingsSection: View {
                 .disabled(remembered == 0)
             }
             SettingsNote(text: FL("智能：按片源、画面放大倍数、电源与机器负载自动选择放大、去色带与动画效果。渲染跟不上时自动降一档，并记住这类片源。自定义使用下面的着色器链，选择预设或编辑着色器链会切换到自定义。"))
+        }
+    }
+}
+
+struct VodAnime4KRowData: Equatable {
+    let enabled: Bool
+    let title: String
+    let chainsEnabled: Bool
+    let selected: PictureEffectAnimeChain?
+    let note: String
+}
+
+enum VodAnime4KRules {
+    static func data(isVod: Bool, supportsShaders: Bool, globalMode: PictureEffectMode,
+                     selected: PictureEffectAnimeChain?) -> VodAnime4KRowData {
+        let enabled = isVod && supportsShaders
+        let compatible = globalMode != .off && globalMode != .custom
+        let note: String
+        if !isVod { note = FL("播放影视时可用。") }
+        else if supportsShaders && !compatible { note = FL("全局画面效果为“关闭”或“自定义”时，不能单独选择。") }
+        else { note = FL("只对正在播放的这部影视生效，不改变全局设置。") }
+        // A blocked picture mode prevents picking a chain, not clearing the temporary selection.
+        let current = isVod ? selected : nil
+        return .init(enabled: enabled, title: current?.title ?? FL("跟随全局"), chainsEnabled: enabled && compatible,
+                     selected: current, note: note)
+    }
+}
+
+struct VodAnime4KRowActions {
+    var select: (PictureEffectAnimeChain?) -> Void = { _ in }
+}
+
+struct VodAnime4KRowBody: View {
+    let data: VodAnime4KRowData
+    var actions = VodAnime4KRowActions()
+
+    var body: some View {
+        InspectorMenuRow(label: FL("本部影视的 Anime4K"), title: data.title) {
+            option(nil)
+            Divider()
+            ForEach(PictureEffectAnimeChain.allCases, id: \.self) { chain in
+                option(chain).disabled(!data.chainsEnabled)
+            }
+        }
+        .disabled(!data.enabled)
+        .inspectorEntryProbe(.anime4K)
+        InspectorStatusLine(text: data.note, prefixed: false)
+    }
+
+    private func option(_ chain: PictureEffectAnimeChain?) -> some View {
+        let title = chain?.title ?? FL("跟随全局")
+        return Button {
+            guard data.enabled, chain == nil || data.chainsEnabled else { return }
+            actions.select(chain)
+        } label: {
+            if data.selected == chain { Label(title, systemImage: "checkmark") } else { Text(title) }
+        }
+        .accessibilityLabel(title)
+    }
+}
+
+extension FlayerSession {
+    private static let inspectorAnimeFixture = FlayerSessionSlotKey<VodAnime4KRowData>("player-inspector.anime4K")
+
+    var snapshotVodAnime4K: VodAnime4KRowData? {
+        get { slots.value(for: Self.inspectorAnimeFixture) }
+        set { slots.set(newValue, for: Self.inspectorAnimeFixture) }
+    }
+}
+
+struct VodAnime4KRowLive: View {
+    let session: FlayerSession
+
+    var body: some View {
+        let preferences = (session.attachedPreferences ?? .shared).value
+        if PlayerInspectorGates(preferences).anime4K {
+            if let fixture = session.snapshotVodAnime4K {
+                VodAnime4KRowBody(data: fixture)
+            } else {
+                let _ = session.ui.vodPlayback.revision
+                let generation = session.controller.generation
+                let source = session.model.media?.sourceURL
+                let isVod = VodLineMenuRules.isVodPlayback(url: source)
+                let data = VodAnime4KRules.data(isVod: isVod, supportsShaders: session.model.capabilities.supportsShaders,
+                                               globalMode: preferences.pictureEffects.mode,
+                                               selected: isVod ? session.vodPlayback.selectedAnime4K : nil)
+                VodAnime4KRowBody(data: data, actions: .init(select: { chain in
+                    guard generation == session.controller.generation, source == session.model.media?.sourceURL,
+                          source == session.controller.originalSource?.url,
+                          PlayerInspectorGates(session: session).anime4K else { return }
+                    session.selectVodAnime4K(chain)
+                }))
+            }
         }
     }
 }

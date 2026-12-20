@@ -46,7 +46,7 @@ public enum PlaybackRangeStatus: Equatable, Sendable {
     public private(set) var automaticSeekCount = 0
     public private(set) var storageError: FlayerError?
     private weak var owner: PlaybackCoordinator?
-    private let storageURL: URL?
+    private var storageURL: URL?
     private struct Fingerprint: Codable, Equatable {
         let bytes: UInt64, modified: UInt64, inode: UInt64, device: UInt64
     }
@@ -73,7 +73,24 @@ public enum PlaybackRangeStatus: Equatable, Sendable {
     private static let maximumBytes = 4 * 1024 * 1024
 
     public init(owner: PlaybackCoordinator, storageURL: URL? = PlaybackRangeController.defaultStorageURL) {
-        self.owner = owner; self.storageURL = storageURL
+        self.owner = owner
+        self.storageURL = storageURL
+        reloadConfiguredStore() // Initial attachment is not an edit or a privacy transition.
+    }
+
+    /// Enter a clean, memory-only session when recording is turned off. Reopening
+    /// the persistent store must never promote edits made during a private session.
+    func setStorageURL(_ newURL: URL?) {
+        guard storageURL != newURL else { return }
+        storageURL = newURL
+        reloadConfiguredStore()
+        cachedIdentity = nil; cachedGeneration = nil; cachedSource = nil
+        observedKey = nil; observedGeneration = nil
+        rearm(); setStatus(.disabled); revision &+= 1
+    }
+
+    private func reloadConfiguredStore() {
+        store = Store(); storageError = nil
         if let storageURL {
             do { store = try Self.readStore(storageURL) }
             catch { storageError = Self.failure(FL("播放区间存储无法安全读取；已停止写入，请修复文件或选择新的存储位置")) }

@@ -31,50 +31,61 @@ struct ScriptHTTPResult {
 extension ScriptWorker {
     // MARK: Sandbox paths
 
+    /// Stable per-extension namespace. Distinct identifiers never share a punctuation-normalised name.
     var extensionDataFolder: URL {
-        configFolder.appendingPathComponent("extension-data", isDirectory: true)
+        let id = ScriptDataUtils.hashHex(Data(info.id.utf8), algorithm: .sha256)
+        return configFolder.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent("v2-" + id, isDirectory: true)
     }
 
-    private var sanitizedID: String {
-        info.id.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: " ", with: "_")
+    private func prepareStore() -> Bool {
+        guard resolveConfigPath(".") != nil else { return false }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: extensionDataFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: extensionDataFolder.path)
+            return true
+        } catch { return false }
     }
 
-    private var storageURL: URL {
-        extensionDataFolder.appendingPathComponent(sanitizedID + ".json")
+    private func inside(_ url: URL, root: URL) -> Bool {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let trusted = root.standardizedFileURL.path
+        return path == trusted || path.hasPrefix(trusted + "/")
     }
 
-    /// Resolves a config-folder relative path, rejecting absolute paths and ../
     func resolveConfigPath(_ relative: String) -> URL? {
-        var cleaned = relative.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        guard !cleaned.hasPrefix("/") && !cleaned.hasPrefix("\\") else { return nil }
-        cleaned = cleaned.replacingOccurrences(of: "\\", with: "/")
-        let components = cleaned.split(separator: "/")
-        guard !components.contains(where: { $0 == ".." }) else { return nil }
-        let url = configFolder.appendingPathComponent(cleaned).standardizedFileURL
-        let root = configFolder.standardizedFileURL.path
-        guard url.path == root || url.path.hasPrefix(root + "/") else { return nil }
-        return url
+        let name = relative.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
+        guard !name.isEmpty, !name.hasPrefix("/"), !name.contains("\0"),
+              !name.split(separator: "/").contains("..") else { return nil }
+        let root = extensionDataFolder
+        // Reject links in any existing component, including a dangling link before a write.
+        var cursor = root
+        guard (try? FileManager.default.destinationOfSymbolicLink(atPath: root.path)) == nil else { return nil }
+        for part in name.split(separator: "/") where part != "." {
+            cursor.appendPathComponent(String(part))
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: cursor.path)) == nil else { return nil }
+        }
+        guard inside(cursor, root: root) else { return nil }
+        return cursor
     }
 
-    /// Read access policy: media/subtitles/images are readable by extensions;
-    /// arbitrary files require ExtensionSettings.allowFileSystem.
     func isReadAllowed(_ url: URL) -> Bool {
         if sandbox.allowFileSystem { return true }
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        for folder in [configFolder, scriptFolder] {
-            let root = folder.resolvingSymlinksInPath().standardizedFileURL.path
-            if path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return true }
+        // Installed script resources, its own store and exactly the selected local media only.
+        if inside(url, root: extensionDataFolder) || inside(url, root: scriptFolder.resolvingSymlinksInPath()) { return true }
+        guard let media = URL(string: snapshot.sourceURL), media.isFileURL else { return false }
+        return media.standardizedFileURL.resolvingSymlinksInPath() == url.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    static func allowedCommand(_ raw: String) -> String? {
+        let media: [CommandID] = [.playPause, .stop, .playSpeedUp, .playSpeedDown, .resetSpeed,
+                                  .seekForward, .seekBackward, .nextFile, .prevFile, .repeatMode,
+                                  .abRepeat, .shuffle, .volumeUp, .volumeDown, .mute, .fullscreen]
+        if raw.hasPrefix("volume="), let number = Double(raw.dropFirst(7)), number.isFinite, (0...1).contains(number) {
+            return "volume=" + String(number)
         }
-        let readableExtensions: Set<String> = [
-            "mkv", "mp4", "avi", "mov", "webm", "flv", "ts", "m2ts", "wmv", "mpg", "mpeg",
-            "vob", "rmvb", "ogv", "3gp", "m4v", "mka", "mp3", "flac", "m4a", "aac", "wav",
-            "ogg", "opus", "wma", "ape", "ac3", "dts", "srt", "ass", "ssa", "vtt", "smi",
-            "sub", "json", "xml", "html", "htm", "txt", "ini", "png", "jpg", "jpeg", "gif", "webp"
-        ]
-        if readableExtensions.contains(url.pathExtension.lowercased()) { return true }
-        log(.warning, "sandbox: read denied for " + path + " (enable Extensions > allow file system)")
-        return false
+        return media.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }?.rawValue
     }
 
     // MARK: Temp storage (HostSaveString / HostSaveInteger)
@@ -82,26 +93,28 @@ extension ScriptWorker {
     func loadStorage() {
         guard !storageLoaded else { return }
         storageLoaded = true
-        try? FileManager.default.createDirectory(at: extensionDataFolder, withIntermediateDirectories: true)
-        guard let data = try? Data(contentsOf: storageURL),
+        guard let url = resolveConfigPath("state.json") else { return }
+        guard let data = try? Data(contentsOf: url),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let strings = object["strings"] as? [String: String] { stringStorage = strings }
         if let integers = object["integers"] as? [String: Int] { integerStorage = integers }
     }
 
-    func saveStorage() {
-        guard storageLoaded else { return }
+    @discardableResult
+    func saveStorage() -> Bool {
+        guard storageLoaded, prepareStore(), let url = resolveConfigPath("state.json") else { return false }
         let object: [String: Any] = ["strings": stringStorage, "integers": integerStorage]
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
-        try? FileManager.default.createDirectory(at: extensionDataFolder, withIntermediateDirectories: true)
-        try? data.write(to: storageURL, options: .atomic)
+        do {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     func saveString(key: String, value: String) -> Bool {
         loadStorage()
-        stringStorage[key] = value
-        saveStorage()
-        return true
+        let prior = stringStorage.updateValue(value, forKey: key)
+        if saveStorage() { return true }; stringStorage[key] = prior; return false
     }
 
     func loadString(key: String, defaultValue: String = "") -> String {
@@ -111,9 +124,8 @@ extension ScriptWorker {
 
     func saveInteger(key: String, value: Int) -> Bool {
         loadStorage()
-        integerStorage[key] = value
-        saveStorage()
-        return true
+        let prior = integerStorage.updateValue(value, forKey: key)
+        if saveStorage() { return true }; integerStorage[key] = prior; return false
     }
 
     func loadInteger(key: String, defaultValue: Int = 0) -> Int {
@@ -146,7 +158,7 @@ extension ScriptWorker {
     }
 
     func createFolder(_ relative: String) -> Bool {
-        guard let url = resolveConfigPath(relative) else {
+        guard prepareStore(), let url = resolveConfigPath(relative) else {
             log(.error, "sandbox: HostFolderCreate denied for " + relative)
             return false
         }
@@ -160,7 +172,7 @@ extension ScriptWorker {
     }
 
     func deleteFolder(_ relative: String) -> Bool {
-        guard let url = resolveConfigPath(relative) else { return false }
+        guard let url = resolveConfigPath(relative), url.path != extensionDataFolder.path else { return false }
         do {
             try FileManager.default.removeItem(at: url)
             return true
@@ -171,7 +183,7 @@ extension ScriptWorker {
     }
 
     func deleteFile(_ relative: String) -> Bool {
-        guard let url = resolveConfigPath(relative) else { return false }
+        guard let url = resolveConfigPath(relative), url.path != extensionDataFolder.path else { return false }
         do {
             try FileManager.default.removeItem(at: url)
             return true
@@ -192,7 +204,7 @@ extension ScriptWorker {
     func openFile(_ path: String, writable: Bool) -> UInt {
         let url: URL
         if writable {
-            guard let configPath = resolveConfigPath(path) else {
+            guard prepareStore(), let configPath = resolveConfigPath(path) else {
                 log(.error, "sandbox: HostFileCreate denied for " + path)
                 return 0
             }
@@ -202,10 +214,11 @@ extension ScriptWorker {
             }
             url = configPath
         } else {
-            let candidate = path.hasPrefix("/") || path.hasPrefix("~")
-                ? URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                : (resolveConfigPath(path) ?? URL(fileURLWithPath: path))
-            guard isReadAllowed(candidate) else { return 0 }
+            let candidate: URL?
+            if path.hasPrefix("/") || path.hasPrefix("~") {
+                candidate = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            } else { candidate = resolveConfigPath(path) }
+            guard let candidate, isReadAllowed(candidate) else { return 0 }
             url = candidate
         }
         do {
@@ -232,7 +245,7 @@ extension ScriptWorker {
     }
 
     func readFileData(_ id: UInt, count: Int) -> Data {
-        guard count > 0, let fileHandle = fileHandles[id] else { return Data() }
+        guard (1...(16 * 1024 * 1024)).contains(count), let fileHandle = fileHandles[id] else { return Data() }
         do {
             if let data = try fileHandle.handle.read(upToCount: count) { return data }
         } catch {
@@ -276,10 +289,14 @@ extension ScriptWorker {
             switch origin {
             case 1:
                 let current = Int64(try fileHandle.handle.offset())
-                try fileHandle.handle.seek(toOffset: UInt64(max(0, current + offset)))
+                let (position, overflow) = current.addingReportingOverflow(offset)
+                guard !overflow else { return 0 }
+                try fileHandle.handle.seek(toOffset: UInt64(max(0, position)))
             case 2:
                 let size = Int64(try fileHandle.handle.seekToEnd())
-                try fileHandle.handle.seek(toOffset: UInt64(max(0, size + offset)))
+                let (position, overflow) = size.addingReportingOverflow(offset)
+                guard !overflow else { return 0 }
+                try fileHandle.handle.seek(toOffset: UInt64(max(0, position)))
             default:
                 try fileHandle.handle.seek(toOffset: UInt64(max(0, offset)))
             }
@@ -292,9 +309,9 @@ extension ScriptWorker {
 
     func fileLength(_ id: UInt) -> Int64 {
         guard let fileHandle = fileHandles[id] else { return 0 }
-        if let size = try? fileHandle.handle.seekToEnd() {
-            try? fileHandle.handle.seek(toOffset: 0)
-            return Int64(size)
+        if let position = try? fileHandle.handle.offset(), let size = try? fileHandle.handle.seekToEnd() {
+            try? fileHandle.handle.seek(toOffset: position)
+            return Int64(exactly: size) ?? 0
         }
         return 0
     }
@@ -332,7 +349,9 @@ extension ScriptWorker {
     }
 
     func cookieString() -> String {
-        ScriptDataUtils.cookieString(for: cookieHost())
+        guard sandbox.allowNetwork else { return "" }
+        // A script may inspect only the value it set itself for its own account URL.
+        return (urlHeaderOverrides[accountURL] ?? [:]).first { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame }?.value ?? ""
     }
 
     /// Synchronous HTTP(S) request backing HostUrlGetString/HostOpenHTTP.
@@ -345,13 +364,12 @@ extension ScriptWorker {
             log(.warning, "network denied for " + urlString + " (enable Extensions > allow network)")
             return .empty
         }
-        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let url = try? LiveURLPolicy.validatedURL(urlString), !LoopbackAudioRelay.isPrivateHost(url.host) else {
             log(.error, "HostUrlGetString invalid url: " + urlString)
             return .empty
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.httpShouldHandleCookies = !noCookie
+        request.httpShouldHandleCookies = false
         if !postData.isEmpty {
             request.httpMethod = "POST"
             request.httpBody = Data(postData.utf8)
@@ -372,36 +390,21 @@ extension ScriptWorker {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        var responseData: Data = Data()
-        var statusCode = 0
-        var headerText = ""
-        var failure: String?
-        let task = URLSession.shared.dataTask(with: request) { data, response, error in
-            if let error { failure = error.localizedDescription }
-            if let http = response as? HTTPURLResponse {
-                statusCode = http.statusCode
-                var lines = ["HTTP/1.1 " + String(http.statusCode)]
-                for (key, value) in http.allHeaderFields {
-                    lines.append(String(describing: key) + ": " + String(describing: value))
-                }
-                headerText = lines.joined(separator: "\r\n")
-            }
-            responseData = data ?? Data()
-            semaphore.signal()
+        if noCookie { request.setValue(nil, forHTTPHeaderField: "Cookie") }
+        let configuration = BoundedHTTPTransfer.hardenedConfiguration(timeout: 20)
+        let transfer = BoundedHTTPTransfer(configuration: configuration, maximumBytes: 16 * 1024 * 1024, redirects: .refuse)
+        let response = ScriptHTTPCompletion()
+        let outgoing = request
+        let task = Task.detached {
+            do {
+                let answer = try await transfer.run(outgoing)
+                let lines = ["HTTP/1.1 " + String(answer.http.statusCode)] + answer.http.allHeaderFields.map { "\($0.key): \($0.value)" }
+                response.finish(ScriptHTTPResult(status: answer.http.statusCode, content: ClassicText.decodeText(data: answer.data),
+                                                 header: lines.joined(separator: "\r\n")))
+            } catch { response.finish(.empty) }
         }
-        task.resume()
-        if semaphore.wait(timeout: .now() + 25) == .timedOut {
-            task.cancel()
-            log(.error, "HostUrlGetString timeout: " + urlString)
-            return .empty
-        }
-        if let failure {
-            log(.error, "HostUrlGetString failed: " + failure)
-            return ScriptHTTPResult(status: statusCode, content: "", header: headerText)
-        }
-        let content = ClassicText.decodeText(data: responseData)
-        return ScriptHTTPResult(status: statusCode, content: content, header: headerText)
+        guard response.ready.wait(timeout: .now() + 25) == .success else { task.cancel(); return .empty }
+        return response.result()
     }
 
     func openHTTP(url: String, userAgent: String, headers: String, postData: String, noCookie: Bool) -> UInt {
@@ -427,4 +430,15 @@ extension ScriptWorker {
         if let text = String(data: data, encoding: .utf8) { return text }
         return String(data: data, encoding: .isoLatin1) ?? ""
     }
+}
+
+
+private final class ScriptHTTPCompletion: @unchecked Sendable {
+    let ready = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var value = ScriptHTTPResult.empty
+    func finish(_ result: ScriptHTTPResult) {
+        lock.lock(); value = result; lock.unlock(); ready.signal()
+    }
+    func result() -> ScriptHTTPResult { lock.lock(); defer { lock.unlock() }; return value }
 }

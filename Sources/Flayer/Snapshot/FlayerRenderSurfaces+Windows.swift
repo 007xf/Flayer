@@ -60,7 +60,7 @@ extension FlayerRenderSurfaces {
         }
     }
 
-    static let windows: [FlayerRenderSurface] = FlayerSettingsPane.allCases.map(settings) + networkCacheGroup + audioSettingsGroup + accounts + settingsGroup + settingsHelp + [
+    static let windows: [FlayerRenderSurface] = FlayerSettingsPane.allCases.map(settings) + networkCacheGroup + audioSettingsGroup + accounts + settingsGroup + settingsHelp + keySettings + [
         utility("panel-online-subtitles", title: FL("在线字幕"), size: FlayerMetrics.utilityOnlineSubtitlesSize) { FlayerOnlineSubtitlePanel(session: $0) },
         utility("panel-dandanplay", title: FL("弹弹play 弹幕"), size: FlayerMetrics.utilityDandanplaySize) { FlayerDandanplayPanel(session: $0) },
         liveBrowser("live-browser-start"),

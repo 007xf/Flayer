@@ -32,6 +32,84 @@ import Testing
         VStack(alignment: .leading, spacing: FlayerSpace.xxs) { content }
     }
 
+    @Test func everyInfoFixtureUsesAnInventedSourceOutsideTheHomeAndWorkFolders() throws {
+        try withFixture { fixture, _ in
+            let surfaces = FlayerRenderSurfaces.inspector.filter { $0.name.hasPrefix("inspector-info") }
+            #expect(Set(surfaces.map(\.name)) == ["inspector-info", "inspector-info-no-audio"])
+            for surface in surfaces {
+                let env = FlayerRenderEnv(fixture: fixture, options: FlayerRenderOptions(), appearance: .light, frame: nil, size: surface.size)
+                let built = try surface.build(env)
+                built.view.layoutSubtreeIfNeeded()
+                let session = fixture.session
+                #expect(session.ui.inspectorVisible && session.ui.inspectorTab == .info)
+                let media = try #require(session.model.media)
+                let source = try #require(media.sourceURL)
+                let invented = source.isFileURL && source.path == "/Volumes/Media/Alpine Trail 4K.mkv"
+                let containsPrivatePath = source.path.contains(NSHomeDirectory()) || source.path.contains(fixture.work.path)
+                #expect(invented, "\(surface.name) must show the invented media path")
+                #expect(!containsPrivatePath, "\(surface.name) leaked the home or renderer work directory")
+                #expect((media.audioCodec == nil) == (surface.name == "inspector-info-no-audio"))
+                #expect(!session.hasVodLoaded && !session.hasCinemaLoaded)
+                #expect(session.offlineIfLoaded == nil)
+            }
+
+            let properties = try #require(FlayerRenderSurfaces.main.first { $0.name == "overlay-properties" })
+            let env = FlayerRenderEnv(fixture: fixture, options: FlayerRenderOptions(), appearance: .light, frame: nil, size: .init(width: 1080, height: 720))
+            let built = try properties.build(env)
+            built.view.layoutSubtreeIfNeeded()
+            guard case .properties(let file) = fixture.session.ui.overlay else {
+                Issue.record("The properties fixture must present the properties sheet")
+                return
+            }
+            let location = FilePropertiesView.location(for: file, snapshot: env.snapshotContext())
+            let invented = location == "/Volumes/Media"
+            let containsPrivatePath = location.contains(NSHomeDirectory()) || location.contains(fixture.work.path)
+            let readsOriginalFile = file == fixture.playingFile
+            let ordinaryLocationUnchanged = FilePropertiesView.location(for: file, snapshot: nil) == file.deletingLastPathComponent().path
+            #expect(invented, "overlay-properties must show the invented media folder")
+            #expect(!containsPrivatePath, "overlay-properties leaked the home or renderer work directory")
+            #expect(readsOriginalFile && ordinaryLocationUnchanged)
+            #expect(!fixture.session.hasVodLoaded && !fixture.session.hasCinemaLoaded && fixture.session.offlineIfLoaded == nil)
+            fixture.reset()
+            #expect(env.snapshotContext().propertiesFolder == nil)
+        }
+    }
+
+    @Test func quickSearchUsesDisplayFoldersOnlyUntilTheNextFixtureReset() throws {
+        try withFixture { fixture, _ in
+            let original = fixture.playingFile
+            let database = try #require(fixture.library.database)
+            try database.run("""
+                INSERT INTO media (path, title, kind, container, duration, date_added, last_played)
+                VALUES (?, 'Alpine Trail', 'file', 'mkv', 2650, 1, 1)
+                """, [.text(original.standardizedFileURL.path)])
+            let overlays = FlayerRenderSurfaces.main.filter {
+                $0.name == "overlay-quick-search-files" || $0.name == "overlay-quick-search-playing"
+            }
+            #expect(overlays.count == 2)
+            for surface in overlays {
+                let env = FlayerRenderEnv(fixture: fixture, options: FlayerRenderOptions(), appearance: .light, frame: nil, size: .init(width: 1080, height: 720))
+                _ = try surface.build(env)
+                if surface.name == "overlay-quick-search-files" {
+                    let item = try #require(fixture.library.recent().first)
+                    #expect(item.url == FlayerRenderPath.overlayFile(original))
+                    #expect(item.duration == 2650)
+                } else {
+                    let expected = fixture.recentFiles.map { FlayerRenderPath.overlayFile($0) }
+                    #expect(fixture.playlist.items.map(\.url) == expected)
+                }
+                fixture.reset()
+                let restored = fixture.library.item(for: original)?.duration == 2650
+                #expect(restored)
+                #expect(FileManager.default.fileExists(atPath: original.path))
+                if surface.name == "overlay-quick-search-playing" {
+                    let restoredQueue = fixture.playlist.items.map(\.url) == fixture.recentFiles
+                    #expect(restoredQueue)
+                }
+            }
+        }
+    }
+
     // MARK: Nothing wider than the panel
 
     @Test func noInspectorTabAsksForMoreThanThePanelHas() throws {

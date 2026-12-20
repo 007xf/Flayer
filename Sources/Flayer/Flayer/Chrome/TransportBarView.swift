@@ -4,6 +4,11 @@ import SwiftUI
 /// `FlayerMetrics.transportSingleRowBreakpoint` it keeps the two-row layout (timeline above, controls below).
 struct TransportBarView: View {
     let session: FlayerSession
+    @ObservedObject private var playlist: PlaylistStore
+    init(session: FlayerSession) {
+        self.session = session
+        self.playlist = session.controller.playlist
+    }
     private var model: FlayerPlayerModel { session.model }
     private var ui: FlayerUIState { session.ui }
 
@@ -88,7 +93,7 @@ struct TransportBarView: View {
     // MARK: Single row
 
     private func singleRow(width: CGFloat) -> some View {
-        let controls = TransportBarView.controls(width: width, queueCount: session.controller.playlist.items.count,
+        let controls = TransportBarView.controls(width: width, queueCount: playlist.items.count,
                                                  seekable: model.live == nil || model.capabilities.canSeek,
                                                  airPlayShown: AirPlayRouteButton.isShown(compact: true, session: session))
         return HStack(spacing: FlayerSpace.sm) {
@@ -167,10 +172,14 @@ struct TransportBarView: View {
                 .accessibilityValue(durationText)
                 .accessibilityHint(FL("切换总时长/剩余时间"))
                 // Live with a seekable window: one click back to the newest picture.
-                if model.live != nil, let duration = model.duration, model.position < duration - 10 {
-                    let pill = FlayerPillButton(title: FL("回到直播"), symbol: "dot.radiowaves.left.and.right", style: .secondary, size: .compact) {
-                        session.controller.seek(.liveEdge)
+                if model.live != nil {
+                    let returning = session.liveIsReturning
+                    let pill = FlayerPillButton(title: returning ? FL("正在回到直播…") : FL("回到直播"), symbol: "dot.radiowaves.left.and.right",
+                                                style: .secondary, size: .compact, isEnabled: session.canReturnToLive) {
+                        session.returnToLive()
                     }
+                    .accessibilityLabel(FL("回到直播"))
+                    .accessibilityValue(LiveBadgeRules.title(paused: false, behind: session.liveIsBehind, returning: returning))
                     if FlayerL10n.current == .zhHans {
                         pill
                     } else {
@@ -195,8 +204,8 @@ struct TransportBarView: View {
 
     private var nextButton: some View {
         FlayerIconButton(symbol: "forward.end.fill", label: FL("下一个"),
-                         isEnabled: session.controller.playlist.currentIndex + 1 < session.controller.playlist.items.count) {
-            session.controller.playlist.play(at: session.controller.playlist.currentIndex + 1)
+                         isEnabled: playlist.canGoNext) {
+            playlist.requestNext()
         }
     }
 
@@ -232,6 +241,8 @@ struct TransportBarView: View {
             .help(FL("切换画质"))
         } else if session.controller.webQuality.isAvailable {
             WebQualityMenu(session: session)
+        } else if VodLinePlayback.showsControls(session: session) {
+            VodLineMenu(session: session)
         }
     }
 }
@@ -332,6 +343,12 @@ struct ScrubberView: View {
         )
     }
 
+    /// Series marks already use the player clock, including on an ad-edited rendition.
+    private var skipSpans: [ScrubberSkipSpan] {
+        guard let markers = session.vodSkipBandMarkers else { return [] }
+        return ScrubberSkipRanges.spans(markers: markers, sourceDuration: model.duration, playerTime: { $0 })
+    }
+
     struct PreviewPresentation {
         let image: CGImage?
         let isTall: Bool
@@ -384,6 +401,7 @@ struct ScrubberView: View {
             let active = hover != nil
             let track: CGFloat = active ? FlayerMetrics.scrubberHoverHeight : FlayerMetrics.scrubberHeight
             let options = session.ui.options
+            let skipSpans = skipSpans
             ZStack(alignment: .leading) {
                 Capsule().fill(FlayerPalette.trackBackground).frame(height: track)
                 ForEach(Array(displayedBufferedRanges.enumerated()), id: \.offset) { _, range in
@@ -415,6 +433,9 @@ struct ScrubberView: View {
                                 .offset(x: x - FlayerMetrics.scrubBookmarkDiameter / 2, y: -track)
                         }
                     }
+                }
+                if !skipSpans.isEmpty {
+                    ScrubberSkipRangesLayer(spans: skipSpans, duration: model.duration, width: width, track: track)
                 }
                 if let hover, state.dragFraction == nil {
                     Rectangle().fill(FlayerPalette.textPrimary.opacity(0.7))
@@ -471,10 +492,16 @@ struct ScrubberView: View {
                         hoveredSecond: hoveredSecond
                     )
                     if options.seekbarShowsTime || presentation.image != nil {
-                        previewBubble(time: hover * duration, image: presentation.image, isTall: presentation.isTall, imageOpacity: presentation.imageOpacity)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .offset(x: ScrubberPreviewGeometry.originX(fraction: hover, width: width, cardWidth: FlayerMetrics.scrubPreviewWidth),
-                                    y: -(proxy.size.height + ScrubberPreviewGeometry.clearance(barInset: barInset)))
+                        let time = hover * duration
+                        // Chapters win. Only a skip label needs the wider card.
+                        let chapter = model.chapters.last(where: { $0.start <= time })?.title
+                        let skip = options.seekbarShowsTime && chapter == nil ? ScrubberSkipRanges.label(at: time, spans: skipSpans) : nil
+                        ScrubberHoverCardLayout(fraction: hover, trackWidth: width, window: proxy.bounds(of: .named(FlayerChromeSpace.name)),
+                                                hasSkipLabel: skip != nil) {
+                            previewBubble(time: time, label: chapter ?? skip, image: presentation.image,
+                                          isTall: presentation.isTall, imageOpacity: presentation.imageOpacity)
+                        }
+                            .offset(y: -(proxy.size.height + ScrubberPreviewGeometry.clearance(barInset: barInset)))
                             .allowsHitTesting(false)
                             .transition(.opacity)
                     }
@@ -507,12 +534,19 @@ struct ScrubberView: View {
         .accessibilityElement()
         .accessibilityLabel(FL("播放进度"))
         .accessibilityValue(Text("\(FlayerFormat.time(model.position)) / \(FlayerFormat.time(model.duration ?? 0))"))
+        .accessibilityCustomContent(AccessibilityCustomContentKey(Text(verbatim: FL("自动跳过")), id: "flayer.scrubber.autoSkip"), skipContent)
         .accessibilityAdjustableAction { direction in
             session.seekRelative(direction == .increment ? 10 : -10)
         }
     }
 
-    private func previewBubble(time: Double, image: CGImage?, isTall: Bool, imageOpacity: Double) -> some View {
+    /// The kinds the series skips by itself, in the order they come, for VoiceOver; nil without any.
+    private var skipContent: Text? {
+        let names = ScrubberSkipRanges.kindNames(spans: skipSpans)
+        return names.isEmpty ? nil : Text(verbatim: FlayerL10n.list(names))
+    }
+
+    private func previewBubble(time: Double, label: String?, image: CGImage?, isTall: Bool, imageOpacity: Double) -> some View {
         let showsTime = session.ui.options.seekbarShowsTime
         let bubbleHeight: CGFloat? = showsTime
             ? (isTall ? FlayerMetrics.scrubPreviewTallHeight : FlayerMetrics.scrubPreviewShortHeight)
@@ -530,19 +564,14 @@ struct ScrubberView: View {
             }
             if showsTime {
                 Spacer(minLength: 0)
-                HStack(spacing: FlayerSpace.gap) {
-                    Text(FlayerFormat.time(time)).flayerFont(.time).foregroundStyle(FlayerPalette.textPrimary)
-                    if let chapter = model.chapters.last(where: { $0.start <= time }) {
-                        Text(chapter.title).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, FlayerSpace.xs)
-                .frame(minHeight: FlayerMetrics.scrubPreviewShortHeight - FlayerSpace.xs * 2)
-                .padding(.bottom, FlayerSpace.xs)
+                ScrubberPreviewTimeLine(time: time, label: label)
+                    .frame(minHeight: FlayerMetrics.scrubPreviewShortHeight - FlayerSpace.xs * 2)
+                    .padding(.bottom, FlayerSpace.xs)
             }
         }
         .padding(.bottom, showsTime ? 0 : FlayerSpace.xs)
-        .frame(width: FlayerMetrics.scrubPreviewWidth, height: bubbleHeight, alignment: .bottom)
+        .frame(maxWidth: .infinity)
+        .frame(height: bubbleHeight, alignment: .bottom)
         .clipped()
         .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
         .flayerShadow(.popover)
@@ -592,6 +621,7 @@ struct ScrubberView: View {
 
 struct LiveTimelineView: View {
     let session: FlayerSession
+    @Environment(\.flayerReduceMotion) private var reduceMotion
 
     /// Laid-out choice of the active `LiveTimelineView` row inside the transport bar (observed by layout tests).
     struct LaidOutState: Equatable, Sendable {
@@ -640,15 +670,25 @@ struct LiveTimelineView: View {
         }
     }
 
-    /// Simplified Chinese presentation preserved verbatim from `71bfd96` across every bar width and state (T6).
+    @Environment(\.flayerIncreaseContrast) private var increaseContrast
+
+    private var badge: LiveBadgeRules.Presentation {
+        LiveBadgeRules.presentation(paused: session.model.phase == .paused, behind: session.liveIsBehind,
+                                    returning: session.liveIsReturning, reconnecting: session.model.live?.isReconnecting == true)
+    }
+
+    private var liveBar: some View {
+        Capsule()
+            .fill(badge.isBehind ? FlayerPalette.OnVideo.trackBuffered : FlayerPalette.liveTrack)
+            .frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
+    }
+
+    /// The Simplified Chinese row keeps its existing latency and elapsed-time presentation.
     private var zhBody: some View {
         let latencyText = session.model.live?.latencySeconds.map { FlayerL10n.decimal(FL("延迟 %.1fs"), $0) }
         return HStack(spacing: FlayerSpace.md) {
-            HStack(spacing: FlayerSpace.xs) {
-                FlayerLiveDot()
-                Text(FL("直播中")).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
-            }
-            Capsule().fill(FlayerPalette.liveTrack).frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
+            liveBadge(flexible: false)
+            liveBar
             if let latencyText {
                 Text(latencyText).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
             }
@@ -725,20 +765,47 @@ struct LiveTimelineView: View {
         .frame(minHeight: FlayerMetrics.transportScrubberHeight)
     }
 
-    private func singleLineRow<Trailing: View>(latency: String?, flexibleBadgeAndLatency: Bool, @ViewBuilder trailing: () -> Trailing) -> some View {
-        let liveLabel = FL("直播中")
-        return HStack(spacing: FlayerSpace.md) {
+    /// The badge is also an actual control on broadcasts that never publish a duration.
+    /// Make the paused action explicit with the same localized title as the DVR button.
+    private func liveBadge(flexible: Bool) -> some View {
+        let state = badge
+        let title = state.title
+        return Button { session.returnToLive() } label: {
             HStack(spacing: FlayerSpace.xs) {
-                FlayerLiveDot()
-                if flexibleBadgeAndLatency {
-                    Text(liveLabel).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
-                        .flayerSingleLine(liveLabel)
+                if state.canPulse {
+                    FlayerLiveDot()
                 } else {
-                    Text(liveLabel).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
-                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    Circle()
+                        .fill(state.isBehind ? FlayerPalette.OnVideo.textSecondary(increasedContrast: increaseContrast) : FlayerPalette.live)
+                        .frame(width: FlayerMetrics.liveDot, height: FlayerMetrics.liveDot)
+                        .opacity(state.dotOpacity)
+                        .accessibilityHidden(true)
+                }
+                if flexible {
+                    Text(title).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary).flayerSingleLine(title)
+                } else {
+                    Text(title).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+                if let symbol = state.returnSymbol {
+                    Image(systemName: symbol)
+                        .font(.flayerGlyph(FlayerGlyph.xs, weight: .semibold))
+                        .foregroundStyle(FlayerPalette.textPrimary)
+                        .accessibilityHidden(true)
                 }
             }
-            Capsule().fill(FlayerPalette.liveTrack).frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
+            .contentShape(Rectangle())
+            .contentTransition(.opacity)
+            .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: title)
+        }
+        .buttonStyle(FlayerPlainButtonStyle()).focusEffectDisabled()
+        .disabled(!session.canReturnToLive)
+        .accessibilityLabel(FL("回到直播")).accessibilityValue(title).help(FL("回到直播"))
+    }
+
+    private func singleLineRow<Trailing: View>(latency: String?, flexibleBadgeAndLatency: Bool, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: FlayerSpace.md) {
+            liveBadge(flexible: flexibleBadgeAndLatency)
+            liveBar
             if let latency {
                 if flexibleBadgeAndLatency {
                     Text(latency).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
@@ -830,16 +897,73 @@ struct VolumeControl: View {
 
 }
 
+/// What the speed menu knows of the series' own speed: the speed now, the one the series remembers, and the series.
+struct VodRateMemoryState: Equatable {
+    var current: Double
+    var stored: Double?
+    var titleKey: String
+}
+
+enum SpeedMenuRules {
+    /// The two rows at the end of the speed menu: only for an episode of a 影视 series with the series-speed switch on (a film keeps no
+    /// speed of its own).
+    static func showsMemoryRows(allowsSeriesRate: Bool, isVodPlayback: Bool, episodeNumber: Int) -> Bool {
+        allowsSeriesRate && isVodPlayback && episodeNumber > 0
+    }
+
+    /// 本剧记住 1.5× (the menu ticks it when the series remembers exactly this speed), and whether 恢复默认倍速 has anything to restore.
+    static func memoryRows(_ state: VodRateMemoryState) -> (rememberTitle: String, remembered: Bool, canRestore: Bool) {
+        let remembered = state.stored.map { abs($0 - state.current) < 0.001 } ?? false
+        return (FL("本剧记住 \(FlayerFormat.rate(state.current))"), remembered,
+                state.stored != nil || abs(state.current - 1) > 0.001)
+    }
+}
+
+enum LiveBadgeRules {
+    struct Presentation {
+        let title: String
+        let isBehind: Bool
+        let reconnecting: Bool
+
+        var canPulse: Bool { !isBehind && !reconnecting }
+        var dotOpacity: Double { reconnecting ? 0.35 : 1 }
+        var returnSymbol: String? { isBehind ? "dot.radiowaves.left.and.right" : nil }
+    }
+
+    static func presentation(paused: Bool, behind: Bool, returning: Bool, reconnecting: Bool) -> Presentation {
+        Presentation(title: title(paused: paused, behind: behind, returning: returning),
+                     isBehind: behind && !paused && !returning, reconnecting: reconnecting)
+    }
+
+    /// What the live badge and the live pill say: on the way back, paused (the button back to the live edge), behind the edge, or live.
+    static func title(paused: Bool, behind: Bool, returning: Bool) -> String {
+        if returning { return FL("正在回到直播…") }
+        if paused { return FL("回到直播") }
+        if behind { return FL("落后直播") }
+        return FL("直播中")
+    }
+}
+
 struct SpeedMenu: View {
     let session: FlayerSession
     private let rates: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4]
 
     var body: some View {
+        // The series' speed is read again when the speed or what the interface noted about it changes.
+        let _ = (session.model.rate, session.ui.vodPlayback.revision)
         Menu {
             ForEach(rates, id: \.self) { rate in
                 Button(FlayerFormat.rate(rate) + (abs(session.model.rate - rate) < 0.001 ? "  ✓" : "")) {
                     session.setRate(rate)
                 }
+            }
+            // An episode of a 影视 series can remember its own speed (the rows are absent for a film and with the switch off).
+            if let memory = session.vodRateMemory {
+                let rows = SpeedMenuRules.memoryRows(memory)
+                Divider()
+                Button(rows.rememberTitle + (rows.remembered ? "  ✓" : "")) { session.setVodRateMemory(!rows.remembered) }
+                Button(FL("恢复默认倍速")) { session.restoreDefaultVodRate() }
+                    .disabled(!rows.canRestore)
             }
         } label: {
             Text(FlayerFormat.rate(session.model.rate))
@@ -867,7 +991,7 @@ struct TrackMenu: View {
         let selected = model.selectedTracks[kind]
         Menu {
             if kind == .subtitle {
-                Button(FL("关闭字幕") + (selected == nil ? "  ✓" : "")) { session.controller.select(track: nil, kind: .subtitle) }
+                Button(FL("关闭字幕") + (selected == nil ? "  ✓" : "")) { session.perform(SubtitleCommands.off) }
                 Divider()
             }
             ForEach(tracks) { track in
@@ -960,6 +1084,12 @@ struct TransportMoreMenu: View {
     let session: FlayerSession
     /// ±10 s are not in the bar.
     let showsSeek: Bool
+    @ObservedObject private var playlist: PlaylistStore
+    init(session: FlayerSession, showsSeek: Bool) {
+        self.session = session
+        self.showsSeek = showsSeek
+        self.playlist = session.controller.playlist
+    }
 
     /// The items in order, split into the groups the menu separates with dividers.
     static func groups(showsSeek: Bool) -> [[Item]] {
@@ -991,11 +1121,10 @@ struct TransportMoreMenu: View {
 
     @ViewBuilder
     private func entry(_ item: Item) -> some View {
-        let playlist = session.controller.playlist
         let canSeek = session.model.capabilities.canSeek
         switch item {
-        case .previous: Button(item.title) { playlist.play(at: playlist.currentIndex - 1) }.disabled(playlist.currentIndex <= 0)
-        case .next: Button(item.title) { playlist.play(at: playlist.currentIndex + 1) }.disabled(playlist.currentIndex + 1 >= playlist.items.count)
+        case .previous: Button(item.title) { playlist.requestPrevious() }.disabled(!playlist.canGoPrevious)
+        case .next: Button(item.title) { playlist.requestNext() }.disabled(!playlist.canGoNext)
         case .seekBack: Button(item.title) { session.seekRelative(-10) }.disabled(!canSeek)
         case .seekForward: Button(item.title) { session.seekRelative(10) }.disabled(!canSeek)
         case .audio: Button(item.title) { session.ui.toggleInspector(.audio) }

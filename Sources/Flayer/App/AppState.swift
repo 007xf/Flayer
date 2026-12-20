@@ -37,6 +37,8 @@ public final class AppState: ObservableObject {
     @Published public var currentSourceTitle: String = ""
     @Published public var availableVideoTracks: [MediaTrack] = []
     @Published public var availableAudioTracks: [MediaTrack] = []
+    /// nil means AVFoundation's automatic audio selection, not silence.
+    @Published public private(set) var classicManualAudioTrack: Int?
     @Published public var availableSubtitleTracks: [MediaTrack] = []
     @Published public private(set) var recentURLs: [URL] = []
     @Published public var stillImage: NSImage?
@@ -44,6 +46,10 @@ public final class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var osdTask: Task<Void, Never>?
     private var mediaLoadTask: Task<Void, Never>?
+    private let classicExternalAudioJob = ClassicExternalAudioJob()
+    private lazy var classicSubtitleJobs = ClassicSubtitleJobs(
+        subtitles: subtitles, mediaGeneration: { [playback] in playback.loadGeneration },
+        cacheGeneration: { FlayerSubtitleCaches.application.downloadGeneration })
     private var lastPositionSavedAt = Date.distantPast
 
     private init() {
@@ -69,6 +75,14 @@ public final class AppState: ObservableObject {
             if self.recordsPlaybackHistory { self.library.noteOpened(source: source) }
             self.autoloadSubtitles(for: source)
         }
+
+        // loadGeneration advances on both load and unload (including direct menu actions).
+        playback.$currentSource.dropFirst().sink { [weak self] _ in
+            self?.classicSubtitleJobs.cancelIfStale()
+            self?.classicManualAudioTrack = nil
+            self?.availableAudioTracks = []
+            self?.availableSubtitleTracks = []
+        }.store(in: &cancellables)
 
         playback.$transcodeStatus
             .receive(on: RunLoop.main)
@@ -104,7 +118,8 @@ public final class AppState: ObservableObject {
         audio.attach(to: playback.player)
         extensions.bootstrap(app: self)
         InstanceCoordinator.shared.installReceiver(app: self)
-        if settings.settings.hotkeys.enabled { hotkeyManager.install() }
+        // The legacy key monitor is installed by the classic launch path only (AppDelegate): in the new UI it swallowed whatever the
+        // window's router passed through and ran it on an idle player.
         if settings.settings.library.enabled, settings.settings.library.autoScanOnLaunch {
             Task { await library.scanAllFolders() }
         }
@@ -119,6 +134,9 @@ public final class AppState: ObservableObject {
     }
 
     public func play(_ source: MediaSource) {
+        // Invalidate before the asynchronous engine load starts as well.
+        classicSubtitleJobs.cancel()
+        classicExternalAudioJob.cancel()
         savePlaybackPosition()
         mediaLoadTask?.cancel()
         if source.isImage {
@@ -157,8 +175,10 @@ public final class AppState: ObservableObject {
             osd("Nothing to favorite")
             return
         }
-        let favorite = library.toggleFavorite(url: url)
-        osd(favorite ? "Added to favorites" : "Removed from favorites")
+        do {
+            let favorite = try library.toggleFavoritePersisted(url: url)
+            osd(favorite ? "Added to favorites" : "Removed from favorites")
+        } catch { osd("Could not update favorites") }
     }
 
     public func toggleAudioRecording() {
@@ -185,7 +205,10 @@ public final class AppState: ObservableObject {
     }
 
     public func openFiles(_ urls: [URL], addToPlaylist: Bool = false) {
-        let sources = urls.map { MediaSource(url: $0) }
+        // The classic window has no hand-off: a magnet link or .torrent file is never played or queued here.
+        let allowed = PlaylistHandoffGuard.allowed(urls)
+        if allowed.count < urls.count { osd("Magnet links and .torrent files cannot be opened in the classic window") }
+        let sources = allowed.map { MediaSource(url: $0) }
         guard !sources.isEmpty else { return }
         playlist.add(contentsOf: sources)
         if !addToPlaylist {
@@ -197,6 +220,11 @@ public final class AppState: ObservableObject {
     public func openURL(_ text: String) {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // The classic window has no hand-off: a magnet link is refused, and its tracker addresses are not links to open.
+        guard !HandoffRecogniser.mentionsMagnet(in: trimmed) else {
+            osd("Magnet links cannot be opened in the classic window")
+            return
+        }
         // A shared sentence gives its web address (title, codes and tracking parameters removed).
         switch LinkExtractor.target(of: trimmed) {
         case .address(let url): trimmed = url.absoluteString
@@ -250,6 +278,8 @@ public final class AppState: ObservableObject {
     }
 
     public func stop() {
+        classicSubtitleJobs.cancel()
+        classicExternalAudioJob.cancel()
         savePlaybackPosition()
         if playback.state == .loading { mediaLoadTask?.cancel() }
         playback.stop()
@@ -257,11 +287,11 @@ public final class AppState: ObservableObject {
     }
 
     public func playNext() {
-        if let source = playlist.next() { play(source) } else { playback.unload() }
+        if let source = playlist.next() { play(source) }
     }
 
     public func playPrevious() {
-        if let source = playlist.previous() { play(source) } else { playback.seek(to: 0) }
+        if let source = playlist.previous() { play(source) }
     }
 
     public func seek(to time: Double) {
@@ -360,27 +390,22 @@ public final class AppState: ObservableObject {
             return
         }
         osd("Searching OpenSubtitles…", duration: 2.5)
-        Task {
-            do {
-                let hits = try await SubtitleOnlineService.searchOpenSubtitles(
-                    mediaURL: source.url,
-                    userAgent: settings.settings.subtitles.openSubtitlesUserAgent
-                )
-                guard !hits.isEmpty else { osd("No subtitles found for this file"); return }
-                guard let hit = presentSubtitleChooser(hits, for: source) else { return }
-                osd("Downloading \(hit.language.uppercased()) subtitle…", duration: 2)
-                let data = try await SubtitleOnlineService.download(
-                    hit, userAgent: settings.settings.subtitles.openSubtitlesUserAgent
-                )
-                let saved = try saveDownloadedSubtitle(data, hit: hit, for: source)
-                subtitles.load(url: saved, for: AVURLAsset(url: source.url))
-                osd("Subtitle loaded: \(hit.fileName)", duration: 3)
-                autoTranslateSubtitlesIfEnabled()
-            } catch is CancellationError {
-            } catch {
-                osd("Subtitle search failed: \(error.localizedDescription)", duration: 4)
-            }
-        }
+        let userAgent = settings.settings.subtitles.openSubtitlesUserAgent
+        let languages = SubtitleOnlineService.classicSearchLanguages(interfaceLanguage: settings.settings.general.language)
+        classicSubtitleJobs.selectAndDownload(
+            while: { self.settings.settings.subtitles.onlineSearchEnabled },
+            search: { try await SubtitleOnlineService.searchOpenSubtitles(mediaURL: source.url, userAgent: userAgent, languages: languages) },
+            choose: { self.presentSubtitleChooser($0, for: source) },
+            noResults: { self.osd("No subtitles found for this file") },
+            downloading: { hit in self.osd("Downloading \(hit.language.uppercased()) subtitle…", duration: 2) },
+            fetch: { try await SubtitleOnlineService.download($0, userAgent: userAgent) },
+            install: { hit, bytes in
+                let destination = self.classicDownloadedSubtitleURL(hit: hit, for: source)
+                let result = try self.subtitles.installClassicDownload(bytes, to: destination)
+                self.osd(result.status(loaded: "Subtitle loaded: \(hit.fileName)"), duration: 3)
+                if result == .loaded { self.autoTranslateSubtitlesIfEnabled() }
+            },
+            failed: { self.osd("Subtitle search failed: \($0.localizedDescription)", duration: 4) })
     }
 
     public func translateCurrentSubtitles() {
@@ -388,50 +413,35 @@ public final class AppState: ObservableObject {
             osd("No subtitles loaded to translate")
             return
         }
-        let subtitleSettings = settings.settings.subtitles
-        osd("Translating subtitles to \(subtitleSettings.translateTargetLanguage)…", duration: 2.5)
-        Task {
-            do {
-                let texts = subtitles.cues.map(\.text)
-                let sourceLanguage = subtitleSettings.aiLanguage == "auto" ? "auto" : subtitleSettings.aiLanguage
-                let translated = try await SubtitleOnlineService.translate(
-                    texts: texts,
-                    provider: subtitleSettings.translationProvider,
-                    endpoint: subtitleSettings.translationEndpoint,
-                    model: subtitleSettings.translationModel,
-                    source: sourceLanguage,
-                    target: subtitleSettings.translateTargetLanguage
-                )
-                var cues = subtitles.cues
-                for index in cues.indices where index < translated.count {
-                    cues[index].text = translated[index]
-                }
-                subtitles.replaceCues(cues, format: subtitles.format)
-                osd("Subtitle translation applied (demo: review machine translation)", duration: 3)
-            } catch {
-                osd("Translation failed: \(error.localizedDescription)", duration: 4)
-            }
-        }
+        beginClassicTranslation(automatically: false)
     }
 
-    /// When the "Translate subtitles" option is enabled, translate any
-    /// newly loaded subtitle automatically (OpenSubtitles / local file).
-    private func autoTranslateSubtitlesIfEnabled() {
+    /// Called by both local-file and downloaded subtitle actions. Schedule the
+    /// original document now: a delayed callback must never translate its replacement.
+    func autoTranslateSubtitlesIfEnabled() {
         guard settings.settings.subtitles.translateEnabled, !subtitles.cues.isEmpty else { return }
-        Task {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            translateCurrentSubtitles()
-        }
+        beginClassicTranslation(automatically: true)
     }
 
-    private func saveDownloadedSubtitle(_ data: Data, hit: OnlineSubtitleHit, for source: MediaSource) throws -> URL {
-        let base = FlayerSubtitleCaches.application.classicOnline
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    private func beginClassicTranslation(automatically: Bool) {
+        let spec = settings.settings.subtitles
+        classicSubtitleJobs.translate(
+            after: { if automatically { try await Task.sleep(nanoseconds: 250_000_000) } },
+            while: { !automatically || self.settings.settings.subtitles.translateEnabled },
+            using: { texts in
+                try await SubtitleOnlineService.translate(texts: texts, provider: spec.translationProvider,
+                    endpoint: spec.translationEndpoint, model: spec.translationModel, source: spec.aiLanguage,
+                    target: spec.translateTargetLanguage)
+            },
+            started: { self.osd("Translating subtitles to \(spec.translateTargetLanguage)…", duration: 2.5) },
+            applied: { self.osd("Subtitle translation applied (demo: review machine translation)", duration: 3) },
+            failed: { self.osd("Translation failed: \($0.localizedDescription)", duration: 4) })
+    }
+
+    private func classicDownloadedSubtitleURL(hit: OnlineSubtitleHit, for source: MediaSource) -> URL {
         let format = hit.format.isEmpty ? "srt" : hit.format.lowercased()
         let name = "\(source.url.deletingPathExtension().lastPathComponent).\(hit.language).\(format)"
-        let url = base.appendingPathComponent(name)
-        try data.write(to: url, options: .atomic)
-        return url
+        return FlayerSubtitleCaches.application.classicOnline.appendingPathComponent(name)
     }
 
     private func presentSubtitleChooser(_ hits: [OnlineSubtitleHit], for source: MediaSource) -> OnlineSubtitleHit? {
@@ -555,52 +565,39 @@ public final class AppState: ObservableObject {
 
     /// Selects an embedded audio stream through AVFoundation's audible media group.
     public func selectAudioTrack(_ track: MediaTrack?) {
-        guard let item = playback.player.currentItem,
-              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return }
-        if let track, track.id >= 0, track.id < group.options.count {
-            item.select(group.options[track.id], in: group)
-            osd("Audio track " + String(track.id + 1))
+        guard let item = playback.player.currentItem, Self.applyClassicAudioSelection(track?.id, to: item) else { return }
+        classicManualAudioTrack = track?.id
+        osd(track.map { "Audio track " + String($0.id + 1) } ?? "Audio track: default")
+    }
+
+    static func applyClassicAudioSelection(_ index: Int?, to item: AVPlayerItem) -> Bool {
+        guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return false }
+        if let index {
+            guard group.options.indices.contains(index) else { return false }
+            item.select(group.options[index], in: group)
         } else {
-            item.select(nil, in: group)
-            osd("Audio track: default")
+            item.selectMediaOptionAutomatically(in: group)
         }
+        return true
     }
 
     public func loadExternalAudio(url: URL) {
-        guard let currentURL = playback.currentSource?.url else { osd("Nothing playing"); return }
-        Task {
-            let composition = AVMutableComposition()
-            let videoAsset = AVURLAsset(url: currentURL)
-            let audioAsset = AVURLAsset(url: url)
-            do {
-                let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
-                let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
-                guard let audioTrack = audioTracks.first else { osd("No audio track in file"); return }
-                for track in videoTracks {
-                    if let target = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                        let duration = try await videoAsset.load(.duration)
-                        try target.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
-                    }
-                }
-                if let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                    let duration = try await audioAsset.load(.duration)
-                    try target.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: audioTrack, at: .zero)
-                }
-                await MainActor.run {
-                    let item = AVPlayerItem(asset: composition)
-                    SystemSpatialAudio.configure(item, allowed: self.playback.allowSystemSpatialAudio)
-                    let time = self.playback.currentTime
-                    self.playback.player.replaceCurrentItem(with: item)
-                    self.effects.apply(to: item, settings: self.settings.settings.video,
-                                       hdr: self.playback.metadata.hdr, stereoHint: self.playback.metadata.stereoHint)
-                    self.audio.apply(to: item, settings: self.settings.settings.audio)
-                    self.playback.seek(to: time)
-                    self.osd("External audio loaded: " + url.lastPathComponent)
-                }
-            } catch {
-                await MainActor.run { self.osd("External audio failed: " + error.localizedDescription) }
-            }
+        guard playback.currentSource != nil, let original = playback.player.currentItem else {
+            osd("Nothing playing"); return
         }
+        guard playback.isReadyForPlayback else { osd("Wait for playback to be ready"); return }
+        classicExternalAudioJob.load(generation: { self.playback.loadGeneration },
+            item: { self.playback.player.currentItem },
+            prepare: { try await ClassicExternalAudioJob.composition(video: original.asset, audioURL: url) },
+            install: { composition in
+                guard let composition else { self.osd("No audio track in file"); return }
+                let item = AVPlayerItem(asset: composition)
+                guard self.playback.replaceExternalAudioItem(item, replacing: original) else { return }
+                self.effects.apply(to: item, settings: self.settings.settings.video,
+                                   hdr: self.playback.metadata.hdr, stereoHint: self.playback.metadata.stereoHint)
+                self.audio.apply(to: item, settings: self.settings.settings.audio)
+                self.osd("External audio loaded: " + url.lastPathComponent)
+            }, failed: { self.osd("External audio failed: " + $0.localizedDescription) })
     }
 
     // MARK: Storage folders and file operations
@@ -660,26 +657,19 @@ public final class AppState: ObservableObject {
         }
         osd("Downloading subtitle…", duration: 2)
         let cache = FlayerSubtitleCaches.application
-        let generation = cache.downloadGeneration
-        Task {
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard generation == cache.downloadGeneration else { return }
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    osd("Subtitle download failed: HTTP " + String(http.statusCode))
-                    return
-                }
-                let base = cache.classicOnline
-                try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-                let ext = url.pathExtension.isEmpty ? "srt" : url.pathExtension.lowercased()
-                let file = base.appendingPathComponent("downloaded-" + String(UUID().uuidString.prefix(8)) + "." + ext)
-                try data.write(to: file, options: .atomic)
-                subtitles.load(url: file, for: AVURLAsset(url: playback.currentSource?.url ?? file))
-                osd("Subtitle loaded from URL", duration: 2.5)
-            } catch {
-                osd("Subtitle download failed: " + error.localizedDescription, duration: 4)
+        classicSubtitleJobs.download(fetch: {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw SubtitleOnlineError.http(http.statusCode, "")
             }
-        }
+            return data
+        }, install: { data in
+            let base = cache.classicOnline
+            let ext = url.pathExtension.isEmpty ? "srt" : url.pathExtension.lowercased()
+            let file = base.appendingPathComponent("downloaded-" + String(UUID().uuidString.prefix(8)) + "." + ext)
+            let result = try self.subtitles.installClassicDownload(data, to: file)
+            self.osd(result.status(loaded: "Subtitle loaded from URL"), duration: 2.5)
+        }, failed: { self.osd("Subtitle download failed: " + $0.localizedDescription, duration: 4) })
     }
 
     /// Reloads the current external subtitle file.
@@ -977,9 +967,9 @@ private extension Publisher where Output == AppSettings, Failure == Never {
 }
 
 public enum AppInfo {
-    public static let version = "0.6.2"
+    public static let version = "0.7.0"
     public static let name = "Flayer"
-    public static let build = "9"
+    public static let build = "10"
     /// The copyright and licence line shown in the About panel and written to the bundle's NSHumanReadableCopyright.
     public static let copyright = "Copyright © 2026 Flayer contributors. Licensed under the GNU General Public License, version 3 or later."
 }

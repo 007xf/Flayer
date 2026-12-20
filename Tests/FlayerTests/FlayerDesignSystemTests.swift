@@ -121,6 +121,47 @@ import Testing
         #expect(two == capped)
     }
 
+    @Test func noticeStatusPaintAndVoiceOverAreIndependentOfTheHeading() {
+        let cases: [(FlayerInlineNotice.Status, String, Color)] = [
+            (.warning, "exclamationmark.triangle.fill", FlayerPalette.warning),
+            (.error, "xmark.octagon.fill", FlayerPalette.live),
+            (.success, "checkmark.circle.fill", FlayerPalette.success)
+        ]
+        for (status, symbol, tint) in cases {
+            #expect(status.symbol == symbol)
+            #expect(status.tint == tint)
+            #expect(FlayerInlineNotice(text: "Body", status: status, title: "Title").spokenLabel == "Title\nBody")
+            #expect(FlayerInlineNotice(text: "", status: status, title: "Title").spokenLabel == "Title")
+            #expect(FlayerInlineNotice(text: "Body", status: status).spokenLabel == "Body")
+        }
+        let neutral = FlayerInlineNotice(text: "Body")
+        #expect(neutral.status == nil && neutral.title == nil && !neutral.compact)
+        #expect(neutral.spokenLabel == "Body")
+    }
+
+    @Test func compactNoticeFitsTheShortInspectorRetryAndStacksALongTranslation() {
+        let retry = [FlayerNoticeAction(title: "重试") {}]
+        let short = "无法读取本剧跳过点。"
+        let compact = fitting(FlayerInlineNotice(text: short, actions: retry, status: .error, compact: true), width: 300)
+        let regular = fitting(FlayerInlineNotice(text: short, actions: retry, status: .error), width: 300)
+        #expect(compact.height == FlayerMetrics.chipHeight + 2 * FlayerMetrics.noticePaddingVertical)
+        #expect(regular.height > compact.height)
+        let long = "Die Sprungmarken dieser Serie konnten nicht gelesen werden."
+        let buttons = [FlayerNoticeAction(title: "Erneut versuchen") {}]
+        let message = fitting(FlayerInlineNotice(text: long, status: .error, compact: true), width: 300)
+        let stacked = fitting(FlayerInlineNotice(text: long, actions: buttons, status: .error, compact: true), width: 300)
+        #expect(stacked.height >= message.height + FlayerMetrics.chipHeight)
+    }
+
+    @Test func onlyWarningTrianglesUseTheWarningEmptyStateColour() {
+        for name in ["exclamationmark.triangle", "exclamationmark.triangle.fill"] {
+            #expect(FlayerEmptyState.symbolColor(name) == FlayerPalette.warning)
+        }
+        for name in ["star", "exclamationmark.circle", "xmark.octagon.fill"] {
+            #expect(FlayerEmptyState.symbolColor(name) == FlayerPalette.accent)
+        }
+    }
+
     @Test func reduceMotionRemovesTheLiftAndTheFadeIn() {
         #expect(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: true) == nil)
         #expect(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: false) != nil)
@@ -145,10 +186,22 @@ import Testing
         #expect(abs(fitting(FlayerPillButton(title: "Start over", size: .compact) {}).width - (small + 24)) < 1)
     }
 
-    @Test func aDisabledButtonOfAnyStyleIsTheQuietFillWithTertiaryText() {
+    @Test func wrappingPillsMatchBothPillSizesAndGrowForALongTitle() {
+        let icon = "arrow.counterclockwise"
+        let regular = fitting(FlayerWrappingPillButton(title: "Forget", symbol: icon) {})
+        let compact = fitting(FlayerWrappingPillButton(title: "Forget", symbol: icon, size: .compact) {})
+        #expect(regular == fitting(FlayerPillButton(title: "Forget", symbol: icon) {}))
+        #expect(compact == fitting(FlayerPillButton(title: "Forget", symbol: icon, size: .compact) {}))
+        let wrapped = fitting(FlayerWrappingPillButton(title: "Выбор звука и субтитров для сериала", symbol: icon,
+                                                       style: .ghost, size: .compact) {}, width: 180)
+        #expect(wrapped.height > compact.height)
+    }
+
+    @Test func aDisabledButtonIsClearOnlyForGhostAndKeepsTertiaryText() {
         for style in [FlayerPillButton.Style.prominent, .secondary, .ghost, .destructive, .destructiveConfirm] {
             for hovering in [false, true] {
-                #expect(FlayerPillButton.fillPaint(style: style, isEnabled: false, isHovering: hovering) == .token(.selectedFill), "\(style)")
+                let expected: FlayerPillButton.Paint = style == .ghost ? .clear : .token(.selectedFill)
+                #expect(FlayerPillButton.fillPaint(style: style, isEnabled: false, isHovering: hovering) == expected, "\(style)")
             }
             #expect(FlayerPillButton.textPaint(style: style, isEnabled: false) == .token(.textTertiary), "\(style)")
         }
@@ -217,11 +270,157 @@ import Testing
         #expect(FlayerTextStyle.groupLabel.pointSize(scale: 1) == 12 && FlayerTextStyle.groupLabel.weight == .semibold)
     }
 
+    @Test func aTrailingChipDoesNotMoveTheGroupTitleOrGrowItsHeader() {
+        let title = "本剧跳过点"
+        let plain = FlayerSectionHeader(title: title)
+        let chip = FlayerPillButton(title: "清除", style: .ghost, size: .compact) {}
+        let withAction = FlayerSectionHeader(title: title, trailing: AnyView(chip))
+        // A top-aligned baseline ruler makes the title's first baseline measurable through fitting height.
+        // A spacer of the real chip's size has no text baseline of its own.
+        func baseline(_ header: FlayerSectionHeader) -> CGFloat {
+            fitting(HStack(alignment: .firstTextBaseline, spacing: 0) {
+                header
+                Color.clear.frame(width: 1, height: 100).alignmentGuide(.firstTextBaseline) { _ in 0 }
+            }, width: 300).height - 100
+        }
+        let size = fitting(chip)
+        let probe = FlayerSectionHeader(title: title, trailing: AnyView(Color.clear.frame(width: size.width, height: size.height)))
+        #expect(fitting(withAction, width: 300) == fitting(plain, width: 300))
+        #expect(baseline(plain) > FlayerMetrics.groupLabelTop)
+        #expect(baseline(probe) == baseline(plain))
+    }
+
     @Test func anEmptyStateIsOneBlockAndFillsASheetToItsMinimumHeight() {
         let plain = fitting(FlayerEmptyState(symbol: "star", title: "No favourites yet", message: "Add one while playing"), width: 400)
         #expect(plain.height >= 38 + 20 + 14 + 12, "the icon square, the title and the caption: \(plain)")
         let sheet = fitting(FlayerEmptyState(symbol: "star", title: "No favourites yet", message: "Add one while playing", minHeight: FlayerMetrics.emptyStateMinHeight), width: 400)
         #expect(sheet.height >= 220, "\(sheet)")
+    }
+
+    @Test(arguments: [FlayerL10n.Language.de, .ru])
+    func creatorEmptyStateWrapsOnlyTheMessageAtReadableWidth(_ language: FlayerL10n.Language) {
+        FlayerL10n.$override.withValue(language) {
+            // vod-creators-empty uses the adaptive block. Measure its large form without
+            // the GeometryReader so the host reports the content height, not the page height.
+            let message = FL("创作者是你常看的人或频道的主页；订阅链接是任何 RSS 或 Atom 地址。Flayer 不带任何内置地址。")
+            let state = FlayerEmptyState(symbol: "person.2", title: FL("还没有关注的创作者或订阅链接"),
+                                         message: message, actionTitle: FL("添加创作者…"), action: {}, scale: .large,
+                                         secondActionTitle: FL("添加订阅链接…"), secondAction: {})
+            var withoutMessage = state
+            withoutMessage.message = nil
+            let caption = FlayerShortText(text: message, style: .surfaceBody).multilineTextAlignment(.center)
+            let singleLine = fitting(caption.fixedSize())
+            let wide = 1100 - 2 * FlayerSpace.xl
+            #expect(singleLine.width > 480 && singleLine.width < wide - 2 * FlayerSpace.lg)
+            for width: CGFloat in [wide, 480] {
+                let readable = min(480, width - 2 * FlayerSpace.lg)
+                let wrapped = fitting(caption.fixedSize(horizontal: false, vertical: true), width: readable)
+                let height = fitting(state, width: width).height - fitting(withoutMessage, width: width).height
+                #expect(wrapped.height > singleLine.height)
+                #expect(abs(height - FlayerSpace.xxs - wrapped.height) <= 1, "\(language) at \(width) pt: \(height), expected all \(wrapped.height) pt of text plus spacing")
+            }
+        }
+    }
+
+    @Test func largeEmptyStateFitsJustPastThresholdAndAtLargestTextSize() throws {
+        let shortMessage = "Add one while playing."
+        let longMessage = String(repeating: "A very long explanatory sentence describing what belongs in this empty space and how to add items here. ", count: 5)
+
+        func measureDrawn(_ state: FlayerEmptyState, container: CGSize, scale: CGFloat) -> (block: CGRect?, tile: CGRect?) {
+            final class Frames: @unchecked Sendable { var values: [String: CGRect] = [:] }
+            let frames = Frames()
+            let root = state
+                .frame(width: container.width, height: container.height)
+                .coordinateSpace(name: "flayerLayoutProbe")
+                .environment(\.flayerLayoutProbe) { id, rect in frames.values[id] = rect }
+                .environment(\.flayerTextScale, scale)
+                .flayerHostedRoot()
+            let host = NSHostingView(rootView: root)
+            host.frame = NSRect(origin: .zero, size: container)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            for _ in 0..<4 {
+                host.layoutSubtreeIfNeeded()
+                _ = RunLoop.main.run(mode: .default, before: .distantPast)
+            }
+            return (frames.values["emptyState.block"], frames.values["emptyState.tile"])
+        }
+
+        // Short message at 490x330 chooses the large rung (64 pt icon tile) and fits cleanly for both .large and .adaptive.
+        for emptyScale in [FlayerEmptyState.Scale.large, .adaptive] {
+            let shortState = FlayerEmptyState(symbol: "film", title: "时轨之门", message: shortMessage,
+                                              actionTitle: "添加", action: {}, scale: emptyScale)
+            let measured = measureDrawn(shortState, container: CGSize(width: 490, height: 330), scale: FlayerTextSize.standard.scale)
+            let block = try #require(measured.block)
+            let tile = try #require(measured.tile)
+            #expect(block.height <= 330 + 0.5 && block.minY >= -0.5 && block.maxY <= 330 + 0.5,
+                    "short \(emptyScale) block \(block) must fit inside 490x330")
+            #expect(abs(tile.width - FlayerMetrics.emptyTileLarge) <= 0.5,
+                    "short \(emptyScale) at 490x330 should pick the large rung (tile \(tile.width), expected \(FlayerMetrics.emptyTileLarge))")
+        }
+
+        // Below 480x320, .adaptive chooses the small rung (44 pt icon tile).
+        let belowThreshold = FlayerEmptyState(symbol: "film", title: "时轨之门", message: shortMessage,
+                                              actionTitle: "添加", action: {}, scale: .adaptive)
+        let smallMeasured = measureDrawn(belowThreshold, container: CGSize(width: 460, height: 300), scale: FlayerTextSize.standard.scale)
+        let smallTile = try #require(smallMeasured.tile)
+        #expect(abs(smallTile.width - FlayerMetrics.actionIconTile) <= 0.5,
+                ".adaptive below 480x320 must pick the small rung (tile \(smallTile.width), expected \(FlayerMetrics.actionIconTile))")
+
+        // Long message just past 480x320 and at largest text scale must fall back off the large rung and fit the drawn block strictly inside the container.
+        for scale in [FlayerTextSize.standard.scale, FlayerTextSize.largest.scale] {
+            for container in [CGSize(width: 480, height: 320), CGSize(width: 490, height: 330)] {
+                for emptyScale in [FlayerEmptyState.Scale.large, .adaptive] {
+                    let state = FlayerEmptyState(symbol: "person.2", title: "星环战记", message: longMessage,
+                                                 actionTitle: "添加创作者…", action: {}, scale: emptyScale,
+                                                 secondActionTitle: "添加订阅链接…", secondAction: {})
+                    let measured = measureDrawn(state, container: container, scale: scale)
+                    let block = try #require(measured.block, "scale=\(emptyScale) textScale=\(scale) container=\(container)")
+                    let tile = try #require(measured.tile, "scale=\(emptyScale) textScale=\(scale) container=\(container)")
+                    #expect(block.height <= container.height + 0.5 && block.minY >= -0.5 && block.maxY <= container.height + 0.5,
+                            "scale=\(emptyScale) textScale=\(scale) container=\(container): drawn block \(block) overflowed container")
+                    #expect(abs(tile.width - FlayerMetrics.actionIconTile) <= 0.5,
+                            "scale=\(emptyScale) textScale=\(scale) container=\(container): long message must fall back to small rung (tile \(tile.width))")
+                }
+            }
+        }
+    }
+
+    @Test func emptyStateAttachesHelpTooltipOnlyOnTruncatedFallbackRung() throws {
+        func countHelpViews(in value: Any, depth: Int = 0) -> Int {
+            guard depth < 24 else { return 0 }
+            let typeName = String(describing: type(of: value))
+            var count = typeName.hasPrefix("HelpView<") ? 1 : 0
+            for child in Mirror(reflecting: value).children {
+                count += countHelpViews(in: child.value, depth: depth + 1)
+            }
+            return count
+        }
+
+        // Locate the ViewThatFits tuple inside a view hierarchy so we can assert per-rung .help placement.
+        func findTupleChildren(in value: Any, depth: Int = 0) -> [Any]? {
+            guard depth < 16 else { return nil }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .tuple {
+                return mirror.children.map(\.value)
+            }
+            for child in mirror.children {
+                if let found = findTupleChildren(in: child.value, depth: depth + 1) { return found }
+            }
+            return nil
+        }
+
+        let shortMessage = "Add one while playing."
+        let small = FlayerEmptyState(symbol: "film", title: "时轨之门", message: shortMessage, scale: .small)
+        #expect(countHelpViews(in: small.body) == 0,
+                "small empty state must not attach a redundant .help tooltip")
+
+        let large = FlayerEmptyState(symbol: "film", title: "时轨之门", message: shortMessage, actionTitle: "添加", action: {}, scale: .large)
+        let rungs = try #require(findTupleChildren(in: large.body), "large empty state uses a 3-rung ViewThatFits ladder")
+        #expect(rungs.count == 3)
+        #expect(countHelpViews(in: rungs[0]) == 0, "large full-message rung must not attach .help")
+        #expect(countHelpViews(in: rungs[1]) == 0, "small full-message fallback rung must not attach .help")
+        #expect(countHelpViews(in: rungs[2]) == 1, "only the final truncated fallback rung attaches .help")
     }
 
     @Test func aFloatingPanelHasNoMaterialDecisionOutsideTheGlassModifier() throws {

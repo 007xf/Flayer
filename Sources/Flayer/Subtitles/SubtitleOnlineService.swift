@@ -42,11 +42,11 @@ public enum SubtitleOnlineError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .notLocalFile: return "Online subtitle search requires a local video file"
-        case .fileTooSmall: return "File is too small for OpenSubtitles hashing (<128 KB)"
+        case .notLocalFile: return FL("在线搜索字幕需要本地视频文件。")
+        case .fileTooSmall: return FL("文件小于 128 KB，无法计算 OpenSubtitles 哈希值。")
         case .http(let code, _): return FL("字幕服务请求失败（HTTP \(code)）。")
         case .service: return FL("字幕服务暂不可用，请稍后重试。")
-        case .noResults: return "No subtitles found"
+        case .noResults: return FL("没有找到匹配的字幕。")
         case .invalidResponse: return FL("字幕服务返回了无法识别的数据。")
         case .translation: return FL("字幕翻译服务未能完成请求。")
         }
@@ -57,25 +57,12 @@ public enum SubtitleOnlineError: LocalizedError {
 public enum SubtitleOnlineService {
     public static let openSubtitlesEndpoint = "https://api.opensubtitles.com/api/v1"
     public static let defaultUserAgent = "Flayer v0.2.0"
-    /// Optional proxy ("host:port") from Network settings; applied to all HTTP requests.
-    nonisolated(unsafe) public static var proxy: String?
-
-    private static func session() -> URLSession {
-        guard let proxy = proxy?.trimmingCharacters(in: .whitespacesAndNewlines), !proxy.isEmpty else {
-            return .shared
-        }
-        var host = proxy
-        var port = 8080
-        if let url = URL(string: proxy.hasPrefix("http") ? proxy : "http://\(proxy)") {
-            host = url.host ?? proxy
-            port = url.port ?? 8080
-        }
-        let configuration = URLSessionConfiguration.default
-        configuration.connectionProxyDictionary = [
-            "HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
-            "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port
-        ]
-        return URLSession(configuration: configuration)
+    private static let sessions = LegacySubtitleHTTPSessions()
+    /// Classic UI preference. A change replaces only the public HTTPS session. Local
+    /// or plain-HTTP translation must never send private subtitle text to a proxy.
+    public static var proxy: String? {
+        get { sessions.proxy }
+        set { sessions.proxy = newValue }
     }
 
     // MARK: - OpenSubtitles hash
@@ -106,9 +93,17 @@ public enum SubtitleOnlineService {
 
     /// User-provided keys are stored in org.flayer.subtitles Keychain service.
     public static func searchOpenSubtitles(mediaURL: URL,
-                                           userAgent: String = SubtitleOnlineService.defaultUserAgent) async throws -> [OnlineSubtitleHit] {
+                                           userAgent: String = SubtitleOnlineService.defaultUserAgent,
+                                           languages: [String] = []) async throws -> [OnlineSubtitleHit] {
         let agent = userAgent == "TemporaryUserAgent" ? "Flayer v0.2.0" : userAgent
-        return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).search(mediaURL: mediaURL)
+        return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).search(mediaURL: mediaURL, languages: languages)
+    }
+
+    /// Preserve classic's unrestricted search in other interface languages. A Chinese
+    /// interface asks for both scripts; explicit REST callers can request just one.
+    static func classicSearchLanguages(interfaceLanguage: String) -> [String] {
+        let language = interfaceLanguage.split(whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased()
+        return language == "zh" ? ["zh"] : []
     }
 
     @MainActor public static func download(_ hit: OnlineSubtitleHit,
@@ -174,15 +169,12 @@ public enum SubtitleOnlineService {
         let body: [String: Any] = ["q": text, "source": source, "target": normalizedLanguage(target), "format": "text"]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.timeoutInterval = 30
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw SubtitleOnlineError.translation("HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
-        }
+        let data = try await sessions.read(request)
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let translated = object["translatedText"] as? String {
             return translated
         }
-        throw SubtitleOnlineError.translation(String(decoding: data, as: UTF8.self).prefix(160).description)
+        throw SubtitleOnlineError.translation("invalid service reply")
     }
 
     private static func lmStudioTranslate(_ text: String, endpoint: String, model: String,
@@ -206,17 +198,14 @@ public enum SubtitleOnlineService {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         request.timeoutInterval = 90
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw SubtitleOnlineError.translation("HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
-        }
+        let data = try await sessions.read(request)
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let choices = object["choices"] as? [[String: Any]],
            let message = choices.first?["message"] as? [String: Any],
            let content = message["content"] as? String {
             return content
         }
-        throw SubtitleOnlineError.translation(String(decoding: data, as: UTF8.self).prefix(160).description)
+        throw SubtitleOnlineError.translation("invalid service reply")
     }
 
     private static func normalizedLanguage(_ code: String) -> String {
@@ -229,3 +218,86 @@ public enum SubtitleOnlineService {
     }
 }
 
+
+/// Request-scoped leases keep an in-flight task alive during a settings change.
+/// The retired session finishes and invalidates as soon as the last lease drops.
+final class LegacySubtitleHTTPSessions: @unchecked Sendable {
+    final class Lease: @unchecked Sendable {
+        let session: URLSession
+        init(_ configuration: URLSessionConfiguration) { session = URLSession(configuration: configuration) }
+        deinit { session.finishTasksAndInvalidate() }
+    }
+
+    private let lock = NSLock()
+    private var preference: String?
+    private var local: Lease?
+    private var external: Lease?
+    private let makeConfiguration: @Sendable () -> URLSessionConfiguration
+
+    init(makeConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
+        self.makeConfiguration = makeConfiguration
+    }
+
+    var proxy: String? {
+        get { lock.withLock { preference } }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let next = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+            let old: Lease? = lock.withLock {
+                guard next != preference else { return nil }
+                preference = next
+                let old = external; external = nil; return old
+            }
+            withExtendedLifetime(old) {} // invalidate off the settings lock
+        }
+    }
+
+    func lease(for endpoint: URL) throws -> Lease {
+        let scheme = endpoint.scheme?.lowercased()
+        guard let host = endpoint.host, !host.isEmpty, endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil, scheme == "https" || scheme == "http" else {
+            throw SubtitleOnlineError.translation("invalid endpoint")
+        }
+        // Plaintext local servers are common for LibreTranslate and LM Studio.
+        // Never route them through CFNetwork's implicit system proxy. Public servers require TLS.
+        let isLocal = LoopbackAudioRelay.isPrivateHost(host)
+        guard scheme == "https" || isLocal else { throw SubtitleOnlineError.translation("public endpoint requires HTTPS") }
+        return try lock.withLock {
+            if let cached = isLocal ? local : external { return cached }
+            let config = makeConfiguration()
+            config.httpCookieStorage = nil; config.httpShouldSetCookies = false
+            config.urlCredentialStorage = nil; config.urlCache = nil
+            if isLocal {
+                config.connectionProxyDictionary = [:]
+            } else if let preference {
+                guard let via = Self.parseProxy(preference) else {
+                    throw SubtitleOnlineError.translation("invalid proxy setting")
+                }
+                WebDAVClient.applyProxy(via, to: config)
+            }
+            let lease = Lease(config)
+            if isLocal { local = lease } else { external = lease }
+            return lease
+        }
+    }
+
+    private static func parseProxy(_ value: String) -> URL? {
+        guard var c = URLComponents(string: value.contains("://") ? value : "http://" + value),
+              let scheme = c.scheme?.lowercased(), ["http", "socks5"].contains(scheme),
+              let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
+              c.query == nil, c.fragment == nil, c.path.isEmpty || c.path == "/" else { return nil }
+        c.scheme = scheme; c.port = c.port ?? (scheme == "socks5" ? 1080 : 8080)
+        guard let port = c.port, (1...65535).contains(port) else { return nil }
+        return c.url
+    }
+
+    func read(_ request: URLRequest) async throws -> Data {
+        guard let url = request.url else { throw SubtitleOnlineError.translation("invalid endpoint") }
+        let owner = try lease(for: url)
+        defer { withExtendedLifetime(owner) {} }
+        // A redirect may replay a POST containing user subtitle lines; never follow it.
+        let (data, http) = try await SubtitleHTTPBody(maximum: 1 << 20).read(request, using: owner.session)
+        guard (200..<300).contains(http.statusCode) else { throw SubtitleOnlineError.http(http.statusCode, "") }
+        return data
+    }
+}

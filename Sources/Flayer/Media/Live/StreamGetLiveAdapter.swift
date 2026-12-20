@@ -54,7 +54,7 @@ public struct StreamGetLiveBridge: Sendable {
         let input = try StreamGetPrivateRequestInput(url: page, platformID: platformID, cookie: ownedCookie, quality: quality)
         defer { input.cleanup() }
         let result: LiveToolOutput
-        do { result = try await runner.run(executable: executable, arguments: ["--request-file", input.file.path], timeout: 25) }
+        do { result = try await runner.run(executable: executable, arguments: ["--request-file", input.file.path], timeout: 25, privateDirectory: input.directory) }
         catch is CancellationError { throw CancellationError() }
         catch LiveResolverError.cancelled { throw CancellationError() }
         catch LiveResolverError.timedOut { throw NativeLiveError(.timeout, FL("第三解析器响应超时")) }
@@ -143,9 +143,8 @@ final class StreamGetPrivateRequestInput {
     let directory: URL
     let file: URL
     init(url: URL, platformID: String, cookie: String, quality: String) throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("flayer-streamget-" + UUID().uuidString, isDirectory: true)
+        directory = try LiveHelperWorkspace.create(.streamGet)
         file = directory.appendingPathComponent("request.json")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         do {
             let data = try JSONSerialization.data(withJSONObject: ["url":url.absoluteString, "platform":platformID,
                                                                    "cookie":cookie, "quality":quality, "timeout":20])

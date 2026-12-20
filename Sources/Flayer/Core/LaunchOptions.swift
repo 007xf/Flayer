@@ -1,5 +1,12 @@
 import Foundation
 
+/// Preserve argument order, including entries expanded from a local address list. The
+/// share candidates stay ordinary media unless the session can actually hand them off.
+enum LaunchHandoffInput: Equatable {
+    case item(HandoffItem)
+    case share(text: String, address: URL?, playlist: URL?)
+}
+
 /// Parsed classic-style command line (see `CLI/CLIParser.swift`).
 public struct LaunchOptions: Equatable {
     public var files: [MediaSource] = []
@@ -9,6 +16,16 @@ public struct LaunchOptions: Equatable {
     /// entries parsed from playlists, so forwarding or reopening from `files + playlistFiles`
     /// would open a playlist's items twice.
     public var directItems: [URL] = []
+    var handoffInputs: [LaunchHandoffInput] = []
+    /// Unconditional hand-offs: magnet links and .torrent files never reach the player.
+    var handoffItems: [HandoffItem] {
+        handoffInputs.compactMap { input in
+            guard case .item(let item) = input else { return nil }
+            return item
+        }
+    }
+    /// Arguments that look like a magnet link but are not valid ones; they are refused with a notice.
+    var invalidMagnetCount = 0
     public var autoplay: Bool = true
     /// /autoplay was given: play the last played item when the launch names nothing.
     public var autoplayRequested = false
@@ -63,12 +80,14 @@ extension LaunchOptions {
     /// notices for unsupported devices and presets), so a launch made only of them still counts.
     var hasLaunchActions: Bool {
         fromClipboard || showFileDialog || showURLDialog || showFolderDialog || simpleOpen || screenshot || camera
-            || autoplayRequested || dvd || cdDrive != nil || analogTVChannel != nil || digitalTVChannel != nil || configName != nil
+            || !handoffInputs.isEmpty || invalidMagnetCount > 0 || autoplayRequested || dvd || cdDrive != nil || analogTVChannel != nil || digitalTVChannel != nil || configName != nil
     }
 
     /// Switches that choose what to play (clipboard, open dialogs, capture devices); reopening
-    /// the last played item at launch yields to them.
+    /// the last played item at launch yields to them. A magnet link or .torrent file on the command line is one too: it is
+    /// handed to another application, and the last file must not start behind that sheet.
     var requestsOtherSource: Bool {
         fromClipboard || showFileDialog || showURLDialog || showFolderDialog || simpleOpen || screenshot || camera
+            || !handoffInputs.isEmpty || invalidMagnetCount > 0
     }
 }

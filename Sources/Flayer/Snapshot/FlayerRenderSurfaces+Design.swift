@@ -248,7 +248,7 @@ extension FlayerDesignGallery {
 
     var buttonFamily: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
-            sectionLabel("BUTTON FAMILY: REGULAR (34) AND COMPACT (26) IN EVERY STYLE; HOVERED; DISABLED (8 % FILL, TERTIARY TEXT) — ON SURFACES, THEN OVER VIDEO")
+            sectionLabel("BUTTON FAMILY: REGULAR (34) AND COMPACT (26) IN EVERY STYLE; HOVERED; DISABLED (8 % FILL EXCEPT GHOST, TERTIARY TEXT) — ON SURFACES, THEN OVER VIDEO")
             buttonRow(.regular)
             buttonRow(.compact)
             ZStack(alignment: .leading) {

@@ -17,9 +17,12 @@ extension NASBrowserState {
     /// Opens the detail page of `entry` (a plain click on a video, 查看详情, the VoiceOver action). Nothing happens for an entry the page cannot be
     /// made for (a folder, a subtitle file, a source without stable addresses).
     /// Large folders build a cheap clicked-only reading synchronously (so double-click arming works immediately) and fill siblings off-main.
-    func showDetail(_ entry: NetworkShareEntry) {
+    func showDetail(_ requested: NetworkShareEntry) {
         disarmDoubleClick()
-        guard detail?.entry != entry else { return }
+        // Menu and accessibility callbacks may outlive a successful folder refresh.
+        // Use the current entry, and never reopen a removed or reclassified row.
+        guard DriveItemKind(requested).isMedia, let entry = listedEntry(for: requested.id),
+              DriveItemKind(entry).isMedia, detail?.entry != entry else { return }
         let isLarge = DriveEntryArranger.isLarge(files.count) && !FlayerSnapshotMode.isActive
         guard let level = makeDetailLevel(for: entry, initialOnly: isLarge) else { return }
         clearSelection()
@@ -36,6 +39,28 @@ extension NASBrowserState {
         syncRememberedFailureFootnote()
     }
 
+    /// A binding keeps its clicked entry and its own row models. Rebuild it only when the
+    /// selected file or one of the files it displays changed, not for an unrelated listing edit.
+    func reconcileDetailAfterListingChange(from previous: [NetworkShareEntry]) {
+        guard let level = detail else { return }
+        guard let entry = listedEntry(for: level.entry.id), DriveItemKind(entry).isMedia else {
+            disarmDoubleClick()
+            detail = nil
+            return
+        }
+        if entry == level.entry {
+            let priorIDs = Set(previous.map(\.id))
+            let needsNewRows = level.binding.entries.values.contains { row in
+                priorIDs.contains(row.id) && listedEntry(for: row.id) != row
+            }
+            if !needsNewRows { return }
+        }
+        disarmDoubleClick()
+        let large = DriveEntryArranger.isLarge(files.count) && !FlayerSnapshotMode.isActive
+        detail = makeDetailLevel(for: entry, initialOnly: large)
+        if large, detail != nil { refreshDetail() }
+    }
+
     /// A new reading of the folder for the open page (the library's state of a file changed): the page keeps its place.
     /// Large folders build their reading off the main actor and drop out-of-order results via `detailRefreshSequence`.
     func refreshDetail() {
@@ -49,7 +74,8 @@ extension NASBrowserState {
             detailRefreshTask = Task { [weak self] in
                 guard let output = await DriveTitleDetailSource.makeAsync(snapshot) else { return }
                 guard let self, !Task.isCancelled, self.navigationGeneration == generation,
-                      self.detailRefreshSequence == sequence, self.detail?.entry == entry else { return }
+                      self.detailRefreshSequence == sequence, self.detail?.entry == entry,
+                      self.detail?.binding === level.binding else { return }
                 self.detailRefreshTask = nil
                 self.detail?.binding.update(output)
             }
@@ -74,7 +100,8 @@ extension NASBrowserState {
             if let state = watchState(of: item) { states[item.id] = state }
         }
         return DriveTitleDetailSource.Snapshot(driveName: path.first?.title ?? "", folderNames: path.dropFirst().map(\.title),
-                                               entries: files, clicked: entry, stableURLs: stableURLs, watchStates: states)
+                                               entries: files, clicked: entry, stableURLs: stableURLs, watchStates: states,
+                                               unitDecisionsFor: unitDecisionsReader())
     }
 
     func detailOutput(for entry: NetworkShareEntry, entries subset: [NetworkShareEntry]? = nil) -> DriveTitleDetailSource.Output? {
@@ -82,8 +109,16 @@ extension NASBrowserState {
         let input = DriveTitleDetailSource.Input(
             driveName: path.first?.title ?? "", folderNames: path.dropFirst().map(\.title), entries: subset ?? files, clicked: entry,
             stableURL: { [self] in stableURL(of: $0) },
-            watch: { [self] in watchState(of: $0) })
+            watch: { [self] in watchState(of: $0) },
+            unitDecisionsFor: unitDecisionsReader())
         return DriveTitleDetailSource.make(input)
+    }
+
+    /// The lookup of a series' unit decisions in the shared store (070 decision 1). A plain read: it works while the history is off
+    /// (it reads what was decided, writes nothing) and makes no request.
+    private func unitDecisionsReader() -> (@Sendable (String) -> [Int: SeriesUnitDecision])? {
+        guard let lookup = services?.lookup else { return nil }
+        return { anchorKey in lookup.unitDecisions(forAnchorKey: anchorKey) }
     }
 
     /// Walks up from `currentFolderRef` past season/specials/transparent quality folders to locate the enclosing
@@ -117,7 +152,10 @@ extension NASBrowserState {
         let initialEntries: [NetworkShareEntry]? = initialOnly ? [entry] + files.filter { $0.kind == .subtitle } : nil
         guard let services, let folder = currentFolderRef, let output = detailOutput(for: entry, entries: initialEntries) else { return nil }
         let bindingRef = BindingRef()
-        let seriesRootContext = output.local.kind == .series ? driveSeriesRootContext(currentFolder: folder) : nil
+        // A split season's own page reads exactly its folder: no walk up to the series root, no sibling listing.
+        let seriesRootContext = (output.local.kind == .series && output.local.splitUnitScope == nil)
+            ? driveSeriesRootContext(currentFolder: folder) : nil
+        let splitSeasons = Set(output.local.unitDecisionsBySeason.filter { $0.value.isSplit }.keys)
         let currentEntriesSnapshot = files
         let discoverer = detailUnitDiscoverer
         let binding = DriveDetailBinding(
@@ -152,8 +190,12 @@ extension NASBrowserState {
                 self.playQueue(entry, queue: queueEntries, fromStart: fromStart)
             },
             setWatched: { [weak self, bindingRef] file, watched in
-                guard let self, let own = bindingRef.value, let entry = own.entry(withID: file.id) else { return }
-                self.markDetailEntry(entry, stableSource: own.stableSource(withID: file.id), watched: watched)
+                guard let self else { return }
+                guard let own = bindingRef.value, let entry = own.entry(withID: file.id) else {
+                    self.onMarkRefused?()
+                    return
+                }
+                self.markDetailEntry(entry, in: folder, stableSource: own.stableSource(withID: file.id), watched: watched)
             },
             copyName: { [bindingRef] file in
                 let raw = bindingRef.value?.entry(withID: file.id)?.name ?? file.title
@@ -161,10 +203,12 @@ extension NASBrowserState {
                 NSPasteboard.general.setString(raw, forType: .string)
             },
             readAgain: { [weak self, bindingRef] file in
-                guard let entry = bindingRef.value?.entry(withID: file.id),
+                // A disappearing detail can still dispatch an action for a retired URL/key.
+                guard let self, let owner = bindingRef.value, self.detail?.binding === owner,
+                      let entry = owner.entry(withID: file.id),
                       let identity = services.listing.identity(for: entry, in: folder) else { return }
                 services.pictures.readAgain([identity])
-                self?.resetTilePictureAfterReadAgain(for: entry.id)
+                self.resetTilePictureAfterReadAgain(for: entry.id)
             },
             readWatchStates: { paths in
                 guard !paths.isEmpty else { return [:] }
@@ -190,7 +234,8 @@ extension NASBrowserState {
                     currentFolderEntries: currentEntriesSnapshot,
                     seriesMedianEpisodeSeconds: median,
                     listing: services.listing,
-                    watch: services.watch
+                    watch: services.watch,
+                    splitSeasons: splitSeasons
                 )
             },
             loadUnitOfflineState: { units, anchorKey in
@@ -259,7 +304,8 @@ extension NASBrowserState {
             let key = PosterImageKey(path: picture.cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
             if let hit = cache.image(for: key) { return hit }
             let data = picture.imageData
-            guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+            guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value,
+                  !Task.isCancelled else { return nil }
             let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
             cache.insert(image, cost: decoded.cost, for: key)
             return image
@@ -342,7 +388,8 @@ extension NASBrowserState {
         let key = PosterImageKey(path: picture.cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
         if let hit = posterCache.image(for: key) { return hit }
         let data = picture.imageData
-        guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+        guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value,
+                  !Task.isCancelled else { return nil }
         let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
         posterCache.insert(image, cost: decoded.cost, for: key)
         return image

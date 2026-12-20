@@ -238,8 +238,10 @@ struct DriveGridTile: View {
         Group {
             if let picture {
                 Observed(picture: picture, item: item, context: context, reserveTitleLines: reserveTitleLines)
+                    .id(ObjectIdentifier(picture))
             } else if let folderPicture {
                 ObservedFolder(picture: folderPicture, item: item, context: context, reserveTitleLines: reserveTitleLines)
+                    .id(ObjectIdentifier(folderPicture))
             } else {
                 DriveGridTileBody(item: item, state: nil, image: nil, context: context, reserveTitleLines: reserveTitleLines)
             }
@@ -342,8 +344,10 @@ struct DriveListRow: View {
         Group {
             if let picture {
                 Observed(picture: picture, item: item, context: context)
+                    .id(ObjectIdentifier(picture))
             } else if let folderPicture {
                 ObservedFolder(picture: folderPicture, item: item, context: context)
+                    .id(ObjectIdentifier(folderPicture))
             } else {
                 DriveListRowBody(item: item, state: nil, image: nil, context: context)
             }

@@ -5,6 +5,67 @@ import Testing
 @Suite("Persistent playback skip ranges and AB presets", .serialized)
 @MainActor
 struct PlaybackRangeControllerTests {
+    @Test func changingHistoryDetachesExistingRangeServicesWithoutPersistingPrivateEdits() async throws {
+        let f = try await fixture(); let c = f.controller
+        defer { try? FileManager.default.removeItem(at: f.folder) }
+        do {
+            let file = f.folder.appendingPathComponent("durable/ranges.json")
+            let fresh = PlaybackRangeController(owner: c, storageURL: file)
+            #expect(fresh.revision == 0)
+            fresh.setStorageURL(file)
+            #expect(fresh.revision == 0)
+            c.configuration.playbackRangeStorageURL = file
+            c.configuration.persistHistory = true
+            try await c.open(.init(source: .url(f.movie), autoplay: false))
+            let heldReference = c.playbackRanges
+            let saved = PlaybackRangeSettings(enabled: true, introSeconds: 0.25)
+            try heldReference.updateSettings(saved)
+            let before = try Data(contentsOf: file), beforeOffRevision = heldReference.revision
+            c.configuration.persistHistory = false
+            #expect(heldReference.revision == beforeOffRevision + 1)
+            #expect(!heldReference.settings().enabled)
+            try heldReference.updateSettings(.init(enabled: true, introSeconds: 0.75))
+            try heldReference.saveABPreset(.init(title: "private", start: 0.25, end: 1))
+            #expect(try Data(contentsOf: file) == before)
+            #expect(heldReference.presets().count == 1)
+            let beforeOnRevision = heldReference.revision
+            c.configuration.persistHistory = true
+            #expect(heldReference.revision == beforeOnRevision + 1)
+            #expect(c.playbackRanges === heldReference)
+            #expect(heldReference.settings() == saved && heldReference.presets().isEmpty)
+            #expect(try Data(contentsOf: file) == before)
+        } catch { await c.shutdown(); f.library.close(); throw error }
+        await c.shutdown(); f.library.close()
+    }
+
+    @Test func togglingHistoryStopsAndReregistersNowPlayingWithoutTouchingSystemCenter() async throws {
+        final class Sink: PlaybackNowPlayingRegistration {
+            var stops = 0
+            func stop() { stops += 1 }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-NowPlaying-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let library = MediaLibrary(databaseURL: dir.appendingPathComponent("test.sqlite"))
+        var sinks: [Sink] = []
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: true, persistHistory: false, playbackRangeStorageURL: nil),
+            playlist: PlaylistStore(fileURL: dir.appendingPathComponent("playlist.json"), persistHistory: false),
+            library: library, installsCommandRuntime: false, makeNowPlaying: { _ in let s = Sink(); sinks.append(s); return s })
+        #expect(sinks.isEmpty)
+        c.configuration.persistHistory = true
+        c.configuration.persistHistory = true
+        #expect(sinks.count == 1)
+        c.configuration.persistHistory = false
+        #expect(sinks.map(\.stops) == [1])
+        c.configuration.persistHistory = true
+        c.configuration.audioEnabled = false
+        #expect(sinks.map(\.stops) == [1, 1])
+        await c.shutdown()
+        c.configuration.audioEnabled = true
+        #expect(sinks.count == 2)
+        library.close()
+    }
+
     @Test func strictIntervalsRejectOverlapAndMergeTouchingRangesForOneSeek() throws {
         let adjacent = PlaybackRangeSettings(enabled:true,introSeconds:0.5,ranges:[.init(start:0.5,end:1),.init(start:2,end:2.5)])
         #expect(try PlaybackRangeController.targetToSkip(position:0.1,duration:4,settings:adjacent) == 1)

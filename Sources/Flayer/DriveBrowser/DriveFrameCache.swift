@@ -624,7 +624,7 @@ final class DriveFrameCache: @unchecked Sendable {
     func loadFrame(for identity: DriveFileIdentity, persistHistory: Bool,
                    isPersistAllowed: (@Sendable () -> Bool)? = nil) -> DrivePicture? {
         let key = identity.cacheKey
-        guard Self.isDigest(key) else { return nil }
+        guard Self.isDigest(key), identity.mayReuseFileFrame else { return nil }
         let persistCheck = isPersistAllowed ?? defaultPersistAllowed
         return coordinator.ioLock.withLock {
             applyPendingClearLocked()
@@ -671,7 +671,8 @@ final class DriveFrameCache: @unchecked Sendable {
                     isFlushAllowed: (@Sendable () -> Bool)? = nil) -> Bool {
         let persistCheck = isPersistAllowed ?? defaultPersistAllowed
         let flushCheck = isFlushAllowed ?? persistCheck
-        guard persistHistory, persistCheck?() ?? true else { return false }
+        guard persistHistory, persistCheck?() ?? true,
+              identity.mayReuseFileFrame else { return false }
         let key = identity.cacheKey
         let sourceHash = identity.source.storageHash
         guard Self.isDigest(key), !picture.imageData.isEmpty else { return false }
@@ -713,6 +714,7 @@ final class DriveFrameCache: @unchecked Sendable {
 
     /// Reads an unexpired 24 h failure entry (including its original `expiresAt`) without writing to disk.
     func failureEntry(for identity: DriveFileIdentity) -> FailureEntry? {
+        guard identity.hasUsableFrameScope else { return nil }
         let key = identity.cacheKey
         guard Self.isDigest(key) else { return nil }
         return coordinator.ioLock.withLock {
@@ -730,6 +732,7 @@ final class DriveFrameCache: @unchecked Sendable {
                        ifVersion expectedVersion: DriveFrameCacheVersion? = nil,
                        isPersistAllowed: (@Sendable () -> Bool)? = nil,
                        isFlushAllowed: (@Sendable () -> Bool)? = nil) {
+        guard identity.hasUsableFrameScope else { return }
         let persistCheck = isPersistAllowed ?? defaultPersistAllowed
         let flushCheck = isFlushAllowed ?? persistCheck
         guard persistHistory, persistCheck?() ?? true else { return }

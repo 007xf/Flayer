@@ -52,6 +52,7 @@ public struct WebDAVClient: Sendable {
     private let timeout: TimeInterval
     private let downloadDirectory: @Sendable () -> URL
     private let retryPolicy: WebDAVRetryPolicy
+    private let checksQuarkFSRead: Bool
     private let makeFileBodyFailure: @Sendable () -> DriveFileBodyFailure
     private let firstByteTimeout: TimeInterval
 
@@ -76,6 +77,7 @@ public struct WebDAVClient: Sendable {
         self.recheckRedirectAuthorization = recheckRedirectAuthorization
         self.timeout = timeout; self.downloadDirectory = downloadDirectory
         self.retryPolicy = retryPolicy
+        self.checksQuarkFSRead = isQuarkFS && recheckRedirectAuthorization
         self.makeFileBodyFailure = { DriveFileBodyFailure(isQuarkFS: isQuarkFS, quarkFSVersion: quarkFSVersion?()) }
         self.firstByteTimeout = firstByteTimeout
     }
@@ -87,21 +89,30 @@ public struct WebDAVClient: Sendable {
         try await list(folder, browsing: false, hostScheduler: nil)
     }
 
-    func list(_ folder: URL, browsing: Bool = false, hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [NetworkShareEntry] {
+    func list(_ folder: URL, browsing: Bool = false, passiveRetry: Bool = false, hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [NetworkShareEntry] {
         guard Self.isInside(folder, base: baseURL) else { throw Self.outside() }
         let folder = Self.directoryURL(folder)
-        let rows = try await properties(at: folder, depth: "1", context: .folder, browsing: browsing, hostScheduler: hostScheduler)
+        let rows = try await properties(at: folder, depth: "1", context: .folder, browsing: browsing, passiveRetry: passiveRetry, hostScheduler: hostScheduler)
         var entries: [NetworkShareEntry] = []
         var outside = 0, inside = 0
+        let parent = Self.pathComponents(folder)
+        var seen = Set<[String]>()
         for row in rows {
             guard let url = Self.resolve(row.href, relativeTo: folder), Self.sameOrigin(url, folder),
                   Self.isInside(url, base: baseURL) else { outside += 1; continue }
+            let path = Self.pathComponents(url)
+            if path == parent {
+                if let status = row.denial { throw Self.error(forStatus: status, context: .folder) }
+                inside += 1; continue
+            }
+            guard path.count == parent.count + 1, path.dropLast().elementsEqual(parent) else { outside += 1; continue }
             inside += 1
-            if Self.pathComponents(url) == Self.pathComponents(folder) { continue }
+            guard row.usable else { continue }
             let name = url.lastPathComponent
             // Playlist files (cue, m3u, ...) are not offered: they would pull other addresses into the queue.
             guard !name.isEmpty, !NetworkShareBrowser.isIgnored(name: name), !PlaylistStore.isPlaylistFile(url),
                   let kind = NetworkShareBrowser.kind(of: url, isFolder: row.isCollection) else { continue }
+            guard seen.insert(path).inserted else { continue }
             let entryURL = row.isCollection ? Self.directoryURL(url) : url
             entries.append(NetworkShareEntry(url: entryURL, name: name, kind: kind, size: row.isCollection ? nil : row.size,
                                              modified: row.modified, etag: row.isCollection ? nil : row.etag))
@@ -119,7 +130,7 @@ public struct WebDAVClient: Sendable {
         let rows = try await properties(at: file, depth: "0", context: .file)
         let filePath = Self.pathComponents(file)
         guard let row = rows.first(where: { row in
-            guard !row.isCollection, let url = Self.resolve(row.href, relativeTo: file),
+            guard row.usable, !row.isCollection, let url = Self.resolve(row.href, relativeTo: file),
                   Self.isInside(url, base: baseURL) else { return false }
             return Self.pathComponents(url) == filePath
         }), row.size != nil || row.etag != nil || row.modified != nil else { return nil }
@@ -127,7 +138,7 @@ public struct WebDAVClient: Sendable {
     }
 
     private func properties(at url: URL, depth: String, context: StatusContext,
-                            browsing: Bool = false,
+                            browsing: Bool = false, passiveRetry: Bool = false,
                             hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [WebDAVMultistatusRow] {
         var request = URLRequest(url: url)
         request.httpMethod = "PROPFIND"
@@ -135,7 +146,7 @@ public struct WebDAVClient: Sendable {
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/xml, text/xml", forHTTPHeaderField: "Accept")
         request.httpBody = Data(Self.propfindBody.utf8)
-        var budget = browsing ? WebDAVRetryPolicy.Budget(policy: retryPolicy, knownFile: false) : nil
+        var budget = (browsing || passiveRetry) ? WebDAVRetryPolicy.Budget(policy: retryPolicy, knownFile: false, passive: passiveRetry) : nil
         let response = try await requestWithRetry(&budget, response: {
             ($0.http.statusCode, $0.http.value(forHTTPHeaderField: "Retry-After"))
         }) { attemptTimeout in
@@ -156,15 +167,14 @@ public struct WebDAVClient: Sendable {
 
     /// One authenticated PROPFIND (Depth 0) on the root: the server is up and accepts the credentials.
     public func ping() async throws {
-        var request = URLRequest(url: Self.directoryURL(baseURL))
-        request.httpMethod = "PROPFIND"
-        request.setValue("0", forHTTPHeaderField: "Depth")
-        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(Self.propfindBody.utf8)
-        do {
-            let status = try await run(request, limit: Self.listingLimit).http.statusCode
-            guard status == 207 else { throw Self.error(forStatus: status, context: .folder) }
-        } catch { throw Self.map(error) }
+        let root = Self.directoryURL(baseURL)
+        let rows = try await properties(at: root, depth: "0", context: .folder)
+        guard let row = rows.first(where: {
+            guard let url = Self.resolve($0.href, relativeTo: root) else { return false }
+            return Self.isInside(url, base: root) && Self.pathComponents(url) == Self.pathComponents(root)
+        }) else { throw FlayerError(category: .network, message: FL("服务器返回了无法识别的 WebDAV 数据")) }
+        if let status = row.denial { throw Self.error(forStatus: status, context: .folder) }
+        guard row.usable else { throw Self.error(forStatus: 403, context: .folder) }
     }
 
     private static let propfindBody = """
@@ -197,6 +207,22 @@ public struct WebDAVClient: Sendable {
             }
             guard (200...299).contains(response.http.statusCode) else {
                 throw Self.error(forStatus: response.http.statusCode, context: .file)
+            }
+            try Task.checkCancellation()
+            // A 2xx response alone is not a complete subtitle. Accept chunked 200 responses and
+            // tolerate a 206 only when it proves that the entire file reached the staging area.
+            let count = Int64(response.byteCount)
+            guard count > 0 else { throw BoundedHTTPTransfer.TransferError.invalidResponse }
+            switch response.http.statusCode {
+            case 200 where response.http.value(forHTTPHeaderField: "Content-Range") == nil:
+                break
+            case 206:
+                guard let part = RemoteRangeFetcher.parseContentRange(response.http),
+                      part.range == 0..<count, part.total == count else {
+                    throw BoundedHTTPTransfer.TransferError.invalidResponse
+                }
+            default:
+                throw BoundedHTTPTransfer.TransferError.invalidResponse
             }
             return destination
         } catch {
@@ -232,11 +258,11 @@ public struct WebDAVClient: Sendable {
         guard Self.isInside(url, base: baseURL) else { throw Self.outside() }
         var budget = retryBudget
         var current = url
-        for _ in 0...3 {
+        for hop in 0...3 {
             let hopURL = current
             let result = try await requestWithRetry(&budget, response: { ($0.status, $0.retryAfter) }) { attemptTimeout in
                 try await withHostPermit(for: hopURL, scheduler: hostScheduler) {
-                    try await probe(hopURL, attemptTimeout: attemptTimeout, bodyFailure: bodyFailure)
+                    try await probe(hopURL, firstHop: hop == 0, attemptTimeout: attemptTimeout, bodyFailure: bodyFailure)
                 }
             }
             switch result.status {
@@ -262,14 +288,19 @@ public struct WebDAVClient: Sendable {
         throw FlayerError(category: .network, message: FL("服务器的跳转次数过多"), recoveries: [.retry])
     }
 
-    private func probe(_ url: URL, attemptTimeout: TimeInterval?, bodyFailure: (@Sendable () -> DriveFileBodyFailure)?) async throws -> WebDAVProbe.Result {
+    private func probe(_ url: URL, firstHop: Bool, attemptTimeout: TimeInterval?,
+                       bodyFailure: (@Sendable () -> DriveFileBodyFailure)?) async throws -> WebDAVProbe.Result {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("bytes=0-3", forHTTPHeaderField: "Range")
         request = try authorized(request)
         let configuration = self.configuration(for: request, attemptTimeout: attemptTimeout)
-        return try await WebDAVProbe(makeBodyFailure: bodyFailure, firstByteTimeout: firstByteTimeout)
+        let result = try await WebDAVProbe(makeBodyFailure: bodyFailure, firstByteTimeout: firstByteTimeout)
             .run(request, configuration: configuration)
+        if firstHop, checksQuarkFSRead, let refusal = QuarkFSBridge.readRefusal(for: request, status: result.status) {
+            throw refusal
+        }
+        return result
     }
 
     static func isLoopback(_ host: String?) -> Bool {
@@ -586,6 +617,14 @@ public struct WebDAVClient: Sendable {
 /// One `response` of a 207 Multi-Status body.
 struct WebDAVMultistatusRow: Equatable {
     var href = ""
+    var resourceStatus: Int?
+    var successfulProperties = false
+    var failedPropertiesStatus: Int?
+    var denial: Int? {
+        if let resourceStatus, !(200..<300).contains(resourceStatus) { return resourceStatus }
+        return !successfulProperties && resourceStatus == nil ? failedPropertiesStatus : nil
+    }
+    var usable: Bool { denial == nil && (successfulProperties || resourceStatus.map { (200..<300).contains($0) } == true) }
     var isCollection = false
     var size: Int64?
     var modified: Date?
@@ -609,7 +648,7 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
     private var sawMultistatus = false
     private var row: WebDAVMultistatusRow?
     private var propstat: WebDAVMultistatusRow?
-    private var propstatOK = true
+    private var propstatStatus: Int?
     private var text = ""
     private var inResourceType = false
     private var depth = 0
@@ -623,7 +662,7 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         switch name {
         case "multistatus": sawMultistatus = true
         case "response": row = WebDAVMultistatusRow()
-        case "propstat": propstat = WebDAVMultistatusRow(); propstatOK = true
+        case "propstat": propstat = WebDAVMultistatusRow(); propstatStatus = nil
         case "resourcetype": inResourceType = true
         case "collection": if inResourceType { propstat?.isCollection = true }
         default: break
@@ -631,6 +670,11 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, foundCDATA bytes: Data) {
+        guard let value = String(data: bytes, encoding: .utf8) else { parser.abortParsing(); return }
+        text += value
+    }
+
 
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
         defer { depth -= 1 }
@@ -639,14 +683,18 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         switch name {
         case "href": if row != nil, propstat == nil, row?.href.isEmpty == true { row?.href = value }
         case "getcontentlength": propstat?.size = Int64(value)
-        case "getlastmodified": propstat?.modified = Self.date(value)
+        case "getlastmodified": propstat?.modified = date(value)
         case "getetag": if !value.isEmpty { propstat?.etag = value }
         case "resourcetype": inResourceType = false
         case "status":
             // "HTTP/1.1 200 OK" inside a propstat; a failed propstat carries no usable properties.
-            if propstat != nil { propstatOK = value.split(separator: " ").dropFirst().first.map { $0.hasPrefix("2") } ?? true }
+            let status = value.split(whereSeparator: { $0.isWhitespace }).dropFirst().first.flatMap { Int($0) } ?? 500
+            if propstat != nil { propstatStatus = status }
+            else if depth == 3 { row?.resourceStatus = status }
         case "propstat":
-            if let found = propstat, propstatOK, row != nil {
+            if let status = propstatStatus, !(200..<300).contains(status) { row?.failedPropertiesStatus = status }
+            if let found = propstat, let status = propstatStatus, (200..<300).contains(status), row != nil {
+                row?.successfulProperties = true
                 if found.isCollection { row?.isCollection = true }
                 if let size = found.size { row?.size = size }
                 if let date = found.modified { row?.modified = date }
@@ -661,18 +709,27 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         text = ""
     }
 
-    private static func date(_ text: String) -> Date? {
-        let rfc = DateFormatter()
-        rfc.locale = Locale(identifier: "en_US_POSIX"); rfc.timeZone = TimeZone(identifier: "GMT")
-        for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
-            rfc.dateFormat = format
-            if let date = rfc.date(from: text) { return date }
-        }
-        let iso = ISO8601DateFormatter()
-        if let date = iso.date(from: text) { return date }
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return iso.date(from: text)
+    // Per-parse ownership: reuse initialized formatters without shared mutable state or locks.
+    private lazy var httpDates: [DateFormatter] = [
+        "EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"
+    ].map { format in
+        let d = DateFormatter()
+        d.locale = Locale(identifier: "en_US_POSIX"); d.timeZone = TimeZone(identifier: "GMT")
+        d.dateFormat = format
+        return d
     }
+    private lazy var isoDate = ISO8601DateFormatter()
+    private lazy var fractionalISODate: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private func date(_ text: String) -> Date? {
+        for format in httpDates { if let value = format.date(from: text) { return value } }
+        return isoDate.date(from: text) ?? fractionalISODate.date(from: text)
+    }
+
 }
 
 /// One request whose redirects are not followed: the first response (a redirect included) is the answer.
@@ -854,5 +911,43 @@ final class WebDAVProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if urlCode == .cancelled { finish(.failure(CancellationError())) }
         else if let urlCode { finish(.failure(URLError(urlCode))) }
         else { finish(.failure(BoundedHTTPTransfer.TransferError.network)) }
+    }
+}
+
+extension WebDAVClient {
+    /// Export metadata and the whole GET both refuse redirects. This deliberately does not use the
+    /// playback resolver or the ordinary browsing client's permissible same-origin redirects.
+    func offlinePersonalSource(id: UUID, permission: OfflineExportPermission) throws -> OfflinePersonalFileSource {
+        try .init(id: id, savedDirectory: baseURL, permission: permission, version: { file in
+            guard Self.isInside(file, base: self.baseURL) else { throw OfflineEpisodeError.permissionRequired }
+            var request = URLRequest(url: file)
+            request.httpMethod = "PROPFIND"
+            request.setValue("0", forHTTPHeaderField: "Depth")
+            request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(Self.propfindBody.utf8)
+            request = try self.authorized(request)
+            if request.value(forHTTPHeaderField: "Authorization") != nil, file.scheme?.lowercased() != "https" {
+                throw OfflineEpisodeError.permissionRequired
+            }
+            let transfer = BoundedHTTPTransfer(configuration: self.configuration(for: request, attemptTimeout: nil),
+                                               maximumBytes: 1_048_576, redirects: .refuse)
+            let res = try await transfer.run(request)
+            if res.http.statusCode == 401 || res.http.statusCode == 403 { throw OfflineEpisodeError.httpDenied }
+            guard res.http.statusCode == 207, res.http.url == file, let rows = WebDAVMultistatus.parse(res.data) else {
+                throw OfflineEpisodeError.identityUnavailable
+            }
+            let matches = rows.filter { row in
+                guard row.usable, !row.isCollection, let u = Self.resolve(row.href, relativeTo: file),
+                      Self.isInside(u, base: self.baseURL) else { return false }
+                return Self.pathComponents(u) == Self.pathComponents(file)
+            }
+            guard matches.count == 1, let row = matches.first, let n = row.size, let size = Int(exactly: n) else {
+                throw OfflineEpisodeError.identityUnavailable
+            }
+            return try OfflineFileVersion(bytes: size, strongETag: row.etag)
+        }, authorization: { url in
+            guard Self.isInside(url, base: self.baseURL) else { throw OfflineEpisodeError.permissionRequired }
+            return try self.authorization(url)
+        }, configuration: makeConfiguration)
     }
 }

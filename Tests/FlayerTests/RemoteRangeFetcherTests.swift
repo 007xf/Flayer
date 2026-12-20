@@ -311,9 +311,9 @@ struct RemoteRangeFetcherTests {
         }
 
         func waitUntilPending(atLeast count: Int) async {
-            let deadline = ContinuousClock.now + .seconds(5)
-            while lock.withLock({ entries.count }) < count && ContinuousClock.now < deadline {
-                await Task.yield()
+            for _ in 0..<3_000 {
+                if lock.withLock({ entries.count }) >= count { return }
+                try? await Task.sleep(nanoseconds: 10_000_000)
             }
         }
 

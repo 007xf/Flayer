@@ -144,6 +144,9 @@ final class DriveDetailBinding: ObservableObject {
         for file in result.extraEpisodes {
             discoveredFiles[file.id] = file
         }
+        for unit in result.splitSeasonUnits {
+            for file in unit.files { discoveredFiles[file.id] = file }
+        }
     }
 
     /// Updates the stored discovered file snapshots after watch states are re-read from the local store (S2).

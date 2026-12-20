@@ -1,6 +1,29 @@
 import AppKit
 import SwiftUI
 
+/// In a narrow pane the status, rather than the key label or the remove action, takes a second line.
+struct SavedTMDBKeyRow: View {
+    let remove: () -> Void
+
+    var body: some View {
+        SettingsValueControlRow {
+            Text(FL("TMDB 密钥")).fixedSize()
+        } readout: {
+            HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(FlayerPalette.success)
+                    .accessibilityHidden(true)
+                Text(FL("正在使用你自己的密钥"))
+                    .foregroundStyle(FlayerPalette.textSecondary)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } control: {
+            SettingsButton(FL("移除"), action: remove)
+        }
+    }
+}
+
 /// State of the online-poster rows in Settings: whether a TMDB key is saved or built in, and the messages of the buttons.
 /// The key itself never reaches this object: it only asks `MetadataKeyLookup` for its origin.
 @MainActor
@@ -72,8 +95,9 @@ struct OnlinePosterMatchingSection: View {
     var body: some View {
         Group {
             Toggle(FL("在线匹配海报"), isOn: $store.value.onlinePosterMatching)
-            SettingsNote(text: FL("开启后，已播放视频、在「NAS 与媒体库」中浏览的文件夹以及在其中打开详情页的视频清理后的标题（取自文件名、文件夹名或 NFO，其中的人名也会发送）会发送给下列服务以查找海报和剧照；不会发送路径、未处理的文件名或账户信息。"))
+            SettingsNote(text: FL("开启后，已播放视频、在“NAS 与媒体库”中浏览的文件夹以及在其中打开详情页的视频清理后的标题（取自文件名、文件夹名或 NFO，其中的人名也会发送）会发送给下列服务以查找海报和剧照；不会发送路径、未处理的文件名或账户信息。"))
             SettingsNote(text: FL("打开详情页时，还会向 TMDB 请求简介、演职员表和分集列表（发送 TMDB 编号、季数和界面语言），并从 image.tmdb.org 下载图片；简介与演职员表会在本地缓存 7 天。"))
+            if let note = VodSettingsHelpTexts.cinemaOnlineArtworkNote(store.value) { SettingsNote(text: note) }
             service(name: "Bangumi", address: "https://bgm.tv", line: Self.bangumiLine)
             service(name: "TVmaze", address: "https://www.tvmaze.com", line: Self.tvmazeLine)
             tmdbRow
@@ -110,16 +134,7 @@ struct OnlinePosterMatchingSection: View {
     /// button), the person's own key (one row and a remove button), and, with neither, the field itself.
     @ViewBuilder private var tmdbKeyRows: some View {
         if model.hasSavedKey {
-            LabeledContent(FL("TMDB 密钥")) {
-                HStack {
-                    Label {
-                        Text(FL("正在使用你自己的密钥")).foregroundStyle(FlayerPalette.textSecondary)
-                    } icon: {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(FlayerPalette.success)
-                    }
-                    SettingsButton(FL("移除")) { model.remove() }
-                }
-            }
+            SavedTMDBKeyRow { model.remove() }
             if model.hasBuiltInKey {
                 SettingsNote(text: FL("已保存的密钥优先于 Flayer 内置的 TMDB 密钥。"))
             }

@@ -1,4 +1,58 @@
+import AppKit
 import SwiftUI
+
+/// Offscreen hosting can see native subviews even when SwiftUI does not publish an accessibility tree.
+enum PlayerInspectorEntryPoint: String, CaseIterable {
+    case skipPoints, midrollRow, midrollStart, midrollEnd, anime4K, seriesTracks, subtitleSync, smartPlaylists
+
+    var probeIdentifier: NSUserInterfaceItemIdentifier { .init("player-inspector." + rawValue) }
+}
+
+private struct PlayerInspectorProbeKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var flayerProbeInspectorEntries: Bool {
+        get { self[PlayerInspectorProbeKey.self] }
+        set { self[PlayerInspectorProbeKey.self] = newValue }
+    }
+}
+
+private struct PlayerInspectorEntryProbe: ViewModifier {
+    let entry: PlayerInspectorEntryPoint
+    @Environment(\.flayerProbeInspectorEntries) private var enabled
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if enabled {
+                Marker(identifier: entry.probeIdentifier)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private struct Marker: NSViewRepresentable {
+        let identifier: NSUserInterfaceItemIdentifier
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            view.identifier = identifier
+            return view
+        }
+
+        func updateNSView(_ view: NSView, context: Context) { view.identifier = identifier }
+    }
+}
+
+extension View {
+    /// Attach to the real hosted control, never to the gate's boolean or a parallel test view.
+    func inspectorEntryProbe(_ entry: PlayerInspectorEntryPoint) -> some View {
+        modifier(PlayerInspectorEntryProbe(entry: entry))
+    }
+}
 
 /// Right-side glass inspector with icon tabs. It floats over the picture in the on-video family (dark-locked): the
 /// player window lays the picture out full-bleed, so docking would change the video view's frame.
@@ -27,21 +81,32 @@ struct InspectorView: View {
                 .padding(.horizontal, FlayerSpace.control)
                 .padding(.vertical, FlayerSpace.control)
             Divider().overlay(FlayerPalette.hairline)
-            FlayerScrollView {
-                Group {
-                    // Lazy only for the playlist: a long thumbnail list must not build (and fetch posters for) every row at once.
-                    // The other tabs are short and laid out in full, so no row is left unrealised below a group.
-                    if ui.inspectorTab == .playlist {
-                        LazyVStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
-                    } else {
-                        VStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
+            ScrollViewReader { proxy in
+                FlayerScrollView {
+                    Group {
+                        // Lazy only for the playlist: a long thumbnail list must not build (and fetch posters for) every row at once.
+                        // The other tabs are short and laid out in full, so no row is left unrealised below a group.
+                        if ui.inspectorTab == .playlist {
+                            LazyVStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
+                        } else {
+                            VStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
+                        }
+                    }
+                    .padding(.horizontal, FlayerSpace.md)
+                    .padding(.bottom, FlayerSpace.lg)
+                }
+                // Automatic: the system's "Show scroll bars" decides, and a long list shows that more follows.
+                .scrollIndicators(.automatic)
+                // Photograph the target section, not the geometry controls or the chapters above it.
+                .defaultScrollAnchor(session.snapshotVodAnime4K != nil || session.snapshotVodSkipPoints != nil ? .bottom : nil, for: .initialOffset)
+                .onChange(of: ui.inspectorScrollTarget, initial: true) { _, target in
+                    guard target == .vodSkipPoints else { return }
+                    ui.inspectorScrollTarget = nil
+                    if ui.inspectorTab == .chapters && PlayerInspectorGates(session: session).skipPoints {
+                        proxy.scrollTo("vod-skip-points", anchor: .top)
                     }
                 }
-                .padding(.horizontal, FlayerSpace.md)
-                .padding(.bottom, FlayerSpace.lg)
             }
-            // Automatic: the system's "Show scroll bars" decides, and a long list shows that more follows.
-            .scrollIndicators(.automatic)
         }
         .flayerGlass(.clear, cornerRadius: FlayerRadius.panel, reading: true)
         .flayerShadow(.panel)
@@ -69,22 +134,34 @@ struct PlaylistTab: View {
     @StateObject private var anchor = FlayerLocal<Int?>(nil)
 
     /// Clearing a whole list cannot be undone, so it asks first.
-    private func confirmClearPlaylist() {
+    private func confirmClearPlaylist(_ visible: Set<UUID>) {
         let alert = NSAlert()
         alert.messageText = FL("清空播放列表？")
-        alert.informativeText = FL("将移除全部 \(playlist.items.count) 项，此操作无法撤销。媒体文件本身不会被删除。")
+        alert.informativeText = FL("将移除全部 \(visible.count) 项，此操作无法撤销。媒体文件本身不会被删除。")
         alert.addButton(withTitle: FL("清空"))
         alert.addButton(withTitle: FL("取消"))
         alert.buttons.first?.hasDestructiveAction = true
-        let clear = { [playlist] in playlist.removeAll() }
+        let clear = { [playlist] in
+            if playlist.items.allSatisfy({ visible.contains($0.id) }) { playlist.removeAll() }
+            else { playlist.remove(ids: visible) }
+        }
         if let window = session.window {
             alert.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { clear() } }
         } else if alert.runModal() == .alertFirstButtonReturn { clear() }
     }
 
+    func visibleRows(matching text: String) -> [(offset: Int, element: MediaSource)] {
+        let enabled = (session.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
+        return playlist.items.enumerated().filter {
+            QuickSearchView.showsURL($0.element.url, vodEnabled: enabled)
+                && (text.isEmpty || $0.element.displayTitle.localizedCaseInsensitiveContains(text))
+        }
+    }
+
     var body: some View {
-        let filtered = playlist.items.enumerated().filter { query.value.isEmpty || $0.element.displayTitle.localizedCaseInsensitiveContains(query.value) }
-        let selection = session.ui.playlistSelection
+        let visible = visibleRows(matching: "")
+        let filtered = query.value.isEmpty ? visible : visibleRows(matching: query.value)
+        let selection = session.ui.playlistSelection.intersection(visible.lazy.map { $0.element.id })
         let style = session.ui.options.playlistStyle
         FlayerField(placeholder: FL("搜索播放列表"), text: $query.value, style: .search)
             .padding(.top, FlayerSpace.control)
@@ -101,22 +178,31 @@ struct PlaylistTab: View {
                              size: FlayerMetrics.inspectorRowButton, isOn: style != 0) {
                 session.ui.options.playlistStyle = style == 0 ? 3 : 0
             }
+            if PlayerInspectorGates(session: session).smartPlaylists {
+                FlayerIconButton(symbol: "list.bullet.rectangle.portrait", label: FL("智能列表…"), size: FlayerMetrics.inspectorRowButton) {
+                    guard PlayerInspectorGates(session: session).smartPlaylists else { return }
+                    SmartPlaylistWindow.present(session: session)
+                }
+                .help(FL("智能列表…"))
+                .inspectorEntryProbe(.smartPlaylists)
+            }
             Spacer()
             if selection.isEmpty {
-                Text(FL("\(playlist.items.count) 项")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+                Text(FL("\(visible.count) 项")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
             } else {
                 FlayerPillButton(title: FL("已选 \(selection.count) 项 ✕"), style: .secondary, size: .compact) { session.ui.playlistSelection = [] }
                     .help(FL("取消选择"))
                     .accessibilityLabel(FL("取消选择（已选 \(selection.count) 项）"))
             }
             FlayerIconButton(symbol: "trash", label: selection.isEmpty ? FL("清空列表") : FL("移除选中项"), size: FlayerMetrics.inspectorRowButton,
-                             isEnabled: !playlist.items.isEmpty) {
-                if selection.isEmpty { confirmClearPlaylist() } else { playlist.remove(ids: selection); session.ui.playlistSelection = [] }
+                              isEnabled: !visible.isEmpty) {
+                if selection.isEmpty { confirmClearPlaylist(Set(visible.map { $0.element.id })) }
+                else { playlist.remove(ids: selection); session.ui.playlistSelection = [] }
             }
         }
         .padding(.vertical, FlayerSpace.gap)
 
-        if playlist.items.isEmpty {
+        if visible.isEmpty {
             FlayerEmptyState(symbol: "list.bullet", title: FL("播放列表为空"), message: FL("拖入文件或文件夹即可添加"),
                              actionTitle: FL("添加文件")) { session.presentOpenPanel() }
         }
@@ -158,7 +244,8 @@ struct PlaylistTab: View {
         } else if flags.contains(.shift) {
             let start = anchor.value ?? playlist.currentIndex
             let range = min(max(start, 0), index)...max(start, index)
-            session.ui.playlistSelection.formUnion(range.compactMap { playlist.items.indices.contains($0) ? playlist.items[$0].id : nil })
+            let rows = visibleRows(matching: "")
+            session.ui.playlistSelection.formUnion(rows.compactMap { range.contains($0.offset) ? $0.element.id : nil })
         } else {
             session.ui.playlistSelection = []
             anchor.value = index
@@ -169,7 +256,8 @@ struct PlaylistTab: View {
     @ViewBuilder
     private func contextMenu(index: Int, item: MediaSource) -> some View {
         let selection = session.ui.playlistSelection
-        let targets = selection.contains(item.id) ? playlist.items.filter { selection.contains($0.id) } : [item]
+        let targets = selection.contains(item.id)
+            ? visibleRows(matching: "").compactMap { selection.contains($0.element.id) ? $0.element : nil } : [item]
         Button(FL("播放")) { playlist.play(at: index) }
         Button(FL("下一个播放")) {
             if let source = playlist.item(at: index) { _ = playlist.remove(at: index); playlist.insertNext(contentsOf: [source]) }
@@ -230,6 +318,7 @@ private struct PlaylistThumbnailRow: View {
     let isCurrent: Bool
     let action: () -> Void
     @StateObject private var poster = FlayerLocal<NSImage?>(nil)
+    @StateObject private var fileFacts = FlayerLocal<(url: URL?, size: Int?, modified: Date?)>((nil, nil, nil))
     @StateObject private var hovering = FlayerLocal(false)
 
     var body: some View {
@@ -269,9 +358,24 @@ private struct PlaylistThumbnailRow: View {
         .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
         .onHover { hovering.value = $0 }
         .task(id: item.url) {
-            guard item.url.isFileURL else { return }
+            let url = item.url
+            guard url.isFileURL else {
+                fileFacts.value = (url, nil, nil)
+                poster.value = nil
+                return
+            }
+            if fileFacts.value.url != url {
+                fileFacts.value = (url, nil, nil)
+                poster.value = nil
+            }
+            let loadedFacts = await Task.detached(priority: .utility) { () -> (Int?, Date?) in
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return (values?.fileSize, values?.contentModificationDate)
+            }.value
+            guard !Task.isCancelled else { return }
+            fileFacts.value = (url, loadedFacts.0, loadedFacts.1)
             let at = duration.map { $0 > 0 ? min($0 * 0.1, 60) : 0 }
-            let picture = await FlayerThumbnailCache.shared.image(for: item.url, at: at, width: 240)
+            let picture = await FlayerThumbnailCache.shared.image(for: url, at: at, width: 240)
             guard !Task.isCancelled else { return }
             poster.value = picture
         }
@@ -283,12 +387,12 @@ private struct PlaylistThumbnailRow: View {
             let label = RemoteDriveRegistry.live.sourceLabel(for: url) ?? ""
             return RemoteDriveRegistry.live.owns(url) ? [label] : [label, url.absoluteString]
         }
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let cached: (url: URL?, size: Int?, modified: Date?) = fileFacts.value.url == url ? fileFacts.value : (url: nil, size: nil, modified: nil)
         return [
             duration.flatMap { $0 > 0 ? FL("时长 ") + FlayerFormat.time($0) : nil },
-            values?.fileSize.map { FlayerFileFacts.size(Int64($0)) + " · " + url.pathExtension.uppercased() },
+            cached.size.map { FlayerFileFacts.size(Int64($0)) + " · " + url.pathExtension.uppercased() },
             url.deletingLastPathComponent().lastPathComponent,
-            values?.contentModificationDate.map { FL("修改于 ") + FlayerFileFacts.date($0) },
+            cached.modified.map { FL("修改于 ") + FlayerFileFacts.date($0) },
             url.deletingLastPathComponent().path,
             url.lastPathComponent,
         ].compactMap { $0 }
@@ -296,6 +400,26 @@ private struct PlaylistThumbnailRow: View {
 }
 
 // MARK: - Chapters & bookmarks
+
+enum ABLoopRules {
+    static func availability(position: Double, loop: FlayerABLoop) -> (a: Bool, b: Bool, clear: Bool) {
+        (a: loop.end.map { position < $0 } ?? true, b: loop.start.map { position > $0 } ?? true,
+         clear: loop.start != nil || loop.end != nil)
+    }
+
+    /// The same commands as the keyboard and menu, including the runtime's saved-loop bookkeeping.
+    enum Control {
+        case a, b, clear
+
+        func perform(using dispatch: (FlayerCommandID) -> Void) {
+            switch self {
+            case .a: dispatch(ABLoopCommands.markA)
+            case .b: dispatch(ABLoopCommands.markB)
+            case .clear: dispatch(ABLoopCommands.clear)
+            }
+        }
+    }
+}
 
 struct ChaptersTab: View {
     @MainActor
@@ -344,26 +468,87 @@ struct ChaptersTab: View {
         // would otherwise be cut (P5).
         let startTitle = "A  " + (model.abLoop.start.map(FlayerFormat.time) ?? FL("未设置"))
         let endTitle = "B  " + (model.abLoop.end.map(FlayerFormat.time) ?? FL("未设置"))
+        let available = ABLoopRules.availability(position: model.position, loop: model.abLoop)
+        let aReason = FL("A 点必须在 B 点之前")
+        let bReason = FL("B 点必须在 A 点之后")
         InspectorChipFlow {
-            FlayerPillButton(title: startTitle, style: .secondary, size: .compact) {
-                session.controller.setABLoop(.init(start: model.position, end: model.abLoop.end))
+            FlayerPillButton(title: startTitle, style: .secondary, size: .compact, isEnabled: available.a) {
+                ABLoopRules.Control.a.perform(using: session.perform)
             }
-            .help(startTitle)
-            FlayerPillButton(title: endTitle, style: .secondary, size: .compact,
-                             isEnabled: model.abLoop.start != nil) {
-                session.controller.setABLoop(.init(start: model.abLoop.start, end: model.position))
+            .help(available.a ? startTitle : aReason)
+            .accessibilityHint(available.a ? "" : aReason)
+            FlayerPillButton(title: endTitle, style: .secondary, size: .compact, isEnabled: available.b) {
+                ABLoopRules.Control.b.perform(using: session.perform)
             }
-            .help(endTitle)
-            FlayerPillButton(title: FL("清除"), style: .secondary, size: .compact, isEnabled: model.abLoop.start != nil) {
-                session.controller.setABLoop(.init())
+            .help(available.b ? endTitle : bReason)
+            .accessibilityHint(available.b ? "" : bReason)
+            FlayerPillButton(title: FL("清除"), style: .secondary, size: .compact, isEnabled: available.clear) {
+                ABLoopRules.Control.clear.perform(using: session.perform)
             }
         }
+        VodSkipPointsSectionLive(session: session).id("vod-skip-points")
     }
 }
 
 // MARK: - Subtitles
 
+struct SeriesTrackForgetState: Equatable {
+    let note: String?
+    var enabled: Bool { note == nil }
+
+    init(persistHistory: Bool, active: Bool) {
+        if !persistHistory { note = FL("播放历史已关闭，不会记住音轨与字幕。") }
+        else if !active { note = FL("当前播放的不是可识别的剧集。") }
+        else { note = nil }
+    }
+}
+
+extension FlayerSession {
+    private static let seriesTrackFixture = FlayerSessionSlotKey<SeriesTrackForgetState>("player-inspector.seriesTracks")
+
+    var snapshotSeriesTrackForget: SeriesTrackForgetState? {
+        get { slots.value(for: Self.seriesTrackFixture) }
+        set { slots.set(newValue, for: Self.seriesTrackFixture) }
+    }
+}
+
+/// The same current-series action lives below the primary subtitle and external audio controls.
+struct SeriesTrackForgetRowLive: View {
+    let session: FlayerSession
+
+    var body: some View {
+        if PlayerInspectorGates(session: session).seriesTracks {
+            let state = session.snapshotSeriesTrackForget ?? SeriesTrackForgetState(
+                persistHistory: session.controller.configuration.persistHistory, active: session.controller.isSeriesTrackMemoryActive)
+            let title = FL("忘记本剧的音轨与字幕选择")
+            let forget = {
+                guard session.snapshotSeriesTrackForget == nil else { return }
+                session.forgetSeriesTrackChoices()
+            }
+            // Match the gap between subtitle chip rows (the row gap plus the chip group's padding).
+            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                Group {
+                    if FlayerL10n.current.usesSourceText {
+                        FlayerPillButton(title: title, symbol: "arrow.counterclockwise", style: .ghost, size: .compact,
+                                         isEnabled: state.enabled, action: forget)
+                    } else {
+                        FlayerWrappingPillButton(title: title, symbol: "arrow.counterclockwise", style: .ghost, size: .compact,
+                                                 isEnabled: state.enabled, maxLines: 2, action: forget)
+                    }
+                }
+                .accessibilityLabel(title).accessibilityHint(state.note ?? "").help(state.note ?? title)
+                .inspectorEntryProbe(.seriesTracks)
+                if let note = state.note { InspectorStatusLine(text: note, prefixed: false) }
+            }
+        }
+    }
+}
+
 struct SubtitleTab: View {
+    static func turnOffPrimary(using dispatch: (FlayerCommandID) -> Void) {
+        dispatch(SubtitleCommands.off)
+    }
+
     let session: FlayerSession
     /// What a failed delete says, in a notice at the top of the list until it is dismissed.
     @StateObject private var notice: FlayerLocal<String?>
@@ -442,10 +627,10 @@ struct SubtitleTab: View {
         let tracks = model.tracks.filter { $0.id.kind == .subtitle }
         FlayerSectionHeader(title: FL("主字幕"))
         if let text = notice.value {
-            FlayerInlineNotice(text: text, actions: [FlayerNoticeAction(title: FL("好")) { notice.value = nil }])
+            FlayerInlineNotice(text: text, actions: [FlayerNoticeAction(title: FL("好")) { notice.value = nil }], status: .error, compact: true)
         }
         FlayerRow(title: FL("关闭"), symbol: "nosign", isSelected: model.selectedTracks[.subtitle] == nil, showsCheckmark: true) {
-            session.controller.select(track: nil, kind: .subtitle)
+            Self.turnOffPrimary(using: session.perform)
         }
         ForEach(tracks) { track in
             trackRow(track, isSelected: model.selectedTracks[.subtitle] == track.id) {
@@ -467,6 +652,7 @@ struct SubtitleTab: View {
             InspectorChip(title: FL("浏览"), symbol: "text.quote", isEnabled: availability.browse.isEnabled,
                           disabledReason: availability.browse.reason) { session.ui.overlay = .subtitleBrowser },
         ])
+        SeriesTrackForgetRowLive(session: session)
 
         if model.capabilities.supportsSecondarySubtitle {
             FlayerSectionHeader(title: FL("次字幕（双语）"))
@@ -482,6 +668,20 @@ struct SubtitleTab: View {
 
         FlayerSectionHeader(title: FL("同步"))
         DelayStepper(title: FL("字幕延迟"), value: model.subtitleDelay) { session.controller.setSubtitleDelay($0) }
+        if PlayerInspectorGates(session: session).subtitleSync {
+            let local = session.model.media?.sourceURL?.isFileURL == true
+            let title = FL("语音对齐字幕…")
+            let reason = FL("只能用于本机文件。")
+            InspectorChipFlow {
+                FlayerPillButton(title: title, symbol: "waveform", style: .secondary, size: .compact, isEnabled: local) {
+                    guard PlayerInspectorGates(session: session).subtitleSync,
+                          session.model.media?.sourceURL?.isFileURL == true else { return }
+                    LocalSubtitleSyncPanel.present(session: session)
+                }
+                .help(local ? title : reason).accessibilityHint(local ? "" : reason)
+                .inspectorEntryProbe(.subtitleSync)
+            }
+        }
 
         if model.live == nil {
             FlayerSectionHeader(title: FL("弹幕"))
@@ -602,6 +802,8 @@ struct AudioTab: View {
         }
         FlayerPillButton(title: FL("加载外部音轨"), symbol: "plus", style: .secondary, size: .compact) { session.loadExternal(kind: .audio) }
             .padding(.vertical, FlayerSpace.gap)
+
+        SeriesTrackForgetRowLive(session: session)
 
         FlayerSectionHeader(title: FL("音效"))
         AudioEffectInspectorSection(source: source, openAudioSettings: { session.onShowSettings?(.audio) })
@@ -761,7 +963,7 @@ struct VideoTab: View {
                         range: 50...300, step: 5, defaultValue: 100, format: { FlayerL10n.percent($0 / 100) }) { _ in session.commitVideo() }
 
         FlayerSectionHeader(title: FL("着色器"))
-        PictureEffectInspectorSection(session: session, store: FlayerPreferencesStore.shared)
+        PictureEffectInspectorSection(session: session, store: session.attachedPreferences ?? .shared)
     }
 
     private func aspectMenu(_ title: String, fills: Bool) -> some View {

@@ -71,7 +71,7 @@ private actor StreamGetFixtureRunner: LiveToolRunning {
     var path = ""
     var usesRequestFileArguments = false
     init(output: LiveToolOutput) { self.output = output }
-    func run(executable:URL,arguments:[String],timeout:TimeInterval) async throws -> LiveToolOutput {
+    func run(executable:URL,arguments:[String],timeout:TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         self.arguments = arguments
         if arguments == ["--capabilities"] { return output }
         path = arguments.last ?? ""

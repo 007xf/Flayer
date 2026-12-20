@@ -262,6 +262,7 @@ enum FlayerUITestEnvironment {
         case .favorites: return "favorites"
         case .properties: return "properties"
         case .nasBrowser: return "nasBrowser"
+        case .vodDetail: return "vodDetail"
         }
     }
 

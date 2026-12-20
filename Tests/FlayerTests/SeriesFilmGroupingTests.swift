@@ -567,6 +567,67 @@ struct SeriesFilmGroupingTests {
         #expect(d3.subtitle?.contains("ReleaseGroup") != true)
     }
 
+    @Test func filmDescriptorParserStripsQuotedListOrdinalWithoutCreatingPartNumber() {
+        let d1 = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记/Movies/01 ｜“雾港的回声”.mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(d1.partNumber == nil)
+        #expect(d1.subtitle == "雾港的回声")
+
+        let d2 = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记/Movies/02 |\"灯塔的约定\" 2004 1080p.mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(d2.partNumber == nil)
+        #expect(d2.subtitle == "灯塔的约定")
+    }
+
+    @Test func filmDescriptorParserQuotedOrdinalSubfoldersTrailingBracketsAndAudioGuard() {
+        // 1.3: Non-Movies subfolders do not leak promoted quoted list ordinals into partNumber.
+        let sideStory = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记 (2012)/外传/02 ｜“灯塔的约定”.mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(sideStory.partNumber == nil)
+        #expect(sideStory.romanLabel == nil)
+        #expect(sideStory.subtitle == "灯塔的约定")
+
+        let seasonFolder = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记 (2012)/S01/05 ｜“雾港的回声”.mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(seasonFolder.partNumber == nil)
+        #expect(seasonFolder.romanLabel == nil)
+        #expect(seasonFolder.subtitle == "雾港的回声")
+
+        // 1.4: Trailing bracketed descriptors after a quoted title are preserved and parsed.
+        let trailingNumeric = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记/Movies/01 ｜“雾港的回声” [02].mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(trailingNumeric.partNumber == 2)
+        #expect(trailingNumeric.romanLabel == "Ⅱ")
+        #expect(trailingNumeric.subtitle == "雾港的回声")
+
+        let trailingRoman = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记/Movies/01 ｜“星环战记” [Ⅰ 起源].mkv"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(trailingRoman.partNumber == 1)
+        #expect(trailingRoman.romanLabel == "Ⅰ")
+        #expect(trailingRoman.subtitle == nil)
+
+        // 4.1: Audio files stay on the audio path and do not strip the quoted list ordinal.
+        let audioFile = SeriesFilmRules.parseFilmDescriptor(
+            from: URL(fileURLWithPath: "/private/fixture/星环战记/Movies/01 ｜“雾港的回声”.flac"),
+            seriesTitles: ["星环战记"]
+        )
+        #expect(audioFile.partNumber == 1)
+        #expect(audioFile.romanLabel == "Ⅰ")
+        #expect(audioFile.subtitle == "｜“雾港的回声”")
+    }
+
     @Test func settingsSearchFindsLibraryPaneForManualPlacementKeywords() {
         FlayerL10n.$override.withValue(.zhHans) {
             #expect(FlayerSettingsPane.matching("手动归类").contains(.library))

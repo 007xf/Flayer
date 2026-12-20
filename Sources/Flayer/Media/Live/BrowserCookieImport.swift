@@ -54,8 +54,8 @@ struct BrowserCookieImport: Sendable {
     init(executable: URL?, runner: any LiveToolRunning, temporaryRoot: URL, now: @escaping @Sendable () -> Date,
          isBrowserInstalled: @escaping @Sendable (YtDlpBrowser) -> Bool = { _ in true }) {
         self.init(executable: executable, temporaryRoot: temporaryRoot, now: now, isBrowserInstalled: isBrowserInstalled,
-                  run: { executable, arguments, timeout, _ in
-                      try await runner.run(executable: executable, arguments: arguments, timeout: timeout)
+                  run: { executable, arguments, timeout, directory in
+                      try await runner.run(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: directory)
                   })
     }
 
@@ -115,22 +115,9 @@ struct BrowserCookieImport: Sendable {
         "yy": ["yy.com"], "huajiao": ["huajiao.com"]
     ]
 
-    private static let directoryPrefix = "flayer-browser-import-"
-
     static func sweepAbandonedImports(in temporaryRoot: URL = FileManager.default.temporaryDirectory,
                                       isProcessAlive: (pid_t) -> Bool = { kill($0, 0) == 0 || errno != ESRCH }) {
-        let files = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let children = try? files.contentsOfDirectory(at: temporaryRoot, includingPropertiesForKeys: Array(keys)) else { return }
-        for child in children where child.lastPathComponent.hasPrefix(directoryPrefix) {
-            let name = child.lastPathComponent.dropFirst(directoryPrefix.count).split(separator: "-", maxSplits: 1)
-            guard name.count == 2, let ownerPID = pid_t(name[0]), ownerPID > 0,
-                  UUID(uuidString: String(name[1])) != nil,
-                  let values = try? child.resourceValues(forKeys: keys), values.isDirectory == true,
-                  values.isSymbolicLink == false, !isProcessAlive(ownerPID) else { continue }
-            // Other running Flayer instances may still be using their own directories.
-            try? files.removeItem(at: child)
-        }
+        LiveHelperWorkspace.sweep(in: temporaryRoot, isProcessAlive: isProcessAlive)
     }
 
     private static let emptyJar = Data("# Netscape HTTP Cookie File\n".utf8)
@@ -140,9 +127,9 @@ struct BrowserCookieImport: Sendable {
     private func readJar(browser: YtDlpBrowser) async throws -> (ParsedJar, Date, Bool) {
         guard let executable else { throw BrowserCookieImportFailure.resolverUnavailable }
         let files = FileManager.default
-        let directory = temporaryRoot.appendingPathComponent("\(Self.directoryPrefix)\(getpid())-\(UUID().uuidString)", isDirectory: true)
+        let directory: URL
         do {
-            try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            directory = try LiveHelperWorkspace.create(.browserImport, in: temporaryRoot)
         } catch {
             throw BrowserCookieImportFailure.privateInputUnavailable
         }

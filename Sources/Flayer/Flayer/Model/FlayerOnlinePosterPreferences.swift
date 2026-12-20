@@ -3,7 +3,7 @@ import Foundation
 /// Shared text of the first-time notice about online poster matching (drawn on the home screen and the drive browser).
 enum FlayerOnlinePosterNotice {
     static var text: String {
-        FL("Flayer 会把已播放视频、在「NAS 与媒体库」中浏览的文件夹以及在其中打开详情页的视频的标题发给 Bangumi、TVmaze 和 TMDB 来查找海报和剧照，不发送文件路径。")
+        FL("Flayer 会把已播放视频、在“NAS 与媒体库”中浏览的文件夹以及在其中打开详情页的视频的标题发给 Bangumi、TVmaze 和 TMDB 来查找海报和剧照，不发送文件路径。")
     }
 }
 

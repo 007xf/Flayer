@@ -27,6 +27,9 @@ public struct ParsedMediaTitle: Equatable, Sendable {
     /// Cleaned unit/subfolder name when a composite title (`"<enclosing> <subfolder>"`) was formed from a subfolder.
     public var subfolderTitle: String?
     public var season: Int?
+    /// True when `season` came from a folder label (`第二季`, `Season 2`, `晴空物语 第二季`) rather than an
+    /// explicit season marker in the file name (`S02E01`, `S2`, `第2季`). Always false for season 0 / specials.
+    public var seasonFromFolder = false
     public var seasonEnd: Int?
     public var episode: Int?
     public var episodeEnd: Int?
@@ -37,6 +40,9 @@ public struct ParsedMediaTitle: Equatable, Sendable {
     /// `YYYY-MM-DD` for daily shows.
     public var airDate: String?
     public var part: Int?
+    /// Leading list ordinal from a quoted-title file name (`01｜“晴空物语”.mkv`), used only for ordering
+    /// files that have no episode number; cleared when folder context promotes the ordinal to `episode`.
+    public var listOrdinal: Int?
     public var edition: String?
     public var episodeTitle: String?
     /// "全12集": how many episodes a pack folder says it holds.
@@ -72,7 +78,7 @@ public struct ParsedMediaTitle: Equatable, Sendable {
 }
 
 /// An original, pure parser for video file names and the folders around them. It reads one name (and
-/// optionally the names of up to two parent folders) and returns a cleaned title with year, season,
+/// optionally the names of up to four parent folders) and returns a cleaned title with year, season,
 /// episode and a kind guess. No I/O, no network.
 ///
 /// Rules (see the table test `MediaTitleParserTests`):
@@ -92,52 +98,62 @@ public enum MediaTitleParser {
     /// Maximum number of ancestor folders inspected above a file or folder.
     public static let maximumParentDepth = 4
 
-    /// `path` is split at "/"; the last component is the file (or the folder when the path ends with "/").
-    /// Up to four components before it are used as context.
+    /// `path` is a filesystem path or a relative media path. A trailing slash denotes a folder.
     public static func parse(path: String, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
-        let isFolder = path.hasSuffix("/")
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        parse(path: path, localAbsolute: path.hasPrefix("/"), maxYear: maxYear)
+    }
+
+    private static func parse(path: String, localAbsolute: Bool, maxYear: Int) -> ParsedMediaTitle {
+        let parts = path.split(separator: "/")
         guard let leaf = parts.last else { return ParsedMediaTitle() }
-        if !isFolder, isAudioFileName(leaf) {
-            return MediaTitleParserAudio061.parse(path: path, maxYear: maxYear)
-        }
-        let parents = sanitizedParents(from: Array(parts.dropLast()), stripHomeOrVolumeRoot: path.hasPrefix("/"))
-        return parse(name: leaf, isFolder: isFolder, parents: parents, maxYear: maxYear)
+        return parse(name: String(leaf), isFolder: path.hasSuffix("/"), parentComponents: parts.dropLast(),
+                     localAbsolute: localAbsolute, maxYear: maxYear)
     }
 
-    /// For a local or remote URL: the file name and up to four parent folders.
+    /// A remote URL's leading slash anchors it at the server, not at the Mac's filesystem root.
     public static func parse(url: URL, maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
-        if url.isFileURL {
-            let parts = url.standardizedFileURL.pathComponents.filter { $0 != "/" }
-            guard let leaf = parts.last else { return ParsedMediaTitle() }
-            if isAudioFileName(leaf) {
-                return MediaTitleParserAudio061.parse(url: url, maxYear: maxYear)
-            }
-            let parents = sanitizedParents(from: Array(parts.dropLast()), stripHomeOrVolumeRoot: true)
-            return parse(name: leaf, isFolder: false, parents: parents, maxYear: maxYear)
-        }
-        return parse(path: url.path, maxYear: maxYear)
+        guard url.isFileURL else { return parse(path: url.path, localAbsolute: false, maxYear: maxYear) }
+        let parts = url.standardizedFileURL.pathComponents.filter { $0 != "/" }
+        guard let leaf = parts.last else { return ParsedMediaTitle() }
+        return parse(name: leaf, isFolder: false, parentComponents: parts.dropLast(), localAbsolute: true, maxYear: maxYear)
     }
 
-    /// Strips a home-folder root (`Users` plus the account folder) and a volume root (`Volumes` plus the volume name)
-    /// from absolute paths, and caps to the nearest 4 ancestors.
-    private static func sanitizedParents(from components: [String], stripHomeOrVolumeRoot: Bool) -> [String] {
-        var trimmed = components
-        if stripHomeOrVolumeRoot, trimmed.count >= 2 {
-            let root = trimmed[0].lowercased()
-            if root == "users" || root == "volumes" {
-                trimmed = Array(trimmed.dropFirst(2))
-            }
-        }
-        return Array(trimmed.suffix(maximumParentDepth))
-    }
-
-    /// `parents` is ordered from the farthest to the nearest folder.
+    /// `parents` contains listing labels, farthest to nearest. Only an explicit "/" marks filesystem components.
     public static func parse(name: String, isFolder: Bool = false, parents: [String] = [], maxYear: Int = defaultMaxYear()) -> ParsedMediaTitle {
-        if !isFolder, isAudioFileName(name) {
-            return MediaTitleParserAudio061.parse(name: name, isFolder: false, parents: Array(parents.suffix(2)), maxYear: maxYear)
+        parse(name: name, isFolder: isFolder, parentComponents: parents[...],
+              localAbsolute: parents.first == "/", maxYear: maxYear)
+    }
+
+    /// Remove only a *known* account or mount prefix before applying the depth limit. A folder called
+    /// Users/Volumes anywhere else is an ordinary stop container and must not also discard its child.
+    private static func videoParents<S: StringProtocol>(_ parents: ArraySlice<S>, localAbsolute: Bool) -> [String] {
+        var content = parents
+        if localAbsolute {
+            if let first = content.first, first == "/" { content = content.dropFirst() }
+            var root = content
+            if root.first?.lowercased() == "system", root.dropFirst().first?.lowercased() == "volumes",
+               root.dropFirst(2).first?.lowercased() == "data" {
+                root = root.dropFirst(3) // macOS data-volume spelling of the same home/mount roots
+            }
+            if let first = root.first?.lowercased(), first == "users" || first == "volumes" {
+                content = root.dropFirst(2)
+            }
         }
-        let effectiveParents = sanitizedParents(from: parents, stripHomeOrVolumeRoot: true)
+        return content.suffix(maximumParentDepth).map { String($0) }
+    }
+
+    private static func parse<S: StringProtocol>(name: String, isFolder: Bool, parentComponents: ArraySlice<S>,
+                                                 localAbsolute: Bool, maxYear: Int) -> ParsedMediaTitle {
+        if !isFolder, isAudioFileName(name) {
+            // Audio's frozen two-label context predates the video root and folder rules.
+            return MediaTitleParserAudio061.parse(name: name, isFolder: false,
+                                                  parents: parentComponents.suffix(2).map { String($0) }, maxYear: maxYear)
+        }
+        return parseVideo(name: name, isFolder: isFolder,
+                          effectiveParents: videoParents(parentComponents, localAbsolute: localAbsolute), maxYear: maxYear)
+    }
+
+    private static func parseVideo(name: String, isFolder: Bool, effectiveParents: [String], maxYear: Int) -> ParsedMediaTitle {
         let parentHasSeriesOrSeason: Bool = {
             guard !isFolder else { return false }
             for rawFolder in effectiveParents.reversed() {
@@ -154,6 +170,7 @@ public enum MediaTitleParser {
             return false
         }()
         var result: ParsedMediaTitle
+        var quotedContext: QuotedOrdinalContext?
         if !isFolder, parentHasSeriesOrSeason, let bareEpisode = bareNumericEpisode(from: name, maxYear: maxYear) {
             result = ParsedMediaTitle()
             result.episode = bareEpisode
@@ -163,11 +180,17 @@ public enum MediaTitleParser {
             result.fractionalEpisode = bareFraction
             result.kind = .special
         } else {
-            result = parseLeaf(name, isFolder: isFolder, parentHasSeason: parentHasSeriesOrSeason, maxYear: maxYear)
+            let parsed = parseLeafWithContext(name, isFolder: isFolder, parentHasSeason: parentHasSeriesOrSeason, maxYear: maxYear)
+            result = parsed.result
+            quotedContext = parsed.quotedContext
             // A hash-like or generic stem ("a1b2c3d4e5f6", "video") says nothing; the caller shows the raw name.
-            if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) { result.title = ""; result.alternateTitle = nil }
+            if !isFolder, result.kind == .unknown, !result.title.isEmpty, isUnusableStem(result.title) {
+                result.title = ""
+                result.alternateTitle = nil
+                quotedContext?.unsplitTitle = ""
+            }
         }
-        applyContext(to: &result, leafName: name, isFolder: isFolder, parents: effectiveParents, maxYear: maxYear)
+        applyContext(to: &result, quotedContext: quotedContext, leafName: name, isFolder: isFolder, parents: effectiveParents, maxYear: maxYear)
         finalizeKind(&result, isFolder: isFolder)
         return result
     }
@@ -581,7 +604,8 @@ public enum MediaTitleParser {
                 return s
             }
         }
-        for folder in parts.dropLast().reversed().prefix(maximumParentDepth) {
+        let parents = videoParents(parts.dropLast(), localAbsolute: url.isFileURL)
+        for folder in parents.reversed() {
             if let folderSeason = seasonNumber(ofFolderName: folder) {
                 return folderSeason > 0 ? folderSeason : nil
             }
@@ -631,24 +655,465 @@ public enum MediaTitleParser {
         var viaDash = false
     }
 
-    private static let mediaExtensions: Set<String> = [
-        "mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "rmvb", "rm",
-        "3gp", "ogv", "vob", "iso", "divx", "asf", "mka", "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "strm"
+    // Suffix removal uses the exact 0.6.1 vocabulary; audio routing above is deliberately separate.
+    private static let mediaExtensions = MediaTitleParserAudio061.mediaExtensions
+
+    private struct QuotedOrdinalContext {
+        var ordinal: Int
+        var unsplitTitle: String
+    }
+
+    /// True when a file name matches the leading quoted-list-ordinal shape (`01｜“晴空物语”.mkv`).
+    public static func hasQuotedListOrdinal(_ rawName: String) -> Bool {
+        guard !isAudioFileName(rawName),
+              let extracted = extractQuotedListOrdinal(from: stripMediaExtension(rawName)) else {
+            return false
+        }
+        return parseDeviceName(extracted.cleaned) == nil
+    }
+
+    private static let quotedOrdinalPairs: [Character: Character] = [
+        "\u{201C}": "\u{201D}",
+        "\"": "\"",
+        "\u{2018}": "\u{2019}",
+        "\u{300C}": "\u{300D}",  // l10n-ignore: file name vocabulary
+        "\u{300E}": "\u{300F}",  // l10n-ignore: file name vocabulary
+        "\u{300A}": "\u{300B}",  // l10n-ignore: file name vocabulary
     ]
 
+    private static let nonCornerQuotedPairs: [(Character, Character)] = [
+        ("\u{201C}", "\u{201D}"),
+        ("\"", "\""),
+        ("\u{2018}", "\u{2019}"),
+        ("\u{300A}", "\u{300B}"),  // l10n-ignore: file name vocabulary
+    ]
+
+    private static let cornerBracketPairs: [(Character, Character)] = [
+        ("\u{300C}", "\u{300D}"),  // l10n-ignore: file name vocabulary
+        ("\u{300E}", "\u{300F}"),  // l10n-ignore: file name vocabulary
+    ]
+
+    private static func asciiOrFullWidthDigit(_ ch: Character) -> Int? {
+        guard ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value else { return nil }
+        if (0x0030...0x0039).contains(v) { return Int(v - 0x0030) }
+        if (0xFF10...0xFF19).contains(v) { return Int(v - 0xFF10) }
+        return nil
+    }
+
+    private static func isIntraWordApostrophe(at idx: Int, in chars: [Character]) -> Bool {
+        guard chars[idx] == "\u{2019}", idx > 0, idx + 1 < chars.count else { return false }
+        guard isLatinLetter(chars[idx - 1]), isLatinLetter(chars[idx + 1]) else { return false }
+        var end = idx + 1
+        while end < chars.count, isLatinLetter(chars[end]) { end += 1 }
+        // A word-final suffix (`Harbor’s`, `Don’t`, `we’re`); otherwise the mark closes a quote (`‘Sky Tale’Remastered`).
+        let suffix = String(chars[(idx + 1)..<end]).lowercased()
+        guard apostropheSuffixes.contains(suffix) else { return false }
+        return end >= chars.count || !chars[end].isLetter
+    }
+
+    private static let apostropheSuffixes: Set<String> = ["s", "t", "re", "ve", "ll", "d", "m"]
+
+    /// A letter of the Latin script (basic Latin, Latin-1 Supplement and Latin Extended-A/B letters).
+    private static func isLatinLetter(_ ch: Character) -> Bool {
+        guard ch.isLetter, let v = ch.unicodeScalars.first?.value else { return false }
+        return (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) || ((0xC0...0x24F).contains(v) && v != 0xD7 && v != 0xF7)
+    }
+
+    private static func isTechnicalCornerBracketInterior(_ interior: Substring, maxYear: Int) -> Bool {
+        guard !interior.contains(where: { "\u{300C}\u{300D}\u{300E}\u{300F}".contains($0) }) else { return false }  // l10n-ignore: file name vocabulary
+        let text = normalise(String(interior))
+        guard !text.isEmpty, text.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        let pieces = flatSplit(text).map(\.0)
+        guard !pieces.isEmpty else { return false }
+        for piece in pieces {
+            if isBracketTechnicalWord(piece, maxYear: maxYear) { continue }
+            let subparts = piece.split(whereSeparator: { "/|&,、".contains($0) }).map(String.init)  // l10n-ignore: file name vocabulary
+            guard subparts.count > 1, subparts.allSatisfy({ isBracketTechnicalWord($0, maxYear: maxYear) }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Rejects additional quoted phrases in a quoted-ordinal tail, while exempting different-kind
+    /// CJK corner-bracket groups (`「…」` / `『…』`) whose interior consists purely of technical/subtitle tags
+    /// (rewriting exempted groups to `[…]` so `parseLeaf` treats them as bracketed metadata tags).
+    private static func validateAndRewriteQuotedTail(_ tail: String, maxYear: Int) -> String? {
+        guard !tail.isEmpty else { return tail }
+        for (open, close) in nonCornerQuotedPairs {
+            if let openIdx = tail.firstIndex(of: open),
+               tail[tail.index(after: openIdx)...].contains(close) {
+                return nil
+            }
+        }
+        var current = tail
+        for (open, close) in cornerBracketPairs {
+            var rewritten = ""
+            rewritten.reserveCapacity(current.count)
+            var cursor = current.startIndex
+            while cursor < current.endIndex {
+                guard let openIdx = current[cursor...].firstIndex(of: open) else {
+                    rewritten.append(contentsOf: current[cursor...])
+                    break
+                }
+                let afterOpen = current.index(after: openIdx)
+                guard let closeIdx = current[afterOpen...].firstIndex(of: close) else {
+                    rewritten.append(contentsOf: current[cursor...])
+                    break
+                }
+                let interior = current[afterOpen..<closeIdx]
+                guard isTechnicalCornerBracketInterior(interior, maxYear: maxYear) else {
+                    return nil
+                }
+                rewritten.append(contentsOf: current[cursor..<openIdx])
+                rewritten.append("[")
+                rewritten.append(contentsOf: interior)
+                rewritten.append("]")
+                cursor = current.index(after: closeIdx)
+            }
+            current = rewritten
+        }
+        return current
+    }
+
+    /// Parses a leading `NN｜“Title”` (1–3 ASCII/full-width positive digits + `|`/`｜` + one required quote pair)
+    /// from a file stem, removing only the ordinal prefix, bar, and that single pair of quotes.
+    static func extractQuotedListOrdinal(from stem: String, maxYear: Int = defaultMaxYear()) -> (ordinal: Int, inner: String, cleaned: String)? {
+        let chars = Array(stem)
+        var i = 0
+        while i < chars.count, chars[i].isWhitespace { i += 1 }
+        let digitStart = i
+        var ordinal = 0
+        while i < chars.count, let digit = asciiOrFullWidthDigit(chars[i]) {
+            ordinal = ordinal * 10 + digit
+            i += 1
+            if i - digitStart > 3 { return nil }
+        }
+        let digitCount = i - digitStart
+        guard (1...3).contains(digitCount), ordinal > 0 else { return nil }
+
+        while i < chars.count, chars[i].isWhitespace { i += 1 }
+        guard i < chars.count, chars[i] == "|" || chars[i] == "\u{FF5C}" else { return nil }  // l10n-ignore: file name vocabulary
+        i += 1
+        while i < chars.count, chars[i].isWhitespace { i += 1 }
+        guard i < chars.count, let closeQuote = quotedOrdinalPairs[chars[i]] else { return nil }
+        let openQuote = chars[i]
+        let innerStart = i + 1
+        guard innerStart < chars.count,
+              let closeIndex = (innerStart..<chars.count).first(where: { idx in
+                  guard chars[idx] == closeQuote else { return false }
+                  if openQuote == "\u{2018}", isIntraWordApostrophe(at: idx, in: chars) {
+                      return false
+                  }
+                  return true
+              }) else { return nil }
+
+        let innerSlice = chars[innerStart..<closeIndex]
+        // Reject empty/whitespace-only inner text and nested same-kind opening quotes.
+        guard !innerSlice.isEmpty, !innerSlice.allSatisfy(\.isWhitespace) else { return nil }
+        if openQuote != closeQuote, innerSlice.contains(openQuote) { return nil }
+
+        // Reject extra same-kind quotes or additional quoted pairs in the tail (e.g. `01｜"A" and "B"`),
+        // allowing intra-word typographic apostrophes (`Director’s`) when paired with `‘…’`.
+        // Same-kind corner brackets in the tail (`「Title」「1080p」`) are judged by `validateAndRewriteQuotedTail`.
+        let sameKindCornerTail = openQuote == "\u{300C}" || openQuote == "\u{300E}"  // l10n-ignore: file name vocabulary
+        for idx in (closeIndex + 1)..<chars.count {
+            let ch = chars[idx]
+            if sameKindCornerTail, ch == openQuote || ch == closeQuote { continue }
+            if ch == openQuote { return nil }
+            if ch == closeQuote {
+                if openQuote == "\u{2018}", isIntraWordApostrophe(at: idx, in: chars) {
+                    continue
+                }
+                return nil
+            }
+        }
+        let rawTail = String(chars[(closeIndex + 1)...])
+        guard let tail = validateAndRewriteQuotedTail(rawTail, maxYear: maxYear) else { return nil }
+        // A same-kind bracket that was not part of a technical tag (stray or unmatched) keeps the name rejected.
+        if sameKindCornerTail, tail.contains(openQuote) || tail.contains(closeQuote) { return nil }
+
+        let inner = String(innerSlice)
+        if tail.isEmpty {
+            return (ordinal, inner, inner)
+        }
+        let cleaned = tail.first?.isWhitespace == true ? "\(inner)\(tail)" : "\(inner) \(tail)"
+        return (ordinal, inner, cleaned)
+    }
+
+    private struct LeadingChineseEpisodeSeasonMatch {
+        var titleTokens: [Token]
+        var year: Int?
+        var season: Int
+        var episode: Int
+        var remainderStartIndex: Int
+        var detachedRemainderToken: Token?
+        var hasReleaseGroup = false
+    }
+
+    private static func parseRepeatedEpisodeToken(
+        _ token: Token,
+        expectedEpisode: Int,
+        nextToken: Token?
+    ) -> (matched: Bool, detachedToken: Token?) {
+        guard token.bracket == nil else { return (false, nil) }
+        let text = token.text
+        if (1...4).contains(text.count),
+           text.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let repeated = Int(text),
+           repeated == expectedEpisode {
+            return (true, nil)
+        }
+        // Attached subtitle or tag after repeated episode number (`01-开端`, `01:开端`, `01：开端`, `01—开端`, `01-1080p`).
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count, chars[i].isASCII && chars[i].isNumber {
+            i += 1
+            if i > 4 { return (false, nil) }
+        }
+        guard (1...4).contains(i), i < chars.count,
+              let repeated = Int(String(chars[..<i])),
+              repeated == expectedEpisode else {
+            return (false, nil)
+        }
+        let sep = chars[i]
+        guard sep == "-" || sep == ":" || sep == "：" || sep == "\u{E000}" else { return (false, nil) }  // l10n-ignore: file name vocabulary
+        let remainder = String(chars[(i + 1)...])
+        if remainder.isEmpty {
+            // `normalise` turns `01：Harbor` into `01: Harbor` (trailing colon on the episode token).
+            if sep == ":", let nextToken, nextToken.bracket == nil {
+                if noiseLevel(nextToken.text) != .none {
+                    return (true, nil)
+                }
+                let nextRange = NSRange(nextToken.text.startIndex..., in: nextToken.text)
+                if let first = nextToken.text.first, !(first.isASCII && first.isNumber),
+                   episodeOnlyRegex.firstMatch(in: nextToken.text, range: nextRange) == nil,
+                   episodeFractionalOnlyRegex.firstMatch(in: nextToken.text, range: nextRange) == nil {
+                    return (true, nil)
+                }
+            }
+            return (false, nil)
+        }
+        if noiseLevel(remainder) == .none {
+            // Reject episode ranges (`01-02`, `01-2`, `01-E02`) while allowing technical tags like `01-1080p`.
+            if let first = remainder.first, first.isASCII && first.isNumber {
+                return (false, nil)
+            }
+            let remRange = NSRange(remainder.startIndex..., in: remainder)
+            if episodeOnlyRegex.firstMatch(in: remainder, range: remRange) != nil
+                || episodeFractionalOnlyRegex.firstMatch(in: remainder, range: remRange) != nil {
+                return (false, nil)
+            }
+        }
+        return (true, Token(text: remainder, bracket: nil, group: -1, dotBefore: false))
+    }
+
+    /// Matches the `第NN集 Title 第N季 NN [Subtitle]` shape ONLY when all required parts are present:
+    /// a leading single-episode `第NN集` token, non-empty title tokens, a later `第N季` token (Chinese or Arabic),
+    /// and the same episode number `NN` repeated immediately after `第N季`.
+    private static func matchLeadingChineseEpisodeSeason(
+        _ tokens: [Token],
+        isFolder: Bool,
+        hasGroup: Bool,
+        hasSeriesContext: Bool,
+        maxYear: Int
+    ) -> LeadingChineseEpisodeSeasonMatch? {
+        guard !isFolder, tokens.count >= 4 else { return nil }
+        let first = tokens[0]
+        guard first.bracket == nil else { return nil }
+        let firstRange = NSRange(first.text.startIndex..., in: first.text)
+        guard let epMatch = chineseEpisodeRegex.firstMatch(in: first.text, range: firstRange),
+              group(epMatch, 2, first.text) == nil,
+              let leadingEpisode = group(epMatch, 1, first.text).flatMap(number) else {
+            return nil
+        }
+
+        // Find the first unbracketed `第N季` (single token or spaced `第 N 季`) after index 0.
+        var seasonIndex: Int?
+        var seasonConsumed = 0
+        var seasonValue = 0
+        var i = 1
+        while i < tokens.count {
+            let tok = tokens[i]
+            if tok.bracket == nil {
+                let range = NSRange(tok.text.startIndex..., in: tok.text)
+                if let m = chineseSeasonRegex.firstMatch(in: tok.text, range: range),
+                   let s = group(m, 1, tok.text).flatMap(number), (0...99).contains(s) {
+                    seasonIndex = i
+                    seasonConsumed = 1
+                    seasonValue = s
+                    break
+                }
+                if tok.text == "第", i + 2 < tokens.count,  // l10n-ignore: file name vocabulary
+                   tokens[i + 1].bracket == nil, tokens[i + 2].bracket == nil,
+                   tokens[i + 2].text == "季",  // l10n-ignore: file name vocabulary
+                   let s = number(tokens[i + 1].text), (0...99).contains(s) {
+                    seasonIndex = i
+                    seasonConsumed = 3
+                    seasonValue = s
+                    break
+                }
+            }
+            i += 1
+        }
+        guard let seasonIndex, seasonIndex >= 2 else { return nil }
+
+        let repeatIndex = seasonIndex + seasonConsumed
+        guard repeatIndex < tokens.count else { return nil }
+        let repeatToken = tokens[repeatIndex]
+        let nextAfterRepeat = repeatIndex + 1 < tokens.count ? tokens[repeatIndex + 1] : nil
+        let repeatParsed = parseRepeatedEpisodeToken(
+            repeatToken,
+            expectedEpisode: leadingEpisode,
+            nextToken: nextAfterRepeat
+        )
+        guard repeatParsed.matched else { return nil }
+
+        // Extract title tokens (and an optional year) between `第NN集` and `第N季`,
+        // mirroring `parseLeaf`'s exact title-stop rules and rejecting any conflicting non-tailOnly marker.
+        let span = Array(tokens[1..<seasonIndex])
+        var titleTokens: [Token] = []
+        var titleDone = false
+        var extractedYear: Int?
+        var droppedReleaseGroup = false
+        func spanMarkerAt(_ idx: Int) -> Marker? {
+            classify(span, idx, titleEmpty: titleTokens.isEmpty, isFolder: false,
+                     hasGroup: hasGroup, hasSeriesContext: hasSeriesContext, maxYear: maxYear)
+        }
+        func spanTagLike(_ idx: Int) -> Bool {
+            // `tokens[seasonIndex]` is the `第N季` marker immediately following `span`.
+            if idx == span.count { return true }
+            guard idx < span.count else { return false }
+            return noiseLevel(span[idx].text) != .none || spanMarkerAt(idx) != nil
+        }
+
+        var k = 0
+        while k < span.count {
+            let tok = span[k]
+            if !titleDone {
+                if titleTokens.isEmpty, tok.bracket != nil {
+                    let grp = span[k...].prefix { $0.group == tok.group }
+                    if let marker = spanMarkerAt(k), !marker.tailOnly {
+                        return nil
+                    }
+                    let words = grp.map(\.text)
+                    if grp.count == 1, let y = bareYear(words[0], maxYear: maxYear) {
+                        extractedYear = y
+                        k += 1
+                        continue
+                    }
+                    // A `[…]` / `{…}` group before any title word, with more words after it, is a release group
+                    // (as the leading group of an ordinary name is), never the title.
+                    if tok.bracket == "[" || tok.bracket == "{", k + grp.count < span.count,
+                       span[k + grp.count].bracket == nil, titleLike(words) {
+                        droppedReleaseGroup = true
+                        k += grp.count
+                        continue
+                    }
+                    if titleLike(words), spanMarkerAt(k) == nil {
+                        for var item in grp { item.bracket = nil; item.group = -1; titleTokens.append(item) }
+                        k += grp.count
+                        continue
+                    }
+                    k += grp.count
+                    continue
+                }
+                if tok.bracket == nil || !titleTokens.isEmpty {
+                    var stops = false
+                    if tok.bracket != nil {
+                        stops = true
+                    } else if let marker = spanMarkerAt(k), !marker.tailOnly {
+                        return nil
+                    } else if bareYearQualifies(span, k, titleTokens: titleTokens, hasYear: extractedYear != nil, maxYear: maxYear, tagLike: spanTagLike) {
+                        stops = true
+                    } else {
+                        switch noiseLevel(tok.text) {
+                        case .strong:
+                            stops = !(titleTokens.isEmpty && isCJKTag(tok.text))
+                        case .weak:
+                            stops = !titleTokens.isEmpty && (k + 1 >= span.count || spanTagLike(k + 1))
+                        case .ultraWeak:
+                            stops = !titleTokens.isEmpty && k + 1 < span.count && noiseLevel(span[k + 1].text) == .strong
+                        case .none:
+                            stops = false
+                        }
+                    }
+                    if !stops {
+                        titleTokens.append(tok)
+                        k += 1
+                        continue
+                    }
+                    titleDone = true
+                }
+            }
+
+            if tok.bracket != nil {
+                let grp = span[k...].prefix { $0.group == tok.group }
+                if let marker = spanMarkerAt(k), !marker.tailOnly {
+                    return nil
+                }
+                if grp.count == 1, let only = grp.first, extractedYear == nil, let y = bareYear(only.text, maxYear: maxYear) {
+                    extractedYear = y
+                }
+                k += grp.count
+                continue
+            }
+            if let marker = spanMarkerAt(k) {
+                if !marker.tailOnly { return nil }
+                k += max(1, marker.consumed)
+                continue
+            }
+            if extractedYear == nil, let y = bareYear(tok.text, maxYear: maxYear),
+               (tok.dotBefore || spanTagLike(k + 1) || k + 1 >= span.count
+                || (k + 1 < span.count && languageTags.contains(span[k + 1].text.lowercased()))) {
+                extractedYear = y
+                k += 1
+                continue
+            }
+            k += 1
+        }
+        while let last = titleTokens.last, isDash(last.text) { titleTokens.removeLast() }
+        while let firstTitle = titleTokens.first, isDash(firstTitle.text) { titleTokens.removeFirst() }
+        guard !titleTokens.isEmpty else { return nil }
+
+        return LeadingChineseEpisodeSeasonMatch(
+            titleTokens: titleTokens,
+            year: extractedYear,
+            season: seasonValue,
+            episode: leadingEpisode,
+            remainderStartIndex: repeatIndex + 1,
+            detachedRemainderToken: repeatParsed.detachedToken,
+            hasReleaseGroup: droppedReleaseGroup
+        )
+    }
+
     private static func parseLeaf(_ rawName: String, isFolder: Bool, parentHasSeason: Bool = false, maxYear: Int) -> ParsedMediaTitle {
+        parseLeafWithContext(rawName, isFolder: isFolder, parentHasSeason: parentHasSeason, maxYear: maxYear).result
+    }
+
+    private static func parseLeafWithContext(
+        _ rawName: String,
+        isFolder: Bool,
+        parentHasSeason: Bool = false,
+        maxYear: Int
+    ) -> (result: ParsedMediaTitle, quotedContext: QuotedOrdinalContext?) {
         // File names are at most 255 bytes; anything longer is not a name worth reading in full.
         var name = String(rawName.prefix(512))
         if isFolder, let role = UnitRoleWord.classify(name), role != .specials {
             var roleResult = ParsedMediaTitle()
             roleResult.title = trimFolderName(name)
-            return roleResult
+            return (roleResult, nil)
         }
         if !isFolder, let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].count <= 5,
            mediaExtensions.contains(name[name.index(after: dot)...].lowercased()) {
             name = String(name[..<dot])
         }
-        if let special = parseDeviceName(name) { return special }
+        var quotedListOrdinal: Int?
+        if !isFolder, let extracted = extractQuotedListOrdinal(from: name, maxYear: maxYear) {
+            quotedListOrdinal = extracted.ordinal
+            name = extracted.cleaned
+        }
+        if let special = parseDeviceName(name) { return (special, nil) }
 
         var work = Work()
         var text = normalise(name)
@@ -688,7 +1153,8 @@ public enum MediaTitleParser {
             bracketed.providerIDs = work.result.providerIDs
             if isExtra { bracketed.kind = .extra }
             else if bracketed.season == 0 { bracketed.kind = .special }
-            return bracketed
+            let quotedContext = quotedListOrdinal.map { QuotedOrdinalContext(ordinal: $0, unsplitTitle: "") }
+            return (bracketed, quotedContext)
         }
         var leadingYear: Int?
 
@@ -722,6 +1188,25 @@ public enum MediaTitleParser {
         var index = 0
 
         let hasSeriesContext = parentHasSeason || tokensHaveSeriesContext(tokens)
+        if let matched = matchLeadingChineseEpisodeSeason(
+            tokens,
+            isFolder: isFolder,
+            hasGroup: work.result.hasReleaseGroup,
+            hasSeriesContext: hasSeriesContext,
+            maxYear: maxYear
+        ) {
+            titleTokens = matched.titleTokens
+            if let year = matched.year, work.result.year == nil { work.result.year = year }
+            work.result.season = matched.season
+            work.result.episode = matched.episode
+            if matched.hasReleaseGroup { work.result.hasReleaseGroup = true }
+            titleDone = true
+            collecting = true
+            if let detached = matched.detachedRemainderToken {
+                tokens.insert(detached, at: matched.remainderStartIndex)
+            }
+            index = matched.remainderStartIndex
+        }
         func markerAt(_ i: Int) -> Marker? {
             classify(tokens, i, titleEmpty: titleTokens.isEmpty, isFolder: isFolder, hasGroup: work.result.hasReleaseGroup,
                      hasSeriesContext: hasSeriesContext || work.result.season != nil, maxYear: maxYear)
@@ -812,7 +1297,7 @@ public enum MediaTitleParser {
                 index += 1
                 continue
             }
-            if index + 1 < tokens.count, ["director's", "directors"].contains(token.text.lowercased()), tokens[index + 1].text.lowercased() == "cut" {
+            if index + 1 < tokens.count, ["director's", "director\u{2019}s", "directors"].contains(token.text.lowercased()), tokens[index + 1].text.lowercased() == "cut" {
                 if work.result.edition == nil { work.result.edition = token.text + " " + tokens[index + 1].text }
                 collecting = false
                 index += 2
@@ -844,6 +1329,7 @@ public enum MediaTitleParser {
         var words = titleTokens
         while let last = words.last, isDash(last.text) { words.removeLast() }
         while let first = words.first, isDash(first.text) { words.removeFirst() }
+        let unsplitTitle = joinTitle(words)
         let (primary, alternate) = splitTitles(words)
         work.result.title = primary
         work.result.alternateTitle = alternate
@@ -857,7 +1343,11 @@ public enum MediaTitleParser {
         if work.recap || (result.season == 0) || result.fractionalEpisode != nil { if result.kind != .extra { result.kind = .special } }
         if result.hasReleaseGroup, result.episode != nil || result.kind == .special || result.kind == .extra { result.animeHint = true }
         result.animeNumbered = work.viaDash
-        return result
+        if let quotedListOrdinal, result.episode == nil, result.fractionalEpisode == nil {
+            result.listOrdinal = quotedListOrdinal
+        }
+        let quotedContext = quotedListOrdinal.map { QuotedOrdinalContext(ordinal: $0, unsplitTitle: unsplitTitle) }
+        return (result, quotedContext)
     }
 
     // MARK: Fully bracketed episode leaves
@@ -1790,7 +2280,7 @@ public enum MediaTitleParser {
             if text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
                 return Marker(consumed: 1, episodic: false) { work in work.result.airDate = text }
             }
-            if ["director's", "directors"].contains(lower), let next, next.text.lowercased() == "cut" {
+            if ["director's", "director\u{2019}s", "directors"].contains(lower), let next, next.text.lowercased() == "cut" {
                 let edition = text + " " + next.text
                 return Marker(consumed: 2) { work in if work.result.edition == nil { work.result.edition = edition } }
             }
@@ -1957,7 +2447,14 @@ public enum MediaTitleParser {
         case titled(ParsedMediaTitle)
     }
 
-    private static func applyContext(to result: inout ParsedMediaTitle, leafName: String, isFolder: Bool, parents: [String], maxYear: Int) {
+    private static func applyContext(
+        to result: inout ParsedMediaTitle,
+        quotedContext: QuotedOrdinalContext?,
+        leafName: String,
+        isFolder: Bool,
+        parents: [String],
+        maxYear: Int
+    ) {
         guard result.kind != .homeVideo, result.kind != .recording else { return }
 
         // Walk upward from nearest folder to farthest (at most 4 levels), stopping at generic/root containers.
@@ -1970,20 +2467,16 @@ public enum MediaTitleParser {
         var firstContentFromStop = false
         var secondContent: ParsedMediaTitle?
 
-        walk: for idx in stride(from: parents.count - 1, through: 0, by: -1) {
-            if idx > 0 {
-                let above = trimAndFoldFolderName(parents[idx - 1]).lowercased()
-                if above == "users" || above == "volumes" { break walk }
-            }
-            switch classifyAncestorFolder(parents[idx], maxYear: maxYear) {
+        walk: for folder in parents.reversed() {
+            switch classifyAncestorFolder(folder, maxYear: maxYear) {
             case .stop:
                 // S8: a generic-named folder directly above a season folder (e.g. `TV/Show/Season 02/E05.mkv`)
                 // still supplies the series name for weak/empty leaves, while remaining a stop beyond it.
                 if seasonBeforeFirstContent, firstContent == nil {
-                    let parsedStop = parseLeaf(trimFolderName(parents[idx]), isFolder: true, maxYear: maxYear)
+                    let parsedStop = parseLeaf(trimFolderName(folder), isFolder: true, maxYear: maxYear)
                     if !parsedStop.title.isEmpty {
                         firstContent = .titled(parsedStop)
-                        firstContentRawFolder = parents[idx]
+                        firstContentRawFolder = folder
                         firstContentFromStop = true
                     }
                 }
@@ -1997,19 +2490,19 @@ public enum MediaTitleParser {
             case .films:
                 if firstContent == nil {
                     filmsBeforeFirstContent = true
-                    if firstFilmsFolder == nil { firstFilmsFolder = parents[idx] }
+                    if firstFilmsFolder == nil { firstFilmsFolder = folder }
                 }
             case .ancillary, .qualityOnly:
                 break
             case .weakUnit(let unit):
                 if firstContent == nil {
                     firstContent = .weakUnit(unit)
-                    firstContentRawFolder = parents[idx]
+                    firstContentRawFolder = folder
                 }
             case .titled(let parsedFolder):
                 if firstContent == nil {
                     firstContent = .titled(parsedFolder)
-                    firstContentRawFolder = parents[idx]
+                    firstContentRawFolder = folder
                 } else if secondContent == nil {
                     secondContent = parsedFolder
                     break walk
@@ -2043,6 +2536,7 @@ public enum MediaTitleParser {
             if seasonNumber(ofFolderName: trimmedLeaf, maxYear: maxYear) != nil {
                 if let s = seasonNumber(ofFolderName: trimmedLeaf, maxYear: maxYear) {
                     result.season = s
+                    result.seasonFromFolder = s > 0
                     if s == 0 { result.kind = .special }
                 }
                 if case .titled(let enclosing)? = firstContent {
@@ -2067,14 +2561,43 @@ public enum MediaTitleParser {
             return
         }
 
+        let hasQuotedOrdinal = quotedContext != nil
+        // A folder that cannot be a work title (empty, or only a year) does not adopt a quoted-ordinal file:
+        // the file stays a bare file whose quoted text is the title.
+        if hasQuotedOrdinal, case .titled(let folder)? = firstContent,
+           folder.title.isEmpty || bareYear(folder.title, maxYear: maxYear) != nil {
+            firstContent = nil
+            secondContent = nil
+        }
         let leafHasStandaloneYearOnly = result.title.isEmpty && result.year != nil && result.episode == nil && result.season == nil && result.fractionalEpisode == nil
         let leafIsWeak = (result.title.isEmpty && !leafHasStandaloneYearOnly)
             || (result.year == nil && isOpaqueLeafTitle(result.title, maxYear: maxYear))
+            || hasQuotedOrdinal
+
+        func promoteQuotedOrdinalToEpisode() {
+            guard let quoted = quotedContext else { return }
+            if result.episodeTitle == nil, !quoted.unsplitTitle.isEmpty {
+                result.episodeTitle = quoted.unsplitTitle
+            }
+            if result.episode == nil, result.fractionalEpisode == nil {
+                result.episode = quoted.ordinal
+            }
+            result.listOrdinal = nil
+            result.title = ""
+            result.alternateTitle = nil
+            result.year = nil
+            result.yearCandidate = nil
+        }
 
         // Case A: File inside a season or specials folder (possibly via a transparent quality folder).
         if seasonBeforeFirstContent, let folderSeason {
-            if result.season == nil { result.season = folderSeason }
-            if result.episode == nil, result.airDate == nil, !result.title.isEmpty, result.kind == .movie || result.kind == .unknown {
+            if result.season == nil {
+                result.season = folderSeason
+                result.seasonFromFolder = folderSeason > 0
+            }
+            if hasQuotedOrdinal {
+                promoteQuotedOrdinalToEpisode()
+            } else if result.episode == nil, result.airDate == nil, !result.title.isEmpty, result.kind == .movie || result.kind == .unknown {
                 if result.episodeTitle == nil { result.episodeTitle = result.title }
                 result.title = ""
                 result.alternateTitle = nil
@@ -2136,8 +2659,10 @@ public enum MediaTitleParser {
         if case .weakUnit(let unit)? = firstContent {
             if let enclosing = secondContent, leafIsWeak,
                let identity = unitCompositeIdentity(enclosingTitle: enclosing.title, enclosingYear: enclosing.year, subfolderName: firstContentRawFolder ?? unit, maxYear: maxYear) {
-                if result.episode == nil, result.fractionalEpisode == nil,
-                   let bareEp = bareWeakUnitEpisode(from: leafName) {
+                if hasQuotedOrdinal {
+                    promoteQuotedOrdinalToEpisode()
+                } else if result.episode == nil, result.fractionalEpisode == nil,
+                          let bareEp = bareWeakUnitEpisode(from: leafName) {
                     result.episode = bareEp
                 }
                 applyUnitComposite(identity, enclosing: enclosing)
@@ -2148,10 +2673,16 @@ public enum MediaTitleParser {
         // Case D: Titled folder above the file (season pack, dated folder, role-word folder, or named subfolder — D1.5, S1, A3).
         guard case .titled(let nearestFolder)? = firstContent else { return }
         if let nearestSeason = nearestFolder.season, (0...99).contains(nearestSeason) {
-            if result.season == nil { result.season = nearestSeason }
+            if result.season == nil {
+                result.season = nearestSeason
+                result.seasonFromFolder = nearestSeason > 0
+            }
             if nearestSeason == 0 { result.kind = .special }
         }
         if leafIsWeak {
+            if hasQuotedOrdinal {
+                promoteQuotedOrdinalToEpisode()
+            }
             let rawSub = firstContentRawFolder ?? nearestFolder.title
             let isNonSpecialRole = UnitRoleWord.classify(rawSub).map { $0 != .specials } ?? false
             if nearestFolder.year == nil, nearestFolder.season == nil, let enclosing = secondContent,
@@ -2232,7 +2763,7 @@ public enum MediaTitleParser {
     private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
     private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
     private static let crcRegex = rx(#"^(?=.*[A-F])(?=.*\d)[0-9A-F]{8}$"#, [])
-    private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*)$"#)
+    private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*+)$"#)
     private static let seasonOnlyRegex = rx(#"^(?:s|season)(\d{1,2})$"#)
     private static let seasonRangeRegex = rx(#"^s(\d{1,2})-s?(\d{1,2})$"#)
     private static let crossRegex = rx(#"^(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?$"#)

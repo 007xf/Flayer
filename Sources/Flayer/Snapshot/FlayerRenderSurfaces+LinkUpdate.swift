@@ -14,8 +14,9 @@ extension FlayerRenderSurfaces {
                             transport: { _, _ in throw FlayerUpdateChecker.Failure.offline })
     }
 
+    private static let fixtureTag = "v9.0.0"
     static let fixtureRelease: FlayerUpdateChecker.Release = FlayerUpdateChecker.Release(
-        version: "v0.3.2", pageURL: URL(string: "https://example.invalid/Flayer/releases/tag/v0.3.2")!,
+        version: fixtureTag, pageURL: URL(string: "https://example.invalid/Flayer/releases/tag/\(fixtureTag)")!,
         publishedAt: Date(timeIntervalSince1970: 1_767_225_600),
         notes: "## What is new\n- The link prompt names where an address came from.\n- Checking for updates from the app menu.\n- Faster opening of large libraries.\n- Smaller fixes.\n- A fifth line that is not shown.")!
 

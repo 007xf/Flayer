@@ -106,6 +106,23 @@ struct WebDAVClientTests {
                      downloadDirectory: { directory ?? FileManager.default.temporaryDirectory.appendingPathComponent("flayer-unused") })
     }
 
+    @Test func coreIO207DirectChildrenOnlyAndRootReadability() async throws {
+        let dav = client()
+        let folder = URL(string: "https://dav.example.com/dav/here/")!
+        let rejected = "<D:response><D:href>/dav/here/no.mkv</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response>"
+        let live = row("/dav/here/yes.mkv", size: 3)
+        let mixed = multistatus([row("/dav/here/", folder: true), rejected, live, live,
+                                row("/dav/else/near.mkv"), row("/dav/here/sub/deep.mkv")])
+        DriveStubProtocol.install { _ in .init(status: 207, body: Data(mixed.utf8)) }
+        #expect(try await dav.list(folder).map(\.name) == ["yes.mkv"])
+        DriveStubProtocol.install { _ in .init(status: 207, body: Data(multistatus([row("/dav/", folder: true)]).utf8)) }
+        try await dav.ping()
+        let deniedRoot = multistatus(["<D:response><D:href>/dav/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response>"])
+        DriveStubProtocol.install { _ in .init(status: 207, body: Data(deniedRoot.utf8)) }
+        await #expect(throws: FlayerError.self) { try await dav.ping() }
+        await #expect(throws: FlayerError.self) { try await dav.list(URL(string: "https://dav.example.com/dav/")!) }
+    }
+
     @Test func multistatusParsesEveryPrefixStyle() throws {
         let cases: [(String, String)] = [
             (multistatus([row("/a/x.mkv", size: 5)]), "D:"),
@@ -123,6 +140,38 @@ struct WebDAVClientTests {
         #expect(WebDAVMultistatus.parse(Data("<html><body/></html>".utf8)) == nil)
         let failed = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/a/y.mkv</D:href><D:propstat><D:prop><D:getcontentlength>9</D:getcontentlength></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response></D:multistatus>"
         #expect(try #require(WebDAVMultistatus.parse(Data(failed.utf8)))[0].size == nil)
+    }
+
+    @Test func agyDAVPreservesMixedCDATAValuesAndDateFormats() throws {
+        let xml = """
+        <d:multistatus xmlns:d="DAV:"><d:response><d:href>/a/<![CDATA[影片&]]>001.mkv</d:href>
+        <d:propstat><d:prop><d:getetag><![CDATA["v&1"]]></d:getetag>
+        <d:getcontentlength>1<![CDATA[23]]></d:getcontentlength>
+        <d:getlastmodified><![CDATA[Sun, 06 Nov 1994 08:49:37 GMT]]></d:getlastmodified></d:prop>
+        <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>
+        """
+        let rows = try #require(WebDAVMultistatus.parse(Data(xml.utf8)))
+        try #require(rows.count == 1)
+        #expect(rows[0].href == "/a/影片&001.mkv")
+        #expect(rows[0].size == 123 && rows[0].etag == "\"v&1\"")
+        #expect(rows[0].modified?.timeIntervalSince1970 == 784111777)
+    }
+
+    @Test func agyDAVDirectoryParseFixture() throws {
+        let n = 1_000
+        let formats = ["Sun, 06 Nov 1994 08:49:37 GMT", "1994-11-06T08:49:37.250Z"]
+        let xml = Data(multistatus((0..<n).map { row("/a/\($0).mkv", size: $0, modified: formats[$0 % 2]) }).utf8)
+        var times: [Double] = []
+        for _ in 0..<5 {
+            let start = ProcessInfo.processInfo.systemUptime
+            let rows = try #require(WebDAVMultistatus.parse(xml))
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            try #require(rows.count == n)
+            #expect(rows.enumerated().allSatisfy { i, r in
+                r.href == "/a/\(i).mkv" && r.size == Int64(i) && r.modified?.timeIntervalSince1970 == (i % 2 == 0 ? 784111777 : 784111777.25)
+            })
+        }
+        print("AGY_DAV_1000_PARSES_MS=\(times)")
     }
 
     @Test func datesParseWithAndWithoutFractionalSeconds() throws {
@@ -890,7 +939,7 @@ struct QuarkFSBridgeTests {
         #expect(modernBridge.provider().issue(for: modernBridge.needsSetupError())?.openApplicationBundleID == open)
 
         // Footnote appears only when available AND QuarkFS is below 1.2.0 (or unparsable); 1.2.0+ reads large files again.
-        let expectedFootnote = "说明：夸克拒绝通过此接口读取超大文件（错误码 23018）。更新到 QuarkFS 1.2.0 或更高版本后可读取。"
+        let expectedFootnote = "说明：如果 QuarkFS 运行记录中本次请求的错误码为 23018，表示夸克限制了这次下载的文件大小。"
         world.set(version: "1.1.2", running: true, listeners: [world.engineListener])
         #expect(world.bridge.provider().footnote == expectedFootnote)
         try world.writeCredentials(); try world.writeRecord()
@@ -1285,6 +1334,18 @@ struct QuarkFSStarterTests {
         catch let error as FlayerError { #expect(error.category == .permissionDenied) }
     }
 
+    @Test func aRunningEnginePreservesAnUpstreamNetworkFailure() async throws {
+        let world = try stopped()
+        let upstream = FlayerError(category: .network, message: "Upstream unavailable", detail: "HTTP 503", recoveries: [.retry])
+        do {
+            try await starter(world, timeout: 0.12).ensureReady { throw upstream }
+            Issue.record("expected the last upstream error")
+        } catch let error as FlayerError {
+            #expect(error.detail == upstream.detail && error.message == upstream.message)
+        }
+        #expect(world.bridge.provider().issue(for: upstream) == nil)
+    }
+
     @Test func doesNotLaunchWhenAlreadyRunningOrNotInstalled() async throws {
         let running = try QuarkWorld()
         try running.writeCredentials(); try running.writeRecord()
@@ -1388,6 +1449,102 @@ struct QuarkFSStarterTests {
         }, timeout: 2, interval: 0.02)
         try await starter.ensureReady { }
         #expect(world.launches == 1)
+    }
+
+    @Test func joint63HelperRestartPartitionsSamePathLengthTimeAndETag() throws {
+        let world = try QuarkWorld()
+        try world.writeCredentials()
+        try world.writeRecord()
+        world.set(version: "1.3.1", running: true, listeners: [world.engineListener])
+        let provider = world.bridge.provider()
+        let generation = try #require(provider.quarkFSGeneration)
+        let url = provider.rootFolder.url.appendingPathComponent("test.mp4")
+        var version = RemoteDriveVersion(size: 4_500_000, etag: "unchanged", modified: Date(timeIntervalSince1970: 123))
+        let plain = try #require(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version))
+        let first = RemoteDriveVersion.HelperGeneration(id: try #require(generation()), current: generation)
+        version.helperGeneration = first
+        let identity = try #require(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version))
+        #expect(identity.key != plain.key && identity.sourceKey == plain.sourceKey)
+        #expect(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version) == identity)
+        #expect(version.etag == "unchanged" && identity.validator?.isETag == true)
+        // Same PID, but a different process birth timestamp, even within a single second.
+        try world.writeRecord(start: (100, 201))
+        #expect(generation() == nil)
+        world.set(start: (100, 201))
+        #expect(!first.isCurrent)
+        #expect(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version) == nil)
+        version.helperGeneration = .init(id: try #require(generation()), current: generation)
+        let next = try #require(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version))
+        #expect(next.sourceKey == identity.sourceKey && next.key != identity.key)
+        // During an active stream only, a genuine refresh can continue with the same metadata.
+        #expect(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version,
+                                                 comparingWithOpenGeneration: first) == identity)
+        var changed = RemoteDriveVersion(size: version.size, etag: "changed", modified: version.modified)
+        #expect(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: changed,
+                                                 comparingWithOpenGeneration: first) == nil)
+        changed.helperGeneration = version.helperGeneration
+        #expect(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: changed,
+                                                 comparingWithOpenGeneration: first) != identity)
+    }
+
+    @Test func joint63FirstRunCallersWaitForTheSameCredentialBootstrap() async throws {
+        let world = try QuarkWorld()
+        world.set(version: "1.3.1", running: false)
+        let probes = Counter()
+        let shared = QuarkFSStarter(bridge: world.bridge, launch: {
+            world.launched()
+            // LaunchServices can already report the app running while it is creating its local secrets.
+            world.set(running: true)
+            try? await Task.sleep(for: .milliseconds(120))
+            try? world.writeCredentials()
+            try? world.writeRecord()
+            world.set(listeners: [world.engineListener])
+        }, timeout: 2, interval: 0.02)
+        let first = Task { try await shared.ensureReady { _ = probes.next() } }
+        for _ in 0..<100 where world.launches == 0 { try await Task.sleep(for: .milliseconds(2)) }
+        let successes = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<5 {
+                group.addTask {
+                    do { try await shared.ensureReady { _ = probes.next() }; return true }
+                    catch { return false }
+                }
+            }
+            var count = 0
+            for await ok in group where ok { count += 1 }
+            return count
+        }
+        try await first.value
+        #expect(successes == 5)
+        #expect(probes.count == 1 && world.launches == 1)
+    }
+
+    @Test func joint63PermissionFailureIsNotRetriedUntilTimeout() async throws {
+        let world = try stopped()
+        let probes = Counter()
+        let shared = starter(world, timeout: 0.25)
+        do {
+            try await shared.ensureReady {
+                _ = probes.next()
+                throw FlayerError(category: .permissionDenied, message: "Denied", detail: "HTTP 403")
+            }
+            Issue.record("denial must surface")
+        } catch let error as FlayerError {
+            #expect(error.category == .permissionDenied && error.detail == "HTTP 403")
+        }
+        #expect(probes.count == 1)
+    }
+
+    @Test func joint63CancelledWaiterCannotContinueAfterSharedSuccess() async throws {
+        let world = try stopped()
+        let shared = starter(world, delay: 0.18)
+        let first = Task { try await shared.ensureReady { } }
+        for _ in 0..<100 where world.launches == 0 { try await Task.sleep(for: .milliseconds(2)) }
+        let second = Task { try await shared.ensureReady { } }
+        try await Task.sleep(for: .milliseconds(30))
+        second.cancel()
+        try await first.value
+        await #expect(throws: CancellationError.self) { try await second.value }
+        #expect(world.launches == 1 && world.bridge.isRunning)
     }
 
     @Test func concurrentRequestsShareOneLaunch() async throws {
@@ -1710,6 +1867,29 @@ struct WebDAVServerTests {
         #expect(world.bridge.provider().authorization(for: url) == nil)
     }
 
+    @Test func agyLookupDoesNotFreezeOnBackwardClock() {
+        let clock = ClockBox(), reads = Counter()
+        let cache = QuarkFSBridge.LookupCache(now: { clock.now })
+        #expect(cache.port { reads.next() } == 1)
+        clock.advance(-3600)
+        #expect(cache.port { reads.next() } == 2)
+        #expect(cache.port { reads.next() } == 2)
+    }
+
+    @Test func agyShortReadsAreCompleteOrRefused() {
+        var calls = 0
+        let result = QuarkFSBridge.readExactly(7) { slice in
+            calls += 1
+            if calls == 1 { errno = EINTR; return -1 }
+            let n = min(2, slice.count)
+            for i in 0..<n { slice[i] = 7 }
+            return n
+        }
+        #expect(result == Data(repeating: 7, count: 7) && calls == 5)
+        #expect(QuarkFSBridge.readExactly(7) { _ in 0 } == nil)
+        #expect(QuarkFSBridge.readExactly(7) { _ in errno = EPERM; return -1 } == nil)
+    }
+
     @Test func theQuarkLookupsAreCachedBrieflyAndRefreshedOnDemand() throws {
         let world = try QuarkWorld()
         try world.writeCredentials()
@@ -1972,6 +2152,33 @@ struct WebDAVRetryTests {
         #expect(clock.sleeps == [.milliseconds(300), .milliseconds(900)])
     }
 
+    @Test func passiveQuarkListingRecordsVersionsWithoutPreparingAndRetriesOnlyOnce() async throws {
+        let clock = RetryClock()
+        let launches = Counter()
+        let root = folder
+        let drive = WebDAVDriveProvider(id: "fixture", displayName: "Fixture", baseURL: { root },
+                                        prepare: { _ in _ = launches.next() },
+                                        configuration: { DriveStubProtocol.configuration }, retryPolicy: clock.policy,
+                                        isQuarkFS: true, firstByteTimeout: 1)
+        let xml = Data(multistatus([row("/dav/film.mkv", size: 5, modified: "Wed, 21 Oct 2015 07:28:00 GMT")]).utf8)
+        DriveStubProtocol.install(answers: [.init(status: 503), .init(status: 207, body: xml)])
+        let files = await drive.listIfReady(drive.rootFolder)
+        #expect(files?.map(\.url) == [file])
+        #expect(drive.cachedVersion(of: MediaSource(url: file))?.size == 5)
+        #expect(DriveStubProtocol.requests.count == 2 && clock.sleeps == [.milliseconds(300)])
+        DriveStubProtocol.install(answers: [.init(status: 429, headers: ["Retry-After": "60"]), .init(status: 207, body: xml)])
+        #expect(await drive.listIfReady(drive.rootFolder) == nil)
+        #expect(DriveStubProtocol.requests.count == 1)
+        DriveStubProtocol.install(answers: [.init(status: 503), .init(status: 503), .init(status: 207, body: xml)])
+        #expect(await drive.listIfReady(drive.rootFolder) == nil)
+        #expect(DriveStubProtocol.requests.count == 2)
+        // Explicitly missing validators invalidate the prior version without a depth-zero request.
+        DriveStubProtocol.install(answers: [.init(status: 207, body: Data(multistatus([row("/dav/film.mkv", size: 5)]).utf8))])
+        #expect(await drive.listIfReady(drive.rootFolder)?.count == 1)
+        #expect(drive.cachedVersion(of: MediaSource(url: file)) == nil)
+        #expect(launches.count == 0)
+    }
+
     @Test func aListedFileGetsOne404RetryAfterInteractiveListingRecovers() async throws {
         let clock = RetryClock()
         let drive = WebDAVDriveProvider(id: "test", displayName: "Test", baseURL: folder, credentials: { nil },
@@ -2205,7 +2412,8 @@ private struct FakeDrive: RemoteDriveProvider {
     var subtitleDirectory: URL = FileManager.default.temporaryDirectory
     var delay: TimeInterval = 0
 
-    var rootFolder: RemoteDriveFolder { RemoteDriveFolder(url: Self.root) }
+    var rootOverride: URL?
+    var rootFolder: RemoteDriveFolder { RemoteDriveFolder(url: rootOverride ?? Self.root) }
     static let root = URL(string: "http://127.0.0.1:8686/")!
 
     func list(_ folder: RemoteDriveFolder) async throws -> [NetworkShareEntry] {
@@ -2238,6 +2446,28 @@ private struct FakeDrive: RemoteDriveProvider {
 
 @Suite("NAS browser remote drives", .serialized)
 @MainActor struct NASRemoteDriveTests {
+    @Test func agyQuarkRetryRelistsOnlyTheNewLocalRootAfterPortChange() async throws {
+        let log = DriveCalls(), recorder = Recorder(), old = FakeDrive.root
+        let fresh = try #require(URL(string: "http://127.0.0.1:18974/"))
+        let item = NetworkShareEntry(url: fresh.appendingPathComponent("new.mkv"), name: "new.mkv", kind: .media, size: 3, modified: nil)
+        var provider = FakeDrive(calls: log, id: "quarkfs", tree: [old:[], fresh:[item]])
+        let state = try make([provider], recorder)
+        state.selectDrive("quarkfs")
+        try await wait { !state.loading }
+        #expect(log.folders.map(\.url) == [old])
+        provider.rootOverride = fresh
+        recorder.drives = [provider]; state.retry()
+        try await wait { !state.loading }
+        #expect(log.folders.map(\.url) == [old, fresh])
+        #expect(state.files.map(\.name) == ["new.mkv"])
+        // An untrusted non-loopback root cannot cause a relist on retry.
+        provider.rootOverride = URL(string: "https://other.invalid/")
+        recorder.drives = [provider]; state.retry()
+        #expect(state.error != nil && log.folders.map(\.url) == [old, fresh])
+        state.retry()
+        #expect(state.error != nil && log.folders.map(\.url) == [old, fresh])
+    }
+
     private func entry(_ path: String, _ kind: NetworkShareEntry.Kind) -> NetworkShareEntry {
         let url = URL(string: "http://127.0.0.1:8686" + path)!
         return NetworkShareEntry(url: url, name: url.lastPathComponent, kind: kind, size: 1, modified: nil)

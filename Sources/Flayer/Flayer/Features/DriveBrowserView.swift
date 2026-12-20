@@ -21,6 +21,9 @@ struct DriveBrowserView: View {
     /// The item an arrow key asked for: a lazy grid has no view to take focus for an item scrolling has not reached, so focus is given when it is built.
     @StateObject private var pendingFocus = FlayerLocal<URL?>(nil)
     @StateObject private var gridWidth = DriveGridWidth()
+    /// Whether the cloud hand-off is available on this Mac. Read once when the browser appears: looking it up reads the helper's
+    /// bundle and asks LaunchServices, which must not happen on every redraw of the options menu.
+    @StateObject private var cloudHandoffAvailable = FlayerLocal(false)
 
     init(session: FlayerSession, host: DriveBrowserHost, home: DriveHomeChrome? = nil, state: NASBrowserState? = nil) {
         self.session = session
@@ -28,6 +31,8 @@ struct DriveBrowserView: View {
         self.home = home
         _state = ObservedObject(wrappedValue: state ?? session.driveBrowser)
     }
+
+    @StateObject private var cloudSheet = FlayerLocal<CloudService?>(nil)
 
     private var isolated: Bool { FlayerUITestEnvironment.requested && !FlayerSnapshotMode.isActive }
 
@@ -43,6 +48,15 @@ struct DriveBrowserView: View {
             case .overlay: overlayHost
             }
         }
+        .sheet(item: $cloudSheet.value) { service in
+            if let accounts = session.cloudAccounts {
+                CloudHubSheet(service: service, accounts: accounts, preferences: store) { state.refreshDrives() }
+            }
+        }
+        .onChange(of: session.cloudAccounts?.accounts) { _, _ in
+            guard !isolated, !FlayerSnapshotMode.isActive else { return }
+            state.refreshDrives()
+        }
         .task { await state.followPictureStatus() }
         .task { await state.followWatchChanges() }
         .onAppear {
@@ -51,6 +65,7 @@ struct DriveBrowserView: View {
             guard !FlayerUITestEnvironment.requested, !FlayerSnapshotMode.isActive else { return }
             state.refreshVolumes(); state.refreshDrives()
         }
+        .onAppear(perform: prepareCinema)
         .onChange(of: policy) { _, new in state.applyPicturePolicy(new) }
         .onAppear { filterInput.attach { state.filter = $0 }; filterInput.sync(state.filter) }
         .onChange(of: focusedItem) { _, new in
@@ -95,7 +110,7 @@ struct DriveBrowserView: View {
                 if let level = state.detail, !isolated {
                     // The detail level draws its own top row (the back pill, the sticky play button).
                     DriveDetailScreen(session: session, state: state, level: level, host: .page, home: home, size: proxy.size)
-                        .id(level.entry.id)
+                        .id(ObjectIdentifier(level.binding))
                         .transition(FlayerMotion.transition(.move(.trailing), reduceMotion: reduceMotion))
                 }
             }
@@ -123,7 +138,7 @@ struct DriveBrowserView: View {
                     .accessibilityHidden(showingDetail)
 
                 if let level = state.detail, !isolated {
-                    DriveDetailScreen(session: session, state: state, level: level, host: .overlay, home: nil, size: size).id(level.entry.id)
+                    DriveDetailScreen(session: session, state: state, level: level, host: .overlay, home: nil, size: size).id(ObjectIdentifier(level.binding))
                 }
             }
             .modifier(DriveBrowserPanelFrame(size: size))
@@ -275,6 +290,7 @@ struct DriveBrowserView: View {
                     symbol: "line.3.horizontal.decrease", autofocus: compact, minHeight: FlayerMetrics.compactFieldHeight, focusRequest: filterFocus.value)
             .frame(width: width)
             .onKeyPress(.escape) {
+                guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
                 guard !filterInput.text.isEmpty || state.isFilterFieldOpen else { return .ignored }
                 state.filter = ""; filterInput.sync(""); state.isFilterFieldOpen = false
                 return .handled
@@ -299,6 +315,11 @@ struct DriveBrowserView: View {
             if !store.value.webDAVServers.contains(where: \.isPikPak) {
                 Button(FL("添加 PikPak…")) { state.openWebDAVForm(pikPak: true) }
             }
+            if session.cloudAccounts != nil {
+                ForEach(CloudHubRouting.addMenuServices) { service in
+                    Button(service.productName + "…") { cloudSheet.value = service }
+                }
+            }
             Button(FL("添加 Jellyfin / Emby 服务器…")) { state.form = .server }
         } label: {
             HStack(spacing: FlayerMetrics.capsuleGap) {
@@ -318,11 +339,18 @@ struct DriveBrowserView: View {
 
     private var currentDriveID: String? { state.currentFolderRef?.source.driveID }
 
+    /// Whether this folder is the one cloud downloads land in; nil when the entry is not offered (a level that lists no files, a folder
+    /// that is not on a remote drive, or no cloud hand-off on this Mac).
+    private var watchesDownloads: Bool? {
+        guard showsFilter, let folder = state.currentFolderRef, let chosen = HandoffCloudFolder(folder), cloudHandoffAvailable.value else { return nil }
+        return store.value.handoffCloudWatchFolder == chosen
+    }
+
     /// `更多选项`: sort, the subtitle and picture switches, marking a whole folder, refresh (the entries are `DriveMenus.options`).
     private var optionsMenu: some View {
         let entries = DriveMenus.options(showsListingControls: showsFilter, sort: store.value.driveBrowserSort, showsSubtitles: store.value.driveBrowserShowsSubtitles,
                                          frameReadingDrive: currentDriveID.map { store.value.driveFrameReading[$0] ?? true }, hasFailedPictures: state.hasFailedPicturesToRetry,
-                                         historyOn: store.value.persistHistory)
+                                         historyOn: store.value.persistHistory, watchesDownloads: watchesDownloads)
         return Menu {
             DriveMenuList(entries: entries) { runOption($0) }
         } label: {
@@ -333,6 +361,7 @@ struct DriveBrowserView: View {
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .fixedSize()
+        .onAppear { cloudHandoffAvailable.value = session.handoff.cloudAvailable }
         .help(FL("更多选项"))
         .accessibilityLabel(FL("更多选项"))
     }
@@ -346,6 +375,9 @@ struct DriveBrowserView: View {
             if let id = currentDriveID { store.value.driveFrameReading[id] = !(store.value.driveFrameReading[id] ?? true) }
         case .readPicturesAgain: state.readFailedPicturesAgain()
         case .markFolder(let watched): state.markFolder(watched: watched)
+        case .watchForDownloads:
+            guard let folder = state.currentFolderRef else { break }
+            session.handoffArrivals.setCloudFolder(watchesDownloads == true ? nil : folder)
         case .refresh: state.reload()
         default: break
         }
@@ -462,7 +494,9 @@ struct DriveBrowserView: View {
     private func manageAction(for item: DriveSourceItem) -> (() -> Void)? {
         switch item.kind {
         case .server: return { session.onShowSettings?(.network) }
-        case .drive: return item.place == .drive("quarkfs") ? nil : { session.onShowSettings?(.network) }
+        case .drive:
+            if case .drive(let id) = item.place, let account = CloudHubRouting.account(forDrive: id, in: session.cloudAccounts?.accounts ?? []) { return { cloudSheet.value = account.service } }
+            return item.place == .drive("quarkfs") ? nil : { session.onShowSettings?(.network) }
         case .share, .volume: return nil
         }
     }
@@ -567,6 +601,7 @@ struct DriveBrowserView: View {
 
     /// Runs a key of the browser through the rules of `DriveKeyboard`; true when the browser took the key.
     @discardableResult private func perform(_ chord: DriveKeyboard.Chord, on item: DriveItemData? = nil, in entries: [NetworkShareEntry] = [], compact: Bool = false) -> Bool {
+        guard !FlayerInputOwnership.composingForCurrentEvent else { return false }
         let effect = DriveKeyboard.effect(of: chord, focused: item?.kind, filter: state.filter, hasSelection: !state.itemSelection.isEmpty, host: host)
         switch effect {
         case .openFocused, .playFocused:
@@ -821,23 +856,40 @@ struct DriveBrowserView: View {
     @ViewBuilder private func itemMenu(_ item: DriveItemData, in entries: [NetworkShareEntry]) -> some View {
         let menu = DriveMenus.context(kind: item.kind, isInSelection: state.itemSelection.contains(item.id), selectionCount: state.itemSelection.count,
                                       isResumable: item.isResumable, hasDetail: state.openDetail != nil, isWatched: item.phase == .watched,
-                                      historyOn: store.value.persistHistory)
+                                      historyOn: store.value.persistHistory, cinema: cinemaMenuState(for: item))
         DriveMenuList(entries: menu) { runContext($0, item: item, in: entries) }
     }
 
+    /// Reads what the cinema item needs when the page appears (spec 6.3): the catalogue (only when nothing has been read yet) and the list
+    /// of drives that can become sources. Reads the database only: nothing is scanned and the service is not started. With the cinema off,
+    /// or in a picture or a UI test, the cinema is not touched.
+    private func prepareCinema() {
+        guard !isolated, !FlayerSnapshotMode.isActive, store.value.allowsLocal(.cinema) else { return }
+        let cinema = session.cinema
+        if cinema.snapshot.allTitles.isEmpty && cinema.sources.isEmpty { _ = cinema.refresh() }
+        cinema.refreshConnectableDrives()
+    }
+
+    /// The cinema item of an item's menu (spec 6.2, 6.6): only for a folder or one video that is not part of a selection, only with the
+    /// cinema switched on, and only when the item maps to a source. The cinema is not touched (nor built) while its switch is off.
+    private func cinemaMenuState(for item: DriveItemData) -> DriveCinemaMenuState? {
+        guard !state.itemSelection.contains(item.id) else { return nil }
+        let target = DriveCinemaRules.target(for: item.entry, kind: item.kind, driveID: state.currentFolderRef?.source.driveID)
+        return DriveCinemaRules.menuState(preferences: store.value, target: target, actions: { .live(session: session, state: state) })
+    }
+
     private func runContext(_ action: DriveMenuAction, item: DriveItemData, in entries: [NetworkShareEntry]) {
-        switch action {
-        case .open: state.click(item.entry, command: false, shift: false, clickCount: 1, in: entries, mediaIsOpen: session.hasMedia)
-        case .play: state.playQueue(item.entry, queue: entries, fromStart: false)
-        case .playFromStart: state.playFromStart(item.entry, queue: entries)
-        case .showDetail: state.openDetail?(item.entry)
-        case .mark(let watched): state.mark([item.entry], watched: watched)
-        case .copyName: Self.copy(item.entry.name)
-        case .playSelection: state.playSelection(in: entries)
-        case .markSelection(let watched): state.markSelection(in: entries, watched: watched)
-        case .markFolderVideos(let watched): state.markVideos(inFolder: item.entry, watched: watched)
-        default: break
-        }
+        let session = session, state = state
+        let hooks = DriveContextHooks(
+            showStale: { session.ui.showOSD(DriveStaleActionRules.notice, symbol: "exclamationmark.triangle") },
+            copy: { Self.copy($0) },
+            addToCinema: { target in
+                // The switch may have gone off while the menu was open: nothing builds the cinema then.
+                guard (session.attachedPreferences ?? .shared).value.allowsLocal(.cinema) else { return }
+                Task { await DriveCinemaActions.live(session: session, state: state).add(target) }
+            },
+            removeFromCinema: { target, name in DriveCinemaActions.confirmAndRemove(target, name: name, session: session, state: state) })
+        state.runContextAction(action, entry: item.entry, in: entries, mediaIsOpen: session.hasMedia, hooks: hooks)
     }
 
     private static func copy(_ text: String) {

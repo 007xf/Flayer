@@ -401,27 +401,35 @@ struct FlayerPosterTile: View {
 }
 
 /// The play button on a wall poster: a 32 pt white circle with a dark play glyph, 7 pt in from the poster's bottom-leading corner, above
-/// the progress bar. Visible while the pointer is over the tile or the tile has keyboard focus.
-private struct PosterHoverPlay: View {
+/// the progress bar. Visible while the pointer is over the tile or the tile has keyboard focus. On the detail poster (`action` nil) it is
+/// only a picture: the whole poster is the button.
+struct PosterHoverPlay: View {
     let isHovering: Bool
-    let action: () -> Void
+    var action: (() -> Void)?
+    /// Snapshots only: the circle is shown whatever the pointer and the focus do.
+    var isForcedVisible = false
     @Environment(\.isFocused) private var isFocused
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
-        let visible = isHovering || isFocused
-        Image(systemName: "play.fill").font(.flayerGlyph(FlayerMetrics.detailHoverPlayGlyph, weight: .semibold))
+        let visible = isHovering || isFocused || isForcedVisible
+        let circle = Image(systemName: "play.fill").font(.flayerGlyph(FlayerMetrics.detailHoverPlayGlyph, weight: .semibold))
             .foregroundStyle(FlayerPalette.OnImage.primaryText)
             .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
             .background(Circle().fill(FlayerPalette.OnImage.primaryFill))
-            .contentShape(Circle())
-            // Above the tile's own button: a click on the circle plays and does not also run the tile's action (open the page).
-            .highPriorityGesture(TapGesture().onEnded { action() })
-            .padding(FlayerMetrics.posterBadgeInset)
-            .opacity(visible ? 1 : 0)
-            .allowsHitTesting(visible)
-            .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: visible)
-            .accessibilityHidden(true)
+        Group {
+            if let action {
+                // Above the tile's own button: a click on the circle plays and does not also run the tile's action (open the page).
+                circle.contentShape(Circle()).highPriorityGesture(TapGesture().onEnded { action() })
+            } else {
+                circle
+            }
+        }
+        .padding(FlayerMetrics.posterBadgeInset)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible && action != nil)
+        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: visible)
+        .accessibilityHidden(true)
     }
 }
 
@@ -516,11 +524,38 @@ struct FlayerNoticeAction: Identifiable {
 /// A quiet message on a surface: text in the secondary colour and up to two chip buttons, on the primary label colour at 5 %.
 /// Places buttons beside the text when there is comfortable room and wraps them underneath on narrow widths.
 struct FlayerInlineNotice: View {
+    enum Status {
+        case warning, error, success
+
+        var symbol: String {
+            switch self {
+            case .warning: "exclamationmark.triangle.fill"
+            case .error: "xmark.octagon.fill"
+            case .success: "checkmark.circle.fill"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .warning: FlayerPalette.warning
+            case .error: FlayerPalette.live
+            case .success: FlayerPalette.success
+            }
+        }
+    }
+
     let text: String
     var actions: [FlayerNoticeAction] = []
+    var status: Status? = nil
+    var title: String? = nil
+    var compact = false
 
-    /// Minimum width reserved for the message column before chip buttons wrap under the text.
-    private static let inlineTextMinWidth: CGFloat = 400
+    var spokenLabel: String {
+        [title, text].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    private var textStyle: FlayerTextStyle { compact ? .cardCaption : .surfaceBody }
+    private var inlineTextMinWidth: CGFloat { compact ? 140 : 400 }
 
     var body: some View {
         let buttons = Array(actions.prefix(2))
@@ -531,7 +566,9 @@ struct FlayerInlineNotice: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: FlayerMetrics.noticeGap) {
                         noticeText
-                            .frame(minWidth: Self.inlineTextMinWidth, idealWidth: Self.inlineTextMinWidth, maxWidth: .infinity, alignment: .leading)
+                            // In the inspector, measure the whole sentence so a long translation moves the chips below it.
+                            .frame(minWidth: inlineTextMinWidth, idealWidth: compact ? nil : inlineTextMinWidth,
+                                   maxWidth: .infinity, alignment: .leading)
                         actionRow(buttons)
                     }
                     VStack(alignment: .leading, spacing: FlayerSpace.sm) {
@@ -545,15 +582,40 @@ struct FlayerInlineNotice: View {
         .padding(.horizontal, FlayerMetrics.noticePaddingHorizontal)
         .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(text)
+        .accessibilityLabel(spokenLabel)
     }
 
     private var noticeText: some View {
-        FlayerShortText(text: text, style: .surfaceBody)
-            .foregroundStyle(FlayerPalette.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityHidden(true)
+        Group {
+            if let status {
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
+                    Image(systemName: status.symbol)
+                        .flayerFont(size: textStyle.baseSize, weight: .semibold)
+                        .foregroundStyle(status.tint)
+                        .accessibilityHidden(true)
+                    message
+                }
+            } else {
+                message
+            }
+        }
+        .foregroundStyle(FlayerPalette.textSecondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var message: some View {
+        if let title {
+            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                Text(verbatim: title)
+                    .flayerFont(size: textStyle.baseSize, weight: .semibold)
+                    .foregroundStyle(FlayerPalette.textPrimary)
+                if !text.isEmpty { FlayerShortText(text: text, style: textStyle) }
+            }
+        } else {
+            FlayerShortText(text: text, style: textStyle)
+        }
     }
 
     private func actionRow(_ buttons: [FlayerNoticeAction]) -> some View {

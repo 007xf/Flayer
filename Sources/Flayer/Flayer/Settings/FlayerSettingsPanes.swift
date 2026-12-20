@@ -47,7 +47,7 @@ struct GeneralSettingsPane: View {
             }
             Section(FL("隐私")) {
                 Toggle(FL("记录播放历史与媒体库"), isOn: $store.value.persistHistory)
-                SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在「播放列表与媒体库」中清除。"))
+                SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在“播放列表与媒体库”中清除。"))
                 OnlinePosterMatchingSection(session: session)
             }
             Section(FL("外部链接")) {
@@ -79,7 +79,7 @@ struct GeneralSettingsPane: View {
     private func setDefault() {
         let alert = NSAlert()
         alert.messageText = FL("将 Flayer 设为默认播放器？")
-        alert.informativeText = FL("MP4、MKV、MOV、AVI、WebM、MP3、FLAC 等常见格式将默认用 Flayer 打开。可以随时在访达的「显示简介」中改回。")
+        alert.informativeText = FL("MP4、MKV、MOV、AVI、WebM、MP3、FLAC 等常见格式将默认用 Flayer 打开。可以随时在访达的“显示简介”中改回。")
         alert.addButton(withTitle: FL("设为默认"))
         alert.addButton(withTitle: FL("取消"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -103,12 +103,10 @@ struct PlaybackSettingsPane: View {
                 Toggle(FL("打开后自动开始播放"), isOn: $store.value.autoplay)
             }
             Section(FL("跳转")) {
-                Stepper(value: $store.value.seekStepShort, in: 1...60, step: 1) {
-                    LabeledContent(FL("短跳转步长"), value: FL("\(Int(store.value.seekStepShort)) 秒"))
-                }
-                Stepper(value: $store.value.seekStepLong, in: 5...600, step: 5) {
-                    LabeledContent(FL("长跳转步长"), value: FL("\(Int(store.value.seekStepLong)) 秒"))
-                }
+                SettingsStepperRow(title: FL("短跳转步长"), value: $store.value.seekStepShort, range: 1...60,
+                                   step: 1, displayValue: FL("\(Int(store.value.seekStepShort)) 秒"))
+                SettingsStepperRow(title: FL("长跳转步长"), value: $store.value.seekStepLong, range: 5...600,
+                                   step: 5, displayValue: FL("\(Int(store.value.seekStepLong)) 秒"))
             }
             Section(FL("音量")) {
                 SettingsSlider(title: FL("音量与滚轮步长"), value: $store.value.volumeStep, range: 0.01...0.2, step: 0.01) { FlayerL10n.percent($0) }
@@ -372,6 +370,7 @@ struct SubtitleSettingsPane: View {
                     SettingsFieldRow(label: FL("首选音轨语言"), text: $store.value.audioLanguages, prompt: FL("ja, jpn（留空保持文件默认）"))
                 }
                 SettingsNote(text: FL("按顺序匹配 ISO 639 语言代码，逗号分隔；手动选择的轨道不会被覆盖。"))
+                SettingsNote(text: FL("与视频同名、放在同一文件夹里的字幕文件总会自动载入。"))
             }
             Section(FL("文字")) {
                 SettingsPickerRow(title: FL("字体"), selection: Binding(get: { store.value.subtitleStyle.fontName ?? FL("系统默认") },
@@ -565,7 +564,7 @@ struct LiveSettingsPane: View {
 
     /// The note under 网页视频默认清晰度; it names the Inspector tab that lists the qualities.
     static var webVideoQualityNote: String {
-        FL("YouTube、B 站视频等网页视频从这一档起播，没有这一档时用较低的一档。播放中可在控制栏中央或检查器的「画面」页切换清晰度，本次运行期间后续视频沿用所选清晰度。")
+        FL("YouTube、B 站视频等网页视频从这一档起播，没有这一档时用较低的一档。播放中可在控制栏中央或检查器的“画面”页切换清晰度，本次运行期间后续视频沿用所选清晰度。")
     }
 
     var body: some View {
@@ -600,7 +599,7 @@ struct LiveSettingsPane: View {
                 if !FlayerDanmakuFilter(store.value.danmakuBlockList).invalidPatterns.isEmpty {
                     SettingsNote(text: FL("无法识别的正则：") + FlayerDanmakuFilter(store.value.danmakuBlockList).invalidPatterns.joined(separator: "  "))
                 }
-                SettingsNote(text: FL("本地弹幕文件（B 站 XML、ASS）可在「文件 › 加载弹幕文件…」中打开。"))
+                SettingsNote(text: FL("本地弹幕文件（B 站 XML、ASS）可在“文件 › 加载弹幕文件…”中打开。"))
             }
             Section(FL("直播浏览器登录数据")) {
                 SettingsNote(text: FL("每个平台使用独立的网页数据。在“设置 › 账号”中开启“使用浏览器中的登录状态”并按“读取”，可从浏览器登录这些平台。清除后需要重新登录该平台。"))
@@ -652,7 +651,12 @@ struct LibrarySettingsPane: View {
                     SettingsButton(FL("清除播放历史…")) { clearHistory() }
                 }
                 LabeledContent(FL("缩略图缓存")) {
-                    SettingsButton(FL("清除缩略图缓存")) { session.home.clearThumbnailCaches(); note.value = FL("缩略图缓存已清除") }
+                    SettingsButton(FL("清除缩略图缓存")) {
+                        switch session.home.clearThumbnailCaches() {
+                        case .success: note.value = FL("缩略图缓存已清除")
+                        case .failure: note.value = FL("后端操作失败，请重试")
+                        }
+                    }
                 }
                 LabeledContent(FL("手动归类")) {
                     SettingsButton(FL("清除手动归类…")) { clearManualPlacements() }
@@ -660,6 +664,7 @@ struct LibrarySettingsPane: View {
                 SettingsNote(text: FL("清除播放历史时会保留手动归类记录；清除手动归类会删除全部手动归类并恢复自动判断。"))
                 if let text = note.value { SettingsNote(text: text) }
             }
+            HandoffSettingsSection(session: session)
         }
     }
 
@@ -670,8 +675,11 @@ struct LibrarySettingsPane: View {
         alert.addButton(withTitle: FL("清除")); alert.addButton(withTitle: FL("取消"))
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        session.home.clearPlayHistory()
-        note.value = FL("播放历史已清除")
+        switch session.home.clearPlayHistory() {
+        case .databaseUnavailable, .transactionFailed: note.value = FL("播放记录未清除，请重试。")
+        case .partial: note.value = FL("播放记录已清除，但部分缓存未清除，请重试。")
+        case .committed: note.value = FL("播放记录已清除，已请求清理后台缓存。")
+        }
     }
 
     private func clearManualPlacements() {

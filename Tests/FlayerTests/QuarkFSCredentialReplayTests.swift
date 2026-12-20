@@ -34,7 +34,7 @@ struct QuarkFSCredentialReplayTests {
     private func withPlayer(_ body: (PlaybackCoordinator) async throws -> Void) async throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let configuration = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                              persistHistory: false, playbackRangeStorageURL: nil)
         let library = MediaLibrary(databaseURL: dir.appendingPathComponent("library.sqlite"))

@@ -79,8 +79,10 @@ extension FlayerRenderSurfaces {
         panelState("panel-online-subtitles-results", title: FL("在线字幕"), size: resultsSize(FlayerMetrics.utilityOnlineSubtitlesSize, height: 660), note: "A key is saved; three hits and a status line. Drawn in a window taller than the real one so that the whole content, notice included, is visible; the real window keeps its size and scrolls.") {
             FlayerOnlineSubtitlePanel(session: $0, snapshot: .init(hasKey: true, hits: subtitleHits, message: FL("已加载 \(subtitleHits[0].fileName)"), downloading: nil))
         },
-        panelState("panel-online-subtitles-error", title: FL("在线字幕"), size: FlayerMetrics.utilityOnlineSubtitlesSize, note: "No key saved; the status line shows a failed search.") {
-            FlayerOnlineSubtitlePanel(session: $0, snapshot: .init(hasKey: false, message: FL("搜索失败：\("The network connection was lost")")))
+        panelState("panel-online-subtitles-error", title: FL("在线字幕"), size: FlayerMetrics.utilityOnlineSubtitlesSize, note: "No key saved; a lost connection uses the live search's localized reason.") {
+            let reason = OnlineSubtitleRules.failureReason(URLError(.networkConnectionLost))
+            FlayerOnlineSubtitlePanel(session: $0, snapshot: .init(hasKey: false, message: FL("搜索失败：\(reason)"),
+                                                                 currentFile: "星环战记 第 12 集.mkv"))  // l10n-ignore: sample filename
         },
         panelState("panel-dandanplay-results", title: FL("弹弹play 弹幕"), size: resultsSize(FlayerMetrics.utilityDandanplaySize, height: 740), note: "Credentials saved, a name search with three candidates, one selected. Drawn in a window taller than the real one so that the whole content, notice included, is visible; the real window keeps its size and scrolls.") {
             FlayerDandanplayPanel(session: $0, snapshot: .init(configured: true, candidates: danmakuCandidates, selected: 2, query: "Frieren", episode: "2",

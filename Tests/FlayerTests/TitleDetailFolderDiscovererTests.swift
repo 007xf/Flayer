@@ -174,6 +174,189 @@ struct TitleDetailFolderDiscovererTests {
         #expect(!merged.files[2].watched)
     }
 
+    @Test(arguments: 2...6)
+    func quotedOrdinalSubfolderIsEpisodeLike(fileCount: Int) async throws {
+        let series = URL(fileURLWithPath: "/Downloads/星环战记 (2012)", isDirectory: true)
+        let unitFolder = series.appendingPathComponent("晴空物语", isDirectory: true)
+        let played = TitleDetailFile(id: 1, url: series.appendingPathComponent("星环战记 S01E01.mkv"),
+                                     title: "星环战记", season: 1, episode: 1, duration: 1440)
+        let names = [
+            "01 ｜“归航”.mkv",
+            "０２ |\"雾港的回声\".mkv",
+            "3｜「灯塔的约定」.mkv",
+            "04|‘时轨之门’.mkv",
+            "05｜『晴空物语』.mkv",
+            "006 |《星环战记》.mkv",
+        ]
+        let episodeTitles = ["归航", "雾港的回声", "灯塔的约定", "时轨之门", "晴空物语", "星环战记"]
+        let entries = names.prefix(fileCount).map { name in
+            TitleDetailFolderDiscoverer.DiscoveredEntry(
+                url: unitFolder.appendingPathComponent(name), isDirectory: false, name: name
+            )
+        }
+        let discoverer = TitleDetailFolderDiscoverer(
+            listLocalFolder: { folder in
+                if folder.path == series.path {
+                    return [TitleDetailFolderDiscoverer.DiscoveredEntry(
+                        url: unitFolder, isDirectory: true, name: unitFolder.lastPathComponent
+                    )]
+                }
+                if folder.path == unitFolder.path { return Array(entries.reversed()) }
+                return nil
+            },
+            readWatchStates: { _ in
+                switch fileCount {
+                case 2:
+                    return Dictionary(uniqueKeysWithValues: entries.map { ($0.url.path, DriveWatchState(duration: 1440)) })
+                case 6:
+                    return Dictionary(uniqueKeysWithValues: entries.map { ($0.url.path, DriveWatchState(duration: 1440)) })
+                default:
+                    return [:]
+                }
+            }
+        )
+
+        let discovered = await discoverer.discoverAll(
+            existingFiles: [played], keys: ["星环战记|2012"], isSeries: true
+        )
+        let unit = try #require(discovered.units.first)
+        #expect(unit.classification == .episodeLike)
+        #expect(unit.files.map(\.episode) == Array(1...fileCount).map(Optional.some))
+        #expect(unit.files.map(\.episodeTitle) == episodeTitles.prefix(fileCount).map(Optional.some))
+        #expect(discovered.filmFiles.isEmpty)
+    }
+
+    @Test func quotedOrdinalClassifyUnitHandlesMixedFoldersAndPreservesD22DurationRules() {
+        let unitDir = URL(fileURLWithPath: "/Downloads/星环战记 (2012)/晴空物语", isDirectory: true)
+        func file(_ id: Int64, _ name: String, episode: Int? = nil, duration: Double = 0) -> TitleDetailFile {
+            TitleDetailFile(id: id, url: unitDir.appendingPathComponent(name), title: name, episode: episode, duration: duration)
+        }
+
+        // Mixed 2–6 folder with >= 2 quoted-ordinal files is episode-like (even when one file has a different name).
+        let mixed = [
+            file(1, "01 ｜“归航”.mkv", episode: 1),
+            file(2, "02 |\"雾港的回声\".mkv", episode: 2),
+            file(3, "幕后访谈.mkv"),
+        ]
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: mixed, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .episodeLike)
+
+        // Direct classifyUnit call with episode == nil on 2 quoted-ordinal files still classifies as episode-like.
+        let twoUnparsed = [
+            file(1, "01 ｜“归航”.mkv"),
+            file(2, "02 ｜“雾港的回声”.mkv"),
+        ]
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: twoUnparsed, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .episodeLike)
+
+        // Only 1 quoted-ordinal file plus an unnumbered file stays film-like.
+        let singleQuoted = [
+            file(1, "01 ｜“归航”.mkv", episode: 1),
+            file(2, "雾港的回声.mkv"),
+        ]
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: singleQuoted, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike)
+
+        // D2.2 duration rules are preserved: 1 main video + tiny extra stays film-like even with quoted-ordinal names.
+        let mainAndTinyExtra = [
+            file(1, "01 ｜“雾港的回声”.mkv", episode: 1, duration: 1440),
+            file(2, "02 ｜“归航”.mkv", episode: 2, duration: 240),
+        ]
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: mainAndTinyExtra, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike)
+
+        // D2.2 duration rules are preserved: 2–6 non-weak short clips (< 60% of series median) stay film-like.
+        let shortClips = (1...4).map { idx in
+            file(Int64(idx), "0\(idx) ｜“晴空物语”.mkv", episode: idx, duration: 600)
+        }
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: shortClips, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike)
+
+        // Non-quoted bare counters in a non-weak unit stay film-like.
+        let bareCounters = [file(1, "01.mkv"), file(2, "02.mkv")]
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: bareCounters, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike)
+    }
+
+    @Test func quotedOrdinalClassifyUnitCameraGuardAndPreservationCases() {
+        let unitDir = URL(fileURLWithPath: "/Downloads/星环战记 (2012)/晴空物语", isDirectory: true)
+        func file(_ id: Int64, _ name: String, episode: Int? = nil, duration: Double = 0) -> TitleDetailFile {
+            TitleDetailFile(id: id, url: unitDir.appendingPathComponent(name), title: name, episode: episode, duration: duration)
+        }
+
+        // 1.9(a): Quoted-ordinal wrappers around camera/device stems do not trigger episode-like classification.
+        let cameraNames = ["01 ｜“IMG_20240101”.mkv", "02 ｜“IMG_20240102”.mkv"]
+        for name in cameraNames {
+            #expect(!MediaTitleParser.hasQuotedListOrdinal(name))
+            let parsed = MediaTitleParser.parse(url: unitDir.appendingPathComponent(name), maxYear: 2027)
+            #expect(parsed.kind == .homeVideo && parsed.episode == nil && parsed.listOrdinal == nil)
+        }
+        let cameraFiles = cameraNames.enumerated().map { idx, name in
+            file(Int64(idx + 1), name)
+        }
+        #expect(TitleDetailFolderDiscoverer.classifyUnit(files: cameraFiles, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike)
+
+        // 4.1: Non-weak preservation for 3–6 bare counters (`01.mkv`..`06.mkv`).
+        let bareNames = ["01.mkv", "02.mkv", "03.mkv", "04.mkv", "05.mkv", "06.mkv"]
+        for count in 3...6 {
+            let subset = bareNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: subset, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike,
+                    "bare counters count=\(count) must stay film-like")
+        }
+
+        // 4.1: Non-weak preservation for 2–6 plain ordinal files (`01 Title.mkv`..`06 Title.mkv`).
+        let plainOrdinalNames = [
+            "01 晴空物语.mkv",
+            "02 雾港的回声.mkv",
+            "03 灯塔的约定.mkv",
+            "04 时轨之门.mkv",
+            "05 星环战记.mkv",
+            "06 归航.mkv",
+        ]
+        for count in 2...6 {
+            let subset = plainOrdinalNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: subset, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike,
+                    "plain ordinal files count=\(count) must stay film-like")
+        }
+
+        // 4.1: Non-weak preservation for 2–6 unquoted bar-ordinal files (`01 | Intro.mp4`..`06 | End.mp4`).
+        let unquotedBarNames = [
+            "01 | Intro.mp4",
+            "02 | Harbor.mp4",
+            "03 | Lantern.mp4",
+            "04 | Voyage.mp4",
+            "05 | Return.mp4",
+            "06 | End.mp4",
+        ]
+        for count in 2...6 {
+            let subset = unquotedBarNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: subset, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike,
+                    "unquoted bar-ordinal files count=\(count) must stay film-like")
+        }
+
+        // 4.1: Non-weak preservation for 2–6 CD / Part files.
+        let cdNames = (1...6).map { "雾港的回声 CD\($0).mkv" }
+        let partNames = (1...6).map { "雾港的回声 Part \($0).mkv" }
+        for count in 2...6 {
+            let cdSubset = cdNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: cdSubset, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike,
+                    "CD files count=\(count) must stay film-like")
+
+            let partSubset = partNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: partSubset, isWeakUnit: false, seriesMedianEpisodeSeconds: 1440) == .filmLike,
+                    "Part files count=\(count) must stay film-like")
+        }
+
+        // 4.1: Weak unit (`isWeakUnit: true`) with 2–6 quoted-ordinal files classifies as episode-like.
+        let quotedNames = [
+            "01 ｜“归航”.mkv",
+            "０２ |\"雾港的回声\".mkv",
+            "3｜「灯塔的约定」.mkv",
+            "04|‘时轨之门’.mkv",
+            "05｜『晴空物语』.mkv",
+            "006 |《星环战记》.mkv",
+        ]
+        for count in 2...6 {
+            let subset = quotedNames.prefix(count).enumerated().map { idx, name in file(Int64(idx + 1), name) }
+            #expect(TitleDetailFolderDiscoverer.classifyUnit(files: subset, isWeakUnit: true, seriesMedianEpisodeSeconds: 1440) == .episodeLike,
+                    "weak unit quoted-ordinal files count=\(count) must classify as episode-like")
+        }
+    }
+
     @Test func siblingSeasonFoldersAreListedOneLevelOnlyWithinTheCap() async throws {
         let rig = try HomeLibraryRig(label: "discover-seasons")
         defer { rig.finish() }

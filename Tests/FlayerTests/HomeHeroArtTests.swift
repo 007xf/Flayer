@@ -22,7 +22,7 @@ struct HomeHeroArtTests {
                 return stream
             }, art: art, prepare: { _ in nil }, publish: { next in published.append(next); art.value = next })
         }
-        for _ in 0..<50 where !wasEmptyWhenTheStreamStarted { await Task.yield() }
+        _ = await wait { wasEmptyWhenTheStreamStarted }
         #expect(wasEmptyWhenTheStreamStarted, "the previous title's picture, backdrop and source are gone before the new title's updates are read")
         #expect(art.value.image == nil && published.isEmpty, "nothing of the old art shows while the new picture is not there")
         let new = picture(.blue)

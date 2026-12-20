@@ -119,8 +119,38 @@ public struct TMDBTitleDetails: Codable, Equatable, Sendable {
     public var seasons: [TMDBSeasonSummary] = []
     public var poster: TMDBDetailImage?
     public var backdrop: TMDBDetailImage?
-    /// TMDB collection ID from `belongs_to_collection.id` on movie details (A3 film anchor candidates).
+    /// TMDB collection ID from `belongs_to_collection.id` on movie details (A3 film anchor candidates, 070-decision §5).
     public var collectionID: String? = nil
+    /// TMDB collection name from `belongs_to_collection.name` on movie details (070-decision §5).
+    public var collectionName: String? = nil
+}
+
+/// A TMDB movie collection (`GET /3/collection/{id}`): its ID, localized name, and member films with release dates (070-decision §5).
+public struct TMDBCollectionDetails: Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var parts: [TMDBMovieCandidate]
+
+    public init(id: String, name: String, parts: [TMDBMovieCandidate]) {
+        self.id = id
+        self.name = name
+        self.parts = parts
+    }
+}
+
+/// Lightweight result of reading `/3/movie/{id}` solely for collection membership (`belongs_to_collection` and `release_date`).
+public struct TMDBMovieCollectionRef: Codable, Equatable, Sendable {
+    public var movieID: String
+    public var collectionID: String?
+    public var collectionName: String?
+    public var releaseDate: String?
+
+    public init(movieID: String, collectionID: String? = nil, collectionName: String? = nil, releaseDate: String? = nil) {
+        self.movieID = movieID
+        self.collectionID = collectionID
+        self.collectionName = collectionName
+        self.releaseDate = releaseDate
+    }
 }
 
 public struct TMDBEpisodeDetails: Codable, Equatable, Sendable {
@@ -348,6 +378,55 @@ public extension TMDBClient {
         return TMDBDetailJSON.collectionParts(root)
     }
 
+    /// Asks `/3/movie/{id}` (no credits, no fallback fan-out) solely for `belongs_to_collection` and `release_date`
+    /// during bounded lowest-priority film collection enrichment (070-decision §5).
+    /// Sends only the numeric movie ID from an earlier match and the interface language.
+    func movieCollectionReference(
+        movieID: String,
+        language: String,
+        isAllowed: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> TMDBMovieCollectionRef? {
+        guard Self.validDetailProviderID(movieID) else { throw ArtworkOnlineError.badResponse }
+        guard isAvailable else { return nil }
+        let preferred = TMDBDetailLanguage.interfaceCode(language)
+        guard let root = try await detailJSON(
+            path: "/3/movie/\(movieID)",
+            language: preferred,
+            maySend: isAllowed
+        ) else { return nil }
+        return try TMDBDetailJSON.movieCollectionRef(root, movieID: movieID)
+    }
+
+    /// Fetches TMDB movie collection name and parts (`GET /3/collection/{id}`) for film collection enrichment (070-decision §5).
+    /// Sends only the numeric collection ID returned by an earlier `/3/movie/{id}` answer and the interface language.
+    func collectionDetails(
+        collectionID: String,
+        language: String,
+        isAllowed: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> TMDBCollectionDetails? {
+        guard Self.validDetailProviderID(collectionID) else { throw ArtworkOnlineError.badResponse }
+        guard isAvailable else { return nil }
+        let preferred = TMDBDetailLanguage.interfaceCode(language)
+        guard let root = try await detailJSON(
+            path: "/3/collection/\(collectionID)",
+            language: preferred,
+            maySend: isAllowed
+        ) else { return nil }
+        var details = try TMDBDetailJSON.collectionDetails(root, id: collectionID)
+        if details.name.isEmpty, preferred != TMDBDetailLanguage.english,
+           await isAllowed(),
+           let fallbackRoot = try await detailJSON(
+               path: "/3/collection/\(collectionID)",
+               language: TMDBDetailLanguage.english,
+               maySend: isAllowed
+           ),
+           let fallback = try? TMDBDetailJSON.collectionDetails(fallbackRoot, id: collectionID),
+           !fallback.name.isEmpty {
+            details.name = fallback.name
+        }
+        return details
+    }
+
     func detailImage(_ image: TMDBDetailImage, isAllowed: (@Sendable () async -> Bool)? = nil) async throws -> NormalizedArtwork {
         guard let url = image.url else { throw ArtworkOnlineError.badResponse }
         do {
@@ -416,6 +495,7 @@ extension TMDBTitleDetails: TMDBLocalized {
         result.poster = poster ?? fallback.poster
         result.backdrop = backdrop ?? fallback.backdrop
         result.collectionID = collectionID ?? fallback.collectionID
+        result.collectionName = collectionName ?? fallback.collectionName
         return result
     }
 }
@@ -540,9 +620,9 @@ private enum TMDBDetailJSON {
         }
         let vote = ArtworkJSON.bool(root["vote_average"]) == nil ? (root["vote_average"] as? NSNumber)?.doubleValue : nil
         let episodeRuntime = (root["episode_run_time"] as? [Any] ?? []).lazy.compactMap { positive($0) }.first
-        let collectionID: String? = movie
-            ? (root["belongs_to_collection"] as? [String: Any]).flatMap { positive($0["id"]).map(String.init) }
-            : nil
+        let collectionObj = movie ? (root["belongs_to_collection"] as? [String: Any]) : nil
+        let collectionID = collectionObj.flatMap { positive($0["id"]).map(String.init) }
+        let collectionName = collectionObj.flatMap { text($0["name"]) }
         return TMDBTitleDetails(title: text(root[movie ? "title" : "name"]), originalTitle: text(root[movie ? "original_title" : "original_name"]),
                                 originalLanguage: ArtworkJSON.string(root["original_language"]).flatMap { TMDBDetailLanguage.code($0) == nil ? nil : $0 },
                                 overview: text(root["overview"]), tagline: text(root["tagline"]), runtimeMinutes: movie ? positive(root["runtime"]) : episodeRuntime,
@@ -550,7 +630,7 @@ private enum TMDBDetailJSON {
                                 genres: genres, productionCountries: productionCountries(root), creators: rows(root["created_by"]).compactMap(person),
                                 seasons: movie ? [] : rows(root["seasons"]).compactMap(seasonSummary).sorted { $0.seasonNumber < $1.seasonNumber },
                                 poster: image(root["poster_path"], .poster), backdrop: image(root["backdrop_path"], .backdrop),
-                                collectionID: collectionID)
+                                collectionID: collectionID, collectionName: collectionName)
     }
 
     private static func productionCountries(_ root: Object) -> [TMDBProductionCountry] {
@@ -597,6 +677,26 @@ private enum TMDBDetailJSON {
 
     fileprivate static func collectionParts(_ root: [String: Any]) -> [TMDBMovieCandidate] {
         movieCandidates(from: rows(root["parts"]))
+    }
+
+    fileprivate static func movieCollectionRef(_ root: [String: Any], movieID: String) throws -> TMDBMovieCollectionRef {
+        if let returnedID = root["id"], positive(returnedID) != Int(movieID) { throw ArtworkOnlineError.badResponse }
+        let collectionObj = root["belongs_to_collection"] as? [String: Any]
+        return TMDBMovieCollectionRef(
+            movieID: movieID,
+            collectionID: collectionObj.flatMap { positive($0["id"]).map(String.init) },
+            collectionName: collectionObj.flatMap { text($0["name"]) },
+            releaseDate: text(root["release_date"])
+        )
+    }
+
+    fileprivate static func collectionDetails(_ root: [String: Any], id: String) throws -> TMDBCollectionDetails {
+        if let returnedID = root["id"], positive(returnedID) != Int(id) { throw ArtworkOnlineError.badResponse }
+        return TMDBCollectionDetails(
+            id: id,
+            name: text(root["name"]) ?? "",
+            parts: collectionParts(root)
+        )
     }
 
     private static func movieCandidates(from list: [Object]) -> [TMDBMovieCandidate] {

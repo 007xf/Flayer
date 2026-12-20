@@ -20,7 +20,8 @@ public enum MediaPersistence {
     }
 
     public static func source(_ input: MediaSource) -> MediaSource? {
-        guard input.kind != .virtual else { return nil }
+        guard input.kind != .virtual, !OfflinePlaybackSelection.isManagedBackingPath(input.url),
+              CloudDriveAddress.matchesDeclaredAccount(of: input) else { return nil }
         var output = input
         if !input.url.isFileURL, input.driveID != nil {
             guard let parts = URLComponents(url: input.url, resolvingAgainstBaseURL: false), parts.query == nil, parts.fragment == nil,

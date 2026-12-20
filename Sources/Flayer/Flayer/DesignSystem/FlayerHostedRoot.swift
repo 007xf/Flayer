@@ -69,8 +69,14 @@ private struct FlayerKeyboardNavigationMonitor: NSViewRepresentable {
             // A window starts without keyboard navigation, whatever the previous one did.
             tracker.setKeyboardNavigating(false)
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-                guard let self, let window = self.window, event.window === window else { return event }
-                let editing = window.firstResponder is NSTextView
+                guard let self, let window = self.window else { return event }
+                // The one place that latches input-method composition for every hosted window, its sheets and its popovers.
+                let keyWindow = NSApp?.keyWindow
+                if FlayerInputOwnership.shouldObserve(event, keyWindow: keyWindow, forHost: window) {
+                    FlayerInputOwnership.observe(event, keyWindow: keyWindow)
+                }
+                guard event.window === window else { return event }
+                let editing = FlayerInputOwnership.isEditing(in: window)
                 if let value = FlayerKeyboardNavigation.effect(of: event.type, keyCode: event.type == .keyDown ? event.keyCode : 0, textEditing: editing) {
                     self.tracker.setKeyboardNavigating(value)
                 }

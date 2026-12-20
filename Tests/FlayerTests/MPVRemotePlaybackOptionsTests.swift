@@ -14,7 +14,7 @@ struct MPVRemotePlaybackOptionsTests {
     }
 
     nonisolated private static var hasFFmpeg: Bool {
-        FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/ffmpeg")
+        FixtureFFmpeg.shouldRun()
     }
 
     nonisolated private static func makeSilentWAV(seconds: Int, sampleRate: Int = 16_000) -> Data {
@@ -31,7 +31,7 @@ struct MPVRemotePlaybackOptionsTests {
     }
 
     private func makeCoordinator(in dir: URL, persistHistory: Bool = true, cache: RemoteMediaCache? = nil) -> PlaybackCoordinator {
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         var config = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                       persistHistory: persistHistory, playbackRangeStorageURL: nil)
         config.similarFiles = .selected
@@ -334,8 +334,7 @@ struct MPVRemotePlaybackOptionsTests {
         title=Part 2
         """.write(to: metaFile, atomically: true, encoding: .utf8)
         let localFile = dir.appendingPathComponent("01 local.mkv")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let p = try FixtureFFmpeg.makeProcess()
         p.arguments = [
             "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "color=black:s=160x90:r=24:d=30",
@@ -588,8 +587,7 @@ struct MPVRemotePlaybackOptionsTests {
         let dir = try makeTempDir("long-gop-step")
         defer { try? FileManager.default.removeItem(at: dir) }
         let movie = dir.appendingPathComponent("long-gop.mkv")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let p = try FixtureFFmpeg.makeProcess()
         p.arguments = [
             "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "color=black:s=160x90:r=24:d=16",
@@ -661,8 +659,7 @@ struct MPVRemotePlaybackOptionsTests {
         let dir = try makeTempDir("av-exact-f1")
         defer { try? FileManager.default.removeItem(at: dir) }
         let mp4 = dir.appendingPathComponent("long-gop.mp4")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let p = try FixtureFFmpeg.makeProcess()
         p.arguments = [
             "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "color=black:s=160x90:r=24:d=16",
@@ -940,8 +937,7 @@ struct MPVRemotePlaybackOptionsTests {
         let dir = try makeTempDir("hls-vod-live-f2")
         defer { try? FileManager.default.removeItem(at: dir) }
         let segmentFile = dir.appendingPathComponent("segment.ts")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let p = try FixtureFFmpeg.makeProcess()
         p.arguments = [
             "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "color=black:s=160x90:r=24:d=6",

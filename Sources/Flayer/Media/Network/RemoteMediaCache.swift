@@ -56,6 +56,8 @@ actor RemoteMediaCache {
 
     func release(_ url: URL) async { await proxy.unregister(url) }
 
+    func fetcher(for url: URL) async -> RemoteRangeFetcher? { await proxy.fetcher(for: url) }
+
     func bodyEndedEarly(for url: URL) async -> Bool { await proxy.bodyEndedEarly(for: url) }
 
     func upstreamNetworkFailure(for url: URL) async -> RemoteCacheFetchError? {
@@ -114,24 +116,25 @@ actor RemoteMediaCache {
         return await store.coveredRanges(for: identity)
     }
 
+    /// UI and hover previews show only bytes that have been published. Unlike coveredRanges(for:),
+    /// a display read never forces the write queue to drain.
+    func displayCoveredRanges(for identity: RemoteCacheIdentity) async -> [Range<Int64>] {
+        if let value = store.displayRangesIfLoaded(for: identity) { return value }
+        return await store.coveredRanges(for: identity)
+    }
+
     /// Resolves an already-cached drive entry from the listing's metadata alone (no network).
-    /// Tries the exact `modified`-based identity first, then falls back to matching `(sourceKey, size)`
-    /// for entries playback cached using an ETag validator.
-    func cachedDriveIdentity(driveID: String, stable: URL, size: Int64?, modified: Date?) async -> RemoteCacheIdentity? {
-        guard enabled, !driveID.isEmpty, let size, size > 0 else { return nil }
-        if let modified,
-           let exact = RemoteCacheRouting.driveIdentity(driveID: driveID, stable: stable,
-                                                        version: RemoteDriveVersion(size: size, etag: nil, modified: modified)),
-           !(await store.coveredRanges(for: exact)).isEmpty {
-            return exact
-        }
-        var components = URLComponents(url: stable, resolvingAgainstBaseURL: true)
-        components?.user = nil
-        components?.password = nil
-        components?.fragment = nil
-        guard let path = components?.string else { return nil }
-        let probe = RemoteCacheIdentity.drive(id: driveID, path: path, totalLength: size, validator: nil)
-        return await store.cachedIdentity(forSourceKey: probe.sourceKey, totalLength: size, kind: .drive, requireETag: true)
+    /// A strong entity tag or the exact modification stamp must identify the listed version.
+    /// A same-size entry with an unknown or different validator is not evidence.
+    func cachedDriveIdentity(driveID: String, stable: URL, size: Int64?, modified: Date?, etag: String? = nil,
+                             helperGeneration: RemoteDriveVersion.HelperGeneration? = nil) async -> RemoteCacheIdentity? {
+        // Never fall back to pre-partition QuarkFS bytes while sampling a thumbnail.
+        guard enabled, driveID != "quarkfs" || helperGeneration != nil else { return nil }
+        var version = RemoteDriveVersion(size: size, etag: etag, modified: modified)
+        version.helperGeneration = helperGeneration
+        guard let exact = RemoteCacheRouting.driveIdentity(driveID: driveID, stable: stable, version: version),
+              await store.bytesPresent(for: exact) > 0, helperGeneration?.isCurrent != false else { return nil }
+        return exact
     }
 
     func fractionCached(for identity: RemoteCacheIdentity) async -> Double {

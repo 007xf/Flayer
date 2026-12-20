@@ -83,7 +83,14 @@ public struct LiveToolOutput: Sendable {
 }
 
 public protocol LiveToolRunning: Sendable {
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput
+    /// The input owner passes its 0700 workspace. Without one, the built-in runner creates and owns a fresh one.
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput
+}
+
+public extension LiveToolRunning {
+    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        try await run(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: nil)
+    }
 }
 
 /// No shell, no inherited stdin, bounded stdout/stderr and cooperative cancellation
@@ -98,11 +105,19 @@ public struct LiveProcessRunner: LiveToolRunning {
     /// is marked finished. It lets a test deliver a late stop to a child that is already gone.
     var afterChildExit: (@Sendable (LiveProcessJob) -> Void)?
     public init(maximumOutputBytes: Int = 8 * 1024 * 1024) { self.maximumOutputBytes = maximumOutputBytes }
-    public func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
-        try await run(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: nil)
-    }
-
-    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
+    public func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
+        if Task.isCancelled { throw LiveResolverError.cancelled }
+        // Covers callers with no input file (e.g. session checks), including launch failures and task cancellation.
+        // A caller-supplied directory stays the caller's property.
+        let workspace: URL
+        if let privateDirectory {
+            guard LiveHelperWorkspace.isPrivateDirectory(privateDirectory) else { throw LiveResolverError.launchFailed }
+            workspace = privateDirectory
+        } else {
+            do { workspace = try LiveHelperWorkspace.create(.helper) }
+            catch { throw LiveResolverError.launchFailed }
+        }
+        defer { if privateDirectory == nil { try? FileManager.default.removeItem(at: workspace) } }
         let job = LiveProcessJob(limit: maximumOutputBytes, usesTimer: usesTimeoutTimer,
                                  afterChildStart: afterChildStart, afterChildExit: afterChildExit)
         return try await withTaskCancellationHandler(operation: {
@@ -110,7 +125,7 @@ public struct LiveProcessRunner: LiveToolRunning {
             return try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     continuation.resume(with: Result {
-                        try job.execute(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: privateDirectory)
+                        try job.execute(executable: executable, arguments: arguments, timeout: timeout, privateDirectory: workspace)
                     })
                 }
             }
@@ -120,7 +135,7 @@ public struct LiveProcessRunner: LiveToolRunning {
 
 final class LiveProcessJob: @unchecked Sendable {
     private let lock = NSLock()
-    private var process: Process?
+    private let group = BackendProcess.Execution()
     private var reason: LiveResolverError?
     private var wasCancelled = false
     private var finished = false
@@ -141,52 +156,61 @@ final class LiveProcessJob: @unchecked Sendable {
 
     private var stopRecorded: Bool { lock.lock(); defer { lock.unlock() }; return reason != nil }
 
-    /// Called from the job's own loop on every tick, so a starved global pool cannot keep a stubborn child alive.
-    /// Decided under the lock from the Process object that is still this job's child and still running, so the pid
-    /// cannot belong to anything else.
-    private func killIfOverdue(_ child: Process) {
+    /// The drain loop escalates the first stop even when shared timer queues are busy.
+    private func killIfOverdue() {
         lock.lock(); defer { lock.unlock() }
-        guard !finished, !killSent, let requested = stopRequestedAt, process === child, child.isRunning,
+        guard !finished, !killSent, let requested = stopRequestedAt,
               DispatchTime.now() >= requested + Self.killGrace else { return }
         killSent = true
-        kill(child.processIdentifier, SIGKILL)
+        group.signalRunningGroup(SIGKILL)
     }
 
     func stop(_ error: LiveResolverError) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
-        let child = process
         // A timeout only counts while the child is still running: a child that already exited on its own before the timer
         // or the loop got here is a normal exit, not a timeout.
-        if error == .timedOut, !(child?.isRunning ?? false) { lock.unlock(); return }
+        if error == .timedOut, !group.groupIsRunning { lock.unlock(); return }
         // Preserve the first stop reason and track cancellation independently for the verdict.
         if error == .cancelled { wasCancelled = true }
         if reason == nil { reason = error }
-        if stopRequestedAt == nil { stopRequestedAt = .now() }
-        if let child, child.isRunning { child.terminate() }
+        if stopRequestedAt == nil {
+            stopRequestedAt = .now()
+            group.signalRunningGroup(SIGTERM)
+        }
         lock.unlock()
         // No SIGKILL fallback is queued here: execute() loops from launch until the child has exited and sends it itself.
     }
 
-    func execute(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL? = nil) throws -> LiveToolOutput {
-        let child = Process(), stdout = Pipe(), stderr = Pipe()
-        child.executableURL = executable; child.arguments = arguments
-        child.standardOutput = stdout; child.standardError = stderr; child.standardInput = FileHandle.nullDevice
-        // CLI configs/plugins are explicitly disabled by the adapter arguments.
-        child.currentDirectoryURL = privateDirectory ?? FileManager.default.temporaryDirectory
+    /// Helper interpreters are separate programs. Do not pass Flayer's private controls or
+    /// dynamic-loader overrides; preserve user proxy settings and ordinary environment keys.
+    static func launchEnvironment(inherited: [String: String], privateDirectory: URL?) -> [String: String] {
+        var result = inherited.filter { !$0.key.hasPrefix("DYLD_") && !$0.key.hasPrefix("FLAYER_") }
         if let privateDirectory {
-            // yt-dlp may copy a browser database before reading it. Keep its scratch files with the private dump.
-            var environment = ProcessInfo.processInfo.environment
-            environment["TMPDIR"] = privateDirectory.path
-            child.environment = environment
+            for key in ["TMPDIR", "TEMP", "TMP"] { result[key] = privateDirectory.path }
         }
+        return result
+    }
+
+    func execute(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL) throws -> LiveToolOutput {
+        guard executable.isFileURL else { throw LiveResolverError.launchFailed }
+        let stdout = Pipe(), stderr = Pipe()
+        let directory = privateDirectory
+        let environment = Self.launchEnvironment(inherited: ProcessInfo.processInfo.environment, privateDirectory: directory)
         // Monotonic deadline, taken before the child starts so launch time counts against the timeout.
         let deadline = DispatchTime.now() + max(0.05, min(timeout, 300))
         lock.lock()
         if let reason { finished = true; lock.unlock(); throw reason }
-        process = child
-        do { try child.run() } catch { finished = true; lock.unlock(); throw LiveResolverError.launchFailed }
+        let leader: pid_t
+        do {
+            leader = try group.startGroup(executable: executable, arguments: arguments, environment: environment,
+                                          out: stdout.fileHandleForWriting, err: stderr.fileHandleForWriting,
+                                          directory: directory)
+        } catch { finished = true; lock.unlock(); throw LiveResolverError.launchFailed }
         lock.unlock()
+        // posix_spawn duplicated these endpoints into the child. Retaining the parent's
+        // writers would obscure EOF on a helper that closes one of its streams early.
+        try? stdout.fileHandleForWriting.close(); try? stderr.fileHandleForWriting.close()
         // The timer is kept as a second, independent trigger (it fires even while this job's thread is slow); the drain
         // loop below enforces the same deadline itself, so a delayed timer can no longer let the child run to completion.
         // (An unresumed dispatch source must never be released, hence it is only created when it is used.)
@@ -222,18 +246,17 @@ final class LiveProcessJob: @unchecked Sendable {
         // Timeout rule: a child that exited before the deadline stays a success; that is enforced by the re-check of
         // isRunning inside stop(.timedOut). A child that exits within one loop period after the deadline may still be
         // reported as a success: its exit time is not observable, so that window cannot be closed.
-        while child.isRunning {
+        while group.groupIsRunning {
             // Account for buffered output before requesting a timeout on a delayed iteration. This ordering is
             // defensive: it only decides which reason is recorded first. The verdict itself comes from the facts
             // (cancelled, bytes over the limit, recorded reason) read after the final drain below.
             drain()
             if DispatchTime.now() >= deadline, !stopRecorded { stop(.timedOut) }
-            killIfOverdue(child)
+            killIfOverdue()
             usleep(10_000)
         }
-        child.waitUntilExit()
+        let exit = Result { try group.waitForGroupLeader(leader) }
         afterChildExit?(self)
-        try? stdout.fileHandleForWriting.close(); try? stderr.fileHandleForWriting.close()
         // Nonblocking drain means grandchildren inheriting stdout cannot hold this
         // await forever after the helper exits. No unbounded reader threads remain.
         drain()
@@ -244,11 +267,11 @@ final class LiveProcessJob: @unchecked Sendable {
         if wasCancelled { failure = .cancelled }
         else if totalBytes > limit { failure = .outputTooLarge }
         else { failure = reason }
-        process = nil
         lock.unlock()
         if let failure { throw failure }
-        return LiveToolOutput(stdout: output, exitCode: child.terminationStatus,
-                              failureKind: child.terminationStatus == 0 ? nil : LiveToolFailureKind.classify(diagnostic),
+        guard case .success(let status) = exit else { throw LiveResolverError.launchFailed }
+        return LiveToolOutput(stdout: output, exitCode: status,
+                              failureKind: status == 0 ? nil : LiveToolFailureKind.classify(diagnostic),
                               stderr: arguments.contains("--cookies-from-browser") ? diagnostic : Data())
     }
 }

@@ -20,27 +20,24 @@ struct DriveFileBodyFailure: Error, Sendable, Equatable {
 
     static var title: String { FL("网盘没有送来这个文件的数据") }
 
-    static func detail(isQuarkFS: Bool, quarkFSVersion: String? = nil) -> String {
+    static func detail(isQuarkFS: Bool) -> String {
         guard isQuarkFS else {
             return FL("服务器回了文件信息，但没有送来数据。")
         }
-        return QuarkFSBridge.hasLargeFileLimitation(quarkFSVersion)
-            ? FL("QuarkFS 回了文件信息，但没有送来数据。夸克会拒绝通过下载接口读取较大的文件（代码 23018），具体原因见 QuarkFS 的运行记录。更新到 QuarkFS 1.2.0 或更高版本后可读取。")
-            : FL("QuarkFS 回了文件信息，但没有送来数据。具体原因见 QuarkFS 的运行记录。")
+        // A truncated response alone says nothing about account limits, regardless of app version.
+        return FL("QuarkFS 返回了文件信息，但收到的数据不足以播放。请查看 QuarkFS 运行记录，并在夸克官方应用中确认此文件能否下载。")
     }
 
     var flayerError: FlayerError {
         FlayerError(category: .network, message: Self.title,
-                    detail: Self.detail(isQuarkFS: isQuarkFS, quarkFSVersion: quarkFSVersion), recoveries: [.retry])
+                    detail: Self.detail(isQuarkFS: isQuarkFS), recoveries: [.retry])
     }
 
     static func isBodyFailure(_ error: Error) -> Bool {
         if error is DriveFileBodyFailure { return true }
         guard let flayer = error as? FlayerError, flayer.category == .network,
               flayer.message == title else { return false }
-        return flayer.detail == detail(isQuarkFS: true, quarkFSVersion: nil)
-            || flayer.detail == detail(isQuarkFS: true, quarkFSVersion: "1.2.0")
-            || flayer.detail == detail(isQuarkFS: false)
+        return flayer.detail == detail(isQuarkFS: true) || flayer.detail == detail(isQuarkFS: false)
     }
 
     static func minimumPrefix(in response: HTTPURLResponse) -> Int {
@@ -83,7 +80,8 @@ struct DriveFileBodyFailure: Error, Sendable, Equatable {
     /// Post-failure confirmation for direct opens (e.g. cross-origin delivery redirects, cache off,
     /// or diagnostic-log bypass): probes the resolved address once after an engine failed to open it,
     /// throwing `flayerError` only if a 2xx response announcing a non-zero length closes before the
-    /// initial prefix arrives. Never called on a healthy open.
+    /// initial prefix arrives. A verified refusal of the original QuarkFS GET is a separate
+    /// permission error, never a conclusion about the upstream provider's reason.
     ///
     /// `failOnTimeout` is only for the SECOND sample of the pre-direct body check, after the first sample
     /// already proved the body empty: running out of time (connect or first byte) then reports the same
@@ -93,6 +91,7 @@ struct DriveFileBodyFailure: Error, Sendable, Equatable {
                             requestTimeout: TimeInterval = DriveFileBodyFailure.confirmRequestTimeout,
                             firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout,
                             failOnTimeout: Bool = false,
+                            quarkFSReadScope: QuarkFSBridge.ReadScope? = nil,
                             authorize: (@Sendable (URL) throws -> String?)? = nil,
                             configuration: (@Sendable () -> URLSessionConfiguration)? = nil) async throws {
         guard let components = URLComponents(url: source.url, resolvingAgainstBaseURL: true),
@@ -155,6 +154,12 @@ struct DriveFileBodyFailure: Error, Sendable, Equatable {
                     throw failure.flayerError
                 }
                 return
+            }
+            if isQuarkFS, hop == 0, authorize != nil,
+               let refusal = QuarkFSBridge.readRefusal(for: request, status: result.status),
+               quarkFSReadScope?(origin) == true {
+                try Task.checkCancellation()
+                throw refusal
             }
             guard [301, 302, 303, 307, 308].contains(result.status) else { return }
             guard hop < 3, let location = result.location,

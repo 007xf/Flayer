@@ -175,7 +175,7 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
                                                useGPU: useGPU, vadModelPath: vad?.path, fullJSON: fullJSON,
                                                quality: quality, initialPrompt: initialPrompt, dtwPreset: dtwPreset)
                 return try await BackendProcess.run(executable: executionURL, arguments: arguments,
-                                                    timeout: 10800, outputLimit: 16 * 1024 * 1024, discardStdout: true, killProcessGroup: true)
+                                                    timeout: 10800, outputLimit: 32 * 1024 * 1024, discardStdout: true, killProcessGroup: true)
             }
             var effectiveVAD = vad != nil
             var result = try await run(vad: vad)
@@ -198,7 +198,7 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
             guard let size = (try? subtitle.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                   size <= SubtitleTranslationService.maximumInputBytes else { throw AITranscriberError.failed(FL("Whisper 没有生成有效字幕文件。")) }
             let document = try SubtitleParser.parse(url: subtitle)
-            let vadStatus = Self.vadStatus(in: effectiveVAD ? diagnostics : "")
+            let vadStatus = Self.vadStatus(lowercased: effectiveVAD ? diagnostics : "")
             let dtwRan = dtwPreset != nil && Self.dtwIsEnabled(in: diagnostics)
             let segments: [TranscriptionTiming.Segment]
             if fullJSON, let data = Self.readTimingOutput(tokenOutput) {
@@ -234,6 +234,7 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
         let (task, previous) = lock.withLock {
             let previous = currentTask
             let task = Task {
+                if let previous { previous.cancel(); _ = await previous.result }
                 try Task.checkCancellation()
                 let cues = try await operation()
                 try Task.checkCancellation()
@@ -312,10 +313,14 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
 
     /// These diagnostics are emitted by whisper.cpp 1.9.5's VAD pipeline.
     static func vadStatus(in diagnostics: String) -> (ran: Bool, count: Int?, regions: [ClosedRange<Double>]?) {
+        vadStatus(lowercased: diagnostics.lowercased())
+    }
+
+    private static func vadStatus(lowercased diagnostics: String) -> (ran: Bool, count: Int?, regions: [ClosedRange<Double>]?) {
         let enabled = "whisper_vad: vad is enabled, processing speech segments only"
         let countPrefix = "whisper_vad: detected "
         let countSuffix = " speech segments"
-        let lines = diagnostics.lowercased().split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        let lines = diagnostics.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         guard lines.contains(enabled) else { return (false, nil, nil) }
         let regions = WhisperTimingOutput.speechRegions(in: diagnostics).map(\.original)
         let detected = lines.lazy.compactMap { line -> Int? in
@@ -340,19 +345,19 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
     func fullJSONCapability() async throws -> Bool {
         guard let executableURL else { return false }
         if let supported = lock.withLock({ fullJSONSupported }) { return supported }
-        let supported = try await Self.supportsFullJSON(executable: executableURL)
+        guard let supported = try await Self.supportsFullJSON(executable: executableURL) else { return false }
         lock.withLock { fullJSONSupported = supported }
         return supported
     }
 
-    private static func supportsFullJSON(executable: URL) async throws -> Bool {
+    private static func supportsFullJSON(executable: URL) async throws -> Bool? {
         if executable == BackendToolLocator.bundledExecutable("whisper-cli") { return true }
         // A locally installed CLI can be older than the bundle. Probe before transcription,
         // so a missing option never requires running the recognition twice.
         let result = try? await BackendProcess.run(executable: executable, arguments: ["--help"],
                                                    timeout: 5, outputLimit: 128 * 1024, killProcessGroup: true)
         try Task.checkCancellation()
-        guard let result, result.status == 0 else { return false }
+        guard let result, result.status == 0 else { return nil }
         return [result.stdout, result.stderr].contains { output in
             String(decoding: output, as: UTF8.self)
                 .split { $0.isWhitespace || $0 == "," }.contains("--output-json-full")

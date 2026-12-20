@@ -69,7 +69,7 @@ struct DriveFolderRef: Hashable, Sendable {
     }
 }
 
-/// The identity of one version of a drive file: which source, which stable path, which size and modification date.
+/// One drive file version: stable source/path, size and strong ETag or exact modification time.
 /// Built from the listing alone (no network). The library keys watch state by `libraryPath`; caches and the 24 h
 /// failure memory key by `cacheKey`, so a replaced file (new size or date) is read again.
 struct DriveFileIdentity: Hashable, Sendable, Codable {
@@ -79,22 +79,50 @@ struct DriveFileIdentity: Hashable, Sendable, Codable {
     var libraryPath: String
     var size: Int64?
     var modified: Date?
+    var etag: String?
+    private var helperFrameScope: NetworkShareEntry.HelperFrameScope?
 
-    init(source: DriveBrowserSource, libraryPath: String, size: Int64?, modified: Date?) {
-        self.source = source; self.libraryPath = libraryPath; self.size = size; self.modified = modified
+    init(source: DriveBrowserSource, libraryPath: String, size: Int64?, modified: Date?, etag: String? = nil) {
+        self.source = source; self.libraryPath = libraryPath; self.size = size; self.modified = modified; self.etag = etag
     }
 
     /// The identity of a listed media entry whose stable source is `stable`.
     init(entry: NetworkShareEntry, stable: MediaSource, source: DriveBrowserSource) {
-        self.init(source: source, libraryPath: Self.libraryPath(for: stable), size: entry.size, modified: entry.modified)
+        self.init(source: source, libraryPath: Self.libraryPath(for: stable), size: entry.size, modified: entry.modified, etag: entry.etag)
+        if source.driveID == "quarkfs" { helperFrameScope = entry.helperFrameScope }
     }
 
-    /// SHA-256 (hex, 64 characters) of source, stable path, size and whole-second modification date. Used as the
+    /// An old or unverified QuarkFS listing can display a sampled frame, but must not retain it or a failure.
+    var hasUsableFrameScope: Bool {
+        if source.driveID != "quarkfs" { return true }
+        if case .verified = helperFrameScope { return true }
+        return false
+    }
+
+    var mayReuseFileFrame: Bool {
+        guard hasUsableFrameScope else { return false }
+        guard source.isRemote else { return true }
+        guard let marker = RemoteCacheRouting.versionMarker(etag: etag, modified: modified) else { return false }
+        return marker.hasPrefix("etag:") || (size ?? 0) > 0
+    }
+
+    /// SHA-256 (hex, 64 characters) of source, stable path, size and exact validator. Used as the
     /// `drive-frames` file name and the failure-memory key; it contains no host, user name or path in clear.
     var cacheKey: String {
-        let seconds = modified.map { String(Int64($0.timeIntervalSince1970.rounded(.down))) } ?? "-"
+        let version = RemoteCacheRouting.versionMarker(etag: etag, modified: modified) ?? "-"
         let size = size.map(String.init) ?? "-"
-        return DriveBrowserHash.sha256Hex([source.storageKey, libraryPath, size, seconds].joined(separator: "\n"))
+        let path = source.driveID.flatMap { CloudDriveAddress.resourceRoot(for: libraryPath, driveID: $0) } ?? libraryPath
+        let namespace: String
+        if source.driveID == "quarkfs" {
+            switch helperFrameScope {
+            case .verified(let digest): namespace = "frame-v3:helper:" + digest
+            case .listing(let nonce): namespace = "frame-v3:listing:" + nonce.uuidString
+            case nil: namespace = "frame-v3:unverified"
+            }
+        } else {
+            namespace = "frame-v2"
+        }
+        return DriveBrowserHash.sha256Hex([namespace, source.storageKey, path, size, version].joined(separator: "\n"))
     }
 
     /// The path the library stores for a stable source: the standardized file path for local files, the absolute URL
@@ -154,15 +182,26 @@ struct DriveWatchState: Equatable, Sendable {
     var videoHeight: Int?
     var audioTrackCount: Int?
     var subtitleTrackCount: Int?
+    var chapterCount: Int?
 
     static let unplayed = DriveWatchState()
 
     enum Phase: Equatable, Sendable { case unwatched, inProgress, watched }
 
-    /// Watched wins; a resumable position (`HomeRules.isResumable`) is in progress; everything else is unwatched.
+    var isResumable: Bool {
+        guard let position else { return false }
+        return HomeRules.isResumable(position: position, duration: duration ?? 0)
+    }
+
+    /// Single watched predicate shared with Home and detail pages (`watched && !isResumable`, 070-decision §6).
+    var isWatched: Bool {
+        HomeRules.isWatched(watched: watched, position: position ?? 0, duration: duration ?? 0)
+    }
+
+    /// Watched (`watched && !isResumable`) wins; a resumable position (`HomeRules.isResumable`) is in progress; everything else is unwatched.
     var phase: Phase {
-        if watched { return .watched }
-        if let position, HomeRules.isResumable(position: position, duration: duration ?? 0) { return .inProgress }
+        if isWatched { return .watched }
+        if isResumable { return .inProgress }
         return .unwatched
     }
 }
@@ -392,6 +431,8 @@ protocol DrivePictureService: AnyObject, Sendable {
     func allowMeteredReadsForSession()
     func readAgain(_ identities: [DriveFileIdentity])
     func resetFolderBatch()
+    /// For a successful same-folder refresh: forget only retired file versions, not sibling reads.
+    func retainFolderBatch(keeping keys: Set<String>)
     func recordRememberedFailures(_ identities: [DriveFileIdentity], known: [DriveFileIdentity: DrivePictureFailure])
     /// Cache keys currently counted in `status.readFailures` for the active folder batch (t25-fix2:S3).
     var countedFailureCacheKeys: Set<String> { get }
@@ -400,6 +441,9 @@ protocol DrivePictureService: AnyObject, Sendable {
 
 extension DrivePictureService {
     func resetFolderBatch() {}
+    func retainFolderBatch(keeping keys: Set<String>) {
+        if !countedFailureCacheKeys.isSubset(of: keys) { resetFolderBatch() }
+    }
     func recordRememberedFailures(_ identities: [DriveFileIdentity], known: [DriveFileIdentity: DrivePictureFailure]) {}
     func recordRememberedFailures(_ identities: [DriveFileIdentity]) {
         recordRememberedFailures(identities, known: [:])
@@ -419,15 +463,18 @@ struct DriveLookupQuery: Hashable, Sendable {
     let kind: DriveLookupKind
     let year: Int?
     let composite: CompositeTitleContext?
+    /// `K#sN` when the query is for a split season folder (070 decision 1): the lookup resolves it from the unit's own locked
+    /// row, its stored row or the decision's entry, and never by a name search.
+    let unitKey: String?
 
-    /// Canonical title key shared with Home and `ArtworkStore` (`MediaTitleParser.titleKey`).
-    var titleKey: String { MediaTitleParser.titleKey(title: title, year: year) }
+    /// Canonical title key shared with Home and `ArtworkStore` (`MediaTitleParser.titleKey`); the unit key for a unit query.
+    var titleKey: String { unitKey ?? MediaTitleParser.titleKey(title: title, year: year) }
     /// Canonical cache bucket for `online_match_cache` (`"series"` or `"film"`).
     var cacheKind: String { kind == .series ? "series" : "film" }
 
     /// From the parser's cleaned title (`ParsedMediaTitle.title`); nil when the parser found no title or when the title
     /// fails `PreparedTitle.looksLikeATitle` (D5.1: bare numbers/counters like `"01"` never leave the machine).
-    init?(parsed: ParsedMediaTitle, kind: DriveLookupKind) {
+    init?(parsed: ParsedMediaTitle, kind: DriveLookupKind, unitKey: String? = nil) {
         let title = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, PreparedTitle.looksLikeATitle(title) else { return nil }
         self.title = title
@@ -435,7 +482,8 @@ struct DriveLookupQuery: Hashable, Sendable {
         self.alternateTitle = (alt.map { !$0.isEmpty && PreparedTitle.looksLikeATitle($0) } == true) ? alt : nil
         self.kind = kind
         self.year = parsed.year
-        self.composite = CompositeTitleContext(parsed: parsed)
+        self.composite = unitKey == nil ? CompositeTitleContext(parsed: parsed) : nil
+        self.unitKey = unitKey
     }
 }
 
@@ -509,9 +557,14 @@ protocol DriveOnlineLookup: Sendable {
     func relatedTVDetails(tvID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails?
     func relatedTVSeason(tvID: String, seasonNumber: Int, originalLanguage: String?, policy: DrivePicturePolicy) async -> TMDBSeasonDetails?
     func movieDetails(movieID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails?
+    /// The unit decisions (`split` / `merge`) stored for an anchor key, by folder season (070 decision 1). A plain read of the shared store:
+    /// no request, and it works while the history is off (nothing is written).
+    func unitDecisions(forAnchorKey anchorKey: String) -> [Int: SeriesUnitDecision]
 }
 
 extension DriveOnlineLookup {
+    func unitDecisions(forAnchorKey anchorKey: String) -> [Int: SeriesUnitDecision] { [:] }
+
     func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome {
         await lookup(query, policy: policy)
     }

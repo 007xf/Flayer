@@ -84,9 +84,11 @@ enum MenuBuilder {
         return submenu("File", menu)
     }
 
-    private static func playbackMenuItem() -> NSMenuItem {
+    static func playbackMenuItem() -> NSMenuItem {
         let menu = NSMenu()
-        menu.addItem(item("Play / Pause", #selector(MenuActions.playPause), " ", []))
+        // The scoped player monitor owns bare Space. A main-menu key equivalent runs for every
+        // window, including an editor or a login dialog after the monitor already yielded the key.
+        menu.addItem(item("Play / Pause", #selector(MenuActions.playPause)))
         menu.addItem(item("Stop", #selector(MenuActions.stop), "."))
         menu.addItem(.separator())
         menu.addItem(item("Previous", #selector(MenuActions.previous), "[", [.command, .shift]))
@@ -249,7 +251,15 @@ enum MenuBuilder {
 }
 
 @MainActor
-final class MenuActions: NSObject {
+final class MenuActions: NSObject, NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(previous): return app.playlist.canGoPrevious
+        case #selector(next): return app.playlist.canGoNext
+        default: return true
+        }
+    }
+
     static let shared = MenuActions()
 
     private var app: AppState { AppState.shared }

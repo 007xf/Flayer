@@ -24,6 +24,32 @@ final class MPVCallbackSignal: @unchecked Sendable {
     }
 }
 
+/// Distinguish the native shim's successful skip from a draw without changing its ABI.
+/// Offscreen and competing layer calls can also increment the native count; do not attribute
+/// those to this display. Never hold a Swift lock across a CGL call (Core Animation may own CGL).
+final class MPVDisplayAttribution: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0, active = 0
+    func begin() -> UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        epoch &+= 1; active += 1
+        return active == 1 ? epoch : nil
+    }
+    @discardableResult func end(_ token: UInt64?) -> Bool {
+        lock.lock(); defer { active -= 1; lock.unlock() }
+        return token == epoch && active == 1
+    }
+    func isolatedOffscreen<T>(_ body: () -> T) -> T {
+        let token = begin(); defer { end(token) }
+        return body()
+    }
+    func display(width: Int, height: Int, revision: () -> Int64, render: () -> Int32) -> Bool {
+        let token = begin(), before = revision(), status = render(), after = revision()
+        let uncontended = end(token)
+        return uncontended && status >= 0 && width > 0 && height > 0 && after != before
+    }
+}
+
 /// Only render APIs live here. These calls never wait for an actor/client API.
 /// C retains its CGL resources until every detached layer releases this reference.
 public final class MPVRenderer: @unchecked Sendable {
@@ -67,9 +93,18 @@ public final class MPVRenderer: @unchecked Sendable {
                                   frameWidth: Int(width), frameHeight: Int(height))
     }
     func needsFrame() -> Bool { flayer_mpv_gl_needs_frame(pointer) != 0 }
-    func render(fbo: Int32, width: Int, height: Int, force: Bool) -> Int32 {
+    func needsDisplayFrame() -> Bool { flayer_mpv_gl_needs_display(pointer) != 0 }
+    private let attribution = MPVDisplayAttribution()
+    func render(fbo: Int32, width: Int, height: Int, force: Bool) -> Bool {
+        submit(fbo: fbo, width: width, height: height, force: force).attributed
+    }
+    fileprivate func submit(fbo: Int32, width: Int, height: Int, force: Bool) -> (submitted: Bool, attributed: Bool) {
         noteDrawSize(width: width, height: height)
-        return flayer_mpv_gl_render(pointer, fbo, Int32(width), Int32(height), 1, force ? 1 : 0)
+        var submitted: Int32 = 0
+        let attributed = attribution.display(width: width, height: height, revision: frameRevision) {
+            flayer_mpv_gl_submit(pointer, fbo, Int32(width), Int32(height), 1, force ? 1 : 0, &submitted)
+        }
+        return (submitted != 0, attributed)
     }
 
     private let drawSizeLock = NSLock()
@@ -85,14 +120,13 @@ public final class MPVRenderer: @unchecked Sendable {
         drawSizeLock.lock(); drawSizeObserver = handler; drawSizeLock.unlock()
     }
     private var lastDrawUptime: TimeInterval = 0
-    /// Seconds since the display layer last asked mpv to draw; infinity before the first draw.
+    /// Seconds since the layer last reported an attributable onscreen draw; not proof of a frame PTS.
     public var secondsSinceLastDraw: TimeInterval {
         drawSizeLock.lock(); defer { drawSizeLock.unlock() }
         return lastDrawUptime == 0 ? .infinity : ProcessInfo.processInfo.systemUptime - lastDrawUptime
     }
     private func noteDrawSize(width: Int, height: Int) {
         drawSizeLock.lock()
-        lastDrawUptime = ProcessInfo.processInfo.systemUptime
         guard drawSize.width != width || drawSize.height != height else { drawSizeLock.unlock(); return }
         drawSize = (width, height)
         let observer = drawSizeObserver
@@ -100,7 +134,11 @@ public final class MPVRenderer: @unchecked Sendable {
         observer?()
     }
     func skip() { _ = flayer_mpv_gl_skip(pointer) }
-    func reportSwap() { flayer_mpv_gl_report_swap(pointer) }
+    func reportSwap(attributed: Bool = true) {
+        flayer_mpv_gl_report_swap(pointer)
+        guard attributed else { return }
+        drawSizeLock.lock(); lastDrawUptime = ProcessInfo.processInfo.systemUptime; drawSizeLock.unlock()
+    }
 
     /// GPU readback for verification/thumbnail generation, never the display path.
     public func readFrame(width: Int, height: Int) throws -> MPVSoftwareFrame {
@@ -110,7 +148,9 @@ public final class MPVRenderer: @unchecked Sendable {
         var data = Data(count: width * height * 4)
         let encoding = outputEncoding
         let status = data.withUnsafeMutableBytes {
-            flayer_mpv_gl_read_frame(pointer, Int32(width), Int32(height), $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+            bytes in attribution.isolatedOffscreen {
+                flayer_mpv_gl_read_frame(pointer, Int32(width), Int32(height), bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            }
         }
         guard status >= 0 else { throw MPVBackendError.operation(FL("GPU 帧读取失败")) }
         return MPVSoftwareFrame(width: width, height: height, revision: frameRevision(), rgba: data, encoding: encoding)
@@ -125,12 +165,12 @@ public final class MPVRenderer: @unchecked Sendable {
     }
     /// Renders the next frame into the persistent target and waits for the GPU; no readback.
     public func renderToShadeTarget() throws {
-        guard flayer_mpv_gl_shade_render(pointer, nil, 0) >= 0 else { throw MPVBackendError.operation(FL("GPU 帧渲染失败")) }
+        guard attribution.isolatedOffscreen({ flayer_mpv_gl_shade_render(pointer, nil, 0) }) >= 0 else { throw MPVBackendError.operation(FL("GPU 帧渲染失败")) }
     }
     /// Renders into the persistent target and reads the pixels back.
     public func readShadeTarget(width: Int, height: Int) throws -> MPVSoftwareFrame {
         var data = Data(count: width * height * 4)
-        let status = data.withUnsafeMutableBytes { flayer_mpv_gl_shade_render(pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
+        let status = data.withUnsafeMutableBytes { bytes in attribution.isolatedOffscreen { flayer_mpv_gl_shade_render(pointer, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) } }
         guard status >= 0 else { throw MPVBackendError.operation(FL("GPU 帧读取失败")) }
         return MPVSoftwareFrame(width: width, height: height, revision: frameRevision(), rgba: data, encoding: outputEncoding)
     }
@@ -140,7 +180,7 @@ public final class MPVRenderer: @unchecked Sendable {
         guard mode == .openGL, (1...8192).contains(width), (1...8192).contains(height) else {
             throw MPVBackendError.invalidInput(FL("GPU 截图尺寸或渲染模式无效"))
         }
-        guard flayer_mpv_gl_read_frame(pointer, Int32(width), Int32(height), nil, 0) >= 0 else { throw MPVBackendError.operation(FL("GPU 帧渲染失败")) }
+        guard attribution.isolatedOffscreen({ flayer_mpv_gl_read_frame(pointer, Int32(width), Int32(height), nil, 0) }) >= 0 else { throw MPVBackendError.operation(FL("GPU 帧渲染失败")) }
     }
 }
 
@@ -185,6 +225,7 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     private var pendingDisplay = false
     private var pendingForce = false
     private var forceDraw = true
+    private var submissions = 0
     private var didDraw = false
 
     public init(renderer: MPVRenderer) {
@@ -249,7 +290,7 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     }
     public override func canDraw(inCGLContext ctx: CGLContextObj, pixelFormat pf: CGLPixelFormatObj,
                                  forLayerTime t: CFTimeInterval, displayTime ts: UnsafePointer<CVTimeStamp>?) -> Bool {
-        forceDraw || renderer.needsFrame()
+        forceDraw || renderer.needsDisplayFrame()
     }
     public override func draw(inCGLContext ctx: CGLContextObj, pixelFormat pf: CGLPixelFormatObj,
                               forLayerTime t: CFTimeInterval, displayTime ts: UnsafePointer<CVTimeStamp>?) {
@@ -259,19 +300,38 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
         let width = viewport[2] > 0 ? Int(viewport[2]) : Int(bounds.width * contentsScale)
         let height = viewport[3] > 0 ? Int(viewport[3]) : Int(bounds.height * contentsScale)
-        _ = renderer.render(fbo: framebuffer, width: width, height: height, force: forceDraw)
-        forceDraw = false; didDraw = true
+        submitDisplayFrame(framebuffer: framebuffer, width: width, height: height)
         glFlush()
         super.draw(inCGLContext: ctx, pixelFormat: pf, forLayerTime: t, displayTime: ts)
     }
     public override func display() {
         displayLock.lock(); defer { displayLock.unlock() }
-        didDraw = false
+        submissions = 0; didDraw = false
         CATransaction.begin(); CATransaction.setDisableActions(true)
         super.display()
         CATransaction.commit(); CATransaction.flush()
-        if didDraw { renderer.reportSwap() }
-        else if renderer.needsFrame() { renderer.skip() }
+        finishDisplayPass()
+    }
+
+    // Also exercised with a real off-window FBO, with no CA display transaction in flight.
+    func submitDisplayFrame(framebuffer: GLint, width: Int, height: Int) {
+        let result = renderer.submit(fbo: framebuffer, width: width, height: height, force: forceDraw)
+        guard result.submitted else { return }
+        forceDraw = false; submissions += 1
+        didDraw = didDraw || result.attributed
+    }
+
+    @discardableResult
+    func finishDisplayPass() -> Bool {
+        if submissions > 0 {
+            for i in 0..<submissions { renderer.reportSwap(attributed: i == 0 && didDraw) }
+            submissions = 0; didDraw = false
+            return true
+        }
+        // Drain a new mpv update at most once. Outstanding display debt alone
+        // never schedules work while the window has no drawable.
+        if renderer.needsFrame() { renderer.skip() }
+        return false
     }
 }
 

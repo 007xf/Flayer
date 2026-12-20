@@ -94,11 +94,8 @@ public final class CommandPlaylistServices {
         if let order { sortOrder = order }; if let ascending { self.ascending = ascending }
         playlist.sort(by: sortOrder, ascending: self.ascending)
     }
-    public var canGoNext: Bool {
-        guard !playlist.items.isEmpty else { return false }
-        return playlist.currentIndex < playlist.items.count - 1 || playlist.repeatMode != .none
-    }
-    public var canGoPrevious: Bool { playlist.currentIndex > 0 }
+    public var canGoNext: Bool { playlist.canGoNext }
+    public var canGoPrevious: Bool { playlist.canGoPrevious }
     public func removeMissingLocalItems() {
         let invalid = Set(playlist.items.filter { $0.url.isFileURL && !FileManager.default.fileExists(atPath: $0.url.path) }.map(\.id))
         playlist.remove(ids: invalid)

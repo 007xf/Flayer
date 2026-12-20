@@ -71,11 +71,94 @@ public protocol NetworkShareMounting: Sendable {
     func unmount(_ volume: URL) async throws
 }
 
+// A path is not an ownership token: Finder can replace a mount at the same path.
+struct SMBMountAcquisition: Sendable {
+    let volume: URL
+    let stamp: String?
+    let created: Bool
+}
+
+actor SMBMountLeasePool {
+    private struct Held {
+        let mount: SMBMountAcquisition
+        let identity: String
+        var count: Int
+    }
+    private var held: [String: Held] = [:]
+    private var busy = false
+    private var queue: [CheckedContinuation<Void, Never>] = []
+    private func enter() async {
+        if busy { await withCheckedContinuation { queue.append($0) } } else { busy = true }
+    }
+    private func leave() {
+        if queue.isEmpty { busy = false } else { queue.removeFirst().resume() }
+    }
+    func acquire(_ identity: String, current: @Sendable (URL) -> String?,
+                 operation: @Sendable () async throws -> SMBMountAcquisition) async throws -> URL {
+        await enter(); defer { leave() }
+        try Task.checkCancellation()
+        if let (path, entry) = held.first(where: {
+            $0.value.identity == identity && $0.value.mount.stamp != nil &&
+            current($0.value.mount.volume) == $0.value.mount.stamp
+        }) {
+            held[path]?.count += 1
+            return entry.mount.volume
+        }
+        let result = try await operation()
+        let path = result.volume.standardizedFileURL.path
+        if let entry = held[path] {
+            // With only a URL in the stable external protocol, an old reference must never
+            // be counted against a replacement volume at the same pathname.
+            guard entry.identity == identity, let stamp = entry.mount.stamp, result.stamp == stamp else {
+                throw NetFSShareMounter.error(for: EBUSY)
+            }
+            held[path]?.count += 1
+        } else { held[path] = Held(mount: result, identity: identity, count: 1) }
+        return result.volume
+    }
+    func release(_ volume: URL, current: @Sendable (URL) -> String?,
+                 unmount: @Sendable (URL) async throws -> Void) async throws {
+        await enter(); defer { leave() }
+        let path = volume.standardizedFileURL.path
+        guard let entry = held[path] else { return }
+        if entry.count > 1 { held[path]?.count -= 1; return }
+        if entry.mount.created, let stamp = entry.mount.stamp, current(volume) == stamp {
+            try await unmount(volume) // retain the last reference if the volume is busy
+        }
+        held.removeValue(forKey: path)
+    }
+}
+
 /// Mounts SMB shares with NetFS. Flayer never sees the SMB password: NetAuth uses
 /// the user's own Keychain item for the server or shows the system sign-in
 /// dialog. A share that is already mounted is reused.
 public final class NetFSShareMounter: NetworkShareMounting {
     public init() {}
+    private static let pool = SMBMountLeasePool()
+
+    static func shareScope(_ url: URL, guest: Bool) -> String {
+        let identity = guest ? "@guest" : url.user.map { "@user:" + $0 } ?? "@system"
+        return [url.host?.lowercased() ?? "", String(url.port ?? 445),
+                NetworkShareURL.shareName(url)?.lowercased() ?? "", identity].joined(separator: "\u{0}")
+    }
+
+    static func matches(_ remount: URL, request: URL, guest: Bool) -> Bool {
+        guard remount.scheme?.lowercased() == "smb", request.host?.lowercased() == remount.host?.lowercased(),
+              (request.port ?? 445) == (remount.port ?? 445), let name = NetworkShareURL.shareName(request),
+              name.lowercased() == NetworkShareURL.shareName(remount)?.lowercased() else { return false }
+        if guest { return remount.user?.lowercased() == "guest" }
+        guard let user = request.user, !user.isEmpty else { return false } // unverified account
+        return remount.user == user
+    }
+
+    private static func stamp(_ volume: URL) -> String? {
+        var fs = statfs()
+        guard statfs(volume.path, &fs) == 0 else { return nil }
+        let type = withUnsafeBytes(of: fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let point = withUnsafeBytes(of: fs.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard type == "smbfs", point == volume.standardizedFileURL.path else { return nil }
+        return withUnsafeBytes(of: fs.f_fsid) { Data($0).base64EncodedString() }
+    }
 
     // The NetFS option keys are CFSTR macros that Swift does not import.
     static func openOptions(guest: Bool) -> [String: Any] {
@@ -86,7 +169,26 @@ public final class NetFSShareMounter: NetworkShareMounting {
     static let mountOptions: [String: Any] = ["SoftMount": true]
 
     public func mount(_ url: URL, guest: Bool) async throws -> URL {
-        if let existing = Self.existingMount(for: url) { return existing }
+        try await Self.pool.acquire(Self.shareScope(url, guest: guest), current: { Self.stamp($0) }) {
+            if let existing = Self.existingMount(for: url, guest: guest) {
+                return SMBMountAcquisition(volume: existing, stamp: Self.stamp(existing), created: false)
+            }
+            let before = Set(NetworkShareBrowser.systemMounts().map { $0.mountPoint.standardizedFileURL.path })
+            do {
+                let volume = try await Self.createMount(url, guest: guest)
+                let existed = before.contains(volume.standardizedFileURL.path)
+                if existed, Self.existingMount(for: url, guest: guest)?.standardizedFileURL != volume.standardizedFileURL {
+                    throw Self.error(for: EACCES)
+                }
+                return SMBMountAcquisition(volume: volume, stamp: Self.stamp(volume), created: !existed)
+            } catch let e as POSIXError where e.code == .EEXIST {
+                guard let existing = Self.existingMount(for: url, guest: guest) else { throw Self.error(for: EACCES) }
+                return SMBMountAcquisition(volume: existing, stamp: Self.stamp(existing), created: false)
+            }
+        }
+    }
+
+    private static func createMount(_ url: URL, guest: Bool) async throws -> URL {
         let request = PendingMount()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
@@ -97,10 +199,11 @@ public final class NetFSShareMounter: NetworkShareMounting {
                 let status = NetFSMountURLAsync(url as CFURL, nil, nil, nil, open, mount, &requestID, DispatchQueue.global(qos: .userInitiated)) { status, _, mountpoints in
                     let paths = mountpoints.map { ($0 as NSArray).compactMap { $0 as? String } } ?? []
                     if status == 0, let first = paths.first { request.finish(.success(URL(fileURLWithPath: first, isDirectory: true))) }
-                    else if status == EEXIST, let existing = Self.existingMount(for: url) { request.finish(.success(existing)) }
+                    else if status == EEXIST { request.finish(.failure(POSIXError(.EEXIST))) }
                     else { request.finish(.failure(Self.error(for: status == 0 ? ENOENT : status))) }
                 }
-                if status != 0 { request.finish(.failure(Self.error(for: status))) }
+                if status == EEXIST { request.finish(.failure(POSIXError(.EEXIST))) }
+                else if status != 0 { request.finish(.failure(Self.error(for: status))) }
                 else { request.started(requestID) }
             }
         } onCancel: {
@@ -109,18 +212,19 @@ public final class NetFSShareMounter: NetworkShareMounting {
     }
 
     public func unmount(_ volume: URL) async throws {
-        do { try await FileManager.default.unmountVolume(at: volume, options: []) }
-        catch { throw FlayerError(category: .permissionDenied, message: FL("无法断开网络共享，可能仍有文件在使用中")) }
+        try await Self.pool.release(volume, current: { Self.stamp($0) }) { target in
+            do { try await FileManager.default.unmountVolume(at: target, options: []) }
+            catch { throw FlayerError(category: .permissionDenied, message: FL("无法断开网络共享，可能仍有文件在使用中")) }
+        }
     }
 
     /// A mounted volume whose remount URL names the same host and share.
-    static func existingMount(for url: URL) -> URL? {
-        guard let host = url.host?.lowercased(), let share = NetworkShareURL.shareName(url)?.lowercased() else { return nil }
+    static func existingMount(for url: URL, guest: Bool) -> URL? {
         let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeURLForRemountingKey], options: [.skipHiddenVolumes]) ?? []
         return volumes.first { volume in
             guard let remount = (try? volume.resourceValues(forKeys: [.volumeURLForRemountingKey]))?.volumeURLForRemounting,
                   remount.scheme?.lowercased() == "smb" else { return false }
-            return remount.host?.lowercased() == host && NetworkShareURL.shareName(remount)?.lowercased() == share
+            return matches(remount, request: url, guest: guest)
         }
     }
 
@@ -197,6 +301,41 @@ public struct NetworkShareEntry: Identifiable, Hashable, Sendable {
     public var itemID: String? = nil
     /// Entity tag returned by a WebDAV listing (nil for folders and non-WebDAV sources).
     public var etag: String? = nil
+
+    /// Local helper cache namespace, not a DAV validator or part of the playback URL.
+    /// An unverified listing can share an in-flight request within itself, never with a later listing.
+    enum HelperFrameScope: Hashable, Codable, Sendable {
+        case verified(String)
+        case listing(UUID)
+    }
+    var helperFrameScope: HelperFrameScope? = nil
+}
+
+/// A kernel call on an unresponsive share may not be interruptible. Keep at most one such call
+/// per volume, and promptly forget cancelled navigations still waiting for their turn.
+private actor SMBDirectoryLanes {
+    static let shared = SMBDirectoryLanes()
+    private var active = Set<String>()
+    private var waiting: [String: [(UUID, CheckedContinuation<Bool, Never>)]] = [:]
+    func enter(_ key: String) async throws {
+        try Task.checkCancellation()
+        if active.insert(key).inserted { return }
+        let id = UUID()
+        let acquired: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { waiting[key, default: []].append((id, $0)) }
+        } onCancel: { Task { await self.cancel(key, id: id) } }
+        if !acquired { throw CancellationError() }
+        if Task.isCancelled { leave(key); throw CancellationError() }
+    }
+    private func cancel(_ key: String, id: UUID) {
+        if let i = waiting[key]?.firstIndex(where: { $0.0 == id }), let w = waiting[key]?.remove(at: i) {
+            w.1.resume(returning: false)
+        }
+    }
+    func leave(_ key: String) {
+        if waiting[key]?.isEmpty == false { waiting[key]?.removeFirst().1.resume(returning: true) }
+        else { active.remove(key); waiting.removeValue(forKey: key) }
+    }
 }
 
 public enum NetworkShareBrowser {
@@ -204,8 +343,23 @@ public enum NetworkShareBrowser {
     static let ignoredNames: Set<String> = ["@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information", ".appledouble"]
 
     /// Lists off the main actor: a slow share must not stall the UI.
-    public static func list(_ folder: URL) async throws -> [NetworkShareEntry] {
-        try await Task.detached(priority: .userInitiated) { try entries(in: folder) }.value
+    public static func list(_ folder: URL, volumeKey: String = "volume") async throws -> [NetworkShareEntry] {
+        try await list(folder, volumeKey: volumeKey, read: { try entries(in: $0) })
+    }
+
+    static func list(_ folder: URL, volumeKey: String,
+                     read: @escaping @Sendable (URL) throws -> [NetworkShareEntry]) async throws -> [NetworkShareEntry] {
+        let lanes = SMBDirectoryLanes.shared
+        try await lanes.enter(volumeKey)
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try read(folder)
+        }
+        do {
+            let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            await lanes.leave(volumeKey)
+            return result
+        } catch { await lanes.leave(volumeKey); throw error }
     }
 
     /// Folders, media files and subtitles; hidden files skipped; folders first,
@@ -215,7 +369,8 @@ public enum NetworkShareBrowser {
         let items: [URL]
         do { items = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) }
         catch { throw FlayerError(category: .fileNotFound, message: FL("无法读取此文件夹"), detail: (error as NSError).code.description, recoveries: [.retry]) }
-        let entries = items.compactMap { url -> NetworkShareEntry? in
+        let entries = try items.compactMap { url -> NetworkShareEntry? in
+            try Task.checkCancellation()
             let name = url.lastPathComponent
             guard !isIgnored(name: name) else { return nil }
             let values = try? url.resourceValues(forKeys: Set(keys))
@@ -224,6 +379,7 @@ public enum NetworkShareBrowser {
             return NetworkShareEntry(url: url, name: name, kind: kind, size: values?.fileSize.map(Int64.init),
                                      modified: values?.contentModificationDate)
         }
+        try Task.checkCancellation()
         return sorted(entries)
     }
 

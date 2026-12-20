@@ -140,6 +140,7 @@ public actor LocalArtworkProbe {
     private let fileSystem: any ArtworkFileSystem
     private let limit: Int
     private var cache: [String: Entry] = [:]
+    private var confirmedMisses: [String:(stamp:String, at:TimeInterval)] = [:]
 
     public init(fileSystem: any ArtworkFileSystem = DiskArtworkFileSystem(), cacheLimit: Int = 4000) {
         self.fileSystem = fileSystem
@@ -171,5 +172,30 @@ public actor LocalArtworkProbe {
         return found
     }
 
-    public func forgetAll() { cache.removeAll() }
+    /// Production poster selection validates the bytes from the same confined file it checked.
+    /// The low-level lookup API above remains a cheap stat-only layout probe, not a claim an image decodes.
+    func confirmedPoster(for video: URL, parsed: ParsedMediaTitle, keepStamp: String?) -> CatalogArtwork.PosterRead? {
+        guard var scope = CatalogArtwork.automaticScope(video, parsed: parsed) else { return nil }
+        let key = video.path + "\u{0}" + parsed.kind.rawValue + "\u{0}" + String(parsed.season ?? -1)
+        let parent = video.deletingLastPathComponent()
+        func stamp() -> String? {
+            guard let leaf = scope.sidecars.directoryStamp(parent) else { return nil }
+            if parent.path == scope.root.path { return leaf }
+            return scope.sidecars.directoryStamp(scope.root).map { leaf + "|" + $0 }
+        }
+        let before = stamp(), now = ProcessInfo.processInfo.systemUptime
+        if let before, let old = confirmedMisses[key], old.stamp == before, now - old.at < 2 {
+            return CatalogArtwork.PosterRead()
+        }
+        let answer = try? CatalogArtwork.checkedPoster(video:video, parsed:parsed, scope:&scope, keepStamp:keepStamp, needStamp:true)
+        // Cache only genuinely absent names. Invalid/changing/ambiguous candidates can recover in
+        // place without a directory mtime change. Virtual filesystems also get a short maximum TTL.
+        if let answer, answer.local == .notFound, let before, stamp() == before {
+            if confirmedMisses.count >= limit { confirmedMisses.removeAll(keepingCapacity:true) }
+            confirmedMisses[key] = (before,now)
+        } else { confirmedMisses.removeValue(forKey:key) }
+        return answer
+    }
+
+    public func forgetAll() { cache.removeAll(); confirmedMisses.removeAll() }
 }

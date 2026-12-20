@@ -52,17 +52,19 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
     let title: String
     var isBusy = false
     var status: String? = nil
+    var titleInset: CGFloat = FlayerMetrics.settingsPaneInset
     @ViewBuilder let form: () -> Content
     @ViewBuilder let footer: () -> Footer
 
     @StateObject private var pageHeight = FlayerLocal<CGFloat>(0)
     @StateObject private var titleHeight = FlayerLocal<CGFloat>(0)
 
-    init(title: String, isBusy: Bool = false, status: String? = nil, @ViewBuilder form: @escaping () -> Content,
-         @ViewBuilder footer: @escaping () -> Footer) {
+    init(title: String, isBusy: Bool = false, status: String? = nil, titleInset: CGFloat = FlayerMetrics.settingsPaneInset,
+         @ViewBuilder form: @escaping () -> Content, @ViewBuilder footer: @escaping () -> Footer) {
         self.title = title
         self.isBusy = isBusy
         self.status = status
+        self.titleInset = titleInset
         self.form = form
         self.footer = footer
     }
@@ -114,7 +116,8 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
             .flayerFont(.sectionTitle)
             .foregroundStyle(FlayerPalette.textPrimary)
             .accessibilityAddTraits(.isHeader)
-            .padding(.horizontal, FlayerMetrics.settingsPaneInset)
+            .flayerLayoutProbe("utility.title")
+            .padding(.horizontal, titleInset)
             .padding(.top, FlayerMetrics.settingsPaneTitleTop)
             .padding(.bottom, FlayerMetrics.settingsPaneTitleBottom)
         if hasFooter {
@@ -129,8 +132,9 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
 }
 
 extension UtilityPanelPage where Footer == EmptyView {
-    init(title: String, isBusy: Bool = false, status: String? = nil, @ViewBuilder form: @escaping () -> Content) {
-        self.init(title: title, isBusy: isBusy, status: status, form: form, footer: { EmptyView() })
+    init(title: String, isBusy: Bool = false, status: String? = nil, titleInset: CGFloat = FlayerMetrics.settingsPaneInset,
+         @ViewBuilder form: @escaping () -> Content) {
+        self.init(title: title, isBusy: isBusy, status: status, titleInset: titleInset, form: form, footer: { EmptyView() })
     }
 }
 
@@ -182,6 +186,55 @@ struct UtilityFieldRow: View {
 }
 
 // MARK: - Rows that never squeeze their control (P12, G1, G5)
+
+/// An explicit trailing cluster avoids the grouped form's own label/value split.
+/// Only the readout may wrap (a saved key); an action or a native stepper never shrinks.
+struct SettingsValueControlRow<Title: View, Readout: View, Control: View>: View {
+    @ViewBuilder let title: () -> Title
+    @ViewBuilder let readout: () -> Readout
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
+        HStack(spacing: FlayerSpace.sm) {
+            title()
+            Spacer(minLength: 0)
+            readout()
+            control().fixedSize()
+        }
+    }
+}
+
+/// The visible title and number are spoken by the native adjustable element, not again
+/// as static text. The info button, when present, remains independently accessible.
+struct SettingsStepperRow<Value: Strideable>: View {
+    let title: String
+    var help: String? = nil
+    let value: Binding<Value>
+    let range: ClosedRange<Value>
+    let step: Value.Stride
+    let displayValue: String
+
+    var body: some View {
+        SettingsValueControlRow {
+            HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
+                Text(title).flayerDisabledLabel().accessibilityHidden(true)
+                if let help { SettingsHelpButton([help]).layoutPriority(1) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        } readout: {
+            Text(verbatim: displayValue)
+                .monospacedDigit()
+                .foregroundStyle(FlayerPalette.textSecondary)
+                .fixedSize()
+                .accessibilityHidden(true)
+        } control: {
+            Stepper(title, value: value, in: range, step: step)
+                .labelsHidden()
+                .accessibilityLabel(title)
+                .accessibilityValue(displayValue)
+        }
+    }
+}
 
 enum SettingsPickerMetrics {
     /// Default label-to-picker gap (`FlayerSpace.md`), preserving the stacking threshold of standard picker rows.
@@ -340,6 +393,8 @@ struct SettingsFieldRow: View {
     var outlined = false
     /// A control that belongs to the field and sits at its trailing edge (the model list's pop-up and refresh button).
     var accessory: AnyView? = nil
+    /// The text is not a value the field accepts: the field is outlined in the warning colour (the source manager's address).
+    var isInvalid = false
 
     /// The narrowest a field may get beside its label.
     static let minimumFieldWidth: CGFloat = 180
@@ -436,7 +491,10 @@ struct SettingsFieldRow: View {
         }
         .labelsHidden()
         .multilineTextAlignment(alignment)
-        .modifier(OutlinedFieldStyle(outlined: outlined))
+        .modifier(OutlinedFieldStyle(outlined: outlined || isInvalid))
+        .overlay {
+            if isInvalid { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).stroke(FlayerPalette.warning, lineWidth: 1.5).allowsHitTesting(false) }
+        }
     }
 }
 

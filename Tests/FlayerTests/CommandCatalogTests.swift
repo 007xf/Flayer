@@ -108,7 +108,7 @@ struct CommandCatalogTests {
             let command = FlayerCommandID(rawValue: record.id)
             #expect(runtime.state(of: command)?.isEnabled == true, "Mapped action should be reachable with all fixture capabilities: \(record.id)")
             #expect(runtime.perform(command))
-            for _ in 0..<10 where c.trace.isEmpty { await Task.yield() }
+            _ = await wait { !c.trace.isEmpty }
             #expect(!c.trace.isEmpty, "Mapped action has no typed dispatch: \(record.id)")
             #expect(c.recursivePerformCalls == 0)
             #expect(runtime.lastError == nil)

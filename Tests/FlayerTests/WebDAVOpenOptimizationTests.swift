@@ -17,7 +17,7 @@ struct WebDAVOpenOptimizationTests {
     }
 
     private func makeCoordinator(in dir: URL, cache: RemoteMediaCache?, persistHistory: Bool = true) -> PlaybackCoordinator {
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         var config = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                       persistHistory: persistHistory, playbackRangeStorageURL: nil)
         config.similarFiles = .selected
@@ -71,6 +71,229 @@ struct WebDAVOpenOptimizationTests {
     }
 
     // MARK: M11: WebDAV listing version, 5-minute freshness, parallel Depth-0 PROPFIND, 15 s deadline
+
+    // A late, older listing must not overwrite a newer snapshot of this folder, including when
+    // the two requests start at the same clock tick. Exercise interactive and passive entry points.
+    @Test func review63OlderFolderResponseCannotRestoreOldVersion() async throws {
+        let first = OSAllocatedUnfairLock(initialState: true)
+        let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let server = try ConcurrentLoopbackServer { _ in
+            let old = first.withLock { value in defer { value = false }; return value }
+            if old { started.signal(); _ = release.wait(timeout: .now() + 8) }
+            return .init(status: 207, body: Self.multistatus([
+                Self.row(href: "/dav/", folder: true),
+                Self.row(href: "/dav/Film.mkv", size: 8_589_934_595, etag: old ? "\"A\"" : "\"B\"")
+            ]))
+        }
+        defer { release.signal(); server.stop() }
+        let base = try await server.start().appendingPathComponent("dav")
+        let drive = WebDAVDriveProvider(id: "fixture", displayName: "fixture", baseURL: { base },
+                                        isQuarkFS: true, clock: { 10 })
+        let source = MediaSource(url: base.appendingPathComponent("Film.mkv"))
+        let old = Task { try await drive.list(drive.rootFolder) }
+        let entered = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: started.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        try #require(entered)
+        let result = await drive.listIfReady(drive.rootFolder)
+        #expect(result?.first?.etag == "\"B\"")
+        release.signal()
+        let older = try await old.value
+        #expect(older.first?.etag == "\"A\"")
+        #expect(drive.cachedVersion(of: source)?.etag == "\"B\"")
+        #expect(drive.cachedVersion(of: source)?.size == 8_589_934_595)
+    }
+
+    @Test func review63SuccessfulRefreshForgetsDisappearedFileOnlyInThatFolder() async throws {
+        let server = try LoopbackHTTPServer { request in
+            let root = request.path
+            return .init(status: 207, body: Self.multistatus([
+                Self.row(href: root, folder: true),
+                Self.row(href: root + "A.mkv", size: 4096, etag: "\"file\"")
+            ]))
+        }
+        defer { server.stop() }
+        let base = try await server.start().appendingPathComponent("dav")
+        let drive = WebDAVDriveProvider(id: "test", displayName: "Test", baseURL: base, credentials: { nil })
+        let root = drive.rootFolder
+        let other = RemoteDriveFolder(url: base.appendingPathComponent("Series", isDirectory: true))
+        let a = MediaSource(url: root.url.appendingPathComponent("A.mkv"))
+        let b = MediaSource(url: other.url.appendingPathComponent("A.mkv"))
+        _ = try await drive.list(root)
+        _ = try await drive.list(other)
+        try #require(drive.cachedVersion(of: a) != nil && drive.cachedVersion(of: b) != nil)
+        server.setRoute { _ in .init(status: 503) }
+        #expect(await drive.listIfReady(root) == nil)
+        #expect(drive.cachedVersion(of: a) != nil)
+        server.setRoute { _ in .init(status: 207, body: Self.multistatus([Self.row(href: "/dav/", folder: true)])) }
+        let empty = await drive.listIfReady(root)
+        #expect(empty?.count == 0)
+        #expect(drive.cachedVersion(of: a) == nil)
+        #expect(drive.cachedVersion(of: b)?.size == 4096)
+    }
+
+    @Test func review63ReplacingFileAlsoInvalidatesResolvedDeliveryAddress() async throws {
+        try await verifyDeliveryVersion(listed: true)
+    }
+
+    @Test func review63UnlistedRedirectRechecksDepthZeroBeforeReusingDeliveryAddress() async throws {
+        try await verifyDeliveryVersion(listed: false)
+    }
+
+    private func verifyDeliveryVersion(listed: Bool) async throws {
+        let dir = try makeTempDir("delivery-version")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = Data(repeating: 0x41, count: 4096), second = Data(repeating: 0x42, count: 4096)
+        let cdn = try LoopbackHTTPServer { request in
+            .init(body: request.path == "/A.mkv" ? first : second)
+        }
+        defer { cdn.stop() }
+        let target = try await cdn.start()
+        let revision = OSAllocatedUnfairLock(initialState: "A")
+        let server = try LoopbackHTTPServer { request in
+            let name = revision.withLock { $0 }
+            if request.method == "PROPFIND" {
+                return .init(status: 207, body: Self.multistatus([
+                    Self.row(href: "/dav/", folder: true),
+                    Self.row(href: "/dav/File.mkv", size: 4096, etag: "\"\(name)\"")
+                ]))
+            }
+            return .redirect(target.appendingPathComponent(name + ".mkv").absoluteString)
+        }
+        defer { server.stop() }
+        let base = try await server.start().appendingPathComponent("dav")
+        let drive = WebDAVDriveProvider(id: "drive", displayName: "drive", baseURL: base, credentials: { nil })
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([drive], for: .webDAV)
+        let cache = RemoteMediaCache(root: dir.appendingPathComponent("Cache"), capacity: 4 * 1024 * 1024,
+                                     blockSize: 1024, minimumFreeSpace: 1024)
+        let c = makeCoordinator(in: dir, cache: cache)
+        defer { c.library.close() }
+        c.drives = registry
+        let returned = OSAllocatedUnfairLock(initialState: [Data]())
+        c.scriptedEngineOpen = { _, media in
+            #expect(RemoteCacheRouting.isCacheAddress(media.url))
+            let data = try await Self.readURL(media.url)
+            returned.withLock { $0.append(data) }
+        }
+        for version in ["A", "A", "B"] {
+            revision.withLock { $0 = version }
+            if listed { _ = try await drive.list(drive.rootFolder) }
+            try await c.open(.init(source: .url(base.appendingPathComponent("File.mkv")), autoplay: false, enginePreference: .mpv))
+            c.close()
+            await c.waitForRemoteCacheReleases()
+        }
+        let response = returned.withLock { $0 }
+        #expect(response.count == 3)
+        #expect(response.last == second, "Old delivery URL must never populate the new version's byte cache")
+        #expect(server.requests.filter { $0.method == "GET" }.count == 2, "A unchanged: reuse; A→B: resolve anew")
+        #expect(cdn.requests.contains { $0.path == "/B.mkv" })
+        let revalidations = server.requests.filter { $0.method == "PROPFIND" && $0.header("Depth") == "0" }
+        #expect(revalidations.count == (listed ? 0 : 3), "Do not add duplicate metadata requests to a reopen")
+        await c.shutdown()
+    }
+
+    @Test func review63LargeDAVFileRetryAndSeeksCoverBoth32BitBoundaries() async throws {
+        let dir = try makeTempDir("large-range")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let length = 8_589_934_595 // 8 GiB + 3, generated on demand; no large file or external account.
+        let probes = OSAllocatedUnfairLock(initialState: 0)
+        let bytes: @Sendable (Range<Int>) -> Data = { part in
+            Data(part.map { offset in UInt8(truncatingIfNeeded: offset ^ (offset >> 12) ^ (offset >> 32)) })
+        }
+        let server = try LoopbackHTTPServer { request in
+            if request.method == "PROPFIND" {
+                return .init(status: 207, body: Self.multistatus([
+                    Self.row(href: "/dav/", folder: true),
+                    Self.row(href: "/dav/Large.mkv", size: Int64(length), etag: "\"large-v1\"")
+                ]))
+            }
+            guard request.method == "GET", request.path == "/dav/Large.mkv",
+                  let header = request.header("range"),
+                  let part = LoopbackHTTPServer.byteRange(header, length: length) else { return .notFound }
+            if header == "bytes=0-3", probes.withLock({ value in value += 1; return value }) == 1 {
+                return .init(status: 503, headers: ["Retry-After": "0"])
+            }
+            guard !part.isEmpty else { return .init(status: 416, headers: ["Content-Range": "bytes */\(length)"]) }
+            let end = min(part.upperBound, part.lowerBound + 256 * 1024)
+            return .init(status: 206, headers: [
+                "Content-Range": "bytes \(part.lowerBound)-\(end - 1)/\(length)",
+                "Content-Type": "video/x-matroska", "ETag": "\"large-v1\""
+            ], body: bytes(part.lowerBound..<end))
+        }
+        defer { server.stop() }
+        let base = try await server.start().appendingPathComponent("dav")
+        let drive = WebDAVDriveProvider(id: "fixture", displayName: "fixture", baseURL: { base },
+                                        requestCredentials: { _ in nil }, isQuarkFS: true)
+        let registry = RemoteDriveRegistry()
+        registry.setProviders([drive], for: .webDAV)
+        let entry = try #require(try await drive.list(drive.rootFolder).first)
+        let cache = RemoteMediaCache(root: dir.appendingPathComponent("Cache"), capacity: 64 * 1024 * 1024,
+                                     blockSize: 64 * 1024, minimumFreeSpace: 1024)
+        let c = makeCoordinator(in: dir, cache: cache)
+        defer { c.library.close() }
+        c.drives = registry
+        c.scriptedEngineOpen = { _, media in
+            try #require(RemoteCacheRouting.isCacheAddress(media.url))
+            for selected in [0..<5, 4_294_967_293..<4_294_967_301, (length - 7)..<length, 4_294_967_296..<4_294_967_304] {
+                let response = try await RemoteCacheWiringTests.read(media.url,
+                    range: "bytes=\(selected.lowerBound)-\(selected.upperBound - 1)")
+                #expect(response.status == 206)
+                #expect(response.body == bytes(selected))
+            }
+            let outOfBounds = try await RemoteCacheWiringTests.read(media.url, range: "bytes=\(length)-")
+            #expect(outOfBounds.status == 416 && outOfBounds.body.isEmpty)
+        }
+        try await c.open(.init(source: .url(entry.url), autoplay: false, enginePreference: .mpv))
+        #expect(probes.withLock { $0 } == 2, "One bounded retry, not an unbounded retry loop")
+        #expect(c.remoteCacheRoute?.identity.totalLength == Int64(length))
+        c.close()
+        await c.waitForRemoteCacheReleases()
+        await c.shutdown()
+    }
+
+    @Test func review63RangeProbeRequiresMatchingFirstByteAndTotal() throws {
+        let url = try #require(URL(string: "https://fixture.invalid/file.mkv"))
+        func probe(_ contentRange: String, length: String = "1") throws -> RemoteCacheProbeResult? {
+            let http = try #require(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Range": contentRange, "Content-Length": length, "ETag": "\"valid\""]))
+            return RemoteCacheProbe.result(http, ranged: true)
+        }
+        #expect(try probe("bytes 0-0/8589934595")?.totalLength == 8_589_934_595)
+        let unknown = try #require(try probe("bytes 0-0/*"))
+        #expect(unknown.totalLength == nil)
+        for invalid in ["bytes 1-1/9", "bytes 0-3/9", "bytes */9", "bytes nope/9", "bytes 0-0/0", "bytes 0-0/bad/9"] {
+            #expect(try probe(invalid) == nil, "bad 206: \(invalid)")
+        }
+        #expect(try probe("bytes 0-0/9", length: "2") == nil)
+    }
+
+    @Test func review63RejectsIncompleteDAVSubtitlesWithoutLeavingCopies() async throws {
+        let dir = try makeTempDir("incomplete-subtitle")
+        let server = try LoopbackHTTPServer { request in
+            if request.header("range") != nil { return .init(body: Data("header".utf8)) }
+            switch request.path {
+            case "/empty.srt": return .init(status: 204)
+            case "/zero.srt": return .init(status: 200)
+            case "/partial.srt": return .init(status: 206, headers: ["Content-Range":"bytes 0-2/42"], body: Data("bad".utf8))
+            case "/okay.srt": return .init(status: 206, headers: ["Content-Range":"bytes 0-3/4"], body: Data("full".utf8))
+            default: return .init(body: Data("other".utf8), chunked: true)
+            }
+        }
+        defer { server.stop(); try? FileManager.default.removeItem(at: dir) }
+        let base = try await server.start()
+        let client = WebDAVClient(baseURL: base, authorization: { _ in nil }, downloadDirectory: { dir })
+        for name in ["empty.srt", "zero.srt", "partial.srt"] {
+            await #expect(throws: FlayerError.self) { _ = try await client.download(base.appendingPathComponent(name)) }
+        }
+        let saved = try await client.download(base.appendingPathComponent("okay.srt"))
+        #expect(try Data(contentsOf: saved) == Data("full".utf8))
+        let chunked = try await client.download(base.appendingPathComponent("chunked.srt"))
+        #expect(try Data(contentsOf: chunked) == Data("other".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 2)
+    }
 
     @Test func folderListingRequestsGetETagAndPopulatesEntryETag() async throws {
         let sawBody = OSAllocatedUnfairLock(initialState: "")

@@ -1,4 +1,6 @@
+#ifndef GL_SILENCE_DEPRECATION
 #define GL_SILENCE_DEPRECATION
+#endif
 #include "CFlayerMPV.h"
 #include "mpv/client.h"
 #include "mpv/render.h"
@@ -46,7 +48,7 @@ struct flayer_mpv {
     void (*render_swap)(mpv_render_context *);
     void (*render_free)(mpv_render_context *);
     pthread_t render_thread;
-    pthread_mutex_t mutex, render_mutex;
+    pthread_mutex_t mutex;
     pthread_cond_t condition;
     int thread_started, ready, stopping, wake, render_error, shutdown;
     int callback_active;
@@ -56,7 +58,7 @@ struct flayer_mpv {
     size_t bytes;
     uint8_t *front, *back;
     int64_t frame_generation, skipped_frames;
-    int pending_frame;
+    int pending_frame, pending_display;
     /* GL_RGBA8, or GL_RGBA16F when a float pixel format was granted (EDR output). */
     int fbo_format, float_fb;
     /* Persistent offscreen target of the headless shader harness only (not used by the player path). */
@@ -90,7 +92,7 @@ flayer_mpv *flayer_mpv_open(const char *path, char *error, size_t error_size) {
     if (!p) return NULL;
     atomic_init(&p->refs, 1);
     atomic_init(&p->diagnostic_passes, 0); atomic_init(&p->diagnostic_errors, 0);
-    pthread_mutex_init(&p->mutex, NULL); pthread_mutex_init(&p->render_mutex, NULL);
+    pthread_mutex_init(&p->mutex, NULL);
     pthread_cond_init(&p->condition, NULL);
     p->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!p->library) { snprintf(error, error_size, "%s", dlerror()); goto failed; }
@@ -120,7 +122,7 @@ void flayer_mpv_release(flayer_mpv *p) {
     if (p->gl_library) dlclose(p->gl_library);
     if (p->library) dlclose(p->library);
     free(p->front); free(p->back);
-    pthread_cond_destroy(&p->condition); pthread_mutex_destroy(&p->render_mutex); pthread_mutex_destroy(&p->mutex); free(p);
+    pthread_cond_destroy(&p->condition); pthread_mutex_destroy(&p->mutex); free(p);
 }
 int flayer_mpv_option(flayer_mpv *p, const char *k, const char *v) { return p->set_option_string(p->handle, k, v); }
 static void *render_loop(void *ctx) {
@@ -201,6 +203,7 @@ int flayer_mpv_initialize_gl_ex(flayer_mpv *p, int flags) {
     } else if (!create_gl_context(p, attributes, 0)) return MPV_ERROR_UNSUPPORTED;
     p->gl_library = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_NOW | RTLD_LOCAL);
     if (!p->gl_library) return MPV_ERROR_UNSUPPORTED;
+    CGLContextObj prev_ctx = CGLGetCurrentContext();
     CGLLockContext(p->gl_context); CGLSetCurrentContext(p->gl_context); active_gl_owner = p;
     char api[] = MPV_RENDER_API_TYPE_OPENGL;
     mpv_opengl_init_params gl = {.get_proc_address = get_gl_proc, .get_proc_address_ctx = p};
@@ -211,51 +214,104 @@ int flayer_mpv_initialize_gl_ex(flayer_mpv *p, int flags) {
         {MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced}, {0, NULL}};
     result = p->render_create(&p->render, p->handle, setup);
     if (result >= 0) p->render_set_update(p->render, wake_render, p);
-    active_gl_owner = NULL; CGLSetCurrentContext(NULL); CGLUnlockContext(p->gl_context);
-    p->render_error = result; return result;
+    active_gl_owner = NULL;
+    // The newly created context remains live. Restore the caller, including NULL.
+    CGLSetCurrentContext(prev_ctx);
+    CGLUnlockContext(p->gl_context);
+    pthread_mutex_lock(&p->mutex); p->render_error = result; pthread_mutex_unlock(&p->mutex);
+    return result;
 }
 void *flayer_mpv_gl_context(flayer_mpv *p) { return p->gl_context; }
 void *flayer_mpv_gl_pixel_format(flayer_mpv *p) { return p->gl_format; }
-static int gl_begin(flayer_mpv *p) {
+static int gl_begin(flayer_mpv *p, CGLContextObj *prev_out) {
     if (!p->gl_context) return 0;
     CGLLockContext(p->gl_context);
     if (!p->render || p->shutdown) { CGLUnlockContext(p->gl_context); return 0; }
-    CGLSetCurrentContext(p->gl_context); active_gl_owner = p; return 1;
+    *prev_out = CGLGetCurrentContext();
+    if (*prev_out != p->gl_context && CGLSetCurrentContext(p->gl_context) != kCGLNoError) {
+        CGLUnlockContext(p->gl_context); return 0;
+    }
+    active_gl_owner = p; return 1;
 }
-static void gl_end(flayer_mpv *p) { active_gl_owner = NULL; CGLUnlockContext(p->gl_context); }
+static void gl_end(flayer_mpv *p, CGLContextObj prev) {
+    active_gl_owner = NULL;
+    // Core Animation already owns this context across canDraw, draw and flush.
+    if (prev != p->gl_context) CGLSetCurrentContext(prev);
+    CGLUnlockContext(p->gl_context);
+}
 int flayer_mpv_gl_is_float(flayer_mpv *p) { return p->float_fb; }
-int flayer_mpv_gl_needs_frame(flayer_mpv *p) {
-    if (!gl_begin(p)) return 0;
-    if (p->render_update(p->render) & MPV_RENDER_UPDATE_FRAME) p->pending_frame = 1;
-    int pending = p->pending_frame; gl_end(p); return pending;
+/* A readback or a hidden layer can consume libmpv's general update without
+ * putting the picture on screen. Both flags belong to the same CGL lock. */
+static void update_pending_locked(flayer_mpv *p) {
+    if (p->render_update(p->render) & MPV_RENDER_UPDATE_FRAME)
+        p->pending_frame = p->pending_display = 1;
 }
-static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int height, int flip, int force) {
-    if (p->render_update(p->render) & MPV_RENDER_UPDATE_FRAME) p->pending_frame = 1;
+static int gl_pending(flayer_mpv *p, int display) {
+    CGLContextObj prev = NULL;
+    if (!gl_begin(p, &prev)) return 0;
+    update_pending_locked(p);
+    int pending = display ? p->pending_display : p->pending_frame;
+    gl_end(p, prev); return pending;
+}
+int flayer_mpv_gl_needs_frame(flayer_mpv *p) { return gl_pending(p, 0); }
+int flayer_mpv_gl_needs_display(flayer_mpv *p) { return gl_pending(p, 1); }
+static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int height, int flip, int force,
+                          int display, int *submitted) {
+    update_pending_locked(p);
     // Timed GPU presentation runs off the client executor. Honor mpv's target
     // time for normal frames; diagnostic readbacks/forced resizes do not wait.
-    int block = !force && width > 0 && height > 0;
     int had_frame = p->pending_frame;
-    int skip = (!p->pending_frame && !force) || width <= 0 || height <= 0;
+    int block = had_frame && !force && width > 0 && height > 0;
+    int pending = display ? p->pending_display : had_frame;
+    int skip = (!pending && !force) || width <= 0 || height <= 0;
+    // FBO 0 is valid only with a drawable. Consume an otherwise stranded frame
+    // as a skip; the layer's normal nonzero FBO needs no drawable query.
+    if (!skip && fbo == 0) {
+        GLint drawable = 0;
+        if (CGLGetParameter(p->gl_context, kCGLCPHasDrawable, &drawable) == kCGLNoError && !drawable) {
+            skip = 1; block = 0;
+        }
+    }
     mpv_opengl_fbo framebuffer = {.fbo = fbo, .w = width, .h = height, .internal_format = format};
     mpv_render_param params[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &framebuffer}, {MPV_RENDER_PARAM_FLIP_Y, &flip},
         {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block}, {MPV_RENDER_PARAM_SKIP_RENDERING, &skip}, {0, NULL}};
-    int result = p->render_frame(p->render, params); p->render_error = result; p->pending_frame = 0;
-    if (result >= 0 && skip && had_frame) { pthread_mutex_lock(&p->mutex); p->skipped_frames++; pthread_mutex_unlock(&p->mutex); }
-    if (result >= 0 && !skip) {
-        pthread_mutex_lock(&p->mutex); p->frame_generation++; p->width = width; p->height = height; pthread_mutex_unlock(&p->mutex);
+    // libmpv may consume a GL error and still return success. Submit even if
+    // one is pending, but don't attribute this draw or poison the next one.
+    int check_draw = display && !skip;
+    int gl_error = check_draw && glGetError() != GL_NO_ERROR;
+    int result = p->render_frame(p->render, params);
+    if (check_draw && glGetError() != GL_NO_ERROR) gl_error = 1;
+    p->pending_frame = 0;
+    if (result >= 0 && check_draw) {
+        p->pending_display = 0;
+        if (submitted) *submitted = 1;
     }
+    pthread_mutex_lock(&p->mutex);
+    p->render_error = result;
+    if (result >= 0 && skip && had_frame) { p->skipped_frames++; }
+    if (result >= 0 && !skip && !gl_error) { p->frame_generation++; p->width = width; p->height = height; }
+    pthread_mutex_unlock(&p->mutex);
     return result;
 }
+int flayer_mpv_gl_submit(flayer_mpv *p, int fbo, int w, int h, int flip, int force, int *submitted) {
+    if (submitted) *submitted = 0;
+    CGLContextObj prev = NULL;
+    if (!gl_begin(p, &prev)) return MPV_ERROR_UNINITIALIZED;
+    int result = gl_draw_locked(p, fbo, p->fbo_format, w, h, flip, force, 1, submitted);
+    gl_end(p, prev); return result;
+}
 int flayer_mpv_gl_render(flayer_mpv *p, int fbo, int w, int h, int flip, int force) {
-    if (!gl_begin(p)) return MPV_ERROR_UNINITIALIZED;
-    int result = gl_draw_locked(p, fbo, p->fbo_format, w, h, flip, force); gl_end(p); return result;
+    return flayer_mpv_gl_submit(p, fbo, w, h, flip, force, NULL);
 }
 int flayer_mpv_gl_skip(flayer_mpv *p) { return flayer_mpv_gl_render(p, 0, 0, 0, 0, 0); }
 void flayer_mpv_gl_report_swap(flayer_mpv *p) {
-    if (!gl_begin(p)) return; p->render_swap(p->render); gl_end(p);
+    CGLContextObj prev = NULL;
+    if (!gl_begin(p, &prev)) return;
+    p->render_swap(p->render); gl_end(p, prev);
 }
 int flayer_mpv_gl_read_frame(flayer_mpv *p, int w, int h, uint8_t *pixels, size_t bytes) {
-    if (w < 1 || h < 1 || w > 8192 || h > 8192 || (pixels && bytes < (size_t)w * h * 4) || !gl_begin(p)) return MPV_ERROR_INVALID_PARAMETER;
+    CGLContextObj prev = NULL;
+    if (w < 1 || h < 1 || w > 8192 || h > 8192 || (pixels && bytes < (size_t)w * h * 4) || !gl_begin(p, &prev)) return MPV_ERROR_INVALID_PARAMETER;
     GLint previous = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
     GLuint texture = 0, fbo = 0; glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -264,7 +320,7 @@ int flayer_mpv_gl_read_frame(flayer_mpv *p, int w, int h, uint8_t *pixels, size_
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     int result = MPV_ERROR_GENERIC;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-        glViewport(0, 0, w, h); result = gl_draw_locked(p, (int)fbo, GL_RGBA8, w, h, 0, 1);
+        glViewport(0, 0, w, h); result = gl_draw_locked(p, (int)fbo, GL_RGBA8, w, h, 0, 1, 0, NULL);
         if (result >= 0 && !pixels) glFinish();
         else if (result >= 0) {
             // libmpv is permitted to change framebuffer bindings. Read from our
@@ -277,17 +333,19 @@ int flayer_mpv_gl_read_frame(flayer_mpv *p, int w, int h, uint8_t *pixels, size_
         }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, previous); glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &texture);
-    gl_end(p); return result;
+    gl_end(p, prev); return result;
 }
 /* Persistent offscreen target for the headless shader harness: created once, reused by every render. */
 void flayer_mpv_gl_shade_free(flayer_mpv *p) {
-    if (!gl_begin(p)) return;
+    CGLContextObj prev = NULL;
+    if (!gl_begin(p, &prev)) return;
     if (p->shade_fbo) { glDeleteFramebuffers(1, &p->shade_fbo); p->shade_fbo = 0; }
     if (p->shade_texture) { glDeleteTextures(1, &p->shade_texture); p->shade_texture = 0; }
-    p->shade_width = p->shade_height = 0; gl_end(p);
+    p->shade_width = p->shade_height = 0; gl_end(p, prev);
 }
 int flayer_mpv_gl_shade_target(flayer_mpv *p, int w, int h) {
-    if (w < 1 || h < 1 || w > 8192 || h > 8192 || !gl_begin(p)) return MPV_ERROR_INVALID_PARAMETER;
+    CGLContextObj prev = NULL;
+    if (w < 1 || h < 1 || w > 8192 || h > 8192 || !gl_begin(p, &prev)) return MPV_ERROR_INVALID_PARAMETER;
     GLint previous = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
     GLuint old_fbo = p->shade_fbo, old_texture = p->shade_texture;
     GLuint texture = 0, fbo = 0; glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture);
@@ -302,15 +360,16 @@ int flayer_mpv_gl_shade_target(flayer_mpv *p, int w, int h) {
         if (old_texture) glDeleteTextures(1, &old_texture);
         p->shade_texture = texture; p->shade_fbo = fbo; p->shade_width = w; p->shade_height = h;
     } else { glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &texture); }
-    gl_end(p); return ok ? 0 : MPV_ERROR_GENERIC;
+    gl_end(p, prev); return ok ? 0 : MPV_ERROR_GENERIC;
 }
 /* Renders into the persistent target and waits for the GPU. NULL rgba: no readback (timing). */
 int flayer_mpv_gl_shade_render(flayer_mpv *p, uint8_t *pixels, size_t bytes) {
-    if (!gl_begin(p)) return MPV_ERROR_INVALID_PARAMETER;
-    if (!p->shade_fbo || (pixels && bytes < (size_t)p->shade_width * p->shade_height * 4)) { gl_end(p); return MPV_ERROR_INVALID_PARAMETER; }
+    CGLContextObj prev = NULL;
+    if (!gl_begin(p, &prev)) return MPV_ERROR_INVALID_PARAMETER;
+    if (!p->shade_fbo || (pixels && bytes < (size_t)p->shade_width * p->shade_height * 4)) { gl_end(p, prev); return MPV_ERROR_INVALID_PARAMETER; }
     int w = p->shade_width, h = p->shade_height; GLint previous = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
     glBindFramebuffer(GL_FRAMEBUFFER, p->shade_fbo); glViewport(0, 0, w, h);
-    int result = gl_draw_locked(p, (int)p->shade_fbo, GL_RGBA8, w, h, 0, 1);
+    int result = gl_draw_locked(p, (int)p->shade_fbo, GL_RGBA8, w, h, 0, 1, 0, NULL);
     if (result >= 0 && !pixels) glFinish();
     else if (result >= 0) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, p->shade_fbo); glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -319,7 +378,7 @@ int flayer_mpv_gl_shade_render(flayer_mpv *p, uint8_t *pixels, size_t bytes) {
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels); glFinish();
         if (glGetError() != GL_NO_ERROR) result = MPV_ERROR_GENERIC;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, previous); gl_end(p); return result;
+    glBindFramebuffer(GL_FRAMEBUFFER, previous); gl_end(p, prev); return result;
 }
 void flayer_mpv_set_render_callback(flayer_mpv *p, flayer_mpv_callback cb, void *ctx) {
     pthread_mutex_lock(&p->mutex); p->render_callback = cb; p->render_context = ctx;
@@ -469,13 +528,21 @@ char *flayer_mpv_get_json(flayer_mpv *p, const char *key) {
 }
 void flayer_mpv_free_json(char *text) { free(text); }
 int64_t flayer_mpv_copy_frame(flayer_mpv *p, uint8_t *pixels, size_t size) {
-    if (!p->front || size < p->bytes) return -1;
-    pthread_mutex_lock(&p->mutex); int64_t revision = p->frame_generation;
-    if (revision > 0) memcpy(pixels, p->front, p->bytes); pthread_mutex_unlock(&p->mutex); return revision;
+    if (!p || !pixels) return -1;
+    pthread_mutex_lock(&p->mutex);
+    if (!p->front || size < p->bytes) { pthread_mutex_unlock(&p->mutex); return -1; }
+    int64_t revision = p->frame_generation;
+    if (revision > 0) memcpy(pixels, p->front, p->bytes);
+    pthread_mutex_unlock(&p->mutex);
+    return revision;
 }
 void flayer_mpv_render_metrics(flayer_mpv *p, int64_t *rendered, int64_t *skipped, int *width, int *height) {
-    pthread_mutex_lock(&p->mutex); *rendered = p->frame_generation; *skipped = p->skipped_frames;
-    *width = p->width; *height = p->height; pthread_mutex_unlock(&p->mutex);
+    pthread_mutex_lock(&p->mutex);
+    if (rendered) *rendered = p->frame_generation;
+    if (skipped) *skipped = p->skipped_frames;
+    if (width) *width = p->width;
+    if (height) *height = p->height;
+    pthread_mutex_unlock(&p->mutex);
 }
 int64_t flayer_mpv_frame_revision(flayer_mpv *p) { pthread_mutex_lock(&p->mutex); int64_t n = p->frame_generation; pthread_mutex_unlock(&p->mutex); return n; }
 int flayer_mpv_render_error(flayer_mpv *p) { pthread_mutex_lock(&p->mutex); int n = p->render_error; pthread_mutex_unlock(&p->mutex); return n; }
@@ -490,12 +557,16 @@ void flayer_mpv_close(flayer_mpv *p) {
     if (p->handle && p->set_wakeup) p->set_wakeup(p->handle, NULL, NULL);
     if (p->thread_started) pthread_join(p->render_thread, NULL);
     if (p->gl_context) {
+        CGLContextObj prev_ctx = CGLGetCurrentContext();
         CGLLockContext(p->gl_context); CGLSetCurrentContext(p->gl_context); active_gl_owner = p;
         if (p->shade_fbo) { glDeleteFramebuffers(1, &p->shade_fbo); p->shade_fbo = 0; }
         if (p->shade_texture) { glDeleteTextures(1, &p->shade_texture); p->shade_texture = 0; }
         if (p->render) { p->render_set_update(p->render, NULL, NULL); p->render_free(p->render); p->render = NULL; }
         p->shutdown = 1;
-        active_gl_owner = NULL; CGLSetCurrentContext(NULL); CGLUnlockContext(p->gl_context);
+        active_gl_owner = NULL;
+        // Only teardown retires this context. Never leave it current after close.
+        CGLSetCurrentContext(prev_ctx == p->gl_context ? NULL : prev_ctx);
+        CGLUnlockContext(p->gl_context);
     } else { p->shutdown = 1; }
     if (p->handle && p->terminate_destroy) p->terminate_destroy(p->handle);
     p->handle = NULL;

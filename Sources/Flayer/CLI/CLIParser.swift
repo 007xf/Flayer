@@ -177,6 +177,25 @@ public enum CLIParser {
             return
         }
 
+        // A magnet link is handed to another application, not played. Before the link and path rules below: its tracker
+        // addresses would otherwise be taken for the link.
+        let magnets = HandoffRecogniser.recognise(in: text, cloudAvailable: false)
+        if !magnets.isEmpty {
+            options.handoffInputs.append(contentsOf: magnets.map(LaunchHandoffInput.item))
+            return
+        }
+        // Looks like a magnet link but is not a valid one (no info-hash, or over the length cap): refused, never read as a web address.
+        if HandoffRecogniser.mentionsMagnet(in: text) {
+            options.invalidMagnetCount += 1
+            return
+        }
+
+        // An argument that names the share host may be a share link with its extraction code. It stays a web address here (the cloud
+        // mode is only known once the app runs); the launch hands it off when the cloud mode is available.
+        if HandoffRecogniser.mentionsShareHost(text) {
+            options.handoffInputs.append(.share(text: text, address: remoteURL(from: text), playlist: nil))
+        }
+
         // "http://...\title of this URL" syntax.
         var explicitTitle: String?
         if let backslash = text.range(of: "\\", options: .backwards),
@@ -237,14 +256,23 @@ public enum CLIParser {
 
     /// Classifies a local file: playlist files expand into their entries.
     private static func appendFile(_ url: URL, title: String?, options: inout LaunchOptions) {
+        if let torrent = HandoffRecogniser.item(forFile: url) {
+            options.handoffInputs.append(.item(torrent))
+            return
+        }
         if PlaylistCodec.isPlaylistFile(url) {
             options.playlistFiles.append(url)
             options.directItems.append(url)
-            if let entries = try? PlaylistCodec.parse(url: url), !entries.isEmpty {
-                for entry in entries {
+            var codeLines: [Int: String] = [:]
+            if let entries = try? PlaylistCodec.parse(url: url, shareCodeLine: { codeLines[$0] = $1 }), !entries.isEmpty {
+                for (index, entry) in entries.enumerated() {
                     var source = entry.source
                     if let title, !title.isEmpty { source.title = title; options.explicitTitles[source.url] = title }
                     options.files.append(source)
+                    if !source.url.isFileURL, source.url.host?.lowercased() == HandoffRecogniser.shareHost {
+                        let text = source.url.absoluteString + (codeLines[index].map { "\n" + $0 } ?? "")
+                        options.handoffInputs.append(.share(text: text, address: source.url, playlist: url))
+                    }
                 }
             }
             return

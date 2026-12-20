@@ -49,7 +49,7 @@ struct LinkEntryPointTests {
         #expect(match.platform.id == "bilibili" && match.roomID == "1234567")
         #expect(LiveBrowserAddress.resolve(Share.bilibiliVideo, detect: detect) == .load(URL(string: Share.bilibiliVideoClean)!))
         #expect(LiveBrowserAddress.resolve(Share.douyin, detect: detect) == .load(URL(string: Share.douyinClean)!))
-        #expect(LiveBrowserAddress.resolve("很多字 没有网址", detect: detect) == .invalid)
+        #expect(LiveBrowserAddress.resolve("很多字 没有网址", detect: detect) == .platformSearch("很多字 没有网址"))
         #expect(LiveBrowserAddress.resolve("http://127.0.0.1/x", detect: detect) == .invalid)
     }
 

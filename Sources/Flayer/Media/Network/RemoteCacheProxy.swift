@@ -122,8 +122,9 @@ actor RemoteCacheProxy {
         let safeExtension = mediaExtensions.contains(ext.lowercased()) ? ext : ""
         // The handler is @Sendable: capture the proxy through a Sendable weak reference, not a weak var.
         let owner = WeakProxy(self)
-        let url = await server.register(fileExtension: safeExtension) { request, connection in
-            await Self.serve(request, on: connection, entry: entry) { finished in
+        let clock = self.clock
+        let url = await server.registerFramed(fileExtension: safeExtension) { request, connection in
+            await Self.serve(request, on: connection, entry: entry, clock: clock) { finished in
                 if finished { await owner.proxy?.publishChanges() }
                 else { await owner.proxy?.publish(for: descriptor.identity, fetcher: fetcher) }
             }
@@ -147,6 +148,9 @@ actor RemoteCacheProxy {
     }
 
     func registrationCount() -> Int { registrations.count }
+
+    /// Returns the exact fetcher serving an active loopback registration URL, if still registered.
+    func fetcher(for url: URL) -> RemoteRangeFetcher? { registrations[url]?.fetcher }
 
     func bodyEndedEarly(for url: URL) async -> Bool {
         guard let registration = registrations[url] else { return false }
@@ -211,7 +215,9 @@ actor RemoteCacheProxy {
 
     private func publish(for identity: RemoteCacheIdentity, fetcher: RemoteRangeFetcher?, always: Bool = false) async {
         guard observers[identity.key] != nil else { return }
-        let count = await store.bytesPresent(for: identity)
+        let count: Int64
+        if let snapshot = store.displayBytesIfLoaded(for: identity) { count = snapshot }
+        else { count = await store.bytesPresent(for: identity) }
         let speed = await fetcher?.speed() ?? 0
         let value = RemoteCacheProgress(bytesPresent: count, totalLength: identity.totalLength, bytesPerSecond: speed)
         deliver(value, for: identity.key, always: always)
@@ -271,7 +277,8 @@ actor RemoteCacheProxy {
     }
 
     private static func serve(_ request: RemoteCacheHTTPServer.Request, on connection: NWConnection,
-                              entry: Registration, progress: @escaping @Sendable (Bool) async -> Void) async {
+                              entry: Registration, clock: @escaping RemoteRangeFetcher.Clock,
+                              progress: @escaping @Sendable (Bool) async -> Void) async -> Bool {
         typealias HTTP = RemoteCacheHTTPServer
         let identity = entry.descriptor.identity
         let length = identity.isCacheable ? identity.totalLength : nil
@@ -284,43 +291,70 @@ actor RemoteCacheProxy {
             let contentRange = length.map { "bytes */\($0)" }
             _ = await HTTP.send(HTTP.head(status: 416, length: 0, contentRange: contentRange,
                                           acceptsRanges: length != nil), on: connection, final: true)
-            return
+            return false
         }
 
         let fetcher = entry.fetcher
         let reader = await begin(entry, priority: entry.descriptor.options.priority, acknowledgeDelivery: true)
-        await withTaskCancellationHandler {
+        // Publish only the newest observation, asynchronously, never in the byte delivery critical path.
+        let pulses = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        var sampler: Task<Void, Never>?
+        let reusable = await withTaskCancellationHandler {
             var wroteHead = false
             do {
                 try Task.checkCancellation()
-                let response = try await fetcher.open(reader, method: request.method,
-                                                      rangeHeader: request.range, range: range)
+                let response = try await fetcher.open(reader, method: request.method, rangeHeader: request.range, range: range)
                 try Task.checkCancellation()
+                let keep = request.allowsReuse && (response.status == 200 || response.status == 206) &&
+                    response.contentLength.map { $0 >= 0 } == true
                 let head = HTTP.head(status: response.status, length: response.contentLength,
                     contentRange: response.contentRange, contentType: response.contentType ?? entry.descriptor.contentType,
-                    acceptsRanges: response.acceptsRanges)
-                let final = request.method == "HEAD" || response.contentLength == 0
+                    acceptsRanges: response.acceptsRanges, keepAlive: keep)
+                let headOnly = request.method == "HEAD" || response.contentLength == 0
                 wroteHead = true
-                guard await HTTP.send(head, on: connection, final: final), !final else { return }
-                await progress(false)
+                guard await HTTP.send(head, on: connection, final: headOnly && !keep) else { return false }
+                if headOnly { return keep }
+                var sent: Int64 = 0
+                var gate = DeliveryProgressGate()
                 while !Task.isCancelled, let bytes = try await fetcher.read(reader) {
-                    if !bytes.isEmpty {
-                        guard await HTTP.send(bytes, on: connection) else { return }
-                        await fetcher.didHandOff(reader, count: bytes.count)
+                    guard !bytes.isEmpty else { continue }
+                    // Never write the beginning of a second HTTP message into the first response body.
+                    let (after, overflow) = sent.addingReportingOverflow(Int64(bytes.count))
+                    guard !overflow, response.contentLength.map({ after <= $0 }) ?? true else { return false }
+                    guard await HTTP.send(bytes, on: connection) else { return false }
+                    sent = after
+                    await fetcher.didHandOff(reader, count: bytes.count)
+                    if gate.admit(clock()) {
+                        if sampler == nil { sampler = Task { for await _ in pulses.stream { await progress(false) } } }
+                        pulses.continuation.yield(())
                     }
-                    await progress(false)
                 }
-                if !Task.isCancelled { _ = await HTTP.send(nil, on: connection, final: true) }
+                guard !Task.isCancelled else { return false }
+                if keep { return response.contentLength == sent }
+                _ = await HTTP.send(nil, on: connection, final: true)
+                return false
             } catch {
                 if !Task.isCancelled {
-                    let final = wroteHead ? nil : HTTP.head(status: 502, length: 0)
-                    _ = await HTTP.send(final, on: connection, final: true)
+                    _ = await HTTP.send(wroteHead ? nil : HTTP.head(status: 502, length: 0), on: connection, final: true)
                 }
+                return false
             }
         } onCancel: {
             Task { await fetcher.endReader(reader) }
         }
+        pulses.continuation.finish()
+        await sampler?.value
         await fetcher.endReader(reader)
         await progress(true)
+        return reusable
+    }
+
+    struct DeliveryProgressGate {
+        private var last: TimeInterval?
+        mutating func admit(_ time: TimeInterval) -> Bool {
+            if let last, time >= last, time - last < 0.25 { return false }
+            last = time
+            return true
+        }
     }
 }

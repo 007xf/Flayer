@@ -454,7 +454,7 @@ struct WebVideoQualityTests {
     /// The note under 网页视频默认清晰度 sends the user to the Inspector tab by the title it shows.
     @MainActor @Test func theSettingsNoteNamesTheInspectorTabByItsTitle() {
         let note = LiveSettingsPane.webVideoQualityNote
-        #expect(note.contains("「\(FlayerInspectorTab.video.title)」"), "\(note)")
+        #expect(note.contains("“\(FlayerInspectorTab.video.title)”"), "\(note)")
     }
 
     /// The system engine plays one URL: it gets a rendition of the chosen quality that carries its own
@@ -509,7 +509,7 @@ struct WebVideoQualityTests {
 private struct FixedHelperRunner: LiveToolRunning {
     let payload: Data
     init(_ payload: Data) { self.payload = payload }
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         LiveToolOutput(stdout: payload, exitCode: 0)
     }
 }

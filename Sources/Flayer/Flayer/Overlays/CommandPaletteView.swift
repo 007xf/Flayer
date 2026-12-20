@@ -152,15 +152,25 @@ struct CommandPaletteView: View {
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .focused($focused)
                 .onSubmit {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return }
                     guard !state.query.trimmingCharacters(in: .whitespaces).isEmpty || state.navigated else { return }
                     run(results)
                 }
-                .onKeyPress(.downArrow) { state.selection = min(state.selection + 1, max(results.count - 1, 0)); state.navigated = true; return .handled }
-                .onKeyPress(.upArrow) { state.selection = max(state.selection - 1, 0); state.navigated = true; return .handled }
-                .onKeyPress(.escape) { session.ui.overlay = .none; return .handled }
+                .onKeyPress(.downArrow) {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                    state.selection = min(state.selection + 1, max(results.count - 1, 0)); state.navigated = true; return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                    state.selection = max(state.selection - 1, 0); state.navigated = true; return .handled
+                }
+                .onKeyPress(.escape) {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                    session.ui.overlay = .none; return .handled
+                }
                 // ⌘↩ runs the command and keeps the palette open for the next one.
                 .onKeyPress(.return, phases: .down) { press in
-                    guard press.modifiers.contains(.command) else { return .ignored }
+                    guard !FlayerInputOwnership.composingForCurrentEvent, press.modifiers.contains(.command) else { return .ignored }
                     run(results, keepOpen: true)
                     return .handled
                 }

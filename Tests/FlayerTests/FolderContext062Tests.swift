@@ -51,6 +51,40 @@ private final class Concurrency062Counter: @unchecked Sendable {
     var startOrder: [String] { lock.withLock { order } }
 }
 
+/// The blocker owns the only API slot until the test observes every admission and promotion.
+private struct LaneGate062: Sendable {
+    enum Event: Equatable, Sendable { case occupied, queued(ArtworkRequestPriority), promoted }
+    private let events = AsyncStream<Event>.makeStream()
+    private let releaseBlocker = AsyncStream<Void>.makeStream()
+
+    func observe(_ queue: ArtworkRequestQueue) async {
+        let sink = events.continuation
+        await queue.setAPIEnqueueHookForTesting { priority in sink.yield(.queued(priority)) }
+    }
+
+    func occupy() async {
+        events.continuation.yield(.occupied)
+        for await _ in releaseBlocker.stream {}
+    }
+
+    func didPromote() { events.continuation.yield(.promoted) }
+
+    func wait(for expected: Event) async throws {
+        // A missing event must fail, never unlock a successful phase on a timer.
+        let timeout = DispatchWorkItem { [sink = events.continuation] in sink.finish() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+        defer { timeout.cancel() }
+        var iterator = events.stream.makeAsyncIterator()
+        let observed = await iterator.next()
+        try #require(observed == expected)
+    }
+
+    func release() {
+        releaseBlocker.continuation.finish()
+        events.continuation.finish()
+    }
+}
+
 private struct Fake062Clock: ArtworkClock, @unchecked Sendable {
     private final class Box: @unchecked Sendable {
         let lock = NSLock()
@@ -917,18 +951,23 @@ struct FolderContext062Tests {
 
         // Priority lanes: `.interactive` beats queued `.background` waiters
         let laneCounter = Concurrency062Counter()
+        let gate = LaneGate062()
+        defer { gate.release() }
         let laneTransport = Stub062Transport { req in
             _ = laneCounter.enter(req.url.lastPathComponent)
-            try await Task.sleep(for: .milliseconds(35))
+            if req.url.lastPathComponent == "first" { await gate.occupy() }
             laneCounter.leave()
             return jsonResponse062([:])
         }
         let laneQueue = ArtworkRequestQueue(transport: laneTransport, clock: Fake062Clock(start: now), minimumInterval: 0, maximumInFlight: 1)
+        await gate.observe(laneQueue)
         let t1 = Task { try await laneQueue.send(ArtworkHTTPRequest(service: .tmdb, url: URL(string: "https://api.themoviedb.org/3/first")!, priority: .background)) }
-        try await Task.sleep(for: .milliseconds(5))
+        try await gate.wait(for: .occupied)
         let t2 = Task { try await laneQueue.send(ArtworkHTTPRequest(service: .tmdb, url: URL(string: "https://api.themoviedb.org/3/bg_waiter")!, priority: .background)) }
-        try await Task.sleep(for: .milliseconds(5))
+        try await gate.wait(for: .queued(.background))
         let t3 = Task { try await laneQueue.send(ArtworkHTTPRequest(service: .tmdb, url: URL(string: "https://api.themoviedb.org/3/interactive_urgent")!, priority: .interactive)) }
+        try await gate.wait(for: .queued(.interactive))
+        gate.release()
         _ = try await (t1.value, t2.value, t3.value)
         #expect(laneCounter.startOrder == ["first", "interactive_urgent", "bg_waiter"])
     }
@@ -2000,10 +2039,12 @@ struct FolderContext062Tests {
 
         // 2. Interactive caller joining a queued background search promotes it ahead of another queued background search!
         let counter = Concurrency062Counter()
+        let gate = LaneGate062()
+        defer { gate.release() }
         let laneTransport = Stub062Transport { req in
             let q = URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "query" })?.value ?? req.url.lastPathComponent
             _ = counter.enter(q)
-            try await Task.sleep(for: .milliseconds(50))
+            if q == "BlockerShow" { await gate.occupy() }
             counter.leave()
             return jsonResponse062(["results": [["id": 9101, "name": q, "first_air_date": "2011-07-08"]]])
         }
@@ -2012,30 +2053,38 @@ struct FolderContext062Tests {
             key: ResolvedMetadataKey(secret: MetadataSecret("test-key-n1"), origin: .saved),
             queue: laneQueue, clock: clock, userAgent: "FlayerTests/1.0"
         )
+        await gate.observe(laneQueue)
+        await tmdb2.setMatchPromotionHook { token, queue in
+            await queue.promote(token: token)
+            gate.didPromote()
+        }
         let blocker = Task {
             try await ArtworkRequestLane.$current.withValue(.background) {
                 try await tmdb2.match(for: ArtworkQuery(title: "BlockerShow", year: 2011, kind: .series))
             }
         }
-        try await Task.sleep(for: .milliseconds(8))
+        try await gate.wait(for: .occupied)
         let bgFirst = Task {
             try await ArtworkRequestLane.$current.withValue(.background) {
                 try await tmdb2.match(for: ArtworkQuery(title: "BgFirstShow", year: 2011, kind: .series))
             }
         }
-        try await Task.sleep(for: .milliseconds(8))
+        try await gate.wait(for: .queued(.background))
         let bgPromoted = Task {
             try await ArtworkRequestLane.$current.withValue(.background) {
                 try await tmdb2.match(for: ArtworkQuery(title: "PromotedShow", year: 2011, kind: .series))
             }
         }
-        try await Task.sleep(for: .milliseconds(8))
+        try await gate.wait(for: .queued(.background))
         let interactiveJoiner = Task {
             try await ArtworkRequestLane.$current.withValue(.interactive) {
                 try await tmdb2.match(for: ArtworkQuery(title: "PromotedShow", year: 2011, kind: .series))
             }
         }
-        _ = try await (blocker.value, bgFirst.value, bgPromoted.value, interactiveJoiner.value)
+        try await gate.wait(for: .promoted)
+        gate.release()
+        let (_, _, promoted, joined) = try await (blocker.value, bgFirst.value, bgPromoted.value, interactiveJoiner.value)
+        #expect(promoted == joined)
         #expect(counter.startOrder == ["BlockerShow", "PromotedShow", "BgFirstShow"])
 
         // 3. Cancelling all waiters cancels the underlying in-flight coalesced task!
@@ -2782,10 +2831,7 @@ struct FolderContext062Tests {
         if let t = detailModel.localReloadTask { await t.value }
         if let t = detailModel.unitResolutionTask { await t.value }
         // Allow the off-main `persistKnownUnitRoles` task to complete deterministically.
-        for _ in 0..<20 {
-            if store.onlineMatch(forKey: "时轨之门静默星图的计算", kind: "film")?.unitRole == "film" { break }
-            await Task.yield()
-        }
+        _ = await wait { store.onlineMatch(forKey: "时轨之门静默星图的计算", kind: "film")?.unitRole == "film" }
         #expect(store.onlineMatch(forKey: "时轨之门静默星图的计算", kind: "film")?.unitRole == "film")
 
         // After the series page writes `unit_role = "film"`, Home folds `静默星图的计算/` into parent's films!

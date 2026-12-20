@@ -12,6 +12,8 @@ extension FlayerRenderSurfaces {
                 session.controller.item.begin(generation: 1)
                 session.controller.item.known(title: "Alpine Trail 4K.mkv", kind: .localFile)
                 session.controller.item.setStage(.ready)
+                // The info tab prints the path verbatim; the library keeps its own private backing file.
+                if tab == .info { session.model.media?.sourceURL = FlayerRenderPath.video }
                 configure(session)
                 if let effects { FlayerPreferencesStore.shared.value.pictureEffects.mode = effects }
             }

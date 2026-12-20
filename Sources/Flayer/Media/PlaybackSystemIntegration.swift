@@ -5,13 +5,46 @@ import CoreMedia
 import CoreVideo
 import MediaPlayer
 import Observation
+import Combine
 import Accelerate
 
+@MainActor protocol PlaybackNowPlayingRegistration: AnyObject { func stop() }
+
 @MainActor
-public final class PlaybackNowPlayingController {
+public final class PlaybackNowPlayingController: PlaybackNowPlayingRegistration {
     private weak var controller: (any FlayerPlayerControlling)?
     private var registrations: [(MPRemoteCommand, Any)] = []
     private var active = true
+    private var queueObservation: AnyCancellable?
+    private var lastNavigation: NavigationAvailability?
+
+    struct NavigationAvailability: Equatable {
+        let canSeek: Bool
+        let canChangeRate: Bool
+        let canNext: Bool
+        let canPrevious: Bool
+    }
+
+    /// System media controls must advertise only operations the current item and queue will accept.
+    static func navigationAvailability(model: FlayerPlayerModel, queue: PlaylistStore?) -> NavigationAvailability {
+        let loaded = model.media != nil
+        return .init(canSeek: loaded && model.capabilities.canSeek,
+                     canChangeRate: loaded && model.capabilities.canChangeRate,
+                     canNext: queue?.canGoNext == true, canPrevious: queue?.canGoPrevious == true)
+    }
+    private func updateNavigation(model: FlayerPlayerModel) {
+        let queue = (controller as? PlaybackCoordinator)?.playlist
+        let state = Self.navigationAvailability(model: model, queue: queue)
+        guard state != lastNavigation else { return }
+        lastNavigation = state
+        let remote = MPRemoteCommandCenter.shared()
+        remote.nextTrackCommand.isEnabled = state.canNext
+        remote.previousTrackCommand.isEnabled = state.canPrevious
+        remote.skipForwardCommand.isEnabled = state.canSeek
+        remote.skipBackwardCommand.isEnabled = state.canSeek
+        remote.changePlaybackPositionCommand.isEnabled = state.canSeek
+        remote.changePlaybackRateCommand.isEnabled = state.canChangeRate
+    }
     /// Control Center artwork: one poster frame per media, fetched once off the main path.
     private struct ArtworkItem: Equatable {
         let source: URL
@@ -46,6 +79,12 @@ public final class PlaybackNowPlayingController {
             return .success
         }
         registrations.append((remote.changePlaybackPositionCommand, token))
+        if let queue = (controller as? PlaybackCoordinator)?.playlist {
+            queueObservation = queue.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
+                guard let self, self.active, let model = self.controller?.model else { return }
+                self.updateNavigation(model: model)
+            }
+        }
         observe()
     }
     private func add(_ command: MPRemoteCommand, action: @escaping @MainActor (any FlayerPlayerControlling) -> Void) {
@@ -59,6 +98,7 @@ public final class PlaybackNowPlayingController {
         guard active, let controller else { return }
         withObservationTracking {
             let model = controller.model
+            updateNavigation(model: model)
             let item = (controller as? PlaybackCoordinator)?.item
             let stage = item?.stage
             guard let media = model.media else {
@@ -116,6 +156,7 @@ public final class PlaybackNowPlayingController {
     public func stop() {
         clearArtwork()
         active = false
+        queueObservation?.cancel(); queueObservation = nil
         for (command, token) in registrations { command.removeTarget(token) }
         registrations.removeAll(); MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -145,46 +186,74 @@ public final class PlaybackPictureInPictureBridge: NSObject, AVPictureInPictureC
             throw FlayerError(category: .unsupportedFormat, message: FL("当前设备或媒体不支持画中画"))
         }
         stop()
+        let token = session
+        itemGeneration = (owner as? PlaybackCoordinator)?.generation
+        var active = false
+        defer { if !active, session == token { stop() } }
+        try check(token)
         if let avLayer { picture = AVPictureInPictureController(playerLayer: avLayer) }
         else if let renderer {
             // Establish a valid image format/aspect before AVKit creates its
             // host view; a zero-dimensional source can produce NaN geometry.
             let first = try await Task.detached(priority: .userInitiated) { try renderer.readFrame(width: 854, height: 480) }.value
+            try check(token)
             sampleLayer.isHidden = false
             enqueue(first, position: owner.model.position, playing: owner.model.phase == .playing)
             picture = AVPictureInPictureController(contentSource: .init(sampleBufferDisplayLayer: sampleLayer, playbackDelegate: self))
             frameTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    guard let self, let owner = self.owner else { return }
+                    guard let self, self.isCurrent(token), let owner = self.owner else { return }
                     let size = self.targetSize
                     let frame = await Task.detached(priority: .userInitiated) { try? renderer.readFrame(width: Int(size.width), height: Int(size.height)) }.value
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.isCurrent(token) else { return }
                     if let frame { self.enqueue(frame, position: owner.model.position, playing: owner.model.phase == .playing) }
                     do { try await Task.sleep(nanoseconds: 33_333_333) } catch { return }
                 }
             }
         } else { throw FlayerError(category: .engineUnavailable, message: FL("当前显示面无法提供画中画帧")) }
         picture?.delegate = self
-        do {
-            for _ in 0..<100 {
-                try Task.checkCancellation()
-                if picture?.isPictureInPicturePossible == true {
-                    picture?.startPictureInPicture()
-                    for _ in 0..<150 {
-                        try Task.checkCancellation()
-                        if picture?.isPictureInPictureActive == true { return }
-                        try await Task.sleep(nanoseconds: 20_000_000)
-                    }
-                    break
+        for _ in 0..<100 {
+            try check(token)
+            if picture?.isPictureInPicturePossible == true {
+                picture?.startPictureInPicture()
+                for _ in 0..<150 {
+                    try check(token)
+                    if picture?.isPictureInPictureActive == true { active = true; return }
+                    try await Task.sleep(nanoseconds: 20_000_000)
                 }
-                try await Task.sleep(nanoseconds: 20_000_000)
+                break
             }
-        } catch { stop(); throw error }
-        stop()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try check(token)
         throw FlayerError(category: .unsupportedFormat, message: FL("系统暂时不能启动画中画，请确保播放器窗口可见且没有其它画中画会话"))
     }
-    public func stop() { frameTask?.cancel(); frameTask = nil; picture?.stopPictureInPicture(); picture = nil; sampleLayer.flushAndRemoveImage(); sampleLayer.isHidden = true }
-    public var isActive: Bool { picture?.isPictureInPictureActive == true }
+    private var session: UInt64 = 0
+    private var itemGeneration: UInt64?
+    private func isCurrent(_ token: UInt64) -> Bool {
+        guard session == token, let owner, owner.model.media != nil else { return false }
+        guard let controller = owner as? PlaybackCoordinator else { return true }
+        return controller.generation == itemGeneration && (controller.item.stage == .loading || controller.item.stage == .ready)
+    }
+    private func check(_ token: UInt64) throws {
+        guard !Task.isCancelled, isCurrent(token) else { throw CancellationError() }
+    }
+    private func accepts(_ candidate: AVPictureInPictureController) -> Bool {
+        picture === candidate && isCurrent(session)
+    }
+    private func invalidate() {
+        session &+= 1
+        itemGeneration = nil
+        frameTask?.cancel(); frameTask = nil
+        picture?.delegate = nil; picture = nil
+        sampleLayer.flushAndRemoveImage(); sampleLayer.isHidden = true
+    }
+    public func stop() {
+        let previous = picture
+        invalidate()
+        previous?.stopPictureInPicture()
+    }
+    public var isActive: Bool { isCurrent(session) && picture?.isPictureInPictureActive == true }
     private func enqueue(_ frame: MPVSoftwareFrame, position: Double, playing: Bool) {
         guard sampleLayer.isReadyForMoreMediaData else { return }
         var pixel: CVPixelBuffer?
@@ -211,24 +280,39 @@ public final class PlaybackPictureInPictureBridge: NSObject, AVPictureInPictureC
         sampleLayer.enqueue(sample)
         picture?.invalidatePlaybackState()
     }
-    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) { if playing { owner?.play() } else { owner?.pause() } }
+    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        guard accepts(pictureInPictureController) else { return }
+        if playing { owner?.play() } else { owner?.pause() }
+    }
     public func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        guard let owner else { return .invalid }
+        guard accepts(pictureInPictureController), let owner else { return .invalid }
         return .init(start: .zero, duration: owner.model.duration.map { CMTime(seconds: $0, preferredTimescale: 600) } ?? .positiveInfinity)
     }
-    public func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool { owner?.model.phase != .playing }
+    public func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        !accepts(pictureInPictureController) || owner?.model.phase != .playing
+    }
     public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        guard accepts(pictureInPictureController) else { return }
         targetSize = CGSize(width: max(16,min(1280,Int(newRenderSize.width))), height: max(16,min(720,Int(newRenderSize.height))))
     }
     public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion: @escaping () -> Void) {
-        guard let owner, skipInterval.seconds.isFinite else { completion(); return }
+        guard accepts(pictureInPictureController), let owner, owner.model.capabilities.canSeek, skipInterval.seconds.isFinite else { completion(); return }
+        let token = session
         let target = max(0, owner.model.position + skipInterval.seconds)
         owner.seek(.absolute(target))
         Task { @MainActor in
-            for _ in 0..<100 { if abs(owner.model.position - target) < 0.5 { break }; try? await Task.sleep(nanoseconds: 20_000_000) }
+            defer { completion() }
+            for _ in 0..<100 {
+                guard !Task.isCancelled, isCurrent(token) else { return }
+                if abs(owner.model.position - target) < 0.5 { break }
+                do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+            }
+            guard isCurrent(token) else { return }
             if let clock = sampleLayer.controlTimebase { CMTimebaseSetTime(clock, time: CMTime(seconds: owner.model.position, preferredTimescale: 600)) }
-            completion()
         }
     }
-    public func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) { frameTask?.cancel(); frameTask = nil; sampleLayer.isHidden = true }
+    public func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        guard accepts(pictureInPictureController) else { return }
+        invalidate()
+    }
 }

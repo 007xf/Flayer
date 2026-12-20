@@ -1,8 +1,9 @@
 import Foundation
 
-/// Request queue lane priority (D5.4): interactive page work (opened detail page search/details/season/poster)
-/// takes the next slot ahead of background work (off-screen stills, Home prefetch).
+/// Request queue lane priority (D5.4, 070-decision §5): interactive page work takes the next slot ahead of
+/// background poster/still work, which in turn takes priority ahead of lowest-priority enrichment (film collections).
 public enum ArtworkRequestPriority: Int, Sendable, Equatable {
+    case lowest = -1
     case background = 0
     case interactive = 1
 }
@@ -160,9 +161,18 @@ public actor ArtworkRequestQueue {
     private var imageInFlight = 0
     private var interactiveWaiting: [Waiter] = []
     private var backgroundWaiting: [Waiter] = []
+    private var lowestWaiting: [Waiter] = []
     private var interactiveImageWaiting: [Waiter] = []
     private var backgroundImageWaiting: [Waiter] = []
+    private var lowestImageWaiting: [Waiter] = []
     private var promotedTokens: Set<UUID> = []
+
+    // Synchronous, opt-in test signal after the waiter is in its actual lane. No request data.
+    private var apiEnqueueHook: (@Sendable (ArtworkRequestPriority) -> Void)?
+    func setAPIEnqueueHookForTesting(_ hook: @escaping @Sendable (ArtworkRequestPriority) -> Void) {
+        apiEnqueueHook = hook
+    }
+
     public private(set) var requestCounts: [ArtworkService: Int] = [:]
 
     public init(transport: any ArtworkTransport = BoundedArtworkTransport(), clock: any ArtworkClock = SystemArtworkClock(),
@@ -204,10 +214,24 @@ public actor ArtworkRequestQueue {
             }
             return false
         }
+        lowestWaiting.removeAll { waiter in
+            if waiter.token == token {
+                promotedAPI.append(waiter)
+                return true
+            }
+            return false
+        }
         interactiveWaiting.append(contentsOf: promotedAPI)
 
         var promotedImages: [Waiter] = []
         backgroundImageWaiting.removeAll { waiter in
+            if waiter.token == token {
+                promotedImages.append(waiter)
+                return true
+            }
+            return false
+        }
+        lowestImageWaiting.removeAll { waiter in
             if waiter.token == token {
                 promotedImages.append(waiter)
                 return true
@@ -308,13 +332,14 @@ public actor ArtworkRequestQueue {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : .background
+                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : priority
                 let waiter = Waiter(id: id, token: token, continuation: continuation)
-                if effective == .interactive {
-                    interactiveWaiting.append(waiter)
-                } else {
-                    backgroundWaiting.append(waiter)
+                switch effective {
+                case .interactive: interactiveWaiting.append(waiter)
+                case .background: backgroundWaiting.append(waiter)
+                case .lowest: lowestWaiting.append(waiter)
                 }
+                apiEnqueueHook?(effective)
             }
         } onCancel: {
             Task { await self.cancelWaiter(id: id, isImage: false) }
@@ -326,6 +351,8 @@ public actor ArtworkRequestQueue {
             interactiveWaiting.removeFirst().continuation.resume()
         } else if !backgroundWaiting.isEmpty {
             backgroundWaiting.removeFirst().continuation.resume()
+        } else if !lowestWaiting.isEmpty {
+            lowestWaiting.removeFirst().continuation.resume()
         } else {
             inFlight -= 1
         }
@@ -341,12 +368,12 @@ public actor ArtworkRequestQueue {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : .background
+                let effective: ArtworkRequestPriority = (priority == .interactive || (token.map { promotedTokens.contains($0) } ?? false)) ? .interactive : priority
                 let waiter = Waiter(id: id, token: token, continuation: continuation)
-                if effective == .interactive {
-                    interactiveImageWaiting.append(waiter)
-                } else {
-                    backgroundImageWaiting.append(waiter)
+                switch effective {
+                case .interactive: interactiveImageWaiting.append(waiter)
+                case .background: backgroundImageWaiting.append(waiter)
+                case .lowest: lowestImageWaiting.append(waiter)
                 }
             }
         } onCancel: {
@@ -359,6 +386,8 @@ public actor ArtworkRequestQueue {
             interactiveImageWaiting.removeFirst().continuation.resume()
         } else if !backgroundImageWaiting.isEmpty {
             backgroundImageWaiting.removeFirst().continuation.resume()
+        } else if !lowestImageWaiting.isEmpty {
+            lowestImageWaiting.removeFirst().continuation.resume()
         } else {
             imageInFlight -= 1
         }
@@ -370,12 +399,16 @@ public actor ArtworkRequestQueue {
                 interactiveImageWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
             } else if let idx = backgroundImageWaiting.firstIndex(where: { $0.id == id }) {
                 backgroundImageWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            } else if let idx = lowestImageWaiting.firstIndex(where: { $0.id == id }) {
+                lowestImageWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
             }
         } else {
             if let idx = interactiveWaiting.firstIndex(where: { $0.id == id }) {
                 interactiveWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
             } else if let idx = backgroundWaiting.firstIndex(where: { $0.id == id }) {
                 backgroundWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
+            } else if let idx = lowestWaiting.firstIndex(where: { $0.id == id }) {
+                lowestWaiting.remove(at: idx).continuation.resume(throwing: CancellationError())
             }
         }
     }

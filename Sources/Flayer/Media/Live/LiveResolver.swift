@@ -36,7 +36,7 @@ public struct LiveResolver: Sendable {
                 let invocation = try LivePrivateToolInput(provider: provider, url: input.url, twitchCodecs: twitchCodecs, jsRuntime: capabilities.ytDLPJSRuntime)
                 defer { invocation.cleanup() }
                 let result = try await runner.run(executable: executable,
-                                                 arguments: invocation.arguments, timeout: remaining)
+                                                 arguments: invocation.arguments, timeout: remaining, privateDirectory: invocation.directory)
                 guard result.exitCode == 0 else { throw LiveResolverError.helperFailed(provider, result.exitCode) }
                 let decoded = try LiveJSONDecoder.decode(result.stdout, provider: provider)
                 let selected = try policy.select(from: decoded.variants)

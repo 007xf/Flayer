@@ -55,6 +55,119 @@ struct RemoteCacheProxyTests {
         }
     }
 
+    /// A single deterministic client follows the advertised framing; use the same test on old/new trees.
+    /// Timings include this fixture's source-port allocation. Socket count and all byte comparisons are exact.
+    @Test(.timeLimit(.minutes(1)))
+    func agyFramedLoopbackRequestsReuseConnections() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let cache = f.makeCache()
+        let d = f.descriptor(base: try await f.upstream.start())
+        let url = try #require(await cache.localURL(for: d))
+        let warm = try await request(url)
+        try #require(warm.body == f.bytes)
+        try #require(await cache.fractionCached(for: d.identity) == 1)
+        let before = f.upstream.requests.count
+        let port = try loopbackPort(for: url)
+        var counts: [Int] = [], times: [Double] = []
+        for _ in 0..<5 {
+            var socket: NWConnection?
+            var count = 0
+            let start = ProcessInfo.processInfo.systemUptime
+            defer { socket?.cancel() }
+            for i in 0..<12 {
+                if socket == nil {
+                    socket = try await RemoteCacheWiringTests.connectLoopbackClient(port: port, on: Self.clientQueue)
+                    count += 1
+                }
+                let s = try #require(socket)
+                let at = (i * 317) % (Self.length - 16), isHead = i % 4 == 0
+                let ctl = i == 11 ? "Connection: close\r\n" : ""
+                let h = "\(isHead ? "HEAD" : "GET") \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(port.rawValue)\r\n\(ctl)Range: bytes=\(at)-\(at+15)\r\n\r\n"
+                try await RemoteCacheWiringTests.sendBytes(Data(h.utf8), on: s)
+                let (head, body) = try await readFramedResponse(s, bodyLength: isHead ? 0 : 16)
+                try #require(head.hasPrefix("HTTP/1.1 206 "))
+                try #require(head.contains("\r\ncontent-length: 16\r\n"))
+                try #require(body == (isHead ? Data() : f.bytes.subdata(in: at..<(at + 16))))
+                if head.contains("\r\nconnection: close\r\n") { s.cancel(); socket = nil }
+            }
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1000); counts.append(count)
+        }
+        await cache.release(url)
+        #expect(f.upstream.requests.count == before)
+        print("AGY_LOCAL_12_REQ_CONNECTIONS=\(counts) MS=\(times)")
+        #expect(counts == Array(repeating: 1, count: 5))
+    }
+
+    private func readFramedResponse(_ s: NWConnection, bodyLength: Int) async throws -> (String, Data) {
+        let end = Data("\r\n\r\n".utf8)
+        var data = Data()
+        while data.count <= 16_384 + bodyLength {
+            let (more, done) = try await RemoteCacheWiringTests.receiveChunk(on: s)
+            if let more { data.append(more) }
+            if let marker = data.range(of: end), data.count - marker.upperBound == bodyLength {
+                let start = String(decoding: data[..<marker.upperBound], as: UTF8.self)
+                guard let split = start.range(of: "\r\n")?.lowerBound else { throw URLError(.badServerResponse) }
+                return (String(start[..<split]) + start[split...].lowercased(), Data(data[marker.upperBound...]))
+            }
+            if done { break }
+        }
+        throw URLError(.badServerResponse)
+    }
+
+    @Test func agyProgressGateCapsHotPathAndStartsFreshAfterAClockReset() {
+        var gate = RemoteCacheProxy.DeliveryProgressGate()
+        let accepted = (0..<4_096).filter { gate.admit(Double($0) / 1000) }
+        #expect(accepted == Array(stride(from: 0, through: 4000, by: 250)))
+        let resetAccepted = gate.admit(0)
+        #expect(resetAccepted)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func agyBufferedHeadsAreAnsweredInOrderAndExplicitCloseWins() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let cache = f.makeCache()
+        let d = f.descriptor(base: try await f.upstream.start())
+        let url = try #require(await cache.localURL(for: d))
+        let port = try loopbackPort(for: url)
+        let s = try await RemoteCacheWiringTests.connectLoopbackClient(port: port, on: Self.clientQueue)
+        defer { s.cancel() }
+        let one = "HEAD \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(port.rawValue)\r\nRange: bytes=10-13\r\n\r\n"
+        let two = "GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(port.rawValue)\r\nRange: bytes=127-133\r\nConnection: keep-alive, CLOSE\r\n\r\n"
+        try await RemoteCacheWiringTests.sendBytes(Data((one + two).utf8), on: s)
+        var wire = Data()
+        while true {
+            let (more, done) = try await RemoteCacheWiringTests.receiveChunk(on: s)
+            if let more { wire.append(more) }
+            if done { break }
+        }
+        let end = Data("\r\n\r\n".utf8)
+        let h1 = try #require(wire.range(of: end)), h2 = try #require(wire[h1.upperBound...].range(of: end))
+        #expect(String(decoding: wire[..<h1.upperBound], as: UTF8.self).contains("Content-Range: bytes 10-13/"))
+        let second = String(decoding: wire[h1.upperBound..<h2.upperBound], as: UTF8.self).lowercased()
+        #expect(second.hasPrefix("http/1.1 206 ") && second.contains("connection: close"))
+        #expect(wire[h2.upperBound...] == f.bytes.subdata(in: 127..<134))
+        await cache.release(url)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func agyUnregisterClosesAnIdleReusableRoute() async throws {
+        let f = try Fixture()
+        defer { f.close() }
+        let cache = f.makeCache(), base = try await f.upstream.start()
+        let url = try #require(await cache.localURL(for: f.descriptor(base: base))), port = try loopbackPort(for: url)
+        let s = try await RemoteCacheWiringTests.connectLoopbackClient(port: port, on: Self.clientQueue)
+        defer { s.cancel() }
+        let req = "HEAD \(url.path) HTTP/1.1\r\nHost: 127.0.0.1:\(port.rawValue)\r\nRange: bytes=0-0\r\n\r\n"
+        try await RemoteCacheWiringTests.sendBytes(Data(req.utf8), on: s)
+        let (header, _) = try await readFramedResponse(s, bodyLength: 0)
+        try #require(header.contains("\r\nconnection: keep-alive\r\n"))
+        await cache.release(url)
+        let (rest, done) = try await RemoteCacheWiringTests.receiveChunk(on: s)
+        #expect(done && (rest?.isEmpty ?? true))
+    }
+
     @Test(arguments: RangeCase.allCases)
     private func rangeSemantics(_ example: RangeCase) async throws {
         let fixture = try Fixture()
@@ -713,7 +826,7 @@ struct RemoteCacheProxyTests {
 
     private func makeServerWithManualHeadDeadlines() -> (RemoteCacheHTTPServer, AsyncStream<ScheduledHeadDeadline>) {
         let (deadlines, scheduled) = AsyncStream.makeStream(of: ScheduledHeadDeadline.self)
-        let server = RemoteCacheHTTPServer { queue, timeout, work in
+        let server = RemoteCacheHTTPServer(listenPort: SyntheticFixturePorts.nextIndependentProxy()) { queue, timeout, work in
             scheduled.yield(ScheduledHeadDeadline(queue: queue, timeout: timeout, work: work))
         }
         return (server, deadlines)

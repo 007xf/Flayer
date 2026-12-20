@@ -68,7 +68,8 @@ final class MockMediaServer: @unchecked Sendable {
         self.kind = kind
         let box = RouteBox()
         server = try LoopbackHTTPServer { request in box.handler?(request) ?? .notFound }
-        box.handler = { [unowned self] in self.route($0) }
+        // A queued listener callback may outlive the fixture that owns it.
+        box.handler = { [weak self] in self?.route($0) ?? .notFound }
     }
 
     private final class RouteBox: @unchecked Sendable { var handler: ((LoopbackHTTPServer.Request) -> LoopbackHTTPServer.Response)? }
@@ -171,10 +172,53 @@ final class MockMediaServer: @unchecked Sendable {
 
 @Suite("Jellyfin and Emby client", .serialized)
 struct MediaServerClientTests {
+    @Test func releasedMockIgnoresALateRequestWithoutRetainingTheFixture() async throws {
+        var owner: MockMediaServer? = try MockMediaServer(kind: .jellyfin)
+        let isReleased = { [weak owner] in owner == nil }
+        let server = try #require(owner?.server)
+        let base = try await server.start()
+        defer { server.stop() }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 5
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let url = base.appendingPathComponent("System/Info/Public")
+        let (_, active) = try await session.data(from: url)
+        #expect((active as? HTTPURLResponse)?.statusCode == 200)
+
+        // Keep only the listener, mirroring an already enqueued receive after teardown.
+        owner = nil
+        try #require(isReleased())
+        let (_, late) = try await session.data(from: url)
+        #expect((late as? HTTPURLResponse)?.statusCode == 404)
+        #expect(server.requests.count == 2)
+    }
+
     private static func text(_ value: Any) -> String {
         var dumped = ""
         dump(value, to: &dumped)
         return String(describing: value) + String(reflecting: value) + dumped
+    }
+
+    @Test func coreIOMultipleVersionsPreferAnActuallyPlayableOriginalAndItsSubtitle() async throws {
+        let a = MediaServerAccount(kind: .jellyfin, name: "fixture", baseURL: URL(string: "https://fixture.invalid/")!,
+                                   userName: "tester", userID: "u", serverID: "srv")
+        let client = MediaServerClient(account: a, tokens: MemoryMediaServerTokenStore(), deviceID: "test")
+        let bad: [String: Any] = ["Id": "unusable"]
+        let tc: [String: Any] = ["Id": "tc", "TranscodingUrl": "/Videos/x/master.m3u8"]
+        let good: [String: Any] = ["Id": "playable", "SupportsDirectPlay": true, "Container": "mkv",
+            "MediaStreams": [["Type": "Subtitle", "Index": 3, "Codec": "srt", "IsExternal": true]]]
+        func plan(_ versions: [[String: Any]]) async throws -> MediaServerPlaybackPlan {
+            let data = try JSONSerialization.data(withJSONObject: ["MediaSources": versions, "PlaySessionId": "s"])
+            return try await client.plan(item: MediaServerItemRef(id: "x", title: "fixture"),
+                                   info: JSONDecoder().decode(MediaServerPlaybackInfo.self, from: data), token: "fake")
+        }
+        let chosen = try await plan([bad, tc, good])
+        #expect(chosen.mediaSourceID == "playable" && chosen.playSessionID == "s")
+        #expect(chosen.method == .directPlay && chosen.subtitles.map(\.index) == [3])
+        #expect(try await plan([bad, tc]).method == .transcode)
+        await #expect(throws: FlayerError.self) { try await plan([bad]) }
     }
 
     @Test func probeTellsJellyfinFromEmbyAndFindsTheEmbyPrefix() async throws {

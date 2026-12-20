@@ -27,6 +27,7 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
         let kind: MediaKindGuess
         let providerIDs: [String: String]
         let composite: CompositeTitleContext?
+        let catalog: Bool
     }
 
     private actor MatchCoalescer {
@@ -193,8 +194,9 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
     }
 
     /// The search address of a kind of media. The key is part of it; nothing outside this file prints an address.
-    func searchURL(_ media: Media, title: String) -> URL? {
+    func searchURL(_ media: Media, title: String, page: Int = 1) -> URL? {
         var items: [(String, String)] = [("query", Self.cleanedTitle(title)), ("language", "zh-CN"), ("include_adult", "false")]
+        if page > 1 { items.append(("page", String(page))) }
         items.append(("api_key", secret.reveal()))
         return ArtworkURL.make(host: service.apiHost, path: media == .movie ? "/3/search/movie" : "/3/search/tv", query: items)
     }
@@ -282,6 +284,10 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
     }
 
     func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
+        try await match(for: query, maySend: maySend, catalog: false)
+    }
+
+    func match(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?, catalog: Bool) async throws -> ArtworkMatch? {
         guard isAvailable else { throw ArtworkOnlineError.unavailable }
         guard !Self.cleanedTitle(query).isEmpty else { return nil }
         if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
@@ -290,13 +296,46 @@ public final class TMDBClient: OnlineArtworkClient, OnlineArtworkMatchGating, @u
             year: query.year,
             kind: query.kind,
             providerIDs: query.providerIDs,
-            composite: query.composite
+            composite: query.composite, catalog: catalog
         )
         let result = try await matchCoalescer.run(key: flightKey, priority: ArtworkRequestLane.current, queue: queue) {
-            try await self.performMatch(for: query, maySend: maySend)
+            if catalog { return try await self.performCatalogMatch(for: query, maySend: maySend) }
+            return try await self.performMatch(for: query, maySend: maySend)
         }
         if let maySend, !(await maySend()) { throw ArtworkOnlineError.disabled }
         return result
+    }
+
+    /// Uses exactly the normal gated/coalesced search transport; no image/configuration request
+    /// occurs before a unique winner has been established across all queried media kinds and aliases.
+    private func performCatalogMatch(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {
+        var pool = CatalogCandidates(query: query)
+        var remaining = 6 // per visible card, across aliases/media kinds; never crawl the provider
+        for title in query.titles where !Self.cleanedTitle(title).isEmpty {
+            for media in Self.media(for: query.kind) {
+                var page = 1, last = 1
+                repeat {
+                    guard remaining > 0, let url = searchURL(media, title: title, page: page) else { return nil }
+                    remaining -= 1
+                    guard let object = try await send(url, maySend: maySend) as? [String: Any],
+                          let rows = object["results"] as? [Any] else { throw ArtworkOnlineError.badResponse }
+                    let reportedPage = ArtworkJSON.int(object["page"]) ?? 1
+                    let reportedLast = max(1, ArtworkJSON.int(object["total_pages"]) ?? 1)
+                    guard reportedPage == page, reportedLast >= page, reportedLast <= 3,
+                          page == 1 || reportedLast == last else { return nil }
+                    last = reportedLast
+                    pool.add(rows, media: media)
+                    page += 1
+                } while page <= last
+            }
+        }
+        guard let chosen = pool.winner else { return nil }
+        let (base, size) = try await posterBase(maySend: maySend)
+        guard let url = ArtworkNetworkPolicy.imageURL(from: base + size + chosen.path, service: service) else { return nil }
+        return ArtworkMatch(provider: service.rawValue, providerID: chosen.id, title: chosen.title, year: chosen.year,
+                            imageURL: url, similarity: chosen.similarity, contentFacts: chosen.contentFacts,
+                            posterPath: chosen.path, backdropPath: chosen.backdropPath, overview: chosen.overview,
+                            originalLanguage: chosen.originalLanguage)
     }
 
     private func performMatch(for query: ArtworkQuery, maySend: (@Sendable () async -> Bool)?) async throws -> ArtworkMatch? {

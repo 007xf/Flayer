@@ -2,6 +2,18 @@ import AppKit
 
 private typealias SampleText = FlayerRenderSampleText
 
+/// Display data only. Keep the work tree, process directory and account home out of pictures.
+enum FlayerRenderPath {
+    static let home = URL(fileURLWithPath: "/Fixture", isDirectory: true)
+    static let media = URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)
+    static let video = media.appendingPathComponent("Alpine Trail 4K.mkv", isDirectory: false)
+
+    // Overlays that look up metadata get an invented, non-mounted folder, not a volume on the host.
+    static func overlayFile(_ file: URL) -> URL {
+        home.appendingPathComponent("Movies", isDirectory: true).appendingPathComponent(file.lastPathComponent, isDirectory: false)
+    }
+}
+
 /// The state the snapshot command photographs: a session on an isolated library, with a model that is filled in
 /// by hand instead of by a player. Nothing here touches the network, the user's library or real preferences.
 @MainActor
@@ -52,6 +64,7 @@ final class FlayerRenderFixture {
         coordinator = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
                                           playlist: playlist, library: library, commandDefaults: defaults)
         session = FlayerSession(controller: coordinator)
+        session.handoff = FlayerRenderSurfaces.standInHandoffCoordinator()
         playingFile = media.appendingPathComponent(Self.recentTitles[0].file)
         for entry in Self.recentTitles {
             let url = media.appendingPathComponent(entry.file)
@@ -116,11 +129,36 @@ final class FlayerRenderFixture {
 
     // MARK: Session state
 
-    private var singleItemPlaylist = false
+    private var temporaryPlaylist = false
+    private var originalPaths: [(database: SQLiteDatabase, id: Int64, path: String)] = []
 
-    /// The queue holds only the playing item, so nothing follows it. The next `reset()` puts the six recent items back.
+    /// Only the scratch libraries are eligible. Quick Search reads the folder directly from SQLite
+    /// on appearance; change its display data after preparing the posters, never the files on disk.
+    func useOverlayPaths(home: Bool = false) throws {
+        let target: MediaLibrary? = home ? homeFixtureStorage?.library : library
+        guard let target, let database = target.database else {
+            throw FlayerRenderUI.RenderError(description: "Missing overlay fixture database")
+        }
+        let prefix = work.standardizedFileURL.path + "/"
+        for item in target.recent(limit: 200) where item.url.isFileURL {
+            guard item.url.standardizedFileURL.path.hasPrefix(prefix) else {
+                throw FlayerRenderUI.RenderError(description: "Unexpected file outside the overlay fixture")
+            }
+            let alias = FlayerRenderPath.overlayFile(item.url)
+            try database.run("UPDATE media SET path = ? WHERE id = ?", [.text(alias.path), .integer(item.id)])
+            originalPaths.append((database, item.id, item.url.path))
+        }
+    }
+
+    /// The next reset reinstates the six original items, including their backing URLs.
+    func useOverlayPlaylist() {
+        temporaryPlaylist = true
+        playlist.load(sources: recentFiles.map { MediaSource(url: FlayerRenderPath.overlayFile($0), kind: .file) })
+    }
+
+    /// The queue holds only the playing item, so nothing follows it.
     func useSingleItemPlaylist() {
-        singleItemPlaylist = true
+        temporaryPlaylist = true
         playlist.load(sources: [MediaSource(url: playingFile, kind: .file)])
     }
 
@@ -146,7 +184,14 @@ final class FlayerRenderFixture {
         ui.danmakuFontScale = 1; ui.danmakuDensity = 1; ui.danmakuFilter = FlayerDanmakuFilter(""); ui.danmakuEpoch = 0
         ui.lastError = nil; ui.retryingError = nil
         session.snapshotFailedOpenDriveName = nil
+        // The 影视 fixture and switch are set by its own surfaces only.
+        session.snapshotVodDetail = nil; session.snapshotVodLineMenu = nil; session.snapshotVodPage = nil
         ui.navigation = HomeNavigation()
+        ui.navigation.setSidebarHidden(false)   // `select(.home)` leaves it alone
+        session.cinemaPageKeys = nil
+        session.slots.removeAll()
+        ui.vodPlayback = FlayerVodPlaybackUIState(); ui.dismissActionNotice()
+        ui.vodPageMode = .search; ui.vodBrowseSelection = VodBrowseSelection(); ui.inspectorScrollTarget = nil
         ui.homeScrollOffsets = [:]
         ui.pendingURLText = ""
         ui.options = FlayerUIOptions(); ui.playlistSelection = []
@@ -157,6 +202,15 @@ final class FlayerRenderFixture {
         ui.video = FlayerVideoAdjustments(); ui.audio = FlayerAudioSettings()
         ui.keyboardFocus.resetForSnapshot()
         session.home.posters.clearSeeded()
+        session.handoffArrivals.seedForSnapshot([])
+        // Each group of surfaces clears the snapshot fields it added.
+        FlayerRenderSurfaces.resetShell(session); FlayerRenderSurfaces.resetShellHome(session)
+        FlayerRenderSurfaces.resetVodSettings(session); FlayerRenderSurfaces.resetVodSources(session)
+        FlayerRenderSurfaces.resetVod(session); FlayerRenderSurfaces.resetVodFollow(session)
+        FlayerRenderSurfaces.resetVodDetail070(session); FlayerRenderSurfaces.resetVodPlayer(session)
+        FlayerRenderSurfaces.resetVodInspector(session); FlayerRenderSurfaces.resetCinema(session)
+        FlayerRenderSurfaces.resetLibraryTools(session); FlayerRenderSurfaces.resetLocalTools(session)
+        FlayerRenderSurfaces.resetKeySettings(session)
     }
 
     /// Resets every process-wide snapshot hook, in-memory defaults store, and shared preference back to its clean default.
@@ -171,7 +225,11 @@ final class FlayerRenderFixture {
 
     /// Back to a clean session before each picture: no media, default interface state and options, default preferences.
     func reset() {
-        if singleItemPlaylist { singleItemPlaylist = false; playlist.load(sources: recentFiles.map { MediaSource(url: $0, kind: .file) }) }
+        for entry in originalPaths {
+            _ = try? entry.database.run("UPDATE media SET path = ? WHERE id = ?", [.text(entry.path), .integer(entry.id)])
+        }
+        originalPaths.removeAll()
+        if temporaryPlaylist { temporaryPlaylist = false; playlist.load(sources: recentFiles.map { MediaSource(url: $0, kind: .file) }) }
         Self.resetSession(session)
         homeFixtureStorage?.reset()
         Self.resetSharedSnapshotState()

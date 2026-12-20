@@ -58,6 +58,34 @@ struct WhisperModelDownloaderTests {
         var all: [WhisperDownloadProgress] { lock.lock(); defer { lock.unlock() }; return values }
     }
 
+    @Test func droppingIdleDownloaderReleasesItWithoutCallingInvalidate() {
+        let f = Self.fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        weak var weakDownloader: WhisperModelDownloader?
+        autoreleasepool { let d = Self.downloader(f); weakDownloader = d }
+        #expect(weakDownloader == nil)
+    }
+
+    @Test func invalidateBeforeStartingRejectsWithoutCreatingATask() async throws {
+        let f = Self.fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let d = Self.downloader(f); d.invalidate()
+        #expect(await Self.thrown { try await d.download(f.entry) { _ in } } == .cancelled)
+        #expect(WhisperDownloadStub.requestedURLs().isEmpty)
+    }
+
+    @Test func busyCompetitorCannotRemoveOwnersPartialFile() async throws {
+        let f = Self.fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        WhisperDownloadStub.set(f.url.absoluteString, .init(body: f.body, stallAfter: 8))
+        let d = Self.downloader(f); defer { d.invalidate() }
+        let t = Task { try await d.download(f.entry) { _ in } }; defer { t.cancel() }
+        for _ in 0..<100 where WhisperDownloadStub.requestedURLs().isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!WhisperDownloadStub.requestedURLs().isEmpty)
+        let partial = d.partialURL(for: f.entry); try Data("sentinel".utf8).write(to: partial)
+        #expect(await Self.thrown { try await d.download(f.entry) { _ in } } == .busy)
+        #expect(try Data(contentsOf: partial) == Data("sentinel".utf8))
+        d.cancel(); #expect(await Self.thrown { try await t.value } == .cancelled)
+        #expect(!FileManager.default.fileExists(atPath: partial.path))
+    }
+
     // MARK: Success
 
     @Test func aVerifiedFileEndsUpUnderItsCatalogueNameWithTheRightPermissions() async throws {

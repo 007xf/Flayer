@@ -30,6 +30,18 @@ public final class SubtitleController: ObservableObject {
     // MARK: Published state
 
     @Published public private(set) var cues: [SubtitleCue] = []
+    // Max end time in each balanced interval; searches the latest active cue without a lookback cap.
+    private var cueEndTree: [Double] = []
+    // Presentation cues may be sorted and omit comments. Retain their original
+    // document positions so a text-only translation needn't rebuild the timing tree.
+    private var sourceCueIndices: [Int] = []
+    private(set) var documentRevision: UInt64 = 0
+    var onDocumentRevisionChanged: (() -> Void)?
+
+    private func advanceDocumentRevision() {
+        documentRevision &+= 1
+        onDocumentRevisionChanged?()
+    }
     @Published public private(set) var currentText: String = ""
     @Published public private(set) var currentCue: SubtitleCue?
     @Published public private(set) var styles: [SubtitleStyle] = []
@@ -110,6 +122,9 @@ public final class SubtitleController: ObservableObject {
     }
 
     public func unload() {
+        advanceDocumentRevision()
+        sourceCueIndices = []
+        cueEndTree = []
         cues = []
         currentText = ""
         currentCue = nil
@@ -167,15 +182,14 @@ public final class SubtitleController: ObservableObject {
                 high = middle - 1
             }
         }
-        guard var index = best else { return nil }
-        var steps = 0
-        while index >= 0, steps < 16 {
-            if cues[index].contains(time) { return index }
-            if cues[index].end <= time && steps > 4 { break }
-            index -= 1
-            steps += 1
+        guard let best, time.isFinite, !cueEndTree.isEmpty else { return nil }
+        func latest(_ node: Int, _ lo: Int, _ hi: Int) -> Int? {
+            guard lo <= best, cueEndTree[node] > time else { return nil }
+            if lo == hi { return lo }
+            let mid = (lo + hi) / 2
+            return latest(node * 2 + 1, mid + 1, hi) ?? latest(node * 2, lo, mid)
         }
-        return nil
+        return latest(1, 0, cueEndTree.count / 2 - 1)
     }
 
     // MARK: Delay
@@ -276,12 +290,14 @@ public final class SubtitleController: ObservableObject {
 
     /// Selects an embedded subtitle track index (nil disables embedded subtitles).
     public func selectEmbeddedTrack(index: Int) {
+        advanceDocumentRevision()
         selectedEmbeddedTrack = index
         onEmbeddedTrackSelected?(index)
         Log.subtitles.info("Selected embedded subtitle track \(index)")
     }
 
     public func disableEmbeddedTrack() {
+        advanceDocumentRevision()
         selectedEmbeddedTrack = nil
         onEmbeddedTrackSelected?(nil)
     }
@@ -299,6 +315,25 @@ public final class SubtitleController: ObservableObject {
     }
 
     // MARK: Editing / AI results
+
+    /// Updates text only. Keep the original cue ordering, comments, ASS fields,
+    /// document metadata and interval index. Do not partially translate a track.
+    @discardableResult
+    func applyTranslatedLines(_ lines: [String]) -> Bool {
+        guard var doc = document, !lines.isEmpty,
+              lines.count == cues.count, lines.count == sourceCueIndices.count else { return false }
+        var display = cues
+        for i in lines.indices {
+            display[i].text = lines[i]
+            doc.cues[sourceCueIndices[i]].text = lines[i]
+        }
+        advanceDocumentRevision()
+        document = doc
+        cues = display
+        refreshCurrentCue()
+        onCuesChanged?()
+        return true
+    }
 
     public func replaceCues(_ newCues: [SubtitleCue], format: SubtitleFormat = .srt) {
         var document = SubtitleDocument(format: format, cues: newCues, styles: styles)
@@ -465,23 +500,28 @@ public final class SubtitleController: ObservableObject {
     // MARK: Private helpers
 
     private func apply(document: SubtitleDocument, sourceURL: URL?) {
+        advanceDocumentRevision()
         self.document = document
         self.format = document.format
         self.styles = document.styles
         self.externalURL = sourceURL
-        self.cues = document.cues
-            .filter { !$0.isComment }
-            .enumerated()
-            .sorted { lhs, rhs in
-                if lhs.element.start == rhs.element.start { return lhs.offset < rhs.offset }
-                return lhs.element.start < rhs.element.start
-            }
-            .enumerated()
-            .map { offset, pair in
-                var cue = pair.element
-                cue.id = offset
-                return cue
-            }
+        let input = document.cues
+        sourceCueIndices = input.indices.filter { !input[$0].isComment }.sorted { a, b in
+            if input[a].start == input[b].start { return a < b }
+            return input[a].start < input[b].start
+        }
+        let sorted = sourceCueIndices.enumerated().map { offset, original in
+            var cue = input[original]
+            cue.id = offset
+            return cue
+        }
+        var leaves = 1
+        while leaves < sorted.count { leaves *= 2 }
+        var tree = [Double](repeating: -.infinity, count: leaves * 2)
+        for (i, cue) in sorted.enumerated() { tree[leaves + i] = cue.end.isNaN ? -.infinity : cue.end }
+        for i in (1..<leaves).reversed() { tree[i] = max(tree[2*i], tree[2*i + 1]) }
+        cueEndTree = tree
+        self.cues = sorted
         if document.cues.isEmpty {
             errorMessage = document.warnings.first ?? SubtitleError.noCues.localizedDescription
         } else {

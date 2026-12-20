@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.6.2. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
+Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.7.0. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
 
 <img src="docs/images/en/player.png" width="820" alt="The Flayer playback window in the dark appearance">
 
@@ -13,7 +13,9 @@ Flayer is a video player for macOS on Apple Silicon, written in Swift with Swift
 - Sound: audio effect modes (Smart, Original, Night, Voice, Custom), a 10-band equalizer, volume normalization, headphone surround, and a correction curve and delay remembered for each output device.
 - Subtitles: many formats, styling, a second subtitle, retiming, online search, translation with three kinds of services, and speech-to-subtitle recognition that runs on your Mac.
 - A home screen with Continue Watching and a poster wall, and a title page with overview, cast, episodes and file details.
-- Network drives: SMB shares, Jellyfin and Emby servers, WebDAV servers (including PikPak) and Quark Drive through [QuarkFS](https://github.com/007xf/QuarkFS).
+- Network drives: SMB shares, Jellyfin and Emby servers, WebDAV servers (including PikPak), OneDrive and Google Drive with your own OAuth client ID, and Quark Drive through [QuarkFS](https://github.com/007xf/QuarkFS).
+- Online video, off by default: search and play sources that you add yourself (MacCMS JSON endpoints or a TVBox configuration), follow series, and skip intros, outros and ad segments. Flayer comes with no sources.
+- Local library tools, off by default: Private Cinema, a file organizer, smart playlists, intro and outro detection, offline episodes from a WebDAV server, and aligning subtitles to speech.
 - Live rooms on 34 platforms and danmaku for five of them, plus web videos from pages that yt-dlp understands.
 - A command palette, configurable keyboard shortcuts ([docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md)), a command line and `flayer://` links.
 - The interface comes in 10 languages: 简体中文, 繁體中文, English, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil) and Русский.
@@ -48,7 +50,7 @@ The pictures below are rendered from invented sample data. They do not show anyo
 
 Get the disk image from the [Releases](../../releases/latest) page, open it and drag Flayer into Applications.
 
-The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.2 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits-of-062) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
+The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.2 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits-of-070) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
 
 The app is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. To open it:
 
@@ -79,6 +81,7 @@ Flayer contains no analytics or crash-reporting code and sends no usage statisti
 - Subtitle search, dandanplay danmaku and model downloads contact their services only when you use them. Subtitle translation with DeepLX or an OpenAI-compatible API sends subtitle text to the address you enter, and opening its settings or pressing Test Connection also contacts that address.
 - Speech recognition runs on your Mac. Whisper models are downloaded only after you agree in a dialog.
 - Opening a live room, web video or address contacts that platform, site or host. Sign-in from the browser is off by default and sits behind a risk notice.
+- Online video, cloud drive search, creator feeds and the other network features new in 0.7.0 are off by default. Once you switch them on, they contact only the sources, servers and services listed in [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use).
 - Passwords and keys are kept in the macOS Keychain. Flayer writes the names of opened files to the macOS system log on your Mac and sends them nowhere.
 
 ## Disclaimer
@@ -99,6 +102,6 @@ Files written by others keep their own licences and are listed with their author
 
 ## More documentation
 
-- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits of 0.6.2](docs/USER_GUIDE.md#known-limits-of-062), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
+- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits of 0.7.0](docs/USER_GUIDE.md#known-limits-of-070), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
 - [Keyboard shortcuts](docs/KEYBOARD_SHORTCUTS.md)
 - [Picture effects](docs/PICTURE_EFFECTS.md)

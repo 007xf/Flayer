@@ -51,6 +51,17 @@ struct HomeRulesTests {
 struct HomeModelTitleTests {
     typealias F = HomeFixtures
 
+    @Test func remoteTitleLookupDoesNotTreatTheServerPathAsAMacHomeDirectory() throws {
+        var row = F.row(1, "07.mkv", daysAgo: 1)
+        let server = try #require(URL(string: "https://catalog.invalid"))
+        row.url = ["Users", "Night Shift (2015)", "Season 02", "07.mkv"].reduce(server) { $0.appendingPathComponent($1) }
+        let home = HomeModelBuilder(fileExists: { _ in false }, acceptsRemote: { $0.host == "catalog.invalid" })
+        let title = try #require(home.build(rows: [row]).allTitles.first)
+        #expect(title.displayTitle == "Night Shift")
+        #expect(title.year == 2015 && title.kind == .series)
+        #expect(title.resumeItem.season == 2 && title.resumeItem.episode == 7)
+    }
+
     @Test func aFilmIsOneTitleWithItsYearAndItsProgress() {
         let model = F.model([F.row(1, "Quiet Salt (2020).mkv", daysAgo: 1, duration: 3000, position: 1_200)])
         let title = model.allTitles[0]

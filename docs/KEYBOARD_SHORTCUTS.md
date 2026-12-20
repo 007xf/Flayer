@@ -14,6 +14,11 @@ a key that is already in use is taken from the other command. The same pane has 
 
 Priority: menu bar shortcuts › custom shortcuts › classic bindings › Flayer built-in bindings.
 ⌘1, ⌘2 and ⌘R belong to the drive browser while it is on screen; with the classic layout on, these menu items take precedence over the classic ascending, descending and sharpen bindings.
+On the 影视 page (when that section is switched on), ⌘F puts the focus in the page's search field instead of opening Quick Search; Return searches and Esc clears the field.
+⌘1 and ⌘2 belong to the 影院 page while it is on screen (shelves and poster wall), as they do for the drive browser.
+On the 影院 page the arrow keys move between posters and Esc leaves the detail layer or full-screen browsing; ⌘[ also goes back.
+While a skip can be undone, ⌘Z undoes it (Edit › 撤销跳过片头, 撤销跳过片尾 or 撤销跳过片中段).
+Menu items that belong to features that are switched off are not in the menus; this table lists them all.
 
 ## 1. Menu bar
 
@@ -39,6 +44,8 @@ These key equivalents always work (the system gives them priority) and cannot be
 | ⇧⌘L | Live Browser… | 直播浏览器… |
 | ⌘F | Quick Search… | 简索… |
 | ⇧⌘N | NAS & Media Library… | NAS 与媒体库… |
+| ⇧⌘J | VOD | 影视 |
+| ⇧⌘E | Cinema | 影院 |
 | ⌥⌘S | Screenshot | 截图 |
 | ⌘W | Close | 关闭 |
 
@@ -59,6 +66,7 @@ These key equivalents always work (the system gives them priority) and cannot be
 | --- | --- | --- |
 | ⌥⌘P | Play/Pause | 播放/暂停 |
 | ⌘. | Stop | 停止 |
+| ⌥⌘L | Back to Live | 回到直播 |
 | ⌘] | Speed Up | 加速 |
 | ⌘[ | Slow Down | 减速 |
 | ⌥⌘0 | Normal Speed | 正常速度 |
@@ -69,6 +77,7 @@ These key equivalents always work (the system gives them priority) and cannot be
 
 | Shortcut | Command | 命令 |
 | --- | --- | --- |
+| ⌃⌘S | Hide Sidebar | 隐藏侧栏 |
 | ⌘K | Command Palette… | 命令面板… |
 | ⌥⌘I | Inspector | 检查器 |
 | ⇧⌘P | Playlist | 播放列表 |

@@ -19,6 +19,12 @@ struct FlayerSnapshotContext: Equatable {
     var dropTargeted = false
     /// The home screen shows its 最近播放 page.
     var homeRecentsPage = false
+    /// The detail page's poster is photographed under the pointer (the play circle) or with keyboard focus (the ring and the circle).
+    var detailPoster: DetailPosterState?
+    /// Display only: the properties sheet still reads metadata from the fixture file.
+    var propertiesFolder: String?
+
+    enum DetailPosterState: Equatable { case hover, focus }
 
     /// The flat colours used in place of one glass level: an underlay and a slight lift on top of it.
     struct Tone {

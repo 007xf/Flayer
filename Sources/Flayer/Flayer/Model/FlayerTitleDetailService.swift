@@ -73,6 +73,72 @@ final class FlayerTitleDetailService {
     private let isPassive: Bool
     private let drives: any RemoteDriveResolving
     private let probeDurationClosure: (@Sendable (URL) async -> Double?)?
+    private let growthCheck: MediaLibrary.LocalFileGrowthCheck
+    private static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif"]
+    /// The automatic folder-season pass (070-decision §2), injected by `FlayerHomeService`: given an anchor key and every
+    /// episode file of its page (database rows and discovered files) it reports whether it actually ran and any splits it wrote.
+    /// Nil: no pass.
+    var evaluateAutoSplits: (@MainActor (String, [ArtworkItem]) async -> AutoSplitPassResult)?
+    var requestChapterCounts: (@MainActor ([TitleDetailFile]) -> Void)?
+    /// What the pass last saw and actually evaluated for a key (per session), so reopening an unchanged page does not ask again.
+    private var autoSplitSignatures: [String: Int] = [:]
+    /// Per-key backoff timestamp after an incomplete auto-split pass (cleared after 10 minutes or on online config change, C1).
+    private var incompleteAutoSplitRetryAfter: [String: (signature: Int, until: Date)] = [:]
+    /// Bumped on every `invalidate(keys:)` so an in-flight pass invalidated mid-run does not record a stale signature.
+    private var autoSplitInvalidationGeneration: [String: Int] = [:]
+    /// Active automatic split passes keyed by anchor key; entries remove themselves on completion so memory stays bounded.
+    private var autoSplitTasks: [String: (id: UUID, signature: Int, generation: Int, task: Task<Void, Never>)] = [:]
+    /// Latest newer file set that arrived while a pass for the same key was already in flight (N15).
+    private var pendingAutoSplit: [String: (title: HomeTitle, signature: Int, files: [ArtworkItem])] = [:]
+    /// Active auto-split pass count exposed for tests verifying bounded task cleanup (R5).
+    var activeAutoSplitTaskCountForTesting: Int { autoSplitTasks.count }
+    /// Notified when detail-page movie write-through stores collection membership so Home can refresh (070-decision §5).
+    var onFilmCollectionDiscovered: (@MainActor () -> Void)?
+    private var filmCollectionWriteThroughTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    /// Awaits every in-flight detail-page film collection write-through task (for tests).
+    func waitForFilmCollectionWriteThroughs() async {
+        while !filmCollectionWriteThroughTasks.isEmpty {
+            let tasks = filmCollectionWriteThroughTasks.values.map(\.task)
+            for task in tasks { await task.value }
+        }
+    }
+
+    /// Writes film collection facts from an already-fetched TMDB movie detail response through to `film_collection_member`.
+    /// When `details.collectionID == nil`, stores "checked, no collection" synchronously (0 extra requests); when present,
+    /// populates all parts via cache or a lowest-priority `/3/collection/{id}` fetch.
+    private func writeThroughMovieCollection(movieID: String, details: TMDBTitleDetails, client: TMDBClient, language: String, generation: Int) {
+        guard !isPassive, recordsHistory(), let store, store.currentGeneration == generation,
+              TMDBClient.validDetailProviderID(movieID) else { return }
+        if details.collectionID == nil {
+            _ = try? store.saveFilmNoCollection(memberID: movieID, checkedAt: now(), persistHistory: true, ifGeneration: generation)
+            return
+        }
+        guard filmCollectionWriteThroughTasks[movieID] == nil else { return }
+        let taskID = UUID()
+        let nowFn = self.now
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.filmCollectionWriteThroughTasks[movieID]?.id == taskID {
+                    self.filmCollectionWriteThroughTasks.removeValue(forKey: movieID)
+                }
+            }
+            guard let self else { return }
+            let stored = await ArtworkResolver.writeThroughFilmCollection(
+                movieID: movieID,
+                details: details,
+                tmdb: client,
+                store: store,
+                language: language,
+                generation: generation,
+                persistHistory: { [weak self] in await MainActor.run { self?.recordsHistory() ?? false } },
+                isAllowed: { [weak self] in await MainActor.run { self?.isMovieCurrent(generation: generation) ?? false } },
+                now: nowFn
+            )
+            if stored { self.onFilmCollectionDiscovered?() }
+        }
+        filmCollectionWriteThroughTasks[movieID] = (taskID, task)
+    }
 
     private let titles = Loads<TMDBTitleDetails>()
     private let seasons = Loads<TMDBSeasonDetails>()
@@ -84,7 +150,8 @@ final class FlayerTitleDetailService {
          allowsMatching: @escaping @MainActor () -> Bool, recordsHistory: @escaping @MainActor () -> Bool,
          isPassive: Bool, now: @escaping @Sendable () -> Date = { Date() },
          drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
-         probeDuration: (@Sendable (URL) async -> Double?)? = nil) {
+         probeDuration: (@Sendable (URL) async -> Double?)? = nil,
+         growthCheck: MediaLibrary.LocalFileGrowthCheck? = nil) {
         self.reader = reader
         self.discoverer = discoverer
         self.store = store
@@ -96,10 +163,102 @@ final class FlayerTitleDetailService {
         self.now = now
         self.drives = drives
         self.probeDurationClosure = probeDuration
+        self.growthCheck = growthCheck ?? MediaLibrary.LocalFileGrowthCheck(now: now)
     }
 
     func clearDiscoveryCache() {
         discoverer?.clearCache()
+    }
+
+    /// Drops what this service remembers for the given title keys (tile keys, anchor keys or `K#sN` unit keys) after a
+    /// hand match, merge or restore. The service keeps no per-key cache; the only memory is the folder discoverer's
+    /// short-lived listing cache, which is not keyed by title, so it is cleared as a whole. Pages reload through
+    /// `FlayerPosterStore.invalidate(key:)`, which bumps `decisions`; callers do both.
+    func invalidate(keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            autoSplitSignatures[key] = nil
+            incompleteAutoSplitRetryAfter[key] = nil
+            pendingAutoSplit[key] = nil
+            autoSplitInvalidationGeneration[key, default: 0] &+= 1
+        }
+        clearDiscoveryCache()
+    }
+
+    /// Clears incomplete auto-split backoff when online configuration changes so failed fetches may retry right away (C1).
+    func onlineConfigurationChanged() {
+        incompleteAutoSplitRetryAfter.removeAll()
+    }
+
+    /// Clears the discovery cache and invalidates split unit keys after an automatic split or revert without wiping
+    /// the anchor's own `autoSplitSignatures` (so reloading the open anchor page after its own split does not rerun the pass).
+    func noteUnitMembershipChanged(unitKeys: Set<String>) {
+        for key in unitKeys {
+            autoSplitSignatures[key] = nil
+            pendingAutoSplit[key] = nil
+            autoSplitInvalidationGeneration[key, default: 0] &+= 1
+        }
+        clearDiscoveryCache()
+    }
+
+    /// Waits for the automatic split passes started by page loads (tests, and a clean shutdown).
+    func waitForAutoSplits() async {
+        while !autoSplitTasks.isEmpty || !pendingAutoSplit.isEmpty {
+            let tasks = autoSplitTasks.values.map(\.task)
+            if tasks.isEmpty { break }
+            for task in tasks { await task.value }
+        }
+    }
+
+    /// After a page's folder discovery: hands every episode file of the page to the automatic split pass, once per key and
+    /// file set (per session) once a pass actually ran (R1/N9). Runs beside the page, never delaying its stream; a found split
+    /// or revert reloads the page through the invalidation the injected closure performs. If a newer file set arrives while a pass
+    /// for the same key is in flight, remembers the latest pending one and evaluates it as soon as the running pass ends (N15).
+    private func startAutoSplitPass(for title: HomeTitle, files: [ArtworkItem]) {
+        guard let evaluate = evaluateAutoSplits, recordsHistory(), !isPassive, allowsMatching(), !files.isEmpty,
+              !SeriesUnitScope.isUnitKey(title.key), !HomeModelBuilder.isNetworkKey(title.key) else { return }
+        var hasher = Hasher()
+        hasher.combine(files.count)
+        for file in files.sorted(by: { $0.url.absoluteString < $1.url.absoluteString }) { hasher.combine(file.url.absoluteString) }
+        let signature = hasher.finalize()
+        let key = title.key
+        guard autoSplitSignatures[key] != signature else { return }
+        if let backoff = incompleteAutoSplitRetryAfter[key], backoff.signature == signature, now() < backoff.until {
+            return
+        }
+        let startGeneration = autoSplitInvalidationGeneration[key] ?? 0
+        if let running = autoSplitTasks[key] {
+            if running.signature == signature && running.generation == startGeneration && pendingAutoSplit[key] == nil { return }
+            pendingAutoSplit[key] = (title, signature, files)
+            return
+        }
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.autoSplitTasks[key]?.id == taskID {
+                    self.autoSplitTasks[key] = nil
+                    if let next = self.pendingAutoSplit.removeValue(forKey: key),
+                       self.autoSplitSignatures[key] != next.signature {
+                        self.startAutoSplitPass(for: next.title, files: next.files)
+                    }
+                }
+            }
+            // N7: wait ONLY for any concurrent poster-store auto-split pass of the SAME key (never unrelated wall keys).
+            if let self {
+                await self.posters.waitForAutoSplit(key: key)
+                guard !Task.isCancelled, self.recordsHistory(), !self.isPassive, self.allowsMatching(),
+                      (self.autoSplitInvalidationGeneration[key] ?? 0) == startGeneration else { return }
+            }
+            let result = await evaluate(key, files)
+            guard let self, (self.autoSplitInvalidationGeneration[key] ?? 0) == startGeneration else { return }
+            if result.didRun {
+                self.autoSplitSignatures[key] = signature
+                self.incompleteAutoSplitRetryAfter[key] = nil
+            } else if case .incomplete = result {
+                self.incompleteAutoSplitRetryAfter[key] = (signature, self.now().addingTimeInterval(FlayerPosterStore.incompleteAutoSplitRetryCooldown))
+            }
+        }
+        autoSplitTasks[key] = (taskID, signature, startGeneration, task)
     }
 
     func localDetails(for title: HomeTitle) async -> TitleDetailLocal {
@@ -120,7 +279,8 @@ final class FlayerTitleDetailService {
                     }
                 }
             }
-            return reader.readWithRawFiles(title: title, posterFile: file, filmPosterFiles: resolvedFilmPosters).local
+            return reader.readWithRawFiles(title: title, posterFile: file, filmPosterFiles: resolvedFilmPosters,
+                                           splitUnitPosterLookup: Self.unitPosterLookup(store)).local
         }
         return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
@@ -131,6 +291,7 @@ final class FlayerTitleDetailService {
         let posterFile = posters.publishedFile(for: title)
         let filmPosters = publishedFilmPosters(for: title)
         let allowDiscovery = recordsHistory() && !isPassive && discoverer != nil
+            && !HomeModelBuilder.isNetworkKey(title.key) && !title.isCollection
         let reader = self.reader
         let store = self.store
         let discoverer = self.discoverer
@@ -152,7 +313,8 @@ final class FlayerTitleDetailService {
                             }
                         }
                     }
-                    return reader.readWithRawFiles(title: title, posterFile: file, filmPosterFiles: resolvedFilmPosters)
+                    return reader.readWithRawFiles(title: title, posterFile: file, filmPosterFiles: resolvedFilmPosters,
+                                                   splitUnitPosterLookup: Self.unitPosterLookup(store))
                 }
                 let rawRead = await withTaskCancellationHandler { await readWork.value } onCancel: { readWork.cancel() }
                 guard !Task.isCancelled else { return }
@@ -161,32 +323,53 @@ final class FlayerTitleDetailService {
                 guard allowDiscovery, let discoverer, recordsHistory(), !Task.isCancelled else { return }
                 let keys = Set(title.memberKeys + [title.key])
                 let isSeries = initial.kind == .series
+                if isSeries { self.requestChapterCounts?(rawRead.rawFiles) }
                 let existingFilmURLs = rawRead.rawFilms.flatMap(\.allURLs)
+                // The seasons whose folder is a work of its own: the predecessor's page does not list them as seasons.
+                let splitSeasons = Set(rawRead.unitDecisionsBySeason.filter { $0.value.isSplit }.keys)
                 let discoveryWork = Task.detached(priority: .userInitiated) {
                     let discovered = await discoverer.discoverAll(
                         existingFiles: rawRead.rawFiles,
                         existingFilmURLs: existingFilmURLs,
                         keys: keys,
-                        isSeries: isSeries
+                        isSeries: isSeries,
+                        unitScope: rawRead.splitUnitScope,
+                        splitSeasons: splitSeasons
                     )
-                    guard !Task.isCancelled, !discovered.isEmpty else { return nil as TitleDetailLocal? }
+                    guard !Task.isCancelled else { return (nil as TitleDetailLocal?, [ArtworkItem]()) }
+                    // Every episode file of the page, for the automatic folder-season pass.
+                    // Files of seasons already split off are part of the page's file set too, so the set (and its signature) does
+                    // not shrink when a split is found and reopening the page does not ask the pass again.
+                    var episodeItems: [ArtworkItem] = []
+                    if isSeries {
+                        var seenURLs = Set<String>()
+                        let splitFiles = rawRead.splitUnitFiles.values.flatMap { $0 } + discovered.splitSeasonUnits.flatMap(\.files)
+                        for file in rawRead.rawFiles + discovered.episodeFiles + splitFiles
+                        where seenURLs.insert(TitleDetailFolderDiscoverer.normalizedPath(for: file.url)).inserted {
+                            episodeItems.append(ArtworkItem(mediaID: file.id > 0 ? file.id : nil, url: file.url, libraryTitle: file.title))
+                        }
+                    }
+                    guard !discovered.isEmpty else { return (nil as TitleDetailLocal?, episodeItems) }
                     var placements = rawRead.placementsByPath
                     if isSeries {
                         let unitFiles = discovered.units.flatMap(\.files)
-                        let discoveredPaths = (discovered.episodeFiles + discovered.filmFiles + unitFiles)
+                        let splitFiles = discovered.splitSeasonUnits.flatMap(\.files)
+                        let discoveredPaths = (discovered.episodeFiles + discovered.filmFiles + unitFiles + splitFiles)
                             .compactMap { MediaLibrary.placementPath(for: $0.url, drives: drives) }
                         if !discoveredPaths.isEmpty {
                             let extra = reader.readPlacements(paths: discoveredPaths)
                             placements.merge(extra) { _, new in new }
                         }
                     }
-                    return Self.merging(
+                    let local = Self.merging(
                         initial: initial,
                         rawFiles: rawRead.rawFiles,
                         rawFilms: rawRead.rawFilms,
                         discoveredEpisodes: discovered.episodeFiles,
                         discoveredFilms: discovered.filmFiles,
                         discoveredUnits: discovered.units,
+                        discoveredSplitUnits: discovered.splitSeasonUnits,
+                        splitInput: rawRead.splitUnitScope == nil ? SplitMergeInput(rawRead: rawRead) : nil,
                         placementsByPath: placements,
                         seriesKeys: rawRead.seriesKeys,
                         seriesTitles: rawRead.seriesTitles,
@@ -194,10 +377,12 @@ final class FlayerTitleDetailService {
                         fileExists: reader.fileExists,
                         drives: drives
                     )
+                    return (local as TitleDetailLocal?, episodeItems)
                 }
-                let merged = await withTaskCancellationHandler { await discoveryWork.value } onCancel: { discoveryWork.cancel() }
-                guard !Task.isCancelled, recordsHistory(), let merged else { return }
-                continuation.yield(merged)
+                let (merged, episodeItems) = await withTaskCancellationHandler { await discoveryWork.value } onCancel: { discoveryWork.cancel() }
+                guard !Task.isCancelled, recordsHistory() else { return }
+                if let merged { continuation.yield(merged) }
+                self.startAutoSplitPass(for: title, files: episodeItems)
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -208,6 +393,8 @@ final class FlayerTitleDetailService {
         for member in title.memberFilms {
             if let file = posters.publishedFile(for: member.title) {
                 result[member.title.key] = file
+            } else if let store, case .ready(_, let url) = store.lookup(key: member.title.key) {
+                result[member.title.key] = url
             }
         }
         return result
@@ -241,19 +428,38 @@ final class FlayerTitleDetailService {
                                     fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> TitleDetailLocal {
         let combined = (rawFiles ?? initial.files) + discovered
         let preferred = preferredFileID.flatMap { id in combined.contains { $0.contains(fileID: id) } ? id : nil }
-        return TitleDetailLocal(
-            titleKey: initial.titleKey,
-            displayTitle: initial.displayTitle,
-            year: initial.year,
-            kind: initial.kind,
-            posterFile: initial.posterFile,
-            files: combined,
-            preferredFileID: preferred,
-            matchedTitle: initial.matchedTitle,
-            films: initial.films,
-            initialFilmKey: initial.initialFilmKey,
-            fileExists: fileExists
-        )
+        return initial.replacing(files: combined, preferredFileID: preferred, fileExists: fileExists)
+    }
+
+    /// What `merging` needs of the database read to rebuild a predecessor's split-season groups: the decisions, the files the
+    /// database already found for each split season, and the unit rows' artwork and posters.
+    struct SplitMergeInput: Sendable {
+        let decisions: [Int: SeriesUnitDecision]
+        let files: [Int: [TitleDetailFile]]
+        let artwork: [String: TitleDetailLocalReader.SplitUnitArtwork]
+        let posterFiles: [String: URL]
+
+        init(decisions: [Int: SeriesUnitDecision], files: [Int: [TitleDetailFile]],
+             artwork: [String: TitleDetailLocalReader.SplitUnitArtwork] = [:], posterFiles: [String: URL] = [:]) {
+            self.decisions = decisions
+            self.files = files
+            self.artwork = artwork
+            self.posterFiles = posterFiles
+        }
+
+        init(rawRead: TitleDetailLocalReader.RawRead) {
+            self.init(decisions: rawRead.unitDecisionsBySeason.filter { $0.value.isSplit }, files: rawRead.splitUnitFiles,
+                      artwork: rawRead.splitUnitArtwork, posterFiles: rawRead.splitUnitPosterFiles)
+        }
+    }
+
+    /// The store's ready poster file of a unit key, for the detached read (never touches the network).
+    private nonisolated static func unitPosterLookup(_ store: ArtworkStore?) -> (@Sendable (String) -> URL?)? {
+        guard let store else { return nil }
+        return { key in
+            if case .ready(_, let url) = store.lookup(key: key) { return url }
+            return nil
+        }
     }
 
     nonisolated static func merging(
@@ -263,6 +469,8 @@ final class FlayerTitleDetailService {
         discoveredEpisodes: [TitleDetailFile],
         discoveredFilms: [TitleDetailFile],
         discoveredUnits: [TitleDetailDiscoveredUnit] = [],
+        discoveredSplitUnits: [TitleDetailFolderDiscoverer.DiscoveredSplitSeasonUnit] = [],
+        splitInput: SplitMergeInput? = nil,
         placementsByPath: [String: MediaPlacementRecord],
         seriesKeys: Set<String>,
         seriesTitles: [String],
@@ -270,7 +478,31 @@ final class FlayerTitleDetailService {
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
         drives: any RemoteDriveResolving = RemoteDriveRegistry.live
     ) -> TitleDetailLocal {
-        let combinedEpisodes = rawFiles + discoveredEpisodes
+        // The predecessor's split seasons: files found in the database plus files found in the folders, one group per season.
+        var splitFilesBySeason: [Int: [TitleDetailFile]] = splitInput?.files ?? [:]
+        var folderInfo: [Int: (folderName: String, folderURL: URL)] = [:]
+        var movedBackToAnchor: [TitleDetailFile] = []
+        if initial.kind == .series, !initial.isDrive, let splitInput, !splitInput.decisions.isEmpty {
+            for unit in discoveredSplitUnits where splitInput.decisions[unit.seasonNumber] != nil {
+                folderInfo[unit.seasonNumber] = (unit.folderName, unit.folderURL)
+                var seen = Set((splitFilesBySeason[unit.seasonNumber] ?? []).flatMap { $0.allURLs.map(TitleDetailFolderDiscoverer.normalizedPath(for:)) })
+                for file in unit.files {
+                    // A hand placement still wins over the unit: out of the unit when it is stand-alone or sits on this series.
+                    let record = file.allURLs.lazy
+                        .compactMap { MediaLibrary.placementPath(for: $0, drives: drives).flatMap { placementsByPath[$0] } }.first
+                    if let record {
+                        if record.role == .standalone { continue }
+                        if let target = record.seriesKey, !target.isEmpty, seriesKeys.contains(target) {
+                            movedBackToAnchor.append(file)
+                            continue
+                        }
+                    }
+                    guard seen.insert(TitleDetailFolderDiscoverer.normalizedPath(for: file.url)).inserted else { continue }
+                    splitFilesBySeason[unit.seasonNumber, default: []].append(file)
+                }
+            }
+        }
+        let combinedEpisodes = rawFiles + discoveredEpisodes + movedBackToAnchor
         let applied: (episodes: [TitleDetailFile], films: [TitleDetailMemberFilm])
         if initial.kind == .series && !initial.isDrive {
             applied = TitleDetailLocalReader.applyPlacements(
@@ -286,17 +518,24 @@ final class FlayerTitleDetailService {
             applied = (combinedEpisodes, [])
         }
         let preferred = preferredFileID.flatMap { id in applied.episodes.contains { $0.contains(fileID: id) } ? id : nil }
-        return TitleDetailLocal(
-            titleKey: initial.titleKey,
-            displayTitle: initial.displayTitle,
-            year: initial.year,
-            kind: initial.kind,
-            posterFile: initial.posterFile,
+        let related: [TitleDetailRelatedSeries]
+        if initial.kind == .series, !initial.isDrive, let splitInput, !splitInput.decisions.isEmpty {
+            related = TitleDetailLocalReader.buildSplitRelatedSeries(
+                decisions: splitInput.decisions,
+                filesBySeason: splitFilesBySeason,
+                folderInfoBySeason: folderInfo,
+                artworkByKey: splitInput.artwork,
+                posterFiles: splitInput.posterFiles,
+                anchorTitle: initial.displayTitle
+            )
+        } else {
+            related = initial.relatedSeries
+        }
+        return initial.replacing(
             files: applied.episodes,
             preferredFileID: preferred,
-            matchedTitle: initial.matchedTitle,
             films: applied.films,
-            initialFilmKey: initial.initialFilmKey,
+            relatedSeries: related,
             discoveredUnits: initial.kind == .series && !initial.isDrive ? discoveredUnits : [],
             fileExists: fileExists
         )
@@ -310,37 +549,92 @@ final class FlayerTitleDetailService {
         return await FlayerThumbnailCache.shared.image(for: source, width: pixelWidth)
     }
 
-    /// In-memory duration probe cache kept across page reopens within the session (cleared on cache/history generation bump).
-    private var probedDurationCache: (generation: Int, values: [String: Double?]) = (-1, [:])
-
-    /// Reads any cached duration probe result for `url` without starting a new probe.
-    func cachedProbedDuration(for url: URL) -> Double? {
-        guard !isPassive, recordsHistory() else { return nil }
-        let generation = store?.currentGeneration ?? 0
-        guard probedDurationCache.generation == generation else { return nil }
-        let key = TitleDetailFolderDiscoverer.normalizedPath(for: url)
-        return probedDurationCache.values[key] ?? nil
-    }
-
-    /// True when `url` has already been probed (succeeded or failed) in the current generation.
-    func hasCachedDurationProbe(for url: URL) -> Bool {
-        guard !isPassive, recordsHistory() else { return false }
-        let generation = store?.currentGeneration ?? 0
-        guard probedDurationCache.generation == generation else { return false }
-        let key = TitleDetailFolderDiscoverer.normalizedPath(for: url)
-        return probedDurationCache.values.keys.contains(key)
-    }
-
-    /// Probes the duration (in seconds) of a local file or already-connected drive file for length fallback (Decision 3).
-    /// Results are cached in memory across page opens (capped to 512 entries); skipped when passive or when history is off;
-    /// never launches QuarkFS.
-    func probeDuration(for url: URL) async -> Double? {
-        guard !isPassive, recordsHistory(), !Task.isCancelled else { return nil }
-        let generation = store?.currentGeneration ?? 0
-        let key = TitleDetailFolderDiscoverer.normalizedPath(for: url)
-        if probedDurationCache.generation == generation, let cached = probedDurationCache.values[key] {
-            return cached
+    /// Loads a local frame for a detail row: decodes a stored thumbnail image via `posters.image`, or extracts/reads
+    /// a frame for a local video file from `FlayerThumbnailCache.shared` off the main actor (070-decision §6).
+    func localFrame(for url: URL, pixelWidth: Int = FlayerMetrics.detailStillPixelWidth) async -> NSImage? {
+        if Self.imageExtensions.contains(url.pathExtension.lowercased()) {
+            return await posters.image(at: url, pixelWidth: pixelWidth)
         }
+        guard !isPassive, url.isFileURL, !Task.isCancelled else { return nil }
+        return await FlayerThumbnailCache.shared.image(for: url, width: pixelWidth)
+    }
+
+    /// Probes a local file's duration off the main actor for lazy duration-0 repair only when the file is settled
+    /// (not growing or downloading). Returns nil when passive, history is off, the file is growing, or probing fails.
+    func probeLocalDurationForRepair(for url: URL) async -> Double? {
+        guard !isPassive, recordsHistory(), url.isFileURL, !Task.isCancelled else { return nil }
+        let check = self.growthCheck
+        let customProbe = self.probeDurationClosure
+        let drives = self.drives
+        let work = Task.detached(priority: .utility) { () -> Double? in
+            guard !Task.isCancelled, let before = check.preProbeSnapshot(for: url) else { return nil }
+            let probed: Double?
+            if let customProbe {
+                probed = await customProbe(url)
+            } else {
+                probed = await PosterFrameSampler.probeDuration(for: url, drives: drives)
+            }
+            guard !Task.isCancelled,
+                  let duration = probed, duration.isFinite, duration > 0,
+                  check.isSettledAfterProbe(url: url, before: before) else {
+                return nil
+            }
+            return duration
+        }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
+    private enum DurationProbeOutcome {
+        case available(Double), unavailable
+        var seconds: Double? { if case let .available(value) = self { return value }; return nil }
+    }
+
+    private struct DurationEpoch: Equatable {
+        let cacheGeneration: Int
+        let historyEpoch: Int?
+        let sessionEpoch: UInt64
+    }
+
+    private var durationEpoch: DurationEpoch? {
+        guard !isPassive, recordsHistory() else { return nil }
+        guard let store else { return DurationEpoch(cacheGeneration: 0, historyEpoch: nil, sessionEpoch: durationSessionEpoch) }
+        guard let token = store.frameWorkToken else { return nil }
+        return DurationEpoch(cacheGeneration: store.currentGeneration, historyEpoch: token, sessionEpoch: durationSessionEpoch)
+    }
+
+    /// An explicit negative entry distinguishes "already tried" from "not requested". A fixed FIFO
+    /// evicts just its oldest entry; the 513th key must not flush the other 511 outcomes.
+    private static let durationCapacity = 512
+    private var durationSessionEpoch: UInt64 = 0
+    private var probeEpoch: DurationEpoch?
+
+    func discardDurationProbes() {
+        durationSessionEpoch &+= 1
+        probeEpoch = nil
+        durationOutcomes.removeAll()
+        durationKeys.removeAll()
+        nextEviction = 0
+    }
+
+    private var durationOutcomes: [String: DurationProbeOutcome] = [:]
+    private var durationKeys: [String] = []
+    private var nextEviction = 0
+
+    func cachedProbedDuration(for url: URL) -> Double? {
+        guard let epoch = durationEpoch, probeEpoch == epoch else { return nil }
+        return durationOutcomes[TitleDetailFolderDiscoverer.normalizedPath(for: url)]?.seconds
+    }
+
+    func hasCachedDurationProbe(for url: URL) -> Bool {
+        guard let epoch = durationEpoch, probeEpoch == epoch else { return false }
+        return durationOutcomes[TitleDetailFolderDiscoverer.normalizedPath(for: url)] != nil
+    }
+
+    /// Passive users never start a drive; results are for this privacy/cache generation only.
+    func probeDuration(for url: URL) async -> Double? {
+        guard let epoch = durationEpoch, !Task.isCancelled else { return nil }
+        let key = TitleDetailFolderDiscoverer.normalizedPath(for: url)
+        if probeEpoch == epoch, let known = durationOutcomes[key] { return known.seconds }
         let result: Double?
         if let custom = probeDurationClosure {
             result = await custom(url)
@@ -348,15 +642,27 @@ final class FlayerTitleDetailService {
             let drives = self.drives
             result = await PosterFrameSampler.probeDuration(for: url, drives: drives)
         }
-        guard !Task.isCancelled, (store?.currentGeneration ?? 0) == generation else { return result }
-        if probedDurationCache.generation != generation {
-            probedDurationCache = (generation, [:])
+        guard !Task.isCancelled, durationEpoch == epoch else { return nil }
+        let outcome: DurationProbeOutcome
+        if let result, result.isFinite, result > 0 { outcome = .available(result) }
+        else { outcome = .unavailable }
+        if probeEpoch != epoch {
+            probeEpoch = epoch
+            durationOutcomes.removeAll(keepingCapacity: true)
+            durationKeys.removeAll(keepingCapacity: true)
+            nextEviction = 0
         }
-        if probedDurationCache.values.count >= 512 {
-            probedDurationCache.values.removeAll(keepingCapacity: true)
+        if durationOutcomes[key] == nil {
+            if durationKeys.count == Self.durationCapacity {
+                durationOutcomes.removeValue(forKey: durationKeys[nextEviction])
+                durationKeys[nextEviction] = key
+                nextEviction = (nextEviction + 1) % Self.durationCapacity
+            } else {
+                durationKeys.append(key)
+            }
         }
-        probedDurationCache.values[key] = (result ?? 0) > 0 ? result : nil
-        return (result ?? 0) > 0 ? result : nil
+        durationOutcomes[key] = outcome
+        return outcome.seconds
     }
 
     func titleDetails(for title: HomeTitle, language: String = FlayerL10n.current.rawValue)
@@ -465,6 +771,7 @@ final class FlayerTitleDetailService {
                     let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
                     guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
                     self.store?.detailCache.write(data, key: key, extension: "json", generation: generation)
+                    self.writeThroughMovieCollection(movieID: movieID, details: value, client: client, language: code, generation: generation)
                     return value
                 }
                 guard !Task.isCancelled else { return }
@@ -641,7 +948,7 @@ final class FlayerTitleDetailService {
     ) -> UnitOfflineState {
         var state = UnitOfflineState()
         if !anchorKey.isEmpty {
-            if let art = store.record(forKey: anchorKey), art.userLocked || art.source == .online, !art.providerID.isEmpty {
+            if let art = store.record(forKey: anchorKey), !art.isPendingRescope, art.userLocked || art.source == .online, !art.providerID.isEmpty {
                 state.anchorProvider = art.provider
                 state.anchorProviderID = art.providerID
                 state.anchorGenreIDs = art.contentFacts?.genreIDs ?? []
@@ -848,12 +1155,29 @@ final class FlayerTitleDetailService {
         guard let store else { return nil }
         let records = store.records(forKeys: [key] + memberKeys)
         func matched(_ record: ArtworkRecord) -> Match? {
-            guard record.source == .online, record.provider == ArtworkService.tmdb.rawValue,
+            guard !record.isPendingRescope,
+                  record.source == .online, record.provider == ArtworkService.tmdb.rawValue,
                   TMDBClient.validDetailProviderID(record.providerID) else { return nil }
             return Match(id: record.providerID, media: record.contentFacts?.media ?? fallback)
         }
-        if let canonical = records[key], canonical.source == .online || canonical.userLocked {
-            return matched(canonical)
+        func unitDecisionMatch(for unitKey: String) -> Match? {
+            guard let scope = SeriesUnitScope.parse(unitKey),
+                  let decision = store.unitDecision(anchorKey: scope.anchorKey, season: scope.season),
+                  decision.isSplit,
+                  decision.provider == ArtworkService.tmdb.rawValue,
+                  let providerID = decision.providerID,
+                  TMDBClient.validDetailProviderID(providerID) else { return nil }
+            return Match(id: providerID, media: decision.media ?? .tv)
+        }
+        if let canonical = records[key], !canonical.isPendingRescope, canonical.source == .online || canonical.userLocked {
+            if let onlineMatch = matched(canonical) {
+                return onlineMatch
+            }
+            // N16: a split unit `K#sN` whose artwork row is a `.user` image still has its online entry in `series_unit_decision`.
+            if SeriesUnitScope.parse(key) != nil {
+                return unitDecisionMatch(for: key)
+            }
+            return nil
         }
         let aliasMatches = memberKeys.compactMap { records[$0].flatMap(matched) }
         if let first = aliasMatches.first, aliasMatches.allSatisfy({ $0 == first }) {
@@ -868,11 +1192,13 @@ final class FlayerTitleDetailService {
                 return Match(id: cached.providerID, media: cached.contentFacts?.media ?? fallback)
             }
         }
-        return nil
+        // 070 decision 1 (U4): a split unit key `K#sN` may have a `series_unit_decision` row before its
+        // poster/artwork row or online match cache exists. Fall back to the split decision's TMDB match.
+        return unitDecisionMatch(for: key)
     }
 
     private func context(for title: HomeTitle, language: String) -> Context? {
-        guard let generation = store?.currentGeneration else { return nil }
+        guard !HomeModelBuilder.isNetworkKey(title.key), let generation = store?.currentGeneration else { return nil }
         let fallback: TMDBMediaType = title.kind == .series ? .tv : .movie
         guard let match = match(key: title.key, memberKeys: title.memberKeys, fallback: fallback) else { return nil }
         return Context(key: title.key, memberKeys: title.memberKeys, fallbackMedia: fallback, match: match,
@@ -897,8 +1223,13 @@ final class FlayerTitleDetailService {
     }
 
     private func fetchTitle(in context: Context, client: TMDBClient) async throws -> TMDBTitleDetails {
-        try await client.titleDetails(media: context.match.media, providerID: context.match.id, language: context.language,
-                                      isAllowed: { await self.isCurrent(context) })
+        let details = try await client.titleDetails(media: context.match.media, providerID: context.match.id, language: context.language,
+                                                    isAllowed: { await self.isCurrent(context) })
+        if context.match.media == .movie {
+            writeThroughMovieCollection(movieID: context.match.id, details: details, client: client,
+                                        language: context.language, generation: context.generation)
+        }
+        return details
     }
 
     private func cached<Value: Codable & Sendable>(_ type: Value.Type, key: String, context: Context) async

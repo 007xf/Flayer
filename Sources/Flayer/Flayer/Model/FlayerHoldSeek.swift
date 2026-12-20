@@ -52,6 +52,8 @@ struct FlayerHoldSeekMachine: Equatable {
         case interrupted
         /// The physical key is no longer down although no key-up arrived.
         case missedKeyUp
+        /// 长按 → / ← 变速播放 was switched off: the machine is cleared and nothing stays ignored.
+        case disabled
     }
 
     private(set) var phase: Phase = .idle
@@ -74,7 +76,11 @@ struct FlayerHoldSeekMachine: Equatable {
     /// press was cancelled stays swallowed whatever `eligible` says.
     mutating func keyDown(_ keyCode: UInt16, isRepeat: Bool, eligible: Bool, at time: Double) -> Action {
         guard let direction = Self.direction(of: keyCode) else { return .passThrough }
-        if ignored.contains(keyCode) { return .swallow }
+        if ignored.contains(keyCode) {
+            // Repeats of a cancelled press stay swallowed; a fresh press cannot be its continuation, so its lost key-up must not kill it.
+            if isRepeat { return .swallow }
+            ignored.remove(keyCode)
+        }
         switch phase {
         case .idle:
             guard eligible else { return .passThrough }
@@ -140,8 +146,14 @@ struct FlayerHoldSeekMachine: Equatable {
     mutating func cancel(_ reason: CancelReason) -> Action {
         let wasHolding = isHolding
         switch reason {
-        case .focusLost: phase = .idle; ignored.removeAll()
-        case .missedKeyUp: phase = .idle
+        case .focusLost, .disabled: phase = .idle; ignored.removeAll()
+        case .missedKeyUp:
+            // The key is up although no key-up came: a press still pending was a tap and is delivered, not dropped.
+            if case .pending(let key, _) = phase, let direction = Self.direction(of: key) {
+                phase = .idle
+                return .tapSeek(direction)
+            }
+            phase = .idle
         case .interrupted: _ = cancelTracked()
         }
         return wasHolding ? .endHold : .swallow

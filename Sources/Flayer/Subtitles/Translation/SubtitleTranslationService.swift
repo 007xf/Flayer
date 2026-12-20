@@ -30,8 +30,14 @@ public struct SubtitleBatchResult: Sendable {
 /// cancellation); a batch that stays failed is reported through `SubtitleBatchResult`.
 public protocol SubtitleBatchTranslating: SubtitleTextTranslating {
     var batchLimits: SubtitleBatchLimits? { get }
+    var maximumConcurrentBatches: Int { get }
     func translateBatch(_ lines: [String], before: [String], after: [String],
                         sourceLanguage: String, targetLanguage: String) async throws -> SubtitleBatchResult
+}
+
+public extension SubtitleBatchTranslating {
+    /// Stateful translators remain serial unless they explicitly opt in.
+    var maximumConcurrentBatches: Int { 1 }
 }
 
 public enum SubtitleTranslationMode: String, Codable, CaseIterable, Sendable {
@@ -165,7 +171,7 @@ public enum SubtitleTranslationService {
                     if mode == .bilingual, identicalText(candidate, plain) {
                         identicalCues += 1
                         completed += plan.visibleCount
-                        progress?(.init(completedSegments: completed, totalSegments: total))
+                        if batcher == nil { progress?(.init(completedSegments: completed, totalSegments: total)) }
                         continue
                     }
                     contextFragments = proportionalFragments(candidate.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -190,7 +196,10 @@ public enum SubtitleTranslationService {
                     if let fragments = contextFragments {
                         let fragment = fragments[contextIndex]
                         contextIndex += 1
-                        output = fragment.isEmpty ? "" : try validated(fragment, format: format)
+                        if let first = fragment.firstIndex(where: { !$0.isWhitespace }), let last = fragment.lastIndex(where: { !$0.isWhitespace }) {
+                            let inner = try validated(String(fragment[first...last]), format: format)
+                            output = String(fragment[..<first]) + inner + String(fragment[fragment.index(after: last)...])
+                        } else { output = fragment }
                     } else if let hit = cache[value] { output = hit }
                     else {
                         let candidate = try await translator.translate(value, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage)
@@ -200,7 +209,7 @@ public enum SubtitleTranslationService {
                     }
                     translated += prefix + output + suffix
                     completed += 1
-                    progress?(.init(completedSegments: completed, totalSegments: total))
+                    if batcher == nil { progress?(.init(completedSegments: completed, totalSegments: total)) }
                 }
             }
             guard plan.visibleCount > 0 else { continue }
@@ -268,40 +277,61 @@ public enum SubtitleTranslationService {
         var failed = Set<String>()
         var done = 0
         var failedInARow = 0, succeeded = 0
-        var cursor = 0
+        typealias Work = (range: Range<Int>, lines: [String], before: [String], after: [String])
+        var cursor = 0, batchesCompleted = 0
+        func nextBatch() -> Work? {
+            guard cursor < pending.count else { return nil }
+            let start = cursor
+            var characters = 0
+            while cursor < pending.count, cursor - start < limits.maximumCues {
+                let size = pending[cursor].unit.text.count
+                if cursor > start, characters + size > limits.maximumCharacters { break }
+                characters += size; cursor += 1
+            }
+            let items = pending[start..<cursor], first = items.first!.index, last = items.last!.index
+            return (start..<cursor, items.map(\.unit.text), ordered[max(0, first - 3)..<first].map(\.text),
+                    ordered[min(ordered.count, last + 1)..<min(ordered.count, last + 4)].map(\.text))
+        }
+        let capacity = min(4, max(1, batcher.maximumConcurrentBatches))
         while cursor < pending.count {
             try Task.checkCancellation()
-            var end = cursor, characters = 0
-            while end < pending.count, end - cursor < limits.maximumCues {
-                let size = pending[end].unit.text.count
-                if end > cursor, characters + size > limits.maximumCharacters { break }
-                characters += size
-                end += 1
+            // Start serially: invalid credentials or three unusable first responses must not
+            // amplify requests. Only established providers may overlap later independent batches.
+            let width = succeeded > 0 && batchesCompleted >= 3 ? capacity : 1
+            let block = (0..<width).compactMap { _ in nextBatch() }
+            func fetch(_ w: Work) async throws -> SubtitleBatchResult {
+                try Task.checkCancellation()
+                return try await batcher.translateBatch(w.lines, before: w.before, after: w.after,
+                                                        sourceLanguage: sourceLanguage, targetLanguage: targetLanguage)
             }
-            let batch = Array(pending[cursor..<end])
-            let first = batch.first!.index, last = batch.last!.index
-            let before = ordered[max(0, first - 3)..<first].map(\.text)
-            let after = ordered[min(ordered.count, last + 1)..<min(ordered.count, last + 4)].map(\.text)
-            let result = try await batcher.translateBatch(batch.map(\.unit.text), before: before, after: after,
-                                                          sourceLanguage: sourceLanguage, targetLanguage: targetLanguage)
-            try Task.checkCancellation()
-            var accepted = 0
-            for (offset, item) in batch.enumerated() {
-                let candidate = offset < result.outputs.count ? result.outputs[offset] : nil
-                guard let candidate, let checked = try? validated(candidate, format: format) else { failed.insert(item.unit.key); continue }
-                cache[item.unit.key] = item.unit.isWholeCue ? candidate : checked
-                accepted += 1
+            let answers: [SubtitleBatchResult]
+            if block.count == 1 {
+                answers = [try await fetch(block[0])]
+            } else {
+                answers = try await withThrowingTaskGroup(of: (Int, SubtitleBatchResult).self) { group in
+                    for (n, w) in block.enumerated() { group.addTask { (n, try await fetch(w)) } }
+                    var collected = Array<SubtitleBatchResult?>(repeating: nil, count: block.count)
+                    for try await (n, answer) in group { collected[n] = answer }
+                    return collected.compactMap { $0 }
+                }
             }
-            if accepted == 0 {
-                failedInARow += 1
-                // Three batches in a row, and none ever answered: the service is not usable. Fail the job instead of
-                // spending the retries of every remaining batch on a file that would come out untranslated.
-                if succeeded == 0, failedInARow >= 3 { throw result.failure ?? SubtitleTranslationError.invalidResponse }
-            } else { failedInARow = 0; succeeded += 1 }
-            done += batch.count
-            cursor = end
-            if total > 0 {
-                progress?(.init(completedSegments: min(total, Int(Double(total) * Double(done) / Double(max(pending.count, 1)))), totalSegments: total))
+            for (w, answer) in zip(block, answers) {
+                try Task.checkCancellation()
+                var accepted = 0
+                for (offset, item) in pending[w.range].enumerated() {
+                    let candidate = offset < answer.outputs.count ? answer.outputs[offset] : nil
+                    guard let candidate, let checked = try? validated(candidate, format: format) else { failed.insert(item.unit.key); continue }
+                    cache[item.unit.key] = item.unit.isWholeCue ? candidate : checked
+                    accepted += 1
+                }
+                if accepted == 0 {
+                    failedInARow += 1
+                    if succeeded == 0, failedInARow >= 3 { throw answer.failure ?? SubtitleTranslationError.invalidResponse }
+                } else { failedInARow = 0; succeeded += 1 }
+                done += w.range.count; batchesCompleted += 1
+                if total > 0 {
+                    progress?(.init(completedSegments: min(total, Int(Double(total) * Double(done) / Double(max(pending.count, 1)))), totalSegments: total))
+                }
             }
         }
         return failed
@@ -392,13 +422,14 @@ public enum SubtitleTranslationService {
         guard !weights.isEmpty else { return [] }
         let characters = Array(text)
         let total = max(1, weights.reduce(0, +))
+        let hasSpaces = characters.contains(where: \.isWhitespace)
         var previous = 0, accumulated = 0
         var result: [String] = []
         for (index, weight) in weights.enumerated() {
             accumulated += weight
             var end = index == weights.count - 1 ? characters.count : Int((Double(characters.count) * Double(accumulated) / Double(total)).rounded())
             end = max(previous, min(characters.count, end))
-            if end < characters.count, end > previous, characters.contains(where: \.isWhitespace) {
+            if end < characters.count, end > previous, hasSpaces {
                 let low = max(previous, end - 5), high = min(characters.count - 1, end + 5)
                 if low <= high, let boundary = (low...high).filter({ characters[$0].isWhitespace }).min(by: { abs($0 - end) < abs($1 - end) }) {
                     end = max(previous, boundary + 1)
@@ -558,7 +589,9 @@ private struct TranslationPayloadPlan {
         tokens.map { token -> String in
             switch token {
             case .visible(let prefix, let text, let suffix): return prefix + text + suffix
-            case .literal(let text): return ["\\N", "\\n", "\\h", "\r", "\n", "\r\n"].contains(text) ? " " : ""
+            case .literal(let text):
+                if text.allSatisfy(\.isWhitespace) { return text.contains(where: \.isNewline) ? " " : text }
+                return ["\\N", "\\n", "\\h"].contains(text) ? " " : ""
             }
         }.joined()
     }
@@ -577,11 +610,11 @@ private struct TranslationPayloadPlan {
         }
     }
 
+    private static let tagRegex = try! NSRegularExpression(pattern: #"\{[^}]*\}|<[^>]*>|&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);|\\[Nnh]|\r\n|\r|\n"#)
+
     init(payload: TranslationPayload, source: String, format: SubtitleFormat) {
         self.payload = payload
         let isASS = format == .ass || format == .ssa
-        let tagPattern = #"\{[^}]*\}|<[^>]*>|&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);|\\[Nnh]|\r\n|\r|\n"#
-        let regex = try! NSRegularExpression(pattern: tagPattern)
         var result: [TranslationSourceToken] = []
         var cursor = source.startIndex
         var skip: String?
@@ -600,7 +633,7 @@ private struct TranslationPayloadPlan {
             }
             result.append(.visible(prefix: String(value[..<first]), text: visible, suffix: String(value[after...])))
         }
-        for match in regex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+        for match in Self.tagRegex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
             guard let range = Range(match.range, in: source) else { continue }
             appendVisible(source[cursor..<range.lowerBound])
             let literal = String(source[range])

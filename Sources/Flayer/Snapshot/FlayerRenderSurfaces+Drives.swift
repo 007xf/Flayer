@@ -427,7 +427,7 @@ extension FlayerRenderSurfaces {
 
     /// Opens the detail page on a fixture folder: the folder is seeded first (its watch states, entries, drive), then the page is opened on one
     /// of its files and the settled reading the page photographs is built from the page's own reading of the listing.
-    static func driveDetail(_ state: NASBrowserState, scene: DriveDetailScene, scrolled: Bool = false, scrollTargetID: String? = nil) {
+    static func driveDetail(_ state: NASBrowserState, scene: DriveDetailScene, scrolled: Bool = false, scrollTargetID: String? = nil, longFolder: Bool = false) {
         switch scene {
         case .series, .noData, .historyOff:
             driveSeasonFolder(state, historyOn: scene != .historyOff)
@@ -480,6 +480,10 @@ extension FlayerRenderSurfaces {
         switch scene {
         case .film, .unmatched, .seriesUnits: clicked = state.files[0]
         case .series, .noData, .historyOff: clicked = state.files[3]
+        }
+        if longFolder, let last = state.path.last {
+            // The back pill carries the folder's name: a long one, with the parts the pill must shorten from the middle.
+            state.path[state.path.count - 1] = NASBrowserState.Crumb(title: longFolderName, target: last.target)
         }
         guard let binding = state.showDetailForSnapshot(clicked) else { return }
         var fixture = TitleDetailFixture(local: binding.local, enrichment: nil)
@@ -711,6 +715,9 @@ extension FlayerRenderSurfaces {
         state.snapshotDetailFixture = fixture
     }
 
+    /// A long folder name for the back pill: Chinese and Latin words, a resolution and a release tag.
+    static var longFolderName: String { SampleText.pick("雾港的回声 Harbor Echo 4K 蓝光原盘 收藏版", latin: "Harbor Echo 4K Blu-ray Remux Collector Edition") }  // l10n-ignore
+
     // MARK: Surfaces
 
     static let drives: [FlayerRenderSurface] = [
@@ -934,6 +941,46 @@ extension FlayerRenderSurfaces {
         },
         .init(name: "drives-overlay-detail", group: "drives", usesWindowSize: true, overVideo: true) { env in
             driveOverlayStage(env) { driveDetail($0, scene: .series) }
+        },
+        .init(name: "drives-overlay-detail-long", group: "drives", usesWindowSize: true, overVideo: true) { env in
+            var built = driveOverlayStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("The overlay bar's back pill with a long folder name: it is offered at most 40% of the bar and keeps its leading position. At this width the whole name fits inside that share, so it is not cut here; the tooltip and the spoken label carry the full name in any case.")
+            return built
+        },
+        .init(name: "detail-back-long-760", group: "drives", size: CGSize(width: 760, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("760 pt is below the sidebar breakpoint, so the compact top row is drawn (search icon, 首页 / 最近播放 switch, four open actions); the pill is capped against the search field's least width and the long name fits.")  // l10n-ignore
+            return built
+        },
+        .init(name: "detail-back-long-640", group: "drives", size: CGSize(width: 640, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("640 pt, compact top row: the long name no longer fits, so the pill is cut in the middle (the start and the end of the name stay) and keeps its single line; the search field is already the icon button.")
+            return built
+        },
+        .init(name: "detail-back-long-de-760", group: "drives", size: CGSize(width: 760, height: 600), language: .de) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("The compact row at 760 pt in German (the switch and the page labels are longer). Rendered in German whatever the run's language.")
+            return built
+        },
+        .init(name: "detail-back-long-scrolled", group: "drives", size: CGSize(width: 760, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, scrolled: true, longFolder: true) }
+            built.notes.append("760 pt, compact row, scrolled: the compact play button and the page pop-up join the row, so the row is full and the pill is cut in the middle by the row's room, below its own cap.")
+            return built
+        },
+        .init(name: "detail-back-long-wide-1180", group: "drives", size: CGSize(width: 1180, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("1180 pt: the sidebar is shown, so the wide top row is drawn with the search field centred at its full width; the pill takes the room left of the field and is cut in the middle.")
+            return built
+        },
+        .init(name: "detail-back-long-wide-edge", group: "drives", size: CGSize(width: FlayerMetrics.homeSidebarWidth + FlayerMetrics.homeContentBreakpoint, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, longFolder: true) }
+            built.notes.append("The narrowest window that still shows the sidebar: the wide row at its least room, the pill is cut to what the centred field leaves.")
+            return built
+        },
+        .init(name: "detail-back-long-wide-scrolled", group: "drives", size: CGSize(width: 1180, height: 600)) { env in
+            var built = drivePageStage(env) { driveDetail($0, scene: .series, scrolled: true, longFolder: true) }
+            built.notes.append("1180 pt, wide row, scrolled: the search field gives way to its icon, the sticky title follows the pill and the play button sits at the trailing end; the pill takes at most 40% of the row.")
+            return built
         },
         .init(name: "detail-drive-series-units", group: "drives", size: CGSize(width: 1180, height: 980)) { env in
             var built = drivePageStage(env) { driveDetail($0, scene: .seriesUnits) }

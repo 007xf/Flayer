@@ -278,13 +278,19 @@ struct FilePropertiesView: View {
     let session: FlayerSession
     let url: URL
     @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerSnapshot) private var snapshot
+
+    static func location(for url: URL, snapshot: FlayerSnapshotContext?) -> String {
+        guard url.isFileURL else { return url.absoluteString }
+        return snapshot?.propertiesFolder ?? url.deletingLastPathComponent().path
+    }
 
     var body: some View {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey, .contentTypeKey])
         let duration = session.controller.library.duration(for: url)
         let rows: [(label: String, value: String)] = [
             (FL("名称"), url.lastPathComponent),
-            (FL("位置"), url.isFileURL ? url.deletingLastPathComponent().path : url.absoluteString),
+            (FL("位置"), Self.location(for: url, snapshot: snapshot)),
             (FL("类型"), FlayerFileFacts.kind(extension: url.pathExtension, type: values?.contentType) ?? ""),
             (FL("大小"), values?.fileSize.map { FlayerFileFacts.size(Int64($0)) } ?? ""),
             (FL("时长"), duration > 0 ? FlayerFormat.time(duration) : ""),

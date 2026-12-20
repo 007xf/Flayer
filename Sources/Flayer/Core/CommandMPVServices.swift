@@ -93,10 +93,10 @@ public final class CommandMPVServices {
     public func setAudioFilter(_ label: String, _ fragment: String?) async throws {
         guard let c = coordinator else { throw unavailable() }
         guard isAvailable else { throw unavailable() }
-        let previous = c.auxiliaryAudioFilters[label]
-        c.auxiliaryAudioFilters[label] = (fragment?.isEmpty ?? true) ? nil : fragment
-        do { try await c.applyComposedAudioFilters() }
-        catch { c.auxiliaryAudioFilters[label] = previous; throw error }
+        try await c.mutateAudioFilters { _, slots in
+            slots[label] = (fragment?.isEmpty ?? true) ? nil : fragment
+            return ((), true)
+        }
     }
 
     private func syncCore() {

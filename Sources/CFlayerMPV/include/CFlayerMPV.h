@@ -33,6 +33,9 @@ void *flayer_mpv_gl_pixel_format(flayer_mpv *);
 /* Caller supplies current CGL context belonging to this renderer; C serializes draw/free.
  * fbo is current CAOpenGLLayer framebuffer; width/height are backing pixels. */
 int flayer_mpv_gl_needs_frame(flayer_mpv *);
+/* Only a successful display submission clears this signal. Skip/readback consume only the general update. */
+int flayer_mpv_gl_needs_display(flayer_mpv *);
+int flayer_mpv_gl_submit(flayer_mpv *, int fbo, int width, int height, int flip_y, int force, int *submitted);
 int flayer_mpv_gl_render(flayer_mpv *, int fbo, int width, int height, int flip_y, int force);
 int flayer_mpv_gl_skip(flayer_mpv *);
 void flayer_mpv_gl_report_swap(flayer_mpv *);

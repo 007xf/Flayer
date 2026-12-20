@@ -234,11 +234,12 @@ struct RemotePosterFrameSamplerTests {
     }
 
     private static func waitUntil(_ condition: @Sendable () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !(await condition()) {
-            if ContinuousClock.now >= deadline { throw URLError(.timedOut) }
-            await Task.yield()
+        for _ in 0..<3_000 {
+            if await condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
+        if await condition() { return }
+        throw URLError(.timedOut)
     }
 
     private static func receiveWire(on connection: NWConnection) async throws -> Data {

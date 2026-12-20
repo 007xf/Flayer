@@ -2135,7 +2135,7 @@ struct RemoteCacheFailureRetryTests {
             .appendingPathComponent("FlayerRetryCoord-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let config = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                       persistHistory: true, playbackRangeStorageURL: nil)
         let library = MediaLibrary(databaseURL: dir.appendingPathComponent("library.sqlite"))

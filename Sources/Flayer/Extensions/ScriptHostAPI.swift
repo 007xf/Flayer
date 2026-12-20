@@ -20,8 +20,12 @@ enum ScriptHostAPI {
         let I = { (value: JSValue?) -> Int in worker.jsInt(value) }
         let D = { (value: JSValue?) -> Double in
             guard let value, !value.isUndefined, !value.isNull else { return 0 }
-            return value.toDouble()
+            let number = value.toDouble()
+            return number.isFinite ? number : 0
         }
+        let handleID = { (value: JSValue?) in UInt(exactly: D(value)) ?? 0 }
+        let i64 = { (value: JSValue?) in Int64(exactly: D(value).rounded(.towardZero)) ?? 0 }
+        let u64 = { (value: JSValue?) in UInt64(exactly: D(value).rounded(.towardZero)) ?? 0 }
         let B = { (value: JSValue?) -> Bool in worker.jsBool(value) }
 
         func str(_ value: String) -> JSValue? { JSValue(object: value, in: context) }
@@ -127,7 +131,7 @@ enum ScriptHostAPI {
         add0("HostGetScriptFolder") { str(worker.scriptFolder.path) }
         add0("HostGetExtensionFolder") { str(worker.extensionRoot.path) }
         add0("HostGetTempFolder") { str(NSTemporaryDirectory()) }
-        add0("HostGetConfigFolder") { str(worker.configFolder.path) }
+        add0("HostGetConfigFolder") { str(worker.extensionDataFolder.path) }
         add0("HostGetExecuteFolder") { str(worker.executionFolder.path) }
         add1("HostGetExtension") { filename in str((S(filename) as NSString).pathExtension) }
         add1("HostGetScriptFileName") { _ in str(worker.info.scriptURL.lastPathComponent) }
@@ -185,11 +189,11 @@ enum ScriptHostAPI {
                                          headers: S(header), postData: S(postData), noCookie: B(noCookie))
             return int(Int(handle))
         }
-        add1("HostGetContentHTTP") { handle in str(worker.httpContent(UInt(I(handle)))) }
-        add1("HostGetHeaderHTTP") { handle in str(worker.httpHeader(UInt(I(handle)))) }
-        add1("HostGetStatusHTTP") { handle in int(worker.httpStatus(UInt(I(handle)))) }
+        add1("HostGetContentHTTP") { handle in str(worker.httpContent(handleID(handle))) }
+        add1("HostGetHeaderHTTP") { handle in str(worker.httpHeader(handleID(handle))) }
+        add1("HostGetStatusHTTP") { handle in int(worker.httpStatus(handleID(handle))) }
         add1("HostCloseHTTP") { handle in
-            worker.closeHTTP(UInt(I(handle)))
+            worker.closeHTTP(handleID(handle))
             return nothing()
         }
         // Alias used by YouTube URL list extensions.
@@ -207,25 +211,25 @@ enum ScriptHostAPI {
         add1("HostFileCreate") { filename in int(Int(worker.openFile(S(filename), writable: true))) }
         add1("HostFileDelete") { filename in flag(worker.deleteFile(S(filename))) }
         add1("HostFileClose") { handle in
-            worker.closeFile(UInt(I(handle)))
+            worker.closeFile(handleID(handle))
             return nothing()
         }
-        add3("HostFileSeek") { handle, offset, from in num(Double(worker.seekFile(UInt(I(handle)), offset: Int64(D(offset)), from: I(from)))) }
-        add1("HostFileLength") { handle in num(Double(worker.fileLength(UInt(I(handle))))) }
-        add2("HostFileSetLength") { handle, size in num(Double(worker.setFileLength(UInt(I(handle)), length: Int64(D(size))))) }
-        add1("HostFileReadBYTE") { handle in int(Int(worker.readFileInteger(UInt(I(handle)), byteCount: 1))) }
-        add1("HostFileReadWORD") { handle in int(Int(worker.readFileInteger(UInt(I(handle)), byteCount: 2))) }
-        add1("HostFileReadDWORD") { handle in num(Double(worker.readFileInteger(UInt(I(handle)), byteCount: 4))) }
-        add1("HostFileReadQWORD") { handle in num(Double(worker.readFileInteger(UInt(I(handle)), byteCount: 8))) }
+        add3("HostFileSeek") { handle, offset, from in num(Double(worker.seekFile(handleID(handle), offset: i64(offset), from: I(from)))) }
+        add1("HostFileLength") { handle in num(Double(worker.fileLength(handleID(handle)))) }
+        add2("HostFileSetLength") { handle, size in num(Double(worker.setFileLength(handleID(handle), length: i64(size)))) }
+        add1("HostFileReadBYTE") { handle in int(Int(worker.readFileInteger(handleID(handle), byteCount: 1))) }
+        add1("HostFileReadWORD") { handle in int(Int(worker.readFileInteger(handleID(handle), byteCount: 2))) }
+        add1("HostFileReadDWORD") { handle in num(Double(worker.readFileInteger(handleID(handle), byteCount: 4))) }
+        add1("HostFileReadQWORD") { handle in num(Double(worker.readFileInteger(handleID(handle), byteCount: 8))) }
         add2("HostFileRead") { handle, length in
-            let data = worker.readFileData(UInt(I(handle)), count: I(length))
+            let data = worker.readFileData(handleID(handle), count: I(length))
             return str(worker.stringFromFileBytes(data))
         }
-        add2("HostFileWriteBYTE") { handle, data in int(worker.writeFileInteger(UInt(I(handle)), value: UInt64(I(data) & 0xFF), byteCount: 1)) }
-        add2("HostFileWriteWORD") { handle, data in int(worker.writeFileInteger(UInt(I(handle)), value: UInt64(I(data) & 0xFFFF), byteCount: 2)) }
-        add2("HostFileWriteDWORD") { handle, data in int(worker.writeFileInteger(UInt(I(handle)), value: UInt64(I(data) & 0xFFFFFFFF), byteCount: 4)) }
-        add2("HostFileWriteQWORD") { handle, data in int(worker.writeFileInteger(UInt(I(handle)), value: UInt64(D(data)), byteCount: 8)) }
-        add2("HostFileWrite") { handle, data in int(worker.writeFileData(UInt(I(handle)), data: bytes(from: data))) }
+        add2("HostFileWriteBYTE") { handle, data in int(worker.writeFileInteger(handleID(handle), value: UInt64(I(data) & 0xFF), byteCount: 1)) }
+        add2("HostFileWriteWORD") { handle, data in int(worker.writeFileInteger(handleID(handle), value: UInt64(I(data) & 0xFFFF), byteCount: 2)) }
+        add2("HostFileWriteDWORD") { handle, data in int(worker.writeFileInteger(handleID(handle), value: UInt64(I(data) & 0xFFFFFFFF), byteCount: 4)) }
+        add2("HostFileWriteQWORD") { handle, data in int(worker.writeFileInteger(handleID(handle), value: u64(data), byteCount: 8)) }
+        add2("HostFileWrite") { handle, data in int(worker.writeFileData(handleID(handle), data: bytes(from: data))) }
 
         // MARK: Encoding utilities
 
@@ -282,9 +286,6 @@ enum ScriptHostAPI {
             }
             return str(ScriptDataUtils.regexGroup1(input, pattern: regexPattern))
         }
-        add2("HostRegExpParse") { text, pattern in
-            str(ScriptDataUtils.regexGroup1(S(text), pattern: S(pattern)))
-        }
         add2("HostRegExpRemove") { text, pattern in str(ScriptDataUtils.regexRemove(S(text), pattern: S(pattern))) }
         add1("HostFixFileName") { value in str(ScriptDataUtils.fixFileName(S(value))) }
 
@@ -314,7 +315,7 @@ enum ScriptHostAPI {
             worker.log(.warning, "HostExecuteProgram is not supported (sandboxed): " + S(exe))
             return str("")
         }
-        add1("HostFormatBitrate") { value in str(ScriptDataUtils.formatBitrate(Int64(D(value)))) }
+        add1("HostFormatBitrate") { value in str(ScriptDataUtils.formatBitrate(i64(value))) }
 
         // MARK: HTTP header overrides / cookies
 
@@ -383,8 +384,8 @@ enum ScriptHostAPI {
         add1("HostSeek") { seconds in worker.action(.seek(D(seconds))); return nothing() }
         add0("HostGetPlayTime") { num(worker.snapshot.position) }
         add0("HostGetDuration") { num(worker.snapshot.duration) }
-        add1("HostCommand") { command in worker.action(.command(S(command))); return nothing() }
-        add1("HostSetSubtitle") { path in worker.action(.setSubtitle(S(path))); return nothing() }
+        add1("HostCommand") { command in if let allowed = ScriptWorker.allowedCommand(S(command)) { worker.action(.command(allowed)) }; return nothing() }
+        add1("HostSetSubtitle") { path in let url = URL(fileURLWithPath: S(path)); if worker.isReadAllowed(url) { worker.action(.setSubtitle(url.path)) }; return nothing() }
         add2("HostGetConfig") { key, defaultValue in str(worker.loadString(key: "config." + S(key), defaultValue: S(defaultValue))) }
         add2("HostSetConfig") { key, value in flag(worker.saveString(key: "config." + S(key), value: S(value))) }
         add2("HostNotify") { text, duration in

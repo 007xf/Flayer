@@ -15,6 +15,13 @@ struct DriveTitleDetailSource {
         /// The stable, secret-free URL of a media entry; nil when it has none.
         var stableURL: (NetworkShareEntry) -> URL?
         var watch: (NetworkShareEntry) -> DriveWatchState?
+        /// The unit decisions (`split` or `merge`) of the series' anchor key, by folder season (070 decision 1). The anchor key is the
+        /// page's own title key before the scope applies (`MediaTitleParser.titleKey` of the series title and year). History off still
+        /// reads them; nothing here writes.
+        var unitDecisions: [Int: SeriesUnitDecision] = [:]
+        /// Reads the decisions of the anchor key `make` computes (the browser's shared store), used when `unitDecisions` is empty.
+        /// The key is only known inside `make`, so the browser hands over the lookup instead of the values.
+        var unitDecisionsFor: (@Sendable (String) -> [Int: SeriesUnitDecision])? = nil
     }
 
     struct Snapshot: Sendable {
@@ -24,6 +31,8 @@ struct DriveTitleDetailSource {
         var clicked: NetworkShareEntry
         var stableURLs: [URL: URL]
         var watchStates: [URL: DriveWatchState]
+        var unitDecisions: [Int: SeriesUnitDecision] = [:]
+        var unitDecisionsFor: (@Sendable (String) -> [Int: SeriesUnitDecision])? = nil
     }
 
     struct Output: Sendable {
@@ -57,7 +66,8 @@ struct DriveTitleDetailSource {
 
     static func make(_ snapshot: Snapshot) -> Output? {
         make(Input(driveName: snapshot.driveName, folderNames: snapshot.folderNames, entries: snapshot.entries, clicked: snapshot.clicked,
-                   stableURL: { snapshot.stableURLs[$0.id] }, watch: { snapshot.watchStates[$0.id] }))
+                   stableURL: { snapshot.stableURLs[$0.id] }, watch: { snapshot.watchStates[$0.id] },
+                   unitDecisions: snapshot.unitDecisions, unitDecisionsFor: snapshot.unitDecisionsFor))
     }
 
     /// The reading of the folder for the page opened on `input.clicked`; nil when that entry is not a media file or has no stable address.
@@ -98,8 +108,32 @@ struct DriveTitleDetailSource {
         case .film: rawDisplayTitle = clickedParse.title.isEmpty ? DriveItemText.baseName(clicked.name) : clickedParse.title
         case .other: rawDisplayTitle = DriveItemText.baseName(clicked.name)
         }
-        let displayTitle = FlayerDisplayText.displayName(rawDisplayTitle)
-        let season = folder.season ?? sample?.season ?? 1
+        // The page's key before any unit scope: the anchor key `K` the decisions are stored under.
+        let anchorTitleKey: String? = (kind != .other && !rawDisplayTitle.isEmpty)
+            ? MediaTitleParser.titleKey(title: rawDisplayTitle, year: year) : nil
+        let decisions: [Int: SeriesUnitDecision] = {
+            guard kind == .series, let anchorTitleKey, !anchorTitleKey.isEmpty else { return [:] }
+            if !input.unitDecisions.isEmpty { return input.unitDecisions }
+            return input.unitDecisionsFor?(anchorTitleKey) ?? [:]
+        }()
+        // 070 decision 1: a folder whose season N >= 2 carries a `split` decision is a work of its own. Its page reads exactly this
+        // folder as season 1 of the decision's entry and never lists its siblings (the unit discovery is skipped for it).
+        let splitDecision: SeriesUnitDecision? = {
+            guard kind == .series, let anchorTitleKey, !anchorTitleKey.isEmpty,
+                  let folderSeason = MediaTitleParser.seasonNumber(ofFolderName: folderName), folderSeason >= 2,
+                  let decision = decisions[folderSeason], decision.isSplit,
+                  decision.anchorKey == anchorTitleKey else { return nil }
+            return decision
+        }()
+        let unitScope: SeriesUnitScope? = splitDecision.flatMap { SeriesUnitScope(anchorKey: $0.anchorKey, season: $0.season) }
+        let unitTitleRaw: String? = splitDecision.map { decision in
+            if let matched = decision.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !matched.isEmpty { return matched }
+            if let alternate = seriesRep.alternateTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !alternate.isEmpty { return alternate }
+            return rawDisplayTitle
+        }
+        let displayTitle = FlayerDisplayText.displayName(unitTitleRaw ?? rawDisplayTitle)
+        let pageYear: Int? = splitDecision.map { $0.matchedYear } ?? year
+        let season = unitScope != nil ? 1 : (folder.season ?? sample?.season ?? 1)
 
         var files: [TitleDetailFile] = []
         var sizes: [Int64: Int64] = [:]
@@ -114,11 +148,12 @@ struct DriveTitleDetailSource {
                 return .init(width: width, height: height)
             }()
             let technical = TitleDetailTechnicalFacts(container: container(of: entry.name), resolution: resolution,
-                                                      audioTrackCount: state?.audioTrackCount, subtitleTrackCount: state?.subtitleTrackCount)
+                                                      audioTrackCount: state?.audioTrackCount, subtitleTrackCount: state?.subtitleTrackCount,
+                                                      chapterCount: state?.chapterCount)
             let inSeries = kind == .series
             files.append(TitleDetailFile(
                 id: id, url: url, title: FlayerDisplayText.displayName(entry.name),
-                season: inSeries && info.episode != nil ? (info.season ?? season) : nil, seasonEnd: nil,
+                season: inSeries && info.episode != nil ? (unitScope != nil ? 1 : (info.season ?? season)) : nil, seasonEnd: nil,
                 episode: inSeries ? info.episode : nil, episodeEnd: inSeries ? info.episodeEnd : nil,
                 episodeTitle: inSeries && info.episode != nil ? info.episodeTitle : nil,
                 isSpecial: false, duration: state?.duration ?? 0, resumePosition: state?.position ?? 0,
@@ -131,16 +166,36 @@ struct DriveTitleDetailSource {
         guard let clickedURL = input.stableURL(clicked) else { return nil }
         let pinned = fileID(for: clickedURL)
         let titleKey: String
-        if kind != .other, !rawDisplayTitle.isEmpty { titleKey = MediaTitleParser.titleKey(title: rawDisplayTitle, year: year) }
+        if let unitScope { titleKey = unitScope.unitKey }
+        else if kind != .other, !rawDisplayTitle.isEmpty { titleKey = MediaTitleParser.titleKey(title: rawDisplayTitle, year: year) }
         else {
             let folderURL = clickedURL.deletingLastPathComponent().absoluteString
             titleKey = "drive:" + String(DriveBrowserHash.sha256Hex(folderURL).prefix(16))
         }
-        let local = TitleDetailLocal(titleKey: titleKey, displayTitle: displayTitle, year: year, kind: kind, files: files,
-                                     pinnedFileID: pinned, isDrive: true)
+        // A predecessor's page carries the decisions of its anchor so the discovery skips the split folders and offers them as related groups.
+        let carriedDecisions: [Int: SeriesUnitDecision] = {
+            guard kind == .series, let anchorTitleKey else { return [:] }
+            if let splitDecision { return [splitDecision.season: splitDecision] }
+            return decisions.filter { $0.value.anchorKey == anchorTitleKey }
+        }()
+        let local = TitleDetailLocal(titleKey: titleKey, displayTitle: displayTitle, year: pageYear, kind: kind, files: files,
+                                     pinnedFileID: pinned, isDrive: true,
+                                     isUserLocked: splitDecision?.userLocked ?? false,
+                                     splitUnitScope: unitScope, unitDecisionsBySeason: carriedDecisions)
         let query: DriveLookupQuery? = {
             switch kind {
             case .series:
+                if let unitScope, let splitDecision {
+                    // The unit resolves by the decision's entry, never by a name search: the query carries the unit key and the
+                    // decision's own title and year (nothing of the folder or the files).
+                    var cleaned = seriesRep
+                    cleaned.title = unitTitleRaw ?? rawDisplayTitle
+                    cleaned.alternateTitle = nil
+                    cleaned.year = splitDecision.matchedYear
+                    cleaned.enclosingSeriesTitle = nil
+                    cleaned.subfolderTitle = nil
+                    return DriveLookupQuery(parsed: cleaned, kind: .series, unitKey: unitScope.unitKey)
+                }
                 var cleaned = seriesRep
                 if cleaned.year == nil { cleaned.year = year }
                 return DriveLookupQuery(parsed: cleaned, kind: .series)
@@ -191,8 +246,18 @@ struct DriveDetailUnitDiscoveryResult: Sendable {
     var sizesByID: [Int64: Int64] = [:]
     var stableSourcesByID: [Int64: MediaSource] = [:]
     var foldersByID: [Int64: DriveFolderRef] = [:]
+    /// Sibling season folders whose number carries a `split` decision (070 decision 1): the predecessor's related groups.
+    var splitSeasonUnits: [DriveDetailSplitSeasonUnit] = []
 
-    var isEmpty: Bool { units.isEmpty && extraEpisodes.isEmpty }
+    var isEmpty: Bool { units.isEmpty && extraEpisodes.isEmpty && splitSeasonUnits.isEmpty }
+}
+
+/// One sibling season folder that is a work of its own after a split decision: its files read as season 1 (episode numbers unchanged).
+struct DriveDetailSplitSeasonUnit: Sendable, Equatable {
+    var seasonNumber: Int
+    var folderName: String
+    var folderURL: URL
+    var files: [TitleDetailFile]
 }
 
 /// Discovers subfolder units (and sibling season folders only after at least one unit is found) under a **verified**
@@ -226,28 +291,28 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
         lock.withLock { cache.removeAll() }
     }
 
-    func discoverUnits(
+    /// The series root's parse and listing when the root is verified as this page's series (the key check, else the uncontested-root
+    /// check), shared by the general unit discovery and the split season discovery. Nil when the root cannot be verified or listed.
+    private func verifiedRoot(
         seriesRoot: DriveFolderRef,
         seriesRootName: String,
         seriesRootAncestors: [String],
         seriesTitleKey: String,
-        seriesAlternateTitle: String? = nil,
+        seriesAlternateTitle: String?,
         currentFolder: DriveFolderRef,
         currentFolderEntries: [NetworkShareEntry],
-        seriesMedianEpisodeSeconds: Double?,
-        listing: any DriveBrowserListing,
-        watch: any DriveWatchStateStore
-    ) async -> DriveDetailUnitDiscoveryResult {
-        guard !Task.isCancelled else { return DriveDetailUnitDiscoveryResult() }
+        listing: any DriveBrowserListing
+    ) async -> (rootParsed: ParsedMediaTitle, rootEntries: [NetworkShareEntry], trimmedRoot: String)? {
+        guard !Task.isCancelled else { return nil }
         let trimmedRoot = MediaTitleParser.trimFolderName(seriesRootName)
         guard !trimmedRoot.isEmpty,
               !SeriesFilmRules.isGenericContainerFolderName(trimmedRoot),
               !SeriesFilmRules.isStopContainerFolderName(trimmedRoot),
               MediaTitleParser.weakUnitFolderLabel(trimmedRoot) == nil else {
-            return DriveDetailUnitDiscoveryResult()
+            return nil
         }
         let rootParsed = MediaTitleParser.parse(name: trimmedRoot, isFolder: true, parents: seriesRootAncestors)
-        guard !rootParsed.title.isEmpty else { return DriveDetailUnitDiscoveryResult() }
+        guard !rootParsed.title.isEmpty else { return nil }
 
         // B1: build the page's series keys & base keys to verify the series root the same way Home does.
         var pageKeys = Set<String>()
@@ -265,7 +330,7 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
                 seriesBaseKeys.insert(SeriesFilmRules.baseKey(of: altKey))
             }
         }
-        guard !seriesBaseKeys.isEmpty else { return DriveDetailUnitDiscoveryResult() }
+        guard !seriesBaseKeys.isEmpty else { return nil }
 
         let rootKey = rootParsed.titleKey
         let rootBase = SeriesFilmRules.baseKey(of: rootKey)
@@ -278,9 +343,9 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
         } else if let listed = await listCached(seriesRoot, listing: listing) {
             rootEntries = listed
         } else {
-            return DriveDetailUnitDiscoveryResult()
+            return nil
         }
-        guard !Task.isCancelled else { return DriveDetailUnitDiscoveryResult() }
+        guard !Task.isCancelled else { return nil }
 
         if !isDirectlyVerified {
             let siblingEntries = rootEntries.map {
@@ -292,9 +357,144 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
                 seriesBaseKeys: seriesBaseKeys,
                 rootName: trimmedRoot
             ) else {
-                return DriveDetailUnitDiscoveryResult()
+                return nil
             }
         }
+        return (rootParsed, rootEntries, trimmedRoot)
+    }
+
+    /// Discovers subfolder units of the series root (the general discovery) and, for the seasons whose folder carries a `split`
+    /// decision, those folders as separate groups (`splitSeasonUnits`): the general discovery skips them as seasons.
+    func discoverUnits(
+        seriesRoot: DriveFolderRef,
+        seriesRootName: String,
+        seriesRootAncestors: [String],
+        seriesTitleKey: String,
+        seriesAlternateTitle: String? = nil,
+        currentFolder: DriveFolderRef,
+        currentFolderEntries: [NetworkShareEntry],
+        seriesMedianEpisodeSeconds: Double?,
+        listing: any DriveBrowserListing,
+        watch: any DriveWatchStateStore,
+        splitSeasons: Set<Int> = []
+    ) async -> DriveDetailUnitDiscoveryResult {
+        var result = await discoverGeneralUnits(
+            seriesRoot: seriesRoot, seriesRootName: seriesRootName, seriesRootAncestors: seriesRootAncestors,
+            seriesTitleKey: seriesTitleKey, seriesAlternateTitle: seriesAlternateTitle, currentFolder: currentFolder,
+            currentFolderEntries: currentFolderEntries, seriesMedianEpisodeSeconds: seriesMedianEpisodeSeconds,
+            listing: listing, watch: watch, splitSeasons: splitSeasons)
+        guard !splitSeasons.isEmpty, !Task.isCancelled else { return result }
+        await discoverSplitSeasonUnits(
+            into: &result, splitSeasons: splitSeasons,
+            seriesRoot: seriesRoot, seriesRootName: seriesRootName, seriesRootAncestors: seriesRootAncestors,
+            seriesTitleKey: seriesTitleKey, seriesAlternateTitle: seriesAlternateTitle, currentFolder: currentFolder,
+            currentFolderEntries: currentFolderEntries, listing: listing, watch: watch)
+        return result
+    }
+
+    /// Lists the sibling season folders whose number is a split season (never the folder the page is open in) and reads each as
+    /// season 1 with its watch states. Uses `listIfReady` only, like every other drive discovery.
+    private func discoverSplitSeasonUnits(
+        into result: inout DriveDetailUnitDiscoveryResult,
+        splitSeasons: Set<Int>,
+        seriesRoot: DriveFolderRef,
+        seriesRootName: String,
+        seriesRootAncestors: [String],
+        seriesTitleKey: String,
+        seriesAlternateTitle: String?,
+        currentFolder: DriveFolderRef,
+        currentFolderEntries: [NetworkShareEntry],
+        listing: any DriveBrowserListing,
+        watch: any DriveWatchStateStore
+    ) async {
+        guard let verified = await verifiedRoot(
+            seriesRoot: seriesRoot, seriesRootName: seriesRootName, seriesRootAncestors: seriesRootAncestors,
+            seriesTitleKey: seriesTitleKey, seriesAlternateTitle: seriesAlternateTitle, currentFolder: currentFolder,
+            currentFolderEntries: currentFolderEntries, listing: listing), !Task.isCancelled else { return }
+        struct Pending { var season: Int; var name: String; var url: URL; var videos: [(entry: NetworkShareEntry, stable: MediaSource, folder: DriveFolderRef, parsed: ParsedMediaTitle)] }
+        var folders: [(child: NetworkShareEntry, ref: DriveFolderRef, season: Int)] = []
+        var seenSeasons = Set<Int>()
+        for child in verified.rootEntries.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) where child.kind == .folder {
+            let ref = seriesRoot.child(child)
+            guard ref != currentFolder,
+                  let number = MediaTitleParser.seasonNumber(ofFolderName: MediaTitleParser.trimFolderName(child.name)),
+                  splitSeasons.contains(number), seenSeasons.insert(number).inserted else { continue }
+            folders.append((child, ref, number))
+        }
+        var pending: [Pending] = []
+        var watchPaths: [String] = []
+        for folder in folders.prefix(Self.maximumSeasonFolders) {
+            guard !Task.isCancelled else { return }
+            guard let entries = await listCached(folder.ref, listing: listing), !Task.isCancelled else { continue }
+            let parents = seriesRootAncestors + [seriesRootName, folder.child.name]
+            var videos: [(entry: NetworkShareEntry, stable: MediaSource, folder: DriveFolderRef, parsed: ParsedMediaTitle)] = []
+            for entry in entries where entry.kind == .media && DriveItemKind(entry) == .video {
+                guard let stable = listing.stableSource(for: entry, in: folder.ref) else { continue }
+                videos.append((entry, stable, folder.ref, MediaTitleParser.parse(name: entry.name, isFolder: false, parents: parents)))
+                watchPaths.append(DriveFileIdentity.libraryPath(for: stable))
+            }
+            guard !videos.isEmpty else { continue }
+            pending.append(Pending(season: folder.season, name: folder.child.name, url: folder.child.url, videos: videos))
+        }
+        guard !pending.isEmpty else { return }
+        let states = await watch.watchStates(for: Array(Set(watchPaths)))
+        guard !Task.isCancelled else { return }
+        for unit in pending {
+            let files: [TitleDetailFile] = unit.videos.map { item in
+                let id = DriveTitleDetailSource.fileID(for: item.stable.url)
+                let state = states[DriveFileIdentity.libraryPath(for: item.stable)]
+                let resolution: TitleDetailTechnicalFacts.Resolution? = {
+                    guard let width = state?.videoWidth, let height = state?.videoHeight, width > 0, height > 0 else { return nil }
+                    return .init(width: width, height: height)
+                }()
+                let ext = (item.entry.name as NSString).pathExtension.lowercased()
+                result.entriesByID[id] = item.entry
+                if let size = item.entry.size { result.sizesByID[id] = size }
+                result.stableSourcesByID[id] = item.stable
+                result.foldersByID[id] = item.folder
+                return TitleDetailFile(
+                    id: id, url: item.stable.url, title: FlayerDisplayText.displayName(item.entry.name),
+                    season: 1, seasonEnd: nil, episode: item.parsed.episode, episodeEnd: item.parsed.episodeEnd,
+                    episodeTitle: item.parsed.episodeTitle, isSpecial: false,
+                    duration: state?.duration ?? 0, resumePosition: state?.position ?? 0,
+                    watched: state?.watched ?? false, lastPlayed: state?.lastPlayed,
+                    technical: TitleDetailTechnicalFacts(container: ext.isEmpty ? nil : ext, resolution: resolution,
+                                                         audioTrackCount: state?.audioTrackCount, subtitleTrackCount: state?.subtitleTrackCount,
+                                                         chapterCount: state?.chapterCount),
+                    frameThumbnailFile: item.stable.url)
+            }.sorted(by: TitleDetailLocal.compareEpisodes)
+            result.splitSeasonUnits.append(DriveDetailSplitSeasonUnit(
+                seasonNumber: unit.season, folderName: MediaTitleParser.trimFolderName(unit.name), folderURL: unit.url, files: files))
+        }
+    }
+
+    private func discoverGeneralUnits(
+        seriesRoot: DriveFolderRef,
+        seriesRootName: String,
+        seriesRootAncestors: [String],
+        seriesTitleKey: String,
+        seriesAlternateTitle: String? = nil,
+        currentFolder: DriveFolderRef,
+        currentFolderEntries: [NetworkShareEntry],
+        seriesMedianEpisodeSeconds: Double?,
+        listing: any DriveBrowserListing,
+        watch: any DriveWatchStateStore,
+        splitSeasons: Set<Int>
+    ) async -> DriveDetailUnitDiscoveryResult {
+        guard !Task.isCancelled else { return DriveDetailUnitDiscoveryResult() }
+        guard let verified = await verifiedRoot(
+            seriesRoot: seriesRoot,
+            seriesRootName: seriesRootName,
+            seriesRootAncestors: seriesRootAncestors,
+            seriesTitleKey: seriesTitleKey,
+            seriesAlternateTitle: seriesAlternateTitle,
+            currentFolder: currentFolder,
+            currentFolderEntries: currentFolderEntries,
+            listing: listing
+        ) else { return DriveDetailUnitDiscoveryResult() }
+        let rootParsed = verified.rootParsed
+        let rootEntries = verified.rootEntries
+        guard !Task.isCancelled else { return DriveDetailUnitDiscoveryResult() }
 
         // Partition child folders into real unit candidates (sorted and capped at 12, D2.1 / N-b),
         // specials folders (tracked separately so specials alone never trigger unit/season merging, S1-b),
@@ -320,7 +520,7 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
             } else if isSpecials {
                 rawSpecialsCandidates.append((child, childRef, roleWord))
             }
-            if let seasonNum, !isUnitCandidate {
+            if let seasonNum, !isUnitCandidate, !splitSeasons.contains(seasonNum) {
                 seasonSiblingFolders.append((child, childRef, seasonNum, seasonNum == 0 || isSpecials))
             }
         }
@@ -418,7 +618,8 @@ final class DriveDetailUnitDiscoverer: @unchecked Sendable {
                 container: ext.isEmpty ? nil : ext,
                 resolution: resolution,
                 audioTrackCount: state?.audioTrackCount,
-                subtitleTrackCount: state?.subtitleTrackCount
+                subtitleTrackCount: state?.subtitleTrackCount,
+                chapterCount: state?.chapterCount
             )
             let ep: Int? = {
                 if let e = item.parsed.episode { return e }

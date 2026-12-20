@@ -1,0 +1,73 @@
+import AppKit
+import Foundation
+
+/// Observes macOS volume mount and unmount notifications so Private Cinema can update USB / external drive
+/// availability immediately when a drive is plugged in or ejected — without polling or scanning unregistered `/Volumes`.
+@MainActor
+public final class CinemaVolumeMonitor {
+    public enum Event: Equatable, Sendable {
+        case mounted(URL)
+        case unmounted(URL)
+    }
+
+    private let notificationCenter: NotificationCenter
+    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+    private var handler: (@MainActor (Event) -> Void)?
+
+    public init(notificationCenter: NotificationCenter? = nil) {
+        self.notificationCenter = notificationCenter ?? NSWorkspace.shared.notificationCenter
+    }
+
+    deinit {
+        for token in tokens {
+            notificationCenter.removeObserver(token)
+        }
+    }
+
+    /// Starts observing volume mount and unmount notifications. Calling again replaces the callback without
+    /// duplicating observers.
+    public func start(onEvent: @escaping @MainActor (Event) -> Void) {
+        handler = onEvent
+        guard tokens.isEmpty else { return }
+        let mountToken = notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let url = Self.volumeURL(from: notification) else { return }
+            MainActor.assumeIsolated {
+                self?.handler?(.mounted(url))
+            }
+        }
+        let unmountToken = notificationCenter.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let url = Self.volumeURL(from: notification) else { return }
+            MainActor.assumeIsolated {
+                self?.handler?(.unmounted(url))
+            }
+        }
+        tokens = [mountToken, unmountToken]
+    }
+
+    /// Stops observing volume lifecycle notifications and releases observers.
+    public func stop() {
+        for token in tokens {
+            notificationCenter.removeObserver(token)
+        }
+        tokens.removeAll()
+        handler = nil
+    }
+
+    nonisolated private static func volumeURL(from notification: Notification) -> URL? {
+        if let url = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, url.isFileURL {
+            return url.standardizedFileURL
+        }
+        if let path = notification.userInfo?["NSDevicePath"] as? String, path.hasPrefix("/") {
+            return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        }
+        return nil
+    }
+}

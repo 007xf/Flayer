@@ -36,6 +36,15 @@ public enum RemoteDriveAvailability: Equatable, Sendable {
 
 /// Metadata of the stable drive file used to invalidate cached transcripts when it changes.
 public struct RemoteDriveVersion: Equatable, Sendable {
+    /// Extra cache partition for a local helper. Kept out of the origin's HTTP validators.
+    struct HelperGeneration: Equatable, Sendable {
+        let id: String
+        let current: @Sendable () -> String?
+        var isCurrent: Bool { current() == id }
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    }
+    var helperGeneration: HelperGeneration?
+
     public let size: Int64?
     public let etag: String?
     public let modified: Date?
@@ -97,6 +106,8 @@ public protocol RemoteDriveResolving: Sendable {
     /// Passive resolution: resolves `source` only when the owning drive is already ready, never launching
     /// a helper process or prompting. Returns nil when not owned, not ready, or on any error.
     func resolveIfReady(_ source: MediaSource) async -> MediaSource?
+    /// Same passive readiness contract; preserves typed errors when available.
+    func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource?
 }
 
 public extension RemoteDriveResolving {
@@ -117,6 +128,7 @@ public extension RemoteDriveResolving {
     }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
     func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
+    func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource? { await resolveIfReady(source) }
 }
 
 public extension RemoteDriveResolving {
@@ -186,6 +198,8 @@ public protocol RemoteDriveProvider: Sendable {
     /// Passive resolution: resolves `source` only when already ready without launching helper processes or prompting.
     /// Returns nil when not ready or on any error.
     func resolveIfReady(_ source: MediaSource) async -> MediaSource?
+    /// Same passive readiness contract; preserves typed errors when available.
+    func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource?
     /// The stable, secret-free `MediaSource` that identifies `entry` in the library and caches, built
     /// synchronously without network I/O. Must produce the same identity that `playbackSource(for:)` writes
     /// into playback history.
@@ -223,6 +237,7 @@ public extension RemoteDriveProvider {
     var providerVersion: String? { nil }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
     func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
+    func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource? { await resolveIfReady(source) }
     func stableSource(for entry: NetworkShareEntry) -> MediaSource {
         var source = MediaSource(url: entry.url, kind: .url, title: entry.url.deletingPathExtension().lastPathComponent)
         source.driveID = id
@@ -269,6 +284,53 @@ protocol RemoteDriveSidecarScheduling: Sendable {
 protocol RemoteDriveProviderSidecarScheduling: Sendable {
     func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing
     func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL
+}
+
+/// Opt-in hook for providers whose media API can reject a token before its locally known expiry.
+protocol RemoteDrivePlaybackCredentialRecovering: AnyObject, Sendable {
+    func recoverCredential(for stable: MediaSource, requestURL: URL, rejectedAuthorization: String) async throws
+}
+
+protocol RemoteDrivePlaybackRecoveryRouting: Sendable {
+    func playbackRecovery(for stable: MediaSource) -> RemoteCacheUpstream.Authorizer.Recovery?
+}
+
+extension RemoteDriveRegistry: RemoteDrivePlaybackRecoveryRouting {
+    func playbackRecovery(for stable: MediaSource) -> RemoteCacheUpstream.Authorizer.Recovery? {
+        guard let initial = owner(of: stable.url) as? any RemoteDrivePlaybackCredentialRecovering else { return nil }
+        return { [weak self, weak initial] url, rejected in
+            guard let initial,
+                  let current = self?.owner(of: stable.url) as? any RemoteDrivePlaybackCredentialRecovering,
+                  current === initial else { throw RemoteCacheFetchError.unauthorized }
+            try await current.recoverCredential(for: stable, requestURL: url, rejectedAuthorization: rejected)
+        }
+    }
+}
+
+extension RemoteDriveResolving {
+    /// Response-time check in addition to request-time authorization. A stale registration,
+    /// a changed provider, or a delivery URL cannot identify an original bridge read.
+    func quarkFSReadScope(for stableURL: URL, driveID: String?) -> QuarkFSBridge.ReadScope? {
+        guard driveID == "quarkfs", let registry = self as? RemoteDriveRegistry else { return nil }
+        let revision = registry.resolutionCacheRevision
+        return { [weak registry] url in
+            guard url == stableURL, let registry,
+                  let owner = registry.owner(of: url) as? WebDAVDriveProvider,
+                  owner.id == "quarkfs", owner.verifiesQuarkFSReads else { return false }
+            return registry.resolutionCacheRevision == revision
+        }
+    }
+
+    func byteCacheAuthorizer(for stable: MediaSource, driveID: String?, hadAuthorization: Bool) -> RemoteCacheUpstream.Authorizer {
+        let recovery = (self as? any RemoteDrivePlaybackRecoveryRouting)?.playbackRecovery(for: stable)
+        let scope = hadAuthorization ? quarkFSReadScope(for: stable.url, driveID: driveID) : nil
+        return .init(onUnauthorized: recovery, quarkFSReadScope: scope) { url in
+            let candidate = MediaSource(url: url, kind: .url)
+            let updated = try self.reauthorize(candidate, for: stable, driveID: driveID,
+                                                required: true, hadAuthorization: hadAuthorization)
+            return updated.headers.first { $0.key.lowercased() == "authorization" }?.value
+        }
+    }
 }
 
 protocol RemoteDriveRetryPolicyProviding: Sendable {
@@ -414,6 +476,11 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
     public func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
         guard let provider = owner(of: folder.url) else { return nil }
         return await provider.listIfReady(folder)
+    }
+
+    public func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource? {
+        guard let provider = owner(of: source.url) else { return nil }
+        return try await provider.resolveForPreviewIfReady(source)
     }
 
     public func resolveIfReady(_ source: MediaSource) async -> MediaSource? {

@@ -30,7 +30,7 @@ public struct MediaServerKeychainStore: MediaServerTokenStoring {
 /// header, never in a URL. Errors carry no URL or response text.
 public actor MediaServerClient {
     public static let clientName = "Flayer"
-    public static let clientVersion = "0.6.2"
+    public static let clientVersion = "0.7.0"
     public static let deviceName = "Mac"
     static let jsonLimit = 8 * 1024 * 1024
     static let imageLimit = 4 * 1024 * 1024
@@ -217,10 +217,23 @@ public actor MediaServerClient {
     }
 
     func plan(item: MediaServerItemRef, info: MediaServerPlaybackInfo, token: String) throws -> MediaServerPlaybackPlan {
-        guard let source = info.mediaSources.first(where: { MediaServerAccount.isSafeIdentifier($0.id) }) else {
+        let candidates = info.mediaSources.filter { MediaServerAccount.isSafeIdentifier($0.id) }
+        guard !candidates.isEmpty else {
             throw FlayerError(category: .unsupportedFormat, message: FL("媒体服务器没有返回可播放的版本"))
         }
         let session = info.playSessionID.flatMap { MediaServerAccount.isSafeIdentifier($0) ? $0 : nil }
+        // Preserve server order within a delivery method. Prefer original quality to transcoding.
+        let order = candidates.filter(\.supportsDirectPlay)
+            + candidates.filter { !$0.supportsDirectPlay && $0.supportsDirectStream }
+            + candidates.filter { !$0.supportsDirectPlay && !$0.supportsDirectStream }
+        for source in order {
+            if let result = try plan(item: item, source: source, session: session, token: token) { return result }
+        }
+        throw FlayerError(category: .unsupportedFormat, message: FL("媒体服务器无法为此媒体提供可播放的流"))
+    }
+
+    private func plan(item: MediaServerItemRef, source: MediaServerMediaSource, session: String?,
+                      token: String) throws -> MediaServerPlaybackPlan? {
         let streamURL: URL
         var headers: [String: String] = [:]
         let method: MediaServerPlaybackPlan.Method
@@ -243,9 +256,7 @@ public actor MediaServerClient {
             method = .transcode
             streamURL = sanitized
             headers = mediaHeaders(token: token)
-        } else {
-            throw FlayerError(category: .unsupportedFormat, message: FL("媒体服务器无法为此媒体提供可播放的流"))
-        }
+        } else { return nil }
         let subtitles = source.mediaStreams.compactMap { stream -> MediaServerSubtitleStream? in
             guard stream.type == "Subtitle", stream.index >= 0,
                   stream.isExternal || stream.deliveryMethod?.caseInsensitiveCompare("External") == .orderedSame,

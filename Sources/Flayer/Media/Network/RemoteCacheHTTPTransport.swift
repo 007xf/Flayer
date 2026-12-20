@@ -19,16 +19,28 @@ struct RemoteCacheUpstream: Sendable, Equatable {
     /// Re-verifies the destination and returns the `Authorization` header value (or nil for an
     /// anonymous request) immediately before each same-origin hop. Compared by reference identity.
     struct Authorizer: Sendable, Equatable {
+        // Only opt-in providers receive their own rejected request credential. Never persisted or logged.
+        typealias Recovery = @Sendable (_ requestURL: URL, _ rejectedAuthorization: String) async throws -> Void
         private final class Box: Sendable {
             let run: @Sendable (URL) throws -> String?
-            init(_ run: @escaping @Sendable (URL) throws -> String?) { self.run = run }
+            let onUnauthorized: Recovery?
+            init(_ run: @escaping @Sendable (URL) throws -> String?, onUnauthorized: Recovery?) {
+                self.run = run
+                self.onUnauthorized = onUnauthorized
+            }
         }
 
         private let box: Box
 
-        init(_ run: @escaping @Sendable (URL) throws -> String?) {
-            box = Box(run)
+        let quarkFSReadScope: QuarkFSBridge.ReadScope?
+
+        init(onUnauthorized: Recovery? = nil, quarkFSReadScope: QuarkFSBridge.ReadScope? = nil,
+             _ run: @escaping @Sendable (URL) throws -> String?) {
+            self.quarkFSReadScope = quarkFSReadScope
+            box = Box(run, onUnauthorized: onUnauthorized)
         }
+
+        var onUnauthorized: Recovery? { box.onUnauthorized }
 
         func callAsFunction(_ url: URL) throws -> String? {
             try box.run(url)
@@ -60,7 +72,7 @@ struct RemoteCacheUpstream: Sendable, Equatable {
 
 enum RemoteCacheFetchError: Error, Equatable {
     case upstream, timedOut, unauthorized, invalidResponse, redirectRefused, changed, endedEarly
-    case refreshFailed, nonNetwork
+    case refreshFailed, nonNetwork, quarkFSReadRefused
 }
 
 /// Links an in-flight upstream attempt with its `RemoteCacheHostScheduler.Permit` and `Body`
@@ -157,6 +169,13 @@ struct RemoteCacheHTTPExchange: Sendable {
     let next: @Sendable () async throws -> Data?
     let cancel: @Sendable () -> Void
     let setSuspended: @Sendable (Bool) -> Void
+    // Set by dispatch only on an authenticated 401 from the permitted origin.
+    // The fetcher invokes it only before its single normal renewal + replay.
+    var recoverUnauthorizedRequest: (@Sendable () async throws -> Void)? = nil
+    // Set only for the actual first-hop authenticated GET, never for redirects or a bare status.
+    var quarkFSReadRefused = false
+    // Set only for a verified first-hop playback GET. Never carry an origin's trust over a redirect.
+    var quarkFSOriginRead = false
 
     init(response: HTTPURLResponse,
          next: @escaping @Sendable () async throws -> Data?,
@@ -333,7 +352,9 @@ struct RemoteCacheHTTPTransport: Sendable {
             let target = current
             let exchange = try await dispatch(to: target, proxy: upstream.proxy, priority: priority,
                                               playerReader: playerReader, firstByteToken: firstByteToken,
-                                              requestHandle: requestHandle) {
+                                              requestHandle: requestHandle,
+                                              quarkFSReadScope: hop == 0 && priority == .player ? upstream.authorize?.quarkFSReadScope : nil,
+                                              onUnauthorized: Self.sameOrigin(origin, target) ? upstream.authorize?.onUnauthorized : nil) {
                 try Task.checkCancellation()
                 var request = URLRequest(url: target)
                 request.httpMethod = method
@@ -384,8 +405,11 @@ struct RemoteCacheHTTPTransport: Sendable {
     private func dispatch(to target: URL, proxy: RemoteCacheUpstream.Proxy, priority: RemoteCachePriority,
                           playerReader: UUID?, firstByteToken: UUID?,
                           requestHandle: RemoteCacheRequestHandle?,
+                          quarkFSReadScope: QuarkFSBridge.ReadScope?,
+                          onUnauthorized: RemoteCacheUpstream.Authorizer.Recovery?,
                           makeRequest: () throws -> URLRequest) async throws -> RemoteCacheHTTPExchange {
         let send: () async throws -> RemoteCacheHTTPExchange
+        let request: URLRequest
         switch sender {
         case .live(let pool):
             guard let origin = RemoteCacheHostScheduler.originKey(for: target) else { throw RemoteCacheFetchError.nonNetwork }
@@ -395,12 +419,11 @@ struct RemoteCacheHTTPTransport: Sendable {
                 playerReader: playerReader,
                 firstByteToken: firstByteToken,
                 preemptionKind: requestHandle?.kind,
-                onPreempt: requestHandle.map { handle in { handle.preempt() } }
+                onPreempt: requestHandle.map { handle in { @Sendable in handle.preempt() } }
             )
             if let requestHandle, !requestHandle.attach(permit: permit) {
                 throw CancellationError()
             }
-            let request: URLRequest
             do { request = try makeRequest() }
             catch {
                 requestHandle?.detachHop()
@@ -410,10 +433,32 @@ struct RemoteCacheHTTPTransport: Sendable {
             send = { try await pool.send(request, proxy: proxy.resolvedURL, priority: priority,
                                          permit: permit, requestHandle: requestHandle) }
         case .injected(let handler):
-            let request = try makeRequest()
+            request = try makeRequest()
             send = { try await handler(request, proxy) }
         }
-        do { return try await send() }
+        do {
+            var exchange = try await send()
+            if exchange.response.statusCode == 403, let quarkFSReadScope,
+               exchange.response.url == target, QuarkFSBridge.readRefusal(for: request, status: 403) != nil,
+               quarkFSReadScope(target) {
+                exchange.quarkFSReadRefused = true
+            }
+            if let quarkFSReadScope, request.httpMethod == "GET",
+               exchange.response.url == target, target.scheme == "http", target.host == "127.0.0.1",
+               [200, 206, 503].contains(exchange.response.statusCode),
+               let port = target.port, (1...65535).contains(port), target.user == nil, target.password == nil,
+               let auth = request.value(forHTTPHeaderField: "Authorization"), auth.hasPrefix("Basic "), auth.count > 6,
+               quarkFSReadScope(target) {
+                exchange.quarkFSOriginRead = true
+            }
+            if exchange.response.statusCode == 401, let onUnauthorized,
+               let issued = request.value(forHTTPHeaderField: "Authorization") {
+                // Use the credential on this physical request, not the earlier resolution or
+                // the manager's current token: either may have changed while this request was in flight.
+                exchange.recoverUnauthorizedRequest = { try await onUnauthorized(target, issued) }
+            }
+            return exchange
+        }
         catch is CancellationError { throw CancellationError() }
         catch let error as RemoteCacheFetchError { throw error }
         catch { throw Self.classifyTransportError(error) }

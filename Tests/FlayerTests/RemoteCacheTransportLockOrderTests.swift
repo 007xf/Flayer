@@ -33,8 +33,9 @@ private final class ParkingServer: @unchecked Sendable {
         // other loopback fixtures use), starting at a per-process offset and moving on when a port is taken.
         let start = 20_000 + Int(UInt32(truncatingIfNeeded: getpid()) &* 37 % 20_000) + Int.random(in: 0..<2_000)
         var chosen: UInt16 = 0
-        for attempt in 0..<400 {
-            let candidate = UInt16(20_000 + (start - 20_000 + attempt * 7) % 28_000)
+        let fixed = SyntheticFixturePorts.fixedTransportPorts
+        for attempt in 0..<(fixed ? 64 : 400) {
+            let candidate = fixed ? UInt16(24_360 + attempt) : UInt16(20_000 + (start - 20_000 + attempt * 7) % 28_000)
             var address = sockaddr_in()
             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             address.sin_family = sa_family_t(AF_INET)

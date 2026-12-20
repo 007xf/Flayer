@@ -183,7 +183,8 @@ enum MediaTitleParserAudio061 {
         var viaDash = false
     }
 
-    private static let mediaExtensions: Set<String> = [
+    /// Frozen filename suffixes shared by title parsing; not the list of playable or audio formats.
+    static let mediaExtensions: Set<String> = [
         "mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "rmvb", "rm",
         "3gp", "ogv", "vob", "iso", "divx", "asf", "mka", "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "strm"
     ]
@@ -1459,7 +1460,7 @@ enum MediaTitleParserAudio061 {
     private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
     private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
     private static let crcRegex = rx(#"^(?=.*[A-F])(?=.*\d)[0-9A-F]{8}$"#, [])
-    private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*)$"#)
+    private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*+)$"#)
     private static let seasonOnlyRegex = rx(#"^(?:s|season)(\d{1,2})$"#)
     private static let seasonRangeRegex = rx(#"^s(\d{1,2})-s?(\d{1,2})$"#)
     private static let crossRegex = rx(#"^(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?$"#)

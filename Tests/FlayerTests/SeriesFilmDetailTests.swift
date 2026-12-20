@@ -770,14 +770,14 @@ struct SeriesFilmDetailTests {
         #expect(rows[0].caption == "2017 · 135 分钟")
         #expect(rows[0].isWatched == true && rows[0].isSelected == false)
         #expect(rows[0].accessibilityLabel == "星环战记 Ⅰ 起源，2017 年，135 分钟，已看完，按时长归类")
-        #expect(TitleDetailPlacementFormat.tooltip(for: rows[0].placementNote!) == "这个文件在「第 1 季」文件夹里，但长 135 分钟，远超本季每集的 24 分钟，所以归为剧场版。")
+        #expect(TitleDetailPlacementFormat.tooltip(for: rows[0].placementNote!) == "这个文件在“第 1 季”文件夹里，但长 135 分钟，远超本季每集的 24 分钟，所以归为剧场版。")
 
         #expect(rows[1].isSelected == true && rows[1].isResumable == true)
         #expect(rows[1].accessibilityLabel == "复活的星环，2019 年，112 分钟，剩余 46 分钟")
 
         #expect(rows[2].isUnmatched == true && rows[2].title == "剧场版 Ⅴ · 归途" && rows[2].hasManualPlacement == true)
         #expect(rows[2].accessibilityLabel == "剧场版 Ⅴ · 归途，98 分钟，手动归类，未匹配")
-        #expect(TitleDetailPlacementFormat.tooltip(for: .manual) == "你手动把它归到了这里。可以在菜单里「恢复自动判断」。")
+        #expect(TitleDetailPlacementFormat.tooltip(for: .manual) == "你手动把它归到了这里。可以在菜单里“恢复自动判断”。")
 
         // Row menu sections
         let epMenu = TitleDetailRowMenu.PlacementSection.forEpisodeRow(groupID: .numbered(1), hasManualPlacement: false, isDrive: false)
@@ -796,9 +796,9 @@ struct SeriesFilmDetailTests {
             items: [filmItem], resumeItem: filmItem, lastPlayed: Self.epoch, progress: 0,
             isFinished: false, isUnfinished: false, remainingSeconds: nil, caption: .year(2020), canReveal: false
         )
-        let withAdd = HomeTitleAction.groups(for: standaloneFilm, hasUserPoster: false, canAddToSeries: true)
+        let withAdd = HomeTitleAction.groups(for: standaloneFilm, isLocked: false, canAddToSeries: true)
         #expect(withAdd.flatMap { $0 }.contains(.addToSeries))
-        let withoutAdd = HomeTitleAction.groups(for: standaloneFilm, hasUserPoster: false, canAddToSeries: false)
+        let withoutAdd = HomeTitleAction.groups(for: standaloneFilm, isLocked: false, canAddToSeries: false)
         #expect(!withoutAdd.flatMap { $0 }.contains(.addToSeries))
     }
 
@@ -1115,10 +1115,17 @@ struct SeriesFilmDetailTests {
         let expires = Date().addingTimeInterval(TitleDetailCache.lifetime)
         store.detailCache.write(try JSONEncoder().encode(TitleDetailCache.Entry(value: tvNoS0, expiresAt: expires)),
                                 key: "tv/555/\(lang)", extension: "json", generation: store.currentGeneration)
+        // run() legitimately preloads the selected first season. Seed that unrelated result locally,
+        // but deliberately do NOT seed season 0: an incorrect specials fetch must still hit the stub.
+        let selectedSeason = TMDBSeasonDetails(seasonNumber: 1, name: "第 1 季", overview: nil,
+                                               airDate: "2006-04-06", poster: nil, episodes: [])
+        store.detailCache.write(try JSONEncoder().encode(TitleDetailCache.Entry(value: selectedSeason, expiresAt: expires)),
+                                key: "tv/555/\(lang)/season/1", extension: "json", generation: store.currentGeneration)
         let modelNoS0 = TitleDetailModel(title: seriesTitle, home: home)
         await modelNoS0.run()
         modelNoS0.ensureSeason0Loaded()
         await modelNoS0.seasonLoadTasks[0]?.value
+        await modelNoS0.seasonLoadTasks[1]?.value
         #expect(modelNoS0.completedSeasonLoads.contains(0))
         #expect(transport.recordedURLs.isEmpty, "absent Season 0 must not even hit the network")
         modelNoS0.stop()

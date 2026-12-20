@@ -5,7 +5,9 @@ import SwiftUI
 @MainActor
 enum FlayerUtilityWindows {
     private static var windows: [String: NSWindow] = [:]
+    private static var closeObservers: [String: NSObjectProtocol] = [:]
     static var visibleTestIdentifiers: [String] { windows.filter { $0.value.isVisible }.keys.sorted() }
+    static var activeCloseObserverCount: Int { closeObservers.count }
 
     /// The style of a utility window: a transparent title bar over the content (the panel draws its own title).
     static let windowStyle: NSWindow.StyleMask = [.titled, .closable, .resizable, .fullSizeContentView]
@@ -40,6 +42,20 @@ enum FlayerUtilityWindows {
     /// The open window of a panel, nil when it is not open.
     static func window(id: String) -> NSWindow? { windows[id] }
 
+    /// Closes the window of `id` (its `willClose` clears the entry); nothing happens when it is not open.
+    static func close(id: String) { windows[id]?.close() }
+
+    /// The ids of the local-tool windows whose own switch, or the master switch above it, is off in `p`.
+    static func localToolWindows(disabledIn p: FlayerPreferences) -> [String] {
+        [(FlayerLocalFeature.subtitleSync, "subtitle-sync"), (.smartPlaylists, "smart-playlists"), (.episodePatterns, "episode-patterns")]
+            .filter { !p.allowsLocal($0.0) }.map(\.1)
+    }
+
+    /// Closes the windows of the tools `p` no longer allows (the online subtitle panel has no switch and stays).
+    static func closeLocalTools(disabledIn p: FlayerPreferences) {
+        for id in localToolWindows(disabledIn: p) { close(id: id) }
+    }
+
     /// The height a window has after content appeared in it (the step list, a status): never smaller than it is, as tall as the content
     /// needs, never taller than 92 % of the screen's visible height (a window the person made taller than that stays as it is).
     static func grownHeight(current: CGFloat, needed: CGFloat?, visibleHeight: CGFloat) -> CGFloat {
@@ -66,6 +82,7 @@ enum FlayerUtilityWindows {
 
     static func present<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize? = nil,
                                        sizingOptions: NSHostingSizingOptions? = nil, parent: NSWindow?,
+                                       onClose: (@MainActor () -> Void)? = nil,
                                        @ViewBuilder content: () -> Content) {
         if let window = windows[id] { window.makeKeyAndOrderFront(nil); return }
         let screenHeight = ((parent?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) * 0.92
@@ -89,8 +106,17 @@ enum FlayerUtilityWindows {
             window.center()
         }
         windows[id] = window
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
-            MainActor.assumeIsolated { windows[id] = nil }
+        if let previous = closeObservers.removeValue(forKey: id) {
+            NotificationCenter.default.removeObserver(previous)
+        }
+        closeObservers[id] = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                if let token = closeObservers.removeValue(forKey: id) {
+                    NotificationCenter.default.removeObserver(token)
+                }
+                windows[id] = nil
+                onClose?()
+            }
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -102,6 +128,22 @@ enum FlayerUtilityWindows {
     return url
 }
 
+/// The local file the player is playing, with the generation of that playback: the identity a long job (a search, an analysis) is
+/// tied to. A file URL alone is not a playback identity; the generation tells a reopened file from the one the job began with.
+struct LocalMediaTarget: Equatable {
+    let url: URL
+    let generation: UInt64
+
+    /// The playback in a loading or ready item whose original source is an existing local file; nil otherwise.
+    @MainActor static func current(_ session: FlayerSession) -> LocalMediaTarget? {
+        let player = session.controller
+        guard player.item.stage == .loading || player.item.stage == .ready,
+              let source = player.originalSource, source.isLocalFile,
+              let url = currentLocalMedia(session), url.standardizedFileURL == source.url.standardizedFileURL else { return nil }
+        return LocalMediaTarget(url: url, generation: player.generation)
+    }
+}
+
 private func cacheFolder(_ name: String) -> URL {
     if let root = FlayerUITestEnvironment.rootURL {
         let folder = root.appendingPathComponent("05 面板缓存/" + name, isDirectory: true)  // l10n-ignore
@@ -111,11 +153,6 @@ private func cacheFolder(_ name: String) -> URL {
     let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("Flayer/\(name)", isDirectory: true)
     try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
     return base
-}
-
-private func safeFileName(_ text: String) -> String {
-    let cleaned = text.replacingOccurrences(of: "[/:\\\\\\u{0}]", with: "_", options: .regularExpression)
-    return String(cleaned.prefix(120))
 }
 
 // MARK: - Field rows of the utility panels
@@ -156,27 +193,134 @@ struct PanelFieldRow: View {
 
 // MARK: - Online subtitles (OpenSubtitles)
 
+/// The writing a person looks for: the search asks the service for the language codes of one script.
+enum OnlineSubtitleScript: String, CaseIterable {
+    case simplified, traditional, both, all
+}
+
+/// The pure rules of the online subtitle panel: language codes, names, empty-result texts, network error texts.
+enum OnlineSubtitleRules {
+    /// The key of the remembered script (a panel choice, not a setting: it is not exported).
+    static let scriptDefaultsKey = "flayer.onlineSubtitles.script"
+    static let defaultScript = OnlineSubtitleScript.both
+
+    /// The language codes the search asks for; an empty list does not filter.
+    static func codes(_ script: OnlineSubtitleScript) -> [String] {
+        switch script {
+        case .simplified: ["zh-Hans"]
+        case .traditional: ["zh-Hant"]
+        case .both: ["zh"]
+        case .all: []
+        }
+    }
+
+    static var scriptItems: [(OnlineSubtitleScript, String)] {
+        [(.simplified, FL("简体")), (.traditional, FL("繁体")), (.both, FL("简繁")), (.all, FL("全部语言"))]
+    }
+
+    /// What VoiceOver says for a script.
+    static func spokenName(_ script: OnlineSubtitleScript) -> String {
+        switch script {
+        case .simplified: FL("简体中文")
+        case .traditional: FL("繁体中文")
+        case .both: FL("简体和繁体中文")
+        case .all: FL("全部语言")
+        }
+    }
+
+    /// The name of a result's language: the two Chinese scripts by their own names, any other code by the system's name in `locale`,
+    /// the code itself when the system has none.
+    static func languageName(_ code: String, locale: Locale = Locale(identifier: FlayerL10n.current.rawValue)) -> String {
+        switch code.lowercased() {
+        case "zh-cn": return FL("简体中文")
+        case "zh-tw": return FL("繁体中文")
+        case "zh": return FL("中文")
+        default:
+            guard let name = locale.localizedString(forLanguageCode: code), !name.isEmpty else { return code }
+            return name
+        }
+    }
+
+    /// The status text of a search that found nothing.
+    static func emptyMessage(_ script: OnlineSubtitleScript) -> String {
+        switch script {
+        case .simplified: FL("没有找到简体中文字幕。可以改选“简繁”或“全部语言”再搜索。")
+        case .traditional: FL("没有找到繁体中文字幕。可以改选“简繁”或“全部语言”再搜索。")
+        case .both: FL("没有找到中文字幕。可以改选“全部语言”再搜索。")
+        case .all: FL("没有找到匹配的字幕")
+        }
+    }
+
+    /// The text of a network error: nil for any other error, which keeps its own description.
+    static func networkMessage(_ error: Error) -> String? {
+        guard let error = error as? URLError else { return nil }
+        switch error.code {
+        case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .dataNotAllowed: return FL("当前无法连接网络。")
+        case .timedOut: return FL("连接 OpenSubtitles 超时，请稍后重试。")
+        default: return nil
+        }
+    }
+
+    /// The reason shown after 搜索失败：/下载失败：.
+    static func failureReason(_ error: Error) -> String { networkMessage(error) ?? error.localizedDescription }
+}
+
 @MainActor
-private final class OnlineSubtitleState: ObservableObject {
+final class OnlineSubtitleState: ObservableObject {
+    // Captured when the user invokes a search. A file URL alone is not a playback identity:
+    // reopening A after B (or after Stop) must never revive results from the previous A.
+    struct Target: Equatable {
+        let url: URL
+        let generation: UInt64
+        let cacheGeneration: UUID?
+    }
+
+    private var resultsFor: Target?
+    private var searchID: UUID?
+    private var downloadID: UUID?
+    private var searchTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
+
     @Published var apiKey = ""
     @Published var hasKey = false
-    @Published var languages = "zh-cn,zh-tw,en"
+    @Published var hasToken = false
+    /// The script of the search (remembered in `defaults` when there are any).
+    @Published var script: OnlineSubtitleScript = OnlineSubtitleRules.defaultScript {
+        didSet { if script != oldValue { defaults?.set(script.rawValue, forKey: OnlineSubtitleRules.scriptDefaultsKey) } }
+    }
     @Published var searching = false
     @Published var hits: [OnlineSubtitleHit] = []
     @Published var message: String?
     @Published var downloading: String?
+    /// What the 当前文件 row shows instead of the playing file (a snapshot only).
+    private(set) var currentFileOverride: String?
     private let store = TranslationCredentialStore(service: "org.flayer.subtitles")
     private let account = OpenSubtitlesRESTConfiguration().apiKeyAccount
+    private let tokenAccount = OpenSubtitlesRESTConfiguration().tokenAccount
+    private let defaults: UserDefaults?
+    /// What a finished search tells VoiceOver (a seam: the default posts the announcement).
+    var announce: (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
 
-    init(snapshot: FlayerOnlineSubtitleSnapshot? = nil) {
-        guard let snapshot else { return }
-        hasKey = snapshot.hasKey; hits = snapshot.hits; message = snapshot.message
-        searching = snapshot.searching; downloading = snapshot.downloading
+    /// A snapshot supplies the whole state and nothing is read from or written to `defaults`.
+    init(snapshot: FlayerOnlineSubtitleSnapshot? = nil, defaults: UserDefaults? = .standard) {
+        if let snapshot {
+            self.defaults = nil
+            hasKey = snapshot.hasKey; hasToken = snapshot.hasToken; script = snapshot.script
+            hits = snapshot.hits; message = snapshot.message
+            searching = snapshot.searching; downloading = snapshot.downloading
+            currentFileOverride = snapshot.currentFile
+            return
+        }
+        self.defaults = defaults
+        if let raw = defaults?.string(forKey: OnlineSubtitleRules.scriptDefaultsKey), let saved = OnlineSubtitleScript(rawValue: raw) { script = saved }
     }
 
     func refreshKey() {
-        guard !FlayerUITestEnvironment.requested else { hasKey = false; message = FL("GUI 验收使用隔离数据，尚未配置真实服务凭据"); return }
+        guard !FlayerUITestEnvironment.requested else {
+            hasKey = false; hasToken = false; message = FL("GUI 验收使用隔离数据，尚未配置真实服务凭据"); return
+        }
         hasKey = store.hasToken(for: account)
+        hasToken = tokenAccount.map { store.hasToken(for: $0) } ?? false
     }
 
     func client() throws -> OpenSubtitlesRESTClient {
@@ -193,41 +337,125 @@ private final class OnlineSubtitleState: ObservableObject {
         } catch { message = FL("保存失败：\(error.localizedDescription)") }
     }
 
+    private func target(_ session: FlayerSession) -> Target? {
+        guard let media = LocalMediaTarget.current(session) else { return nil }
+        return Target(url: media.url, generation: media.generation, cacheGeneration: FlayerSubtitleCaches.application.downloadGeneration)
+    }
+
     func search(_ session: FlayerSession) {
-        guard let media = currentLocalMedia(session) else { message = FL("请先播放一个本地视频文件"); return }
+        guard let media = target(session) else { message = FL("请先播放一个本地视频文件"); return }
+        search(for: media, current: { self.target(session) }, using: { url, codes in
+            try await self.client().search(mediaURL: url, languages: codes)
+        })
+    }
+
+    @discardableResult
+    func search(for target: Target, current: @escaping @MainActor () -> Target?,
+                using fetch: @escaping @MainActor (URL, [String]) async throws -> [OnlineSubtitleHit]) -> Task<Void, Never> {
+        searchTask?.cancel(); downloadTask?.cancel(); downloadTask = nil
+        let id = UUID()
+        searchID = id; downloadID = nil; downloading = nil; resultsFor = nil
         searching = true; message = nil; hits = []
-        let codes = languages.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
-        Task { @MainActor in
-            defer { searching = false }
+        let chosen = script
+        let codes = OnlineSubtitleRules.codes(chosen)
+        let task = Task { @MainActor in
+            defer { if searchID == id { searching = false; searchTask = nil } }
+            guard !Task.isCancelled, searchID == id, current() == target else { return }
             do {
-                hits = try await client().search(mediaURL: media, languages: codes)
-                if hits.isEmpty { message = FL("没有找到匹配的字幕") }
+                let found = try await fetch(target.url, codes)
+                guard !Task.isCancelled, searchID == id, current() == target else { return }
+                hits = found; resultsFor = target
+                if found.isEmpty {
+                    message = OnlineSubtitleRules.emptyMessage(chosen)
+                    announce(OnlineSubtitleRules.emptyMessage(chosen))
+                } else {
+                    announce(FL("找到 \(found.count) 条字幕"))
+                }
+            } catch is CancellationError {
             } catch {
-                message = FL("搜索失败：\(error.localizedDescription)")
+                guard !Task.isCancelled, searchID == id, current() == target else { return }
+                message = FL("搜索失败：\(OnlineSubtitleRules.failureReason(error))")
             }
         }
+        searchTask = task
+        return task
+    }
+
+    /// Stops the search that is going: its result never shows, the results list is emptied and (unless `silently`) the status says so.
+    func cancelSearch(silently: Bool = false) {
+        searchTask?.cancel(); searchTask = nil
+        searchID = nil; searching = false; hits = []; resultsFor = nil
+        if !silently { message = FL("已取消搜索") }
+    }
+
+    /// Stops the download that is going: nothing is written or loaded, the results stay and (unless `silently`) the status says so.
+    func cancelDownload(silently: Bool = false) {
+        downloadTask?.cancel(); downloadTask = nil
+        downloadID = nil; downloading = nil
+        if !silently { message = FL("已取消下载") }
+    }
+
+    static func cacheFileName(_ target: Target, hit: OnlineSubtitleHit) -> String {
+        let base = target.url.deletingPathExtension().lastPathComponent + "." + hit.language
+        let ext = hit.format.isEmpty ? "srt" : hit.format.lowercased()
+        return WebDAVClient.safeFileName(base + "." + ext)
     }
 
     func download(_ hit: OnlineSubtitleHit, session: FlayerSession) {
-        downloading = hit.id
-        Task { @MainActor in
-            defer { downloading = nil }
+        download(hit, current: { self.target(session) }, fetch: { try await self.client().download($0) },
+                 persist: { data, target in
+                    let url = cacheFolder("OnlineSubtitles").appendingPathComponent(Self.cacheFileName(target, hit: hit))
+                    try data.write(to: url, options: .atomic)
+                    return url
+                 }, attach: { url, generation in
+                    try await session.controller.addExternalTrack(url, kind: .subtitle, expectedGeneration: generation)
+                 }, didAttach: {
+                    session.ui.showOSD(FL("已加载字幕：\(hit.language)"), symbol: "captions.bubble")
+                 })
+    }
+
+    @discardableResult
+    func download(_ hit: OnlineSubtitleHit, current: @escaping @MainActor () -> Target?,
+                  fetch: @escaping @MainActor (OnlineSubtitleHit) async throws -> Data,
+                  persist: @escaping @MainActor (Data, Target) throws -> URL,
+                  attach: @escaping @MainActor (URL, UInt64) async throws -> UInt64,
+                  didAttach: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        guard let target = resultsFor, current() == target else {
+            hits = []; resultsFor = nil; return nil
+        }
+        guard hits.contains(hit), downloading == nil else { return nil }
+        let id = UUID()
+        downloadID = id; downloading = hit.id
+        let task = Task { @MainActor in
+            defer { if downloadID == id { downloading = nil; downloadTask = nil } }
+            @MainActor func isCurrent() -> Bool { !Task.isCancelled && downloadID == id && current() == target }
+            guard isCurrent() else { return }
             do {
-                let data = try await client().download(hit)
-                let base = (currentLocalMedia(session)?.deletingPathExtension().lastPathComponent ?? "subtitle") + "." + hit.language
-                let ext = hit.format.isEmpty ? "srt" : hit.format.lowercased()
-                let url = cacheFolder("OnlineSubtitles").appendingPathComponent(safeFileName(base) + "." + ext)
-                try data.write(to: url, options: .atomic)
-                try await session.controller.addExternalTrack(url, kind: .subtitle)
-                session.ui.showOSD(FL("已加载字幕：\(hit.language)"), symbol: "captions.bubble")
+                let data = try await fetch(hit)
+                // No suspension between this check and naming/writing. Never derive the
+                // destination from the player state after a provider request has returned.
+                guard isCurrent() else { return }
+                let url = try persist(data, target)
+                guard isCurrent() else { return }
+                // The AV -> mpv transition for an external subtitle legally reopens this
+                // same media. Only the generation attested by the player may publish success.
+                let committed = try await attach(url, target.generation)
+                let installed = Target(url: target.url, generation: committed, cacheGeneration: target.cacheGeneration)
+                guard !Task.isCancelled, downloadID == id, current() == installed else { return }
+                // An attested carrier reopen need not force a second search to choose
+                // another subtitle from this same result batch.
+                resultsFor = installed
+                didAttach()
                 message = FL("已加载 \(hit.fileName)")
             } catch is CancellationError {
-                // Another video opened (or the player closed) before the subtitle could be added.
             } catch let error as FlayerError where error.category == .cancelled {
             } catch {
-                message = FL("下载失败：\(error.localizedDescription)")
+                guard isCurrent() else { return }
+                message = FL("下载失败：\(OnlineSubtitleRules.failureReason(error))")
             }
         }
+        downloadTask = task
+        return task
     }
 }
 
@@ -238,6 +466,10 @@ struct FlayerOnlineSubtitleSnapshot {
     var message: String?
     var searching = false
     var downloading: String?
+    var script = OnlineSubtitleScript.both
+    var hasToken = false
+    /// The name the 当前文件 row shows instead of the file that plays (the render surfaces).
+    var currentFile: String?
 }
 
 struct FlayerOnlineSubtitlePanel: View {
@@ -261,7 +493,7 @@ struct FlayerOnlineSubtitlePanel: View {
     }
 
     var body: some View {
-        let column = PanelFieldRow.column(for: ["API Key", FL("语言代码")], textScale: textScale)
+        let column = PanelFieldRow.column(for: ["API Key"], textScale: textScale)
         UtilityPanelPage(title: FL("在线字幕"), status: state.message) {
             Section(FL("OpenSubtitles 账号")) {
                 if state.hasKey {
@@ -275,34 +507,107 @@ struct FlayerOnlineSubtitlePanel: View {
                     PanelFieldRow(label: "API Key", column: column, placeholder: FL("在 opensubtitles.com 免费申请后粘贴"), text: $state.apiKey, isSecure: true,
                                     trailing: AnyView(SettingsButton(FL("保存")) { state.saveKey(state.apiKey) }.disabled(state.apiKey.isEmpty)))
                 }
+                LabeledContent(FL("登录令牌")) {
+                    HStack(spacing: FlayerSpace.md) {
+                        if state.hasToken {
+                            Label(FL("已保存"), systemImage: "checkmark.circle.fill").foregroundStyle(FlayerPalette.success)
+                        } else {
+                            Text(FL("未设置（可选）")).foregroundStyle(FlayerPalette.textSecondary)
+                        }
+                        SettingsButton(FL("在设置中登录…")) { session.onShowSettings?(.subtitles) }
+                    }
+                }
             }
             Section(FL("搜索")) {
-                LabeledContent(FL("当前文件"), value: currentLocalMedia(session)?.lastPathComponent ?? FL("未播放本地文件"))
-                PanelFieldRow(label: FL("语言代码"), column: column, placeholder: FL("zh-cn,en（逗号分隔）"), text: $state.languages)
-                HStack {
+                LabeledContent(FL("当前文件"), value: state.currentFileOverride ?? currentLocalMedia(session)?.lastPathComponent ?? FL("未播放本地文件"))
+                scriptChoiceRow
+                    .disabled(state.searching)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(FL("字幕语言"))
+                    .accessibilityValue(OnlineSubtitleRules.spokenName(state.script))
+                HStack(spacing: FlayerSpace.sm) {
                     Spacer()
-                    SettingsButton(state.searching ? FL("正在搜索…") : FL("按文件指纹搜索"), prominent: true, isDefault: true) { state.search(session) }
-                        .disabled(!state.hasKey || state.searching)
+                    if state.searching {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text(FL("正在搜索…")).settingsCaption()
+                        SettingsButton(FL("取消搜索"), isCancel: true) { state.cancelSearch() }
+                    } else {
+                        SettingsButton(FL("按文件指纹搜索"), prominent: true, isDefault: true) { state.search(session) }
+                            .disabled(!state.hasKey || state.downloading != nil)
+                    }
                 }
             }
             if !state.hits.isEmpty {
                 Section(FL("结果（\(state.hits.count)）")) {
-                    ForEach(state.hits) { hit in
-                        HStack {
-                            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                                Text(hit.release.isEmpty ? hit.fileName : hit.release).lineLimit(1)
-                                Text(FL("\(hit.language) · \(hit.format.uppercased()) · 下载 \(hit.downloads) · 评分 \(FlayerL10n.decimal("%.1f", hit.rating))"))
-                                    .settingsCaption()
-                            }
-                            Spacer()
-                            SettingsButton(state.downloading == hit.id ? FL("下载中…") : FL("下载并加载")) { state.download(hit, session: session) }
-                                .disabled(state.downloading != nil)
-                        }
-                    }
+                    ForEach(state.hits) { hit in resultRow(hit) }
                 }
             }
         }
         .onAppear { if !isSnapshot { state.refreshKey() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            if !isSnapshot { state.refreshKey() }
+        }
+        .onDisappear {
+            guard !isSnapshot else { return }
+            state.cancelSearch(silently: true)
+            state.cancelDownload(silently: true)
+        }
+    }
+
+    private var scriptChoiceRow: some View {
+        let label = FL("字幕语言")
+        let items = OnlineSubtitleRules.scriptItems
+        let text = Text(label).flayerDisabledLabel()
+        let segmented = FlayerFittingPicker(label: label, selection: $state.script, items: items).segmented
+        let menu = Picker(label, selection: $state.script) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize(horizontal: true, vertical: false)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: FlayerSpace.md) {
+                text.fixedSize()
+                Spacer(minLength: 0)
+                segmented
+            }
+            HStack(spacing: FlayerSpace.md) {
+                text.fixedSize()
+                Spacer(minLength: 0)
+                // The painted system pop-up is inset another four points inside its view.
+                // Match the trailing edge of the section's values without moving other settings pickers.
+                menu.padding(.trailing, -FlayerSpace.xs)
+            }
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                text.fixedSize(horizontal: false, vertical: true)
+                FlayerSegmentPopup(label: label, selection: $state.script, items: items, form: .fullWidth)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func resultRow(_ hit: OnlineSubtitleHit) -> some View {
+        let isDownloading = state.downloading == hit.id
+        let info = VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+            Text(verbatim: hit.release.isEmpty ? hit.fileName : hit.release).lineLimit(1)
+            Text(FL("\(OnlineSubtitleRules.languageName(hit.language)) · \(hit.format.uppercased()) · 下载 \(hit.downloads) · 评分 \(FlayerL10n.decimal("%.1f", hit.rating))"))
+                .settingsCaption()
+        }
+        let action = HStack(spacing: FlayerSpace.sm) {
+            if isDownloading {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                SettingsButton(FL("取消下载"), isCancel: true) { state.cancelDownload() }
+            } else {
+                SettingsButton(FL("下载并加载")) { state.download(hit, session: session) }.disabled(state.downloading != nil)
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack { info; Spacer(minLength: FlayerSpace.md); action }
+            VStack(alignment: .leading, spacing: FlayerSpace.sm) { info; action.frame(maxWidth: .infinity, alignment: .trailing) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityValue(isDownloading ? FL("正在下载") : "")
     }
 }
 

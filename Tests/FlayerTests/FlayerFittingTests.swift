@@ -585,7 +585,7 @@ struct FlayerFittingTests {
 
     @Test func theDriveBrowserFooterUsesTheExistingCountString() {
         FlayerL10n.$override.withValue(.en) { #expect(FlayerRenderFixture.itemCountFootnote(4) == "4 items") }
-        FlayerL10n.$override.withValue(.de) { #expect(FlayerRenderFixture.itemCountFootnote(4) == "4 Objekte") }
+        FlayerL10n.$override.withValue(.de) { #expect(FlayerRenderFixture.itemCountFootnote(4) == "Objekte: 4") }
         FlayerL10n.$override.withValue(.zhHant) { #expect(FlayerRenderFixture.itemCountFootnote(4) == "4 個項目") }
         FlayerL10n.$override.withValue(.zhHans) { #expect(FlayerRenderFixture.itemCountFootnote(4) == "4 项") }
     }

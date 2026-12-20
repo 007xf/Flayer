@@ -173,7 +173,7 @@ struct RemotePosterLoopbackTests {
             self.behaviorForRange = behaviorForRange
             let params = NWParameters.tcp
             params.requiredInterfaceType = .loopback
-            self.listener = try NWListener(using: params, on: .any)
+            self.listener = try NWListener(using: params, on: SyntheticFixturePorts.nextFramePort())
         }
 
         func start() async throws -> UInt16 {
@@ -380,7 +380,7 @@ struct RemotePosterLoopbackTests {
             self.data = data
             let parameters = NWParameters.tcp
             parameters.requiredInterfaceType = .loopback
-            listener = try NWListener(using: parameters, on: .any)
+            listener = try NWListener(using: parameters, on: SyntheticFixturePorts.nextFramePort())
         }
 
         func start() async throws -> UInt16 {
@@ -440,6 +440,7 @@ struct RemotePosterLoopbackTests {
         let url: URL
         func owns(_ url: URL) -> Bool { url == self.url }
         func driveID(of url: URL) -> String? { owns(url) ? "fixture" : nil }
+        func resolveIfReady(_ source: MediaSource) async -> MediaSource? { try? await resolve(source) }
         func resolve(_ source: MediaSource) async throws -> MediaSource {
             var playable = source
             playable.headers = ["Authorization": "Bearer fixture-token"]

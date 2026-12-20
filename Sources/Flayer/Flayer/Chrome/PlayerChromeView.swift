@@ -45,6 +45,7 @@ struct PlayerChromeView: View {
     @Environment(\.flayerTextScale) private var textScale
     @StateObject private var dropTargeted = FlayerLocal(false)
     @StateObject private var chromeBounds = FlayerLocal(FlayerChromeBounds())
+    @StateObject private var osdHeight = FlayerLocal<CGFloat?>(nil)
 
     private var ui: FlayerUIState { session.ui }
     private var model: FlayerPlayerModel { session.model }
@@ -131,6 +132,9 @@ struct PlayerChromeView: View {
                 HStack {
                     if let osd = ui.osd {
                         OSDView(item: osd)
+                            .background(GeometryReader { proxy in
+                                Color.clear.preference(key: FlayerOSDHeightKey.self, value: proxy.size.height)
+                            })
                             .transition(FlayerMotion.transition(.scale(0.96, anchor: .topLeading), reduceMotion: reduceMotion))
                             .id(osd.id)
                     }
@@ -141,6 +145,9 @@ struct PlayerChromeView: View {
             .padding(.top, FlayerMetrics.osdTopInset)
             .padding(.leading, FlayerSpace.chromeInset + FlayerSpace.xs)
             .allowsHitTesting(false)
+
+            // The actionable notice stands under the OSD (or in its place) and, unlike the OSD, takes the pointer.
+            FlayerActionNoticeLive(session: session, osdHeight: osdHeight.value, showChrome: showChrome, transportMinY: chromeBounds.value.transportMinY)
 
             // The held-arrow pill stays while the key is down, top centre, unlike the OSD toasts that clear themselves.
             VStack {
@@ -165,6 +172,8 @@ struct PlayerChromeView: View {
                 .padding(.trailing, FlayerSpace.chromeInset + (ui.inspectorVisible ? FlayerMetrics.inspectorWidth(scale: textScale) + FlayerSpace.chromeInset : 0))
                 .allowsHitTesting(false)
             }
+
+            VodPlaybackObserver(session: session)
 
             OverlayHostView(session: session)
                 .environment(\.flayerChromeBounds, session.hasMedia && !ui.isMiniMode ? chromeBounds.value : FlayerChromeBounds())
@@ -194,6 +203,9 @@ struct PlayerChromeView: View {
             default: changed = true
             }
             if changed { chromeBounds.value.topChromeMaxY = value }
+        }
+        .onPreferenceChange(FlayerOSDHeightKey.self) { value in
+            if osdHeight.value != value { osdHeight.value = value }
         }
         .onPreferenceChange(FlayerTransportMinYKey.self) { value in
             let current = chromeBounds.value.transportMinY
@@ -244,16 +256,54 @@ struct PlayerChromeView: View {
     }
 }
 
+/// Watches what plays: when the item, its readiness, its address or the backend's line promotion changes, the per-item facts of the 影视
+/// playback are read again (spec-player 1.2). Draws nothing.
+struct VodPlaybackObserver: View {
+    let session: FlayerSession
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            .task(id: VodPlaybackObserverKey(identity: session.controller.item.identity, ready: session.controller.item.stage == .ready,
+                                             url: session.controller.originalSource?.url, promotion: session.observedVodLinePromotion)) {
+                session.vodPlaybackItemChanged()
+            }
+    }
+}
+
 // MARK: - Top bar
+
+/// Whether the top-left glass has anything to hold. A loaded item always has at least an engine badge.
+struct PlayerTitlePillState {
+    let title: String?
+    let chapter: String?
+    let live: Bool
+    let hasBadges: Bool
+    var canHideBadges: Bool { live || title != nil || chapter != nil }
+    var isPresent: Bool { canHideBadges || hasBadges }
+
+    init(title: String?, chapter: String?, live: Bool, hasMedia: Bool, externalPlayback: Bool) {
+        func visible(_ text: String?) -> String? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+        self.title = visible(title)
+        self.chapter = visible(chapter)
+        self.live = live
+        hasBadges = live || hasMedia || externalPlayback
+    }
+}
 
 struct TopBarView: View {
     let session: FlayerSession
     private var model: FlayerPlayerModel { session.model }
 
     var body: some View {
+        let chapter: String? = model.currentChapterIndex.flatMap { model.chapters.indices.contains($0) ? model.chapters[$0].title : nil }
+        let state = PlayerTitlePillState(title: model.live?.roomTitle ?? model.media?.title, chapter: chapter,
+                                         live: model.live != nil, hasMedia: model.media != nil,
+                                         externalPlayback: session.controller.route.externalPlaybackActive)
         HStack(alignment: .top, spacing: FlayerSpace.md) {
-            titlePill
-                .padding(.leading, FlayerMetrics.trafficLightClearance)   // clear the traffic lights
+            if state.isPresent { titlePill(state) }
             Spacer(minLength: FlayerSpace.md)
             TranslationPill(session: session)
             HStack(spacing: FlayerSpace.xxs) {
@@ -274,6 +324,7 @@ struct TopBarView: View {
             .flayerGlass(.chrome, in: Capsule())
             .flayerShadow(.hud)
         }
+        .padding(.leading, FlayerMetrics.trafficLightClearance)
         .background(GeometryReader { proxy in
             Color.clear.preference(key: FlayerTopChromeMaxYKey.self,
                                    value: proxy.frame(in: .named(FlayerChromeSpace.name)).maxY)
@@ -286,10 +337,10 @@ struct TopBarView: View {
 
     /// The title (with the LIVE tag for live rooms and the current chapter), then the media badges while there is
     /// room for them; in a narrow window the badges give way to the title.
-    private var titlePill: some View {
+    private func titlePill(_ state: PlayerTitlePillState) -> some View {
         ViewThatFits(in: .horizontal) {
-            pillContent(showsBadges: true)
-            pillContent(showsBadges: false)
+            pillContent(state, showsBadges: true)
+            if state.canHideBadges { pillContent(state, showsBadges: false) }
         }
         .padding(.horizontal, FlayerSpace.pill)
         .frame(minHeight: FlayerMetrics.topBarPillHeight)
@@ -297,31 +348,30 @@ struct TopBarView: View {
         .flayerShadow(.hud)
     }
 
-    private func pillContent(showsBadges: Bool) -> some View {
+    private func pillContent(_ state: PlayerTitlePillState, showsBadges: Bool) -> some View {
         HStack(spacing: FlayerSpace.sm) {
-            if model.live != nil {
-                HStack(spacing: FlayerSpace.xs) {
-                    FlayerLiveDot()
-                    Text("LIVE").flayerFont(.micro).tracking(0.6)
-                }
-                .foregroundStyle(FlayerPalette.OnVideo.text)
-                .padding(.horizontal, FlayerSpace.gap)
-                .frame(minHeight: FlayerSpace.lg + FlayerSpace.xxs)
-                .background(Capsule().fill(FlayerPalette.live))
+            if state.live {
+                Text("LIVE").flayerFont(.micro).tracking(0.6)
+                    .foregroundStyle(FlayerPalette.OnVideo.text)
+                    .padding(.horizontal, FlayerSpace.gap)
+                    .frame(minHeight: FlayerSpace.lg + FlayerSpace.xxs)
+                    .background(Capsule().fill(FlayerPalette.live))
             }
-            Text(model.live?.roomTitle ?? model.media?.title ?? "")
-                .flayerFont(.title)
-                .foregroundStyle(FlayerPalette.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(1)
-            if let index = model.currentChapterIndex, model.chapters.indices.contains(index) {
-                Text(model.chapters[index].title)
+            if let title = state.title {
+                Text(title)
+                    .flayerFont(.title)
+                    .foregroundStyle(FlayerPalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+            }
+            if let chapter = state.chapter {
+                Text(chapter)
                     .flayerFont(.callout)
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(1)
             }
-            if showsBadges {
+            if showsBadges && state.hasBadges {
                 MediaBadgesView(model: model, hdr: session.controller.hdrPresentation, route: session.controller.route)
                     .fixedSize()
             }
@@ -716,12 +766,26 @@ struct FlayerSpinner: View {
     }
 }
 
+/// The one-line title of the countdown card that plays the next item.
+enum EndedCardRules {
+    /// An episode of a 影视 series says which one comes next; anything else names the next item (or just says there is one).
+    static func title(left: Int, nextTitle: String?, vodEpisode: Int?) -> String {
+        if let vodEpisode { return FL("\(left) 秒后播放下一集：第 \(vodEpisode) 集") }
+        return nextTitle.map { FL("\(left) 秒后播放：\($0)") } ?? FL("\(left) 秒后播放下一个")
+    }
+}
+
 /// What is shown when playback has ended. The buttons of the plain ended state (replay, next) stand directly on the video:
 /// the prominent pill carries the hud shadow and the secondary pill its own chrome glass capsule, so both read on a bright
 /// and on a dark frame without a card behind them. The auto-advance countdown follows the same rule: a centred one-line
 /// title on its own chrome glass capsule (the backing of the top-bar title) above the same two pills; there is no card.
 private struct EndedCard: View {
     let session: FlayerSession
+    @ObservedObject private var playlist: PlaylistStore
+    init(session: FlayerSession) {
+        self.session = session
+        self.playlist = session.controller.playlist
+    }
     @Environment(\.flayerCountdownNow) private var frozenNow
 
     var body: some View {
@@ -730,7 +794,7 @@ private struct EndedCard: View {
             VStack(spacing: FlayerSpace.control) {
                 TimelineView(.periodic(from: .now, by: 0.5)) { context in
                     let left = max(0, Int(ceil(deadline.timeIntervalSince(frozenNow ?? context.date))))
-                    Text(advance.nextTitle.map { FL("\(left) 秒后播放：\($0)") } ?? FL("\(left) 秒后播放下一个"))
+                    Text(EndedCardRules.title(left: left, nextTitle: advance.nextTitle, vodEpisode: session.vodEndedNextEpisodeNumber))
                         .flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
                         .monospacedDigit()
                         .lineLimit(1).truncationMode(.middle)
@@ -763,9 +827,9 @@ private struct EndedCard: View {
                 session.controller.play()
             }
             .flayerShadow(.hud)
-            if session.controller.playlist.currentIndex + 1 < session.controller.playlist.items.count {
+            if playlist.canGoNext {
                 FlayerPillButton(title: FL("下一个"), symbol: "forward.end.fill", style: .secondary, onGlass: true) {
-                    session.controller.playlist.play(at: session.controller.playlist.currentIndex + 1)
+                    playlist.requestNext()
                 }
                 .flayerGlass(.chrome, in: Capsule(), interactive: true)
                 .flayerShadow(.hud)

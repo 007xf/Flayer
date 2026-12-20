@@ -19,6 +19,8 @@ struct HomeView: View {
     @StateObject private var launch: FlayerLocal<LaunchRun>
     @StateObject private var heroArt: FlayerLocal<HomeArt>
     @StateObject private var scrolled = FlayerLocal(false)
+    /// The last title the open detail page had: drawn in its place while the page is being replaced (the library may drop it first).
+    @StateObject private var retainedDetail = FlayerLocal<HomeTitle?>(nil)
     @Environment(\.flayerReduceMotion) private var reduceMotion
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
     @Environment(\.flayerSnapshot) private var snapshot
@@ -56,6 +58,15 @@ struct HomeView: View {
     /// Which page the column shows lives in the session, not here: this view is torn down while media plays.
     private var route: HomeRoute { session.ui.navigation.route }
     private var page: HomePage { route.page }
+    /// 影视 is switched on. Off: no sidebar row, no top-row button, and the page is not reachable (`VodAvailability`).
+    private var vodEnabled: Bool { FlayerPreferencesStore.shared.value.vodEnabled }
+    /// 影院 is switched on (and the 影视 master switch it hangs under). Off: no sidebar row, no top-row segment, and the page is not
+    /// reachable (`CinemaPageAccess`). Reading it does not create the cinema service.
+    private var cinemaEnabled: Bool { FlayerPreferencesStore.shared.value.allowsLocal(.cinema) }
+
+    /// The 剧集更新 block can draw something (the follow switch and the master switch are on). While it cannot, the first-launch screen
+    /// keeps the layout it had without the block.
+    private var followUpdatesCanShow: Bool { FlayerPreferencesStore.shared.value.allowsVod(.seriesSubscriptions) }
 
     private func select(_ page: HomePage) {
         withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { session.ui.navigation.select(page) }
@@ -70,11 +81,31 @@ struct HomeView: View {
     }
     private var titleActions: HomeTitleActions { HomeTitleActions(session: session) }
 
+    /// The section was switched off while its page is the route (or a stale route was restored): back to the home page.
+    private func leaveVodIfOff() {
+        guard VodAvailability.page(route.page, vodEnabled: vodEnabled) != route.page else { return }
+        select(.home)
+    }
+
+    /// The cinema was switched off while its page is the route (or a stale route was restored): back to the home page.
+    private func leaveCinemaIfOff() {
+        guard CinemaPageAccess.page(route.page, cinemaEnabled: cinemaEnabled) != route.page else { return }
+        select(.home)
+    }
+
     /// A title that is no longer in the library has no page: back to where it was opened from, so that the route, the sidebar and the back
     /// keys agree with what the column shows.
     private func dropStaleTitle(missing: Bool) {
         guard missing, store.hasLoaded, route.titleKey != nil else { return }
-        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() }
+        withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.dropMissingTitle() }
+    }
+
+    /// The action of the top row's button that shows a sidebar the user hid; nil when the row has none (`HomeLayout.showsSidebarButton`).
+    private func sidebarButtonAction(windowWidth: CGFloat, sidebarWidth: CGFloat) -> (@MainActor () -> Void)? {
+        let shows = HomeLayout.showsSidebarButton(windowWidth: windowWidth, sidebarWidth: sidebarWidth,
+                                                  sidebarHidden: session.ui.navigation.sidebarHidden, playing: session.hasMedia)
+        guard shows else { return nil }
+        return { [session] in session.toggleSidebar() }
     }
 
     // MARK: Body
@@ -82,15 +113,18 @@ struct HomeView: View {
     var body: some View {
         GeometryReader { proxy in
             let sidebarWidth = HomeSidebar.width(textScale: textScale)
-            let layout = HomeLayout.frame(windowWidth: proxy.size.width, sidebarWidth: sidebarWidth)
+            let layout = HomeLayout.frame(windowWidth: proxy.size.width, sidebarWidth: sidebarWidth, sidebarHidden: session.ui.navigation.sidebarHidden)
             let frame = launchFrame
+            let showSidebar = sidebarButtonAction(windowWidth: proxy.size.width, sidebarWidth: sidebarWidth)
             ZStack {
                 HStack(spacing: 0) {
                     if layout.sidebarVisible {
                         HomeSidebar(page: page, select: { select($0) }, openAction: { $0.run(session: session) },
-                                    openSettings: { session.onShowSettings?(nil) }, width: sidebarWidth)
+                                    openSettings: { session.onShowSettings?(nil) }, width: sidebarWidth, cinemaEnabled: cinemaEnabled)
+                            .transition(FlayerMotion.transition(.move(.leading), reduceMotion: reduceMotion))
                     }
                     content(layout: layout, height: proxy.size.height)
+                        .environment(\.flayerShowSidebar, showSidebar)
                 }
                 .opacity(frame.content)
                 if frame.cover > 0 { FlayerLaunchCover(frame: frame) }
@@ -101,6 +135,8 @@ struct HomeView: View {
             home.start()
             store.refresh()
         }
+        .task(id: vodEnabled) { leaveVodIfOff() }
+        .task(id: cinemaEnabled) { leaveCinemaIfOff() }
         .task(id: store.model.hero?.key) { await followHero() }
         .task { await runLaunchMoment() }
         .task(id: FlayerUpdateChecker.shared.pendingAutomaticNotice?.version) { takeUpdateNotice() }
@@ -137,9 +173,12 @@ struct HomeView: View {
 
     @ViewBuilder private func content(layout: HomeLayout.Frame, height: CGFloat) -> some View {
         let model = store.model
-        let detailTitle = route.titleKey.flatMap { key in
+        let liveDetail = route.titleKey.flatMap { key in
             model.title(forKey: key) ?? (session.ui.navigation.transientTitle?.key == key ? session.ui.navigation.transientTitle : nil)
         }
+        // While a split unit's page is being replaced by its anchor's, the unit leaves the library first: keep drawing its page, not Home.
+        let retained = session.ui.navigation.isReplacingTitle ? retainedDetail.value.flatMap { $0.key == route.titleKey ? $0 : nil } : nil
+        let detailTitle = liveDetail ?? retained
         ZStack(alignment: .top) {
             if let detailTitle {
                 TitleDetailScreen(session: session, title: detailTitle, layout: layout, height: height, fixture: detailFixture, selectPage: { select($0) })
@@ -151,6 +190,7 @@ struct HomeView: View {
             }
         }
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: detailTitle?.key)
+        .onChange(of: liveDetail, initial: true) { _, title in if let title { retainedDetail.value = title } }
         .task(id: store.hasLoaded) { dropStaleTitle(missing: detailTitle == nil) }
         // The same check when the title disappears while its page is open (the history was cleared, say).
         .onChange(of: detailTitle == nil) { _, missing in dropStaleTitle(missing: missing) }
@@ -162,7 +202,13 @@ struct HomeView: View {
     private func homeColumn(model: HomeModel, layout: HomeLayout.Frame, height: CGFloat) -> some View {
         ZStack(alignment: .top) {
             wash(model: model)
-            if route == .drives {
+            if route == .vod, vodEnabled {
+                // 影视 is a page of this column too; it lays its own scrolling out under the column's top row and hosts its detail layer.
+                VodSectionView(session: session, layout: layout, page: page, selectPage: { select($0) })
+            } else if route == .cinema, cinemaEnabled {
+                // The private cinema is a page of this column too; it draws the column's top row itself and runs its own scrolling.
+                CinemaPageView(session: session, layout: layout, page: page, selectPage: { select($0) })
+            } else if route == .drives {
                 // The drive browser is a page of this column: it has its own scrolling and its own levels (`NASBrowserState`). It draws the
                 // column's top row itself, because its detail level replaces it with a title page's (back pill, sticky play button).
                 DriveBrowserView(session: session, host: .page, home: DriveHomeChrome(layout: layout, page: page, selectPage: { select($0) }))
@@ -180,7 +226,7 @@ struct HomeView: View {
     /// The colour wash: the hero's poster, blurred, at 16 % behind the top 360 pt and fading out downwards (the brand gradient at
     /// 8 % on the first-launch screen). Off under Reduce Transparency and when there is no hero.
     @ViewBuilder private func wash(model: HomeModel) -> some View {
-        if !reduceTransparency, store.hasLoaded, route != .drives {
+        if !reduceTransparency, store.hasLoaded, route != .drives, route != .vod, route != .cinema {
             let fade = LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
             if route == .home, model.hero != nil, let backdrop = heroArt.value.backdrop {
                 Image(nsImage: backdrop).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
@@ -218,6 +264,8 @@ struct HomeView: View {
                         ])
                         .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                     }
+                    // A download the user handed to another application has finished (shown below the update notice).
+                    HandoffArrivalsSection(session: session)
                     if store.hasLoaded { blocks(model: model, layout: layout, height: height) }
                 }
                 .padding(.horizontal, FlayerMetrics.homeMargin)
@@ -246,6 +294,7 @@ struct HomeView: View {
             .opacity(store.hasLoaded ? 1 : 0)
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: store.hasLoaded)
             .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: session.openFailure != nil)
+            .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: session.handoffArrivals.arrivals.isEmpty)
             .task(id: snapshot?.homeScrolled) {
                 guard snapshot?.homeScrolled == true else { return }
                 try? await Task.sleep(for: .milliseconds(400))
@@ -267,6 +316,8 @@ struct HomeView: View {
                     onlinePosterNotice
                         .padding(.bottom, FlayerMetrics.homeBlockGap)
                 }
+                HomeFollowUpdatesLive(session: session, layout: layout)
+                    .padding(.bottom, followUpdatesCanShow ? FlayerMetrics.homeBlockGap : 0)
                 Spacer(minLength: 0)
                 HomeFirstLaunch(innerWidth: layout.innerWidth) { $0.run(session: session) }
                 Spacer(minLength: 0)
@@ -283,6 +334,7 @@ struct HomeView: View {
                          restoreFocusKey: session.ui.navigation.pendingRestore.flatMap { key in model.wall.contains { $0.key == key } ? nil : key })
             }
             if home.showsOnlineNotice { onlinePosterNotice }
+            HomeFollowUpdatesLive(session: session, layout: layout)
             HomeWallSection(titles: model.wall, layout: layout, home: home, perform: perform,
                             openAction: { $0.run(session: session) }, openDetail: { openDetail($0, byClick: $1) }, restoreFocusKey: session.ui.navigation.pendingRestore)
                 .id(Self.wallAnchor)

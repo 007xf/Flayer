@@ -385,6 +385,7 @@ struct OpenAICompatibleSettingsSection: View {
         // The address and the key are committed here (Return, leaving the section), never per keystroke; a committed change that
         // left no list for the address asks for one.
         .onSubmit {
+            guard !FlayerInputOwnership.composingForCurrentEvent else { return }
             state.commitKey(service: service)
             state.loadModelsIfNeeded(service: service)
         }
@@ -453,7 +454,7 @@ struct OpenAICompatibleSettingsSection: View {
         case .count(let count):
             Text(FL("此端点提供 \(count) 个模型，可从列表选择，也可以直接输入。")).settingsCaption().fixedSize(horizontal: false, vertical: true)
         case .notInList:
-            Text(FL("此端点没有这个模型")).settingsCaption().fixedSize(horizontal: false, vertical: true)
+            FlayerStatusNotice(symbol: "exclamationmark.triangle.fill", tint: FlayerPalette.warning, text: FL("此端点没有这个模型。"))
         case .unsupported:
             Text(FL("此端点不提供模型列表，请直接填写模型名。")).settingsCaption().fixedSize(horizontal: false, vertical: true)
         case .emptyList:

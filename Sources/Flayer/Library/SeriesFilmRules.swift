@@ -236,10 +236,16 @@ public enum SeriesFilmRules {
     }
 
     /// Base title key without any `|YYYY` or `#film` suffix.
+    /// Unit scope suffixes (`#sN`) are preserved on the base key (`晴空物语|2009#s2` -> `晴空物语#s2`)
+    /// so split units never collide with their anchor's base key.
     public static func baseKey(of key: String) -> String {
         var work = key
         if work.hasSuffix(HomeModelBuilder.filmKeySuffix) {
             work = String(work.dropLast(HomeModelBuilder.filmKeySuffix.count))
+        }
+        if let scope = SeriesUnitScope.parse(work) {
+            let anchorBase = baseKey(of: scope.anchorKey)
+            return anchorBase.isEmpty ? "" : SeriesUnitScope.unitKey(anchorKey: anchorBase, season: scope.season)
         }
         return String(work.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
     }
@@ -425,14 +431,45 @@ public enum SeriesFilmRules {
     /// Parses part number and subtitle from a film filename such as `【Ⅰ 起源】【01】.mkv`,
     /// `【Ⅳ 复活的星环】.mkv`, `[VCB-Studio] X Movie 01 [1080p].mkv`, or `星环战记 剧场版Ⅳ 归途.mkv`.
     public static func parseFilmDescriptor(from url: URL, seriesTitles: [String] = []) -> ParsedFilmDescriptor {
-        let stem = url.deletingPathExtension().lastPathComponent
+        let rawStem = url.deletingPathExtension().lastPathComponent
+        let quotedStrip: (ordinal: Int, inner: String, cleaned: String)? = {
+            guard !MediaTitleParser.isAudioFileName(url.lastPathComponent) else { return nil }
+            return MediaTitleParser.extractQuotedListOrdinal(from: rawStem)
+        }()
+        let stem = quotedStrip?.cleaned ?? rawStem
         let range = NSRange(stem.startIndex..., in: stem)
         let bracketMatches = bracketGroupRegex.matches(in: stem, range: range)
 
         // Check whether there is meaningful non-bracket title text outside bracket groups.
+        // For quoted-ordinal stems, derive `outsideBrackets` from the quoted inner text so
+        // unbracketed trailing tags (e.g. `2004 1080p`) never leak into `subtitle`, while
+        // `stem` keeps the full cleaned tail so trailing bracketed descriptors (`[02]`, `[Ⅰ 起源]`) are seen.
+        let outsideSource = quotedStrip?.inner ?? stem
+        let outsideRange = NSRange(outsideSource.startIndex..., in: outsideSource)
         let outsideBrackets = bracketGroupRegex
-            .stringByReplacingMatches(in: stem, range: range, withTemplate: " ")
+            .stringByReplacingMatches(in: outsideSource, range: outsideRange, withTemplate: " ")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—_·・/")))  // l10n-ignore: delimiter chars
+
+        var cachedLeafParsed: ParsedMediaTitle?
+        func parsedForLeaf() -> ParsedMediaTitle {
+            if let cachedLeafParsed { return cachedLeafParsed }
+            // Parse quoted-ordinal leaves without folder context so folder-promoted `listOrdinal`
+            // never leaks back into `partNumber` outside `Movies/`.
+            let parsed = quotedStrip.map { MediaTitleParser.parse(name: $0.cleaned, isFolder: false) }
+                ?? MediaTitleParser.parse(url: url)
+            cachedLeafParsed = parsed
+            return parsed
+        }
+        var didLoadURLSubfolderTitle = false
+        var cachedURLSubfolderTitle: String?
+        func fallbackSubfolderTitle(using parsed: ParsedMediaTitle) -> String? {
+            guard quotedStrip != nil else { return parsed.subfolderTitle }
+            if !didLoadURLSubfolderTitle {
+                cachedURLSubfolderTitle = MediaTitleParser.parse(url: url).subfolderTitle
+                didLoadURLSubfolderTitle = true
+            }
+            return cachedURLSubfolderTitle
+        }
 
         var partNumber: Int?
         var subtitle: String?
@@ -447,9 +484,9 @@ public enum SeriesFilmRules {
                 if let outsideSub, !outsideSub.isEmpty { subtitle = outsideSub }
             }
 
-            let parsed = MediaTitleParser.parse(url: url)
+            let parsed = parsedForLeaf()
             if partNumber == nil, let p = parsed.part { partNumber = p }
-            if subtitle == nil, let sub = parsed.subfolderTitle, !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
+            if subtitle == nil, let sub = fallbackSubfolderTitle(using: parsed), !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
                 subtitle = sub
             }
             if partNumber == nil || subtitle == nil, !parsed.title.isEmpty,
@@ -524,9 +561,9 @@ public enum SeriesFilmRules {
 
         // Always attempt MediaTitleParser fallback when either subtitle or part number is still missing.
         if subtitle == nil || partNumber == nil {
-            let parsed = MediaTitleParser.parse(url: url)
+            let parsed = parsedForLeaf()
             if partNumber == nil, let parsedPart = parsed.part { partNumber = parsedPart }
-            if subtitle == nil, let sub = parsed.subfolderTitle, !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
+            if subtitle == nil, let sub = fallbackSubfolderTitle(using: parsed), !sub.isEmpty, MediaTitleParser.weakUnitFolderLabel(sub) == nil {
                 subtitle = sub
             }
             let candidate = !parsed.title.isEmpty ? parsed.title : (outsideBrackets.allSatisfy({ $0.isASCII && $0.isNumber }) ? "" : outsideBrackets)

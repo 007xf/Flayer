@@ -82,6 +82,63 @@ struct OpenSubtitlesRESTTests {
             #expect(!error.localizedDescription.contains("sensitive"))
         }
     }
+    @Test func chineseSearchExpandsFiltersAndExcludesWrongScriptReplies() async throws {
+        let media = FileManager.default.temporaryDirectory.appendingPathComponent("Test.Title." + UUID().uuidString + ".mkv")
+        try Data(repeating: 5, count: 131_072).write(to: media)
+        defer { try? FileManager.default.removeItem(at: media); SubtitleRESTFixtureProtocol.handler = nil }
+        var filters: [String] = []
+        SubtitleRESTFixtureProtocol.handler = { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/api/v1/subtitles")
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            filters.append(items.first { $0.name == "languages" }?.value ?? "")
+            let rows: [[String: Any]] = [
+                ["language": "en", "ratings": 10, "files": [["file_id": 10, "file_name": "english.srt"]]],
+                ["language": "zh-CN", "ratings": 7, "files": [["file_id": 11, "file_name": "simplified.ass"]]],
+                ["language": "zh-tw", "ratings": 8, "files": [["file_id": 12, "file_name": "traditional.srt"]]],
+                ["language": "unspecified/region", "files": [["file_id": 13, "file_name": "unknown.srt"]]]
+            ]
+            return (200, try JSONSerialization.data(withJSONObject: ["data": rows.map { ["attributes": $0] }]))
+        }
+        let client = try makeClient()
+        let both = try await client.search(mediaURL: media, languages: ["zh", "zh-Hant", "zh-CN"])
+        #expect(both.map(\.downloadID) == ["12", "11"])
+        let traditional = try await client.search(mediaURL: media, languages: ["zh-Hant"])
+        #expect(traditional.map(\.downloadID) == ["12"])
+        let simplified = try await client.search(mediaURL: media, languages: ["ZH_hans", "zh-cn"])
+        #expect(simplified.map(\.downloadID) == ["11"])
+        let all = try await client.search(mediaURL: media, languages: [])
+        #expect(all.map(\.downloadID) == ["10", "12", "11"])
+        #expect(filters == ["zh-cn,zh-tw", "zh-tw", "zh-cn", ""])
+    }
+
+    @Test func cancelledAndInvalidSearchStopBeforeInspectingTheFile() async throws {
+        let absent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let client = try makeClient()
+        let job = Task { () async throws -> [OnlineSubtitleHit] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.search(mediaURL: absent, languages: ["zh"])
+        }
+        await #expect(throws: CancellationError.self) { _ = try await job.value }
+        await #expect(throws: OpenSubtitlesRESTError.self) {
+            _ = try await client.search(mediaURL: absent, languages: ["zh", "not,a,code"])
+        }
+    }
+
+    @Test func classicChinesePreferenceDoesNotChangeOtherInterfaces() {
+        #expect(SubtitleOnlineService.classicSearchLanguages(interfaceLanguage: "zh-Hans") == ["zh"])
+        #expect(SubtitleOnlineService.classicSearchLanguages(interfaceLanguage: "zh_Hant_TW") == ["zh"])
+        #expect(SubtitleOnlineService.classicSearchLanguages(interfaceLanguage: "en") == [])
+    }
+
+    @Test func newClassicSettingsRequireOptInButPreserveSavedOptIn() throws {
+        #expect(!SubtitleSettings().onlineSearchEnabled)
+        var existing = SubtitleSettings()
+        existing.onlineSearchEnabled = true
+        let saved = try JSONEncoder().encode(existing)
+        #expect(try JSONDecoder().decode(SubtitleSettings.self, from: saved).onlineSearchEnabled)
+    }
+
     private func makeClient(missing: Bool = false) throws -> OpenSubtitlesRESTClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SubtitleRESTFixtureProtocol.self]

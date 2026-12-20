@@ -73,8 +73,19 @@ struct AccountsPaneDisplayTests {
                                         problems: [.init(name: "微博", reason: "浏览器里的登录已过期"), .init(name: "CHZZK", reason: "写入 Flayer 的登录存储失败")]))
             #expect(partial.resultRows.count == 2)
             #expect(partial.resultRows.last == .init(tone: .warning, main: "2 个平台没有登录",
-                                                      detail: "微博：浏览器里的登录已过期。 CHZZK：写入 Flayer 的登录存储失败。"))
+                                                      detail: "微博：浏览器里的登录已过期。CHZZK：写入 Flayer 的登录存储失败。"))
             #expect(partial.announcement == "已登录 1 个平台")
+        }
+    }
+
+    @Test(arguments: FlayerL10n.Language.allCases)
+    func platformReasonsUseTheSpacingOfTheLanguage(_ language: FlayerL10n.Language) {
+        FlayerL10n.$override.withValue(language) {
+            let problems = ["A", "B", "C"].map { AccountsPaneDisplay.Problem(name: $0, reason: "x") }
+            let rows = display(.read(at: Self.readAt, browser: "Chrome", signedIn: [], problems: problems)).resultRows
+            let sentences = problems.map { FL("\(verbatim: $0.name)：\(verbatim: $0.reason)。") }
+            let separator = [.zhHans, .zhHant, .ja].contains(language) ? "" : " "
+            #expect(rows.last?.detail == sentences.joined(separator: separator))
         }
     }
 
@@ -167,7 +178,7 @@ struct AccountsPaneDisplayTests {
     // MARK: From the back-end model
 
     private struct SignedInProbe: LiveToolRunning {
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             LiveToolOutput(stdout: Data(YouTubeBrowserSessionCheck.successMarker.utf8), exitCode: 0)
         }
     }

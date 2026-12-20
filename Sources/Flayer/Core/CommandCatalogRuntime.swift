@@ -25,6 +25,11 @@ public final class CommandCatalogRuntime {
     public var advancedMediaServices: PlaybackAdvancedMedia?
     public var playlistServices: CommandPlaylistServices?
     public var inputHandler: (@MainActor (CommandInputRequest) async throws -> CommandInputValue?)?
+    /// Takes magnet links, `.torrent` files and share links out of what the add and open commands receive and hands them to another
+    /// application (set by the session). Without it nothing is taken out.
+    var handoffHandler: (@MainActor ([HandoffItem]) -> Void)?
+    /// Whether share links in a text may be recognised (the cloud mode exists); set by the session.
+    var handoffCloudAvailable: (@MainActor (String) -> Bool)?
     public var selectionProvider: (@MainActor () -> Set<UUID>)?
     public var mediaIdentity: (@MainActor () -> String)?
     public var subtitleSelectionIdentity: (@MainActor () -> String)?
@@ -44,8 +49,23 @@ public final class CommandCatalogRuntime {
     public private(set) var lastError: FlayerError?
     var video = FlayerVideoAdjustments()
     var audio = FlayerAudioSettings()
-    private var savedSubtitle: FlayerTrackID?
-    private var savedLoop = FlayerABLoop()
+    // Engine track IDs and timed points are local to one open. This is deliberately
+    // separate from persisted per-show language preferences.
+    private struct ToggleScope: Equatable {
+        let generation: String?
+        let source: URL?
+        let anonymousTitle: String?
+        let engine: FlayerEngineKind
+    }
+    private func toggleScope(_ model: FlayerPlayerModel) -> ToggleScope {
+        let generation = mediaIdentity?()
+        let source = generation == nil ? model.media?.sourceURL : nil
+        return .init(generation: generation, source: source,
+                     anonymousTitle: generation == nil && source == nil ? model.media?.title : nil,
+                     engine: model.engine)
+    }
+    private var savedSubtitle: (scope: ToggleScope, id: FlayerTrackID)?
+    private var savedLoop: (scope: ToggleScope, loop: FlayerABLoop)?
     private var tasks: [UUID: Task<Void, Never>] = [:]
     /// Read-only work state for presentation and acceptance; an early model
     /// publication does not imply its asynchronous command has completed.
@@ -138,24 +158,39 @@ public final class CommandCatalogRuntime {
         case "volumeUp": c.setVolume(min(2, m.volume + 0.05))
         case "volumeDown": c.setVolume(max(0, m.volume - 0.05))
         case "mute": c.setMuted(!m.isMuted)
-        case "markA": c.setABLoop(.init(start: m.position, end: m.abLoop.end.flatMap { $0 > m.position ? $0 : nil }))
-        case "markB": c.setABLoop(.init(start: m.abLoop.start.flatMap { $0 < m.position ? $0 : nil }, end: m.position))
-        case "clearA": c.setABLoop(.init(start: nil, end: m.abLoop.end))
-        case "clearB": c.setABLoop(.init(start: m.abLoop.start, end: nil))
-        case "clearAB": c.setABLoop(.init())
+        case "markA": savedLoop = nil; c.setABLoop(.init(start: m.position, end: m.abLoop.end.flatMap { $0 > m.position ? $0 : nil }))
+        case "markB": savedLoop = nil; c.setABLoop(.init(start: m.abLoop.start.flatMap { $0 < m.position ? $0 : nil }, end: m.position))
+        case "clearA": savedLoop = nil; c.setABLoop(.init(start: nil, end: m.abLoop.end))
+        case "clearB": savedLoop = nil; c.setABLoop(.init(start: m.abLoop.start, end: nil))
+        case "clearAB": savedLoop = nil; c.setABLoop(.init())
         case "toggleAB":
-            if let a = m.abLoop.start, let b = m.abLoop.end, b > a { savedLoop = m.abLoop; c.setABLoop(.init()) }
-            else if let a = savedLoop.start, let b = savedLoop.end, b > a { c.setABLoop(savedLoop) }
+            if let a = m.abLoop.start, let b = m.abLoop.end, b > a {
+                savedLoop = (toggleScope(m), m.abLoop); c.setABLoop(.init())
+            } else if let savedLoop, savedLoop.scope == toggleScope(m) {
+                c.setABLoop(savedLoop.loop)
+                self.savedLoop = nil
+            }
         case "moveA": if let a = m.abLoop.start { c.setABLoop(.init(start: max(0, a + number), end: m.abLoop.end)) }
         case "moveB": if let b = m.abLoop.end { c.setABLoop(.init(start: m.abLoop.start, end: max(0, b + number))) }
         case "moveAB": if let a = m.abLoop.start, let b = m.abLoop.end { let delta = max(-a, number); c.setABLoop(.init(start: a + delta, end: b + delta)) }
         case "cycleSubtitle": cycle(.subtitle, controller: c)
         case "cycleVideo": cycle(.video, controller: c)
         case "cycleAudio": cycle(.audio, controller: c)
-        case "subtitleOff": if let selected = m.selectedTracks[.subtitle] { savedSubtitle = selected }; c.select(track: nil, kind: .subtitle)
-        case "toggleSubtitles":
-            if let selected = m.selectedTracks[.subtitle] { savedSubtitle = selected; c.select(track: nil, kind: .subtitle) }
-            else { c.select(track: savedSubtitle ?? m.tracks.first(where: { $0.id.kind == .subtitle })?.id, kind: .subtitle) }
+        case "subtitleOff", "toggleSubtitles":
+            if let selected = m.selectedTracks[.subtitle] {
+                savedSubtitle = (toggleScope(m), selected)
+                c.select(track: nil, kind: .subtitle)
+            } else if action.name == "toggleSubtitles" {
+                let tracks = m.tracks.filter { $0.id.kind == .subtitle }
+                let sameTrack = savedSubtitle.flatMap { saved in
+                    saved.scope == toggleScope(m) ? tracks.first(where: { $0.id == saved.id }) : nil
+                }
+                if let track = sameTrack ?? tracks.first(where: { $0.isDefault }) ?? tracks.first {
+                    c.select(track: track.id, kind: .subtitle)
+                }
+            } else {
+                c.select(track: nil, kind: .subtitle)
+            }
         case "subtitleLarger", "subtitleSmaller", "subtitleUp", "subtitleDown", "subtitlePositionReset":
             var style = m.subtitleStyle
             if action.name == "subtitleLarger" { style.fontSize = min(200, style.fontSize + 2) }
@@ -241,10 +276,11 @@ public final class CommandCatalogRuntime {
             else if action.parameter == "descending" { service.sort(ascending: false) }
             else if let order = PlaylistSortOrder(rawValue: action.parameter ?? "") { service.sort(by: order) }
         case "playlistFavorite":
+            if let coordinator = controller as? PlaybackCoordinator, try coordinator.toggleCurrentOfflineFavoriteIfNeeded() != nil { break }
             guard let service = playlistServices, let source = service.currentSource(), let saved = MediaPersistence.source(source) else {
                 throw FlayerError(category: .permissionDenied, message: FL("当前媒体身份不能保存到收藏"))
             }
-            _ = service.library.toggleFavorite(url: saved.url)
+            _ = try service.library.toggleFavoritePersisted(url: saved.url)
         case "input":
             guard let purpose = CommandInputPurpose(rawValue: action.parameter ?? "") else { throw invalidInput() }
             launch { [weak self] c in try await self?.performInput(purpose, controller: c) }
@@ -312,6 +348,9 @@ public final class CommandCatalogRuntime {
                 return .init(isEnabled: !selected.isEmpty, disabledReason: selected.isEmpty ? FL("请先选择播放列表项目") : nil)
             }
             if name == "playlistFavorite" {
+                if let checked = (c as? PlaybackCoordinator)?.currentOfflineFavoriteState {
+                    return .init(isEnabled: true, isChecked: checked)
+                }
                 guard let source = service.currentSource(), let saved = MediaPersistence.source(source) else { return .init(isEnabled: false, disabledReason: FL("当前媒体不能持久收藏")) }
                 return .init(isEnabled: true, isChecked: service.library.isFavorite(url: saved.url))
             }
@@ -360,7 +399,11 @@ public final class CommandCatalogRuntime {
             if name.hasPrefix("subtitle"), m.selectedTracks[.subtitle] == nil { return .init(isEnabled: false, disabledReason: FL("请先选择文本字幕轨")) }
             return .init(isEnabled: true)
         }
-        if ["recordStop","recordCancel"].contains(name) { return .init(isEnabled: captureServices?.isRecording == true, disabledReason: FL("当前没有活动录制")) }
+        if name == "recordStop" || name == "recordCancel" {
+            let enabled = captureServices?.isRecording == true
+                || (name == "recordCancel" && captureServices?.isFinishingPackets == true)
+            return .init(isEnabled: enabled, disabledReason: FL("当前没有活动录制"))
+        }
         if name == "advancedDeinterlace" {
             return .init(isEnabled: advancedMediaServices?.capabilities.deinterlace.supported == true,
                          isChecked: advancedMediaServices?.deinterlace.rawValue == action.parameter,
@@ -400,7 +443,7 @@ public final class CommandCatalogRuntime {
         if name == "moveAB", m.abLoop.start == nil || m.abLoop.end == nil { return .init(isEnabled: false, disabledReason: FL("请先设置 A、B 点")) }
         if name == "toggleAB" {
             let activeValid = m.abLoop.start.flatMap { a in m.abLoop.end.map { $0 > a } } ?? false
-            let savedValid = savedLoop.start.flatMap { a in savedLoop.end.map { $0 > a } } ?? false
+            let savedValid = savedLoop?.scope == toggleScope(m)
             if !activeValid && !savedValid { return .init(isEnabled: false, disabledReason: FL("请先设置有效的 A、B 点")) }
         }
         let trackKinds: [String: FlayerTrackKind] = ["cycleSubtitle": .subtitle, "cycleVideo": .video, "cycleAudio": .audio,
@@ -452,6 +495,8 @@ public final class CommandCatalogRuntime {
     /// The address a typed or pasted text opens: the web address inside a shared sentence (`LinkExtractor`), or the
     /// text itself as a URL of another scheme (rtsp://, srt://); text with control characters is never one.
     static func addressOrURL(from text: String) -> URL? {
+        // A magnet link carries tracker addresses that would be taken for the link; it is handed off elsewhere, never opened here.
+        guard !HandoffRecogniser.mentionsMagnet(in: text) else { return nil }
         switch LinkExtractor.target(of: text) {
         case .address(let url): return url
         case .refused: return nil
@@ -459,6 +504,30 @@ public final class CommandCatalogRuntime {
             guard !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && !CharacterSet.whitespacesAndNewlines.contains($0) }) else { return nil }
             return URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+    }
+    /// Opens `request` on the player after the recognised items in it are handed off (`HandoffRecogniser.split(request:)`, the same
+    /// split every entry point uses). Without a hand-off connection a recognised item is refused: it never reaches the player.
+    func openAfterHandOff(_ request: FlayerOpenRequest, on c: any FlayerPlayerControlling) async throws {
+        let split = HandoffRecogniser.split(request: request, cloudAvailable: { handoffCloudAvailable?(HandoffRecogniser.shareHost) ?? false })
+        if !split.items.isEmpty || split.invalidMagnets > 0 {
+            guard let handoffHandler, !split.items.isEmpty else {
+                throw FlayerError(category: .unsupportedFormat, message: split.items.isEmpty ? FL("这不是有效的磁力链接") : FL("不支持此链接格式"))
+            }
+            handoffHandler(split.items)
+        }
+        guard let remaining = split.remaining else { return }
+        try await c.open(remaining)
+    }
+    /// Hands off the recognised items in `text` (magnet links, share links in the cloud mode, `.torrent` paths); `rest` is the text
+    /// without the lines that held them or an extraction code. Throws when the text holds a magnet link that is not valid and
+    /// nothing could be handed off.
+    private func handingOffLines(of text: String) throws -> (rest: String, handedOff: Bool) {
+        let split = HandoffRecogniser.split(text: text, cloudAvailable: handoffCloudAvailable?(text) ?? false)
+        // Without a hand-off connection the lines are still not queued (the playlist refuses them), and nothing is handed off.
+        guard let handoffHandler else { return (split.rest, false) }
+        if !split.items.isEmpty { handoffHandler(split.items) }
+        else if split.invalidMagnetLines > 0 { throw FlayerError(category: .unsupportedFormat, message: FL("这不是有效的磁力链接")) }
+        return (split.rest, !split.items.isEmpty)
     }
     private func invalidInput() -> FlayerError { .init(category: .unsupportedFormat, message: FL("命令参数不符合要求")) }
     private func performInput(_ purpose: CommandInputPurpose, controller c: any FlayerPlayerControlling) async throws {
@@ -532,17 +601,23 @@ public final class CommandCatalogRuntime {
         case .exportFrames:
             guard let captureServices, case .frames(let request) = value else { throw invalidInput() }
             _ = try await captureServices.exportFrames(request)
-        case .openFiles: try await c.open(.init(source: .files(try urls(value))))
-        case .openFolder: try await c.open(.init(source: .folder(try urls(value)[0])))
-        case .openPlaylist: try await c.open(.init(source: .playlist(try urls(value)[0])))
-        case .appendFiles: try await c.open(.init(source: .files(try urls(value)), appendToPlaylist: true))
-        case .appendFolder: try await c.open(.init(source: .folder(try urls(value)[0]), appendToPlaylist: true))
+        case .openFiles: try await openAfterHandOff(.init(source: .files(try urls(value))), on: c)
+        case .openFolder: try await openAfterHandOff(.init(source: .folder(try urls(value)[0])), on: c)
+        case .openPlaylist: try await openAfterHandOff(.init(source: .playlist(try urls(value)[0])), on: c)
+        case .appendFiles: try await openAfterHandOff(.init(source: .files(try urls(value)), appendToPlaylist: true), on: c)
+        case .appendFolder: try await openAfterHandOff(.init(source: .folder(try urls(value)[0]), appendToPlaylist: true), on: c)
         case .openURL, .appendURL:
-            guard case .text(let text) = value, text.utf8.count <= 16384,
-                  let url = Self.addressOrURL(from: text),
+            guard case .text(let text) = value, text.utf8.count <= 16384 else { throw invalidInput() }
+            // A magnet link (or, with the cloud mode, a share link) is handed off; one that is not valid is refused with its own message.
+            if let handoffHandler {
+                let items = HandoffRecogniser.recognise(in: text, cloudAvailable: handoffCloudAvailable?(text) ?? false)
+                if !items.isEmpty { handoffHandler(items); return }
+                if HandoffRecogniser.mentionsMagnet(in: text) { throw FlayerError(category: .unsupportedFormat, message: FL("这不是有效的磁力链接")) }
+            }
+            guard let url = Self.addressOrURL(from: text),
                   ["https","http","rtsp","rtmp","rtmps","srt","udp","rtp"].contains(url.scheme?.lowercased() ?? ""),
                   url.user == nil, url.password == nil else { throw invalidInput() }
-            try await c.open(.init(source: .url(url), appendToPlaylist: purpose == .appendURL))
+            try await openAfterHandOff(.init(source: .url(url), appendToPlaylist: purpose == .appendURL), on: c)
         case .savePlaylist:
             guard case .destination(let destination, let overwrite) = value, let service = playlistServices else { throw invalidInput() }
             try service.export(to: destination, allowOverwrite: overwrite)
@@ -584,8 +659,11 @@ public final class CommandCatalogRuntime {
             guard case .text(let title) = value, title.count <= 500, let service = playlistServices else { throw invalidInput() }
             service.playlist.setTitle(title,for:selectedItems)
         case .appendText:
-            guard case .text(let text) = value, text.utf8.count <= 65536, let service = playlistServices,
-                  service.playlist.handleDroppedText(text,afterCurrent:false) else { throw invalidInput() }
+            guard case .text(let text) = value, text.utf8.count <= 65536, let service = playlistServices else { throw invalidInput() }
+            // Magnet and share links go to another application; only the other lines are queued.
+            let split = try handingOffLines(of: text)
+            if split.handedOff && split.rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+            guard service.playlist.handleDroppedText(split.rest, afterCurrent: false) || split.handedOff else { throw invalidInput() }
         }
     }
 }

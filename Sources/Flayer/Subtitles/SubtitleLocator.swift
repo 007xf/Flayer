@@ -180,15 +180,23 @@ public enum SubtitleLocator {
 
     public static func candidatesWithInfo(for mediaURL: URL, preferredLanguages: [String],
                                           interfaceLanguage: String = FlayerL10n.current.rawValue) -> [Candidate] {
+        guard mediaURL.isFileURL else { return [] }
         let parent = mediaURL.deletingLastPathComponent()
         guard let siblings = files(in: parent) else { return [] }
         let companions = siblings.filter { url in
             guard isCompanionDirectory(named: url.lastPathComponent) else { return false }
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+            guard let type = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+            return type.isDirectory == true && type.isSymbolicLink == false
         }
         let videos = siblings.filter { !$0.hasDirectoryPath && isVideoFile($0) }
-        let subtitles = (siblings + companions.flatMap { files(in: $0) ?? [] }).filter { !$0.hasDirectoryPath }
+        // Auto-discovery must not descend through a linked Subs folder, attach another
+        // folder's sidecar through a symlink, or hand non-regular entries to the player.
+        // The explicit Open Subtitle action is independent of this discovery policy.
+        let subtitles = (siblings + companions.flatMap { files(in: $0) ?? [] }).filter { url in
+            guard !url.hasDirectoryPath, subtitleExtension(of: url) != nil,
+                  let type = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+            return type.isRegularFile == true && type.isSymbolicLink == false
+        }
         return rankedCandidates(forBase: mediaURL.deletingPathExtension().lastPathComponent, among: subtitles,
                                 preferredLanguages: preferredLanguages, interfaceLanguage: interfaceLanguage,
                                 siblingVideos: videos)

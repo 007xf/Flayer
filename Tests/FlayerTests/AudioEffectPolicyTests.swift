@@ -90,7 +90,7 @@ struct AudioEffectPolicyTests {
         #expect(missing.statusLine == "对白优先的立体声 + 轻度音量平衡（AirPods Pro、5.1 声道电影、蓝牙用保守设置、耳机环绕不可用）")
         // The live fallback of 精确.
         let live = AudioEffectPolicy.plan(Self.inputs(Self.content(2, .unknown, live: true), Self.airPods, mode: .custom) { $0.settings.custom.loudness = .precise })
-        #expect(live.statusLine == "按下面的设置（AirPods Pro、音量标准化改用「强」、直播不能提前分析、蓝牙用保守设置）")
+        #expect(live.statusLine == "按下面的设置（AirPods Pro、音量标准化改用“强”、直播不能提前分析、蓝牙用保守设置）")
         #expect(AudioEffectPolicy.waitingText == "等待片源信息")
     }
 
@@ -178,7 +178,7 @@ struct AudioEffectPolicyTests {
             $0.settings.custom.night = .medium; $0.settings.custom.voice = .light; $0.settings.custom.taste = .warm; $0.settings.custom.loudness = .strong
         }, labels: "sur,mi,norm,eq,dev,voice,night,lim", status: "按下面的设置（AirPods Pro、蓝牙用保守设置）"),
         Row(name: "custom live precise falls back to strong", inputs: inputs(content(2, .unknown, live: true), speakers, mode: .custom) { $0.settings.custom.loudness = .precise },
-            labels: "mi,norm,dev,lim", status: "按下面的设置（Mac 内置扬声器、音量标准化改用「强」、直播不能提前分析）"),
+            labels: "mi,norm,dev,lim", status: "按下面的设置（Mac 内置扬声器、音量标准化改用“强”、直播不能提前分析）"),
         Row(name: "custom, surround off, wired 5.1", inputs: inputs(content(6), wired, mode: .custom) { $0.settings.custom.surround = false }, labels: "dmx,mi,dev,lim",
             status: "按下面的设置（有线耳机）"),
         Row(name: "custom, night and taste on hdmi 5.1: night is left out", inputs: inputs(content(6), hdmi, mode: .custom) {
@@ -193,7 +193,7 @@ struct AudioEffectPolicyTests {
         Row(name: "explicit 强 on hdmi 5.1", inputs: inputs(content(6), hdmi) { $0.settings.loudness = .strong }, labels: "mi,norm,lim",
             status: "保持 5.1 声道原样输出 + 快速音量平衡（HDMI 外接设备、多声道直接交给设备）"),
         Row(name: "explicit 精确 on a live stream in smart", inputs: inputs(content(2, .unknown, live: true), wired) { $0.settings.loudness = .precise }, labels: "mi,norm,dev,lim",
-            status: "耳机曲线 + 快速音量平衡（有线耳机、音量标准化改用「强」、直播不能提前分析）"),
+            status: "耳机曲线 + 快速音量平衡（有线耳机、音量标准化改用“强”、直播不能提前分析）"),
         Row(name: "the user's own channel layout rules", inputs: inputs(content(6), wired) { $0.userChannelsAutomatic = false }, labels: "mi", status: "不做处理（有线耳机）"),
         Row(name: "system spatial audio is in charge", inputs: inputs(content(6), wired) { $0.systemSpatialActive = true }, labels: "dmx,mi,norm,lim",
             status: "对白优先的立体声 + 轻度音量平衡（有线耳机、5.1 声道电影）"),
@@ -292,13 +292,13 @@ struct AudioEffectPolicyTests {
     }
 
     @Test func theDisabledReasonTexts() {
-        #expect(AudioEffectPolicy.surroundBlockText(.systemSpatial, deviceName: "x") == "已在设置里打开「允许系统空间音频」，耳机环绕随之关闭。")
+        #expect(AudioEffectPolicy.surroundBlockText(.systemSpatial, deviceName: "x") == "已在设置里打开“允许系统空间音频”，耳机环绕随之关闭。")
         #expect(AudioEffectPolicy.surroundBlockText(.notHeadphones, deviceName: "Mac 内置扬声器") == "只在耳机上可用。现在的输出是 Mac 内置扬声器。")
         #expect(AudioEffectPolicy.surroundBlockText(.stereoSource, deviceName: "x") == "当前是立体声，不需要环绕。")
-        #expect(AudioEffectPolicy.surroundBlockText(.noProvider, deviceName: "x") == "缺少环绕数据文件，详见「设置 › 音频」。")
+        #expect(AudioEffectPolicy.surroundBlockText(.noProvider, deviceName: "x") == "缺少环绕数据文件，详见“设置 › 音频”。")
         #expect(AudioEffectPolicy.surroundBlockText(.userChannels, deviceName: "x") == "你指定了声道输出，环绕已停用。")
         #expect(AudioEffectPolicy.surroundBlockText(.unsupportedLayout, deviceName: "x") == "这个声道布局用不了环绕。")
-        #expect(AudioEffectPolicy.liveLoudnessCaption == "直播用不了「精确」。你的选择留着，看普通视频时恢复。")
+        #expect(AudioEffectPolicy.liveLoudnessCaption == "直播用不了“精确”。你的选择留着，看普通视频时恢复。")
     }
 
     @Test func theCustomSeedIsWhatThePlanWasDoing() {

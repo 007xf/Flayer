@@ -31,7 +31,7 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
 
     public struct Response: Sendable {
         public let http: HTTPURLResponse
-        /// Empty when the body went to `destination` or the status was not 2xx.
+        /// Empty for file output, discarded statuses, and non-2xx responses unless errorBodyLimit was requested.
         public let data: Data
         public let sha256: String
         public let byteCount: Int
@@ -55,8 +55,13 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
     private let redirects: RedirectPolicy
     private let destination: URL?
     private let preserveURLErrorCode: Bool
+    private let errorBodyLimit: Int
+    private let discardBodyForStatuses: Set<Int>
     private let prepareRedirect: (@Sendable (URLRequest) throws -> URLRequest)?
-    private let lock = NSLock()
+    // Setup, delegate callbacks, cancellation and final cleanup have one owner. In
+    // particular a cancel cannot close a descriptor on another thread while it is written.
+    private let state = DispatchQueue(label: "Flayer.BoundedHTTPTransfer")
+    private var started = false
     private var continuation: CheckedContinuation<Response, Error>?
     private var session: URLSession?
     private var original: URL?
@@ -73,61 +78,63 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
     /// With `preserveURLErrorCode`, callers can classify transport failures by code without exposing the original URL error.
     /// `prepareRedirect` can reauthorize an allowed redirect before any follow-up request is sent.
     public init(configuration: URLSessionConfiguration, maximumBytes: Int, redirects: RedirectPolicy = .refuse,
-                destination: URL? = nil, preserveURLErrorCode: Bool = false,
+                destination: URL? = nil, preserveURLErrorCode: Bool = false, errorBodyLimit: Int = 0,
+                discardBodyForStatuses: Set<Int> = [],
                 prepareRedirect: (@Sendable (URLRequest) throws -> URLRequest)? = nil) {
         self.configuration = configuration
         self.maximumBytes = max(1, maximumBytes)
         self.redirects = redirects
         self.destination = destination
         self.preserveURLErrorCode = preserveURLErrorCode
+        // File sinks never receive non-success responses. Cloud status classification is bounded in memory.
+        self.errorBodyLimit = destination == nil ? min(max(1, maximumBytes), max(0, errorBodyLimit)) : 0
+        self.discardBodyForStatuses = destination == nil ? discardBodyForStatuses : []
         self.prepareRedirect = prepareRedirect
     }
 
     public func run(_ request: URLRequest) async throws -> Response {
         try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
-            if let destination {
-                let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-                guard fd >= 0 else { throw TransferError.file }
-                handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            }
             return try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                guard !cancelled else { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
-                self.continuation = continuation
-                self.original = request.url
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-                let task = session.dataTask(with: request)
-                self.session = session
-                lock.unlock(); task.resume()
+                state.async {
+                    guard !self.cancelled else { continuation.resume(throwing: CancellationError()); return }
+                    guard !self.started else { continuation.resume(throwing: TransferError.invalidResponse); return }
+                    self.started = true; self.continuation = continuation; self.original = request.url
+                    let callbacks = OperationQueue(); callbacks.maxConcurrentOperationCount = 1
+                    callbacks.underlyingQueue = self.state
+                    let session = URLSession(configuration: self.configuration, delegate: self, delegateQueue: callbacks)
+                    self.session = session; session.dataTask(with: request).resume()
+                }
             }
-        }, onCancel: { self.cancel() })
-    }
-
-    private func cancel() {
-        lock.lock(); cancelled = true; lock.unlock()
-        finish(.failure(CancellationError()))
+        }, onCancel: {
+            self.state.async { self.cancelled = true; self.finish(.failure(CancellationError())) }
+        })
     }
 
     private func finish(_ result: Result<Response, Error>) {
-        lock.lock()
-        let continuation = self.continuation, session = self.session, handle = self.handle
-        self.continuation = nil; self.session = nil; self.handle = nil
-        lock.unlock()
         guard let continuation else { return }
-        try? handle?.close()
-        if case .failure = result, let destination { try? FileManager.default.removeItem(at: destination) }
+        let session = self.session, handle = self.handle
+        self.continuation = nil; self.session = nil; self.handle = nil
+        var answer = result
+        if let handle {
+            do { if case .success = answer { try handle.synchronize() }; try handle.close() }
+            catch { try? handle.close(); answer = .failure(TransferError.file) }
+            if case .failure = answer, let destination { try? FileManager.default.removeItem(at: destination) }
+        }
         session?.invalidateAndCancel()
-        continuation.resume(with: result)
+        continuation.resume(with: answer)
     }
 
     static func allows(_ policy: RedirectPolicy, from original: URL?, to next: URL?, count: Int) -> Bool {
-        guard let original, let next, let host = next.host?.lowercased() else { return false }
+        guard let original, let next, let host = next.host?.lowercased(), next.user == nil, next.password == nil else { return false }
+        func port(_ url: URL) -> Int? {
+            url.port ?? (url.scheme?.lowercased() == "https" ? 443 : (url.scheme?.lowercased() == "http" ? 80 : nil))
+        }
         switch policy {
         case .refuse: return false
         case .sameOrigin(let maximum):
             return count < maximum && next.scheme?.lowercased() == original.scheme?.lowercased()
-                && host == original.host?.lowercased() && next.port == original.port
+                && host == original.host?.lowercased() && port(next) == port(original)
         case .httpsHosts(let hosts, let maximum):
             return count < maximum && next.scheme?.lowercased() == "https" && hosts.contains(host)
         }
@@ -135,10 +142,9 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        lock.lock()
+        guard continuation != nil else { completionHandler(nil); return }
         let allowed = Self.allows(redirects, from: original, to: request.url, count: redirectCount)
         if allowed { redirectCount += 1 }
-        lock.unlock()
         guard allowed else { completionHandler(nil); finish(.failure(TransferError.redirectRefused)); return }
         do { completionHandler(try prepareRedirect?(request) ?? request) }
         catch { completionHandler(nil); finish(.failure(error)) }
@@ -149,21 +155,35 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
         guard let http = response as? HTTPURLResponse else {
             completionHandler(.cancel); finish(.failure(TransferError.invalidResponse)); return
         }
-        if !(200...299).contains(http.statusCode) {
+        let isSuccess = (200...299).contains(http.statusCode)
+        if discardBodyForStatuses.contains(http.statusCode) || (!isSuccess && errorBodyLimit == 0) {
             completionHandler(.cancel)
             finish(.success(.init(http: http, data: Data(), sha256: "", byteCount: 0)))
             return
         }
-        guard response.expectedContentLength <= Int64(maximumBytes) else {
+        guard !isSuccess || response.expectedContentLength <= Int64(maximumBytes) else {
             completionHandler(.cancel); finish(.failure(TransferError.tooLarge)); return
         }
-        lock.lock(); self.response = http; lock.unlock(); completionHandler(.allow)
+        guard continuation != nil else { completionHandler(.cancel); return }
+        // No failure can remove a pre-existing destination, or leave a naked empty file on HTTP error.
+        if let destination, handle == nil {
+            let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { finish(.failure(TransferError.file)); completionHandler(.cancel); return }
+            handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+        self.response = http; completionHandler(.allow)
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        lock.lock()
-        guard continuation != nil else { lock.unlock(); return }
-        guard chunk.count <= maximumBytes - received else { lock.unlock(); finish(.failure(TransferError.tooLarge)); return }
+        guard continuation != nil else { return }
+        if let response, !(200...299).contains(response.statusCode) {
+            data.append(contentsOf: chunk.prefix(errorBodyLimit - data.count))
+            if data.count == errorBodyLimit {
+                finish(.success(.init(http: response, data: data, sha256: "", byteCount: data.count)))
+            }
+            return
+        }
+        guard chunk.count <= maximumBytes - received else { finish(.failure(TransferError.tooLarge)); return }
         received += chunk.count
         hasher.update(data: chunk)
         var writeFailed = false
@@ -172,7 +192,6 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
         } else {
             data.append(chunk)
         }
-        lock.unlock()
         if writeFailed { finish(.failure(TransferError.file)) }
     }
 
@@ -184,11 +203,11 @@ public final class BoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @unche
             else { finish(.failure(code == .timedOut ? TransferError.timeout : TransferError.network)) }
             return
         }
-        lock.lock()
-        let response = self.response, data = self.data, count = received
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        if let handle { try? handle.synchronize() }
-        lock.unlock()
+        guard continuation != nil else { return }
+        let response = self.response, data = self.data
+        let isError = response.map { !(200...299).contains($0.statusCode) } ?? false
+        let count = isError ? data.count : received
+        let digest = isError ? "" : hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard let response else { finish(.failure(TransferError.invalidResponse)); return }
         finish(.success(.init(http: response, data: data, sha256: digest, byteCount: count)))
     }

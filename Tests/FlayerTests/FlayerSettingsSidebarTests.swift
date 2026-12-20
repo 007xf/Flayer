@@ -1,3 +1,5 @@
+import AppKit
+import Foundation
 import SwiftUI
 import Testing
 @testable import Flayer
@@ -72,5 +74,64 @@ struct FlayerSettingsSidebarScrollTests {
         let all = FlayerSettingsPage.matching("")
         #expect(all.contains(.pane(.extensions)))
         #expect(FlayerSettingsSidebarNavigation.scrollTarget(selection: .pane(.extensions), in: all) == .pane(.extensions))
+    }
+
+    @Test func sidebarDependsOnlyOnSearchSwitchesAndComputesPagesOncePerBody() async throws {
+        let folder = try ArtworkTestSupport.scratchFolder("settings-sidebar-scope")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let library = MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite"))
+        defer { library.close() }
+        let controller = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
+                                             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
+                                             library: library)
+        let session = FlayerSession(controller: controller)
+        let prefs = FlayerPreferencesStore(fileURL: folder.appendingPathComponent("prefs.json"))
+        prefs.attach(to: session)
+        let state = FlayerSettingsState(session: session)
+
+        func drain(_ host: NSView) async {
+            for _ in 0..<3 {
+                host.layoutSubtreeIfNeeded()
+                await withCheckedContinuation { cont in DispatchQueue.main.async { cont.resume() } }
+            }
+            host.layoutSubtreeIfNeeded()
+        }
+
+        final class Spy: @unchecked Sendable {
+            var count = 0
+            var lastScope: FlayerSettingsSearchScope?
+        }
+        let spy = Spy()
+        let sidebar = FlayerSettingsSidebar(state: state) { query, scope in
+            spy.count += 1
+            spy.lastScope = scope
+            return FlayerSettingsPage.matching(query, scope: scope)
+        }
+        let host = NSHostingView(rootView: sidebar.frame(width: 240, height: 500).flayerTextScaleRoot().flayerHostedRoot())
+        host.frame = NSRect(origin: .zero, size: CGSize(width: 240, height: 500))
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        await drain(host)
+        let settled = spy.count
+        #expect(settled == 1, "initial sidebar body must compute pages exactly once (got \(settled))")
+        #expect(spy.lastScope?.vodEnabled == false)
+
+        // Mutating preferences that settings search does not read must not invalidate the sidebar.
+        prefs.value.resumePlayback.toggle()
+        prefs.value.httpProxy = "http://127.0.0.1:8888"
+        prefs.value.subtitleStyle.fontSize = 52
+        await drain(host)
+        #expect(spy.count == settled, "unrelated preference writes must not re-evaluate FlayerSettingsSidebar.body (got \(spy.count), expected \(settled))")
+
+        // Mutating a switch that settings search reads updates the sidebar once and computes pages once for that body.
+        prefs.value.vodEnabled = true
+        await drain(host)
+        #expect(spy.count == settled + 1, "search-relevant switch change must re-evaluate sidebar body once (got \(spy.count), expected \(settled + 1))")
+        #expect(spy.lastScope?.vodEnabled == true)
+
+        // Turning a search query change updates the sidebar and computes pages exactly once for that body.
+        state.search = "TVBox"
+        await drain(host)
+        #expect(spy.count == settled + 2, "search query change must compute pages once per body (got \(spy.count), expected \(settled + 2))")
     }
 }

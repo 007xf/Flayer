@@ -95,7 +95,8 @@ final class PlayerControlsBar: NSView {
         seekSlider.minValue = 0
         seekSlider.maxValue = 1
         seekSlider.doubleValue = 0
-        seekSlider.isContinuous = true
+        // Commit exactly once at the end of a drag; keyboard changes still commit once.
+        seekSlider.isContinuous = false
         seekSlider.target = self
         seekSlider.action = #selector(seekChanged)
         seekSlider.translatesAutoresizingMaskIntoConstraints = false
@@ -187,16 +188,33 @@ final class PlayerControlsBar: NSView {
 
     private func bind() {
         guard let app else { return }
+        func updateQueueButtons() {
+            prevButton.isEnabled = app.playlist.canGoPrevious
+            nextButton.isEnabled = app.playlist.canGoNext
+        }
+        updateQueueButtons()
+        // Published sends before mutation; read the new row and history after it commits.
+        app.playlist.objectWillChange.receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, let store = self.app?.playlist else { return }
+                self.prevButton.isEnabled = store.canGoPrevious
+                self.nextButton.isEnabled = store.canGoNext
+            }.store(in: &cancellables)
+        Self.displayRate(app.playback.rate, in: speedPopup, presets: speeds)
+        app.playback.$rate.sink { [weak self] rate in
+            guard let self else { return }
+            Self.displayRate(rate, in: self.speedPopup, presets: self.speeds)
+        }.store(in: &cancellables)
         app.playback.$currentTime
             .receive(on: RunLoop.main)
             .sink { [weak self] time in self?.updateTime(time) }
             .store(in: &cancellables)
-        app.playback.$duration
+        app.playback.$duration.combineLatest(app.playback.$isSeekable)
             .receive(on: RunLoop.main)
-            .sink { [weak self] duration in
+            .sink { [weak self] duration, seekable in
                 guard let self else { return }
                 self.durationLabel.stringValue = PlayerTime.string(from: duration)
-                self.seekSlider.isEnabled = duration > 0
+                self.seekSlider.isEnabled = PlaybackEngine.clampedSeekTarget(0, duration: duration, isSeekable: seekable) != nil
             }
             .store(in: &cancellables)
         app.playback.$state
@@ -219,35 +237,39 @@ final class PlayerControlsBar: NSView {
                 self?.volumeButton.image = SFIcon.image(muted ? "speaker.slash.fill" : "speaker.wave.2.fill", description: "Mute")
             }
             .store(in: &cancellables)
-        app.$availableAudioTracks
+        app.$availableAudioTracks.combineLatest(app.$classicManualAudioTrack)
             .receive(on: RunLoop.main)
-            .sink { [weak self] tracks in
+            .sink { [weak self] tracks, selected in
                 guard let self else { return }
-                self.audioPopup.removeAllItems()
-                self.audioPopup.addItem(withTitle: "Default Audio")
-                for track in tracks {
-                    let label = (track.language.isEmpty ? "Track " + String(track.id + 1) : track.language) + " · " + String(track.channels) + "ch"
-                    self.audioPopup.addItem(withTitle: label)
-                }
+                Self.displayTracks(tracks.map { track in
+                    let label = (track.language.isEmpty ? "Track " + String(track.id + 1) : track.language)
+                        + " · " + String(track.channels) + "ch"
+                    return (track.id, label)
+                }, selected: selected, fallback: "Default Audio", in: self.audioPopup)
                 self.audioPopup.isHidden = tracks.count < 2
-            }
-            .store(in: &cancellables)
-        app.$availableSubtitleTracks
+            }.store(in: &cancellables)
+        app.$availableSubtitleTracks.combineLatest(app.subtitles.$selectedEmbeddedTrack)
             .receive(on: RunLoop.main)
-            .sink { [weak self] tracks in
-                guard let self, let app = self.app else { return }
-                self.subtitlePopup.removeAllItems()
-                self.subtitlePopup.addItem(withTitle: "Subtitle Off")
-                for track in tracks {
-                    let language = track.language.isEmpty ? "Track \(track.id + 1)" : track.language
-                    self.subtitlePopup.addItem(withTitle: language)
-                }
+            .sink { [weak self] tracks, selected in
+                guard let self else { return }
+                Self.displayTracks(tracks.map { ($0.id, $0.language.isEmpty ? "Track " + String($0.id + 1) : $0.language) },
+                                   selected: selected, fallback: "Subtitle Off", in: self.subtitlePopup)
                 self.subtitlePopup.isHidden = tracks.isEmpty
-                if let asset = app.playback.player.currentItem?.asset {
-                    _ = asset
-                }
-            }
-            .store(in: &cancellables)
+            }.store(in: &cancellables)
+    }
+
+    /// Different tracks can share a language and label. AppKit's addItem(withTitle:)
+    /// collapses duplicates; an explicit item per engine ID keeps both selectable.
+    static func displayTracks(_ tracks: [(Int, String)], selected: Int?, fallback: String, in popup: NSPopUpButton) {
+        popup.removeAllItems()
+        let menu = popup.menu ?? NSMenu()
+        popup.menu = menu
+        for (id, name) in [(-1, fallback)] + tracks {
+            let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+            item.tag = id
+            menu.addItem(item)
+        }
+        if !popup.selectItem(withTag: selected ?? -1) { popup.selectItem(withTag: -1) }
     }
 
     private func updateTime(_ time: Double) {
@@ -270,12 +292,10 @@ final class PlayerControlsBar: NSView {
     @objc private func openSettings() { app?.openSettings() }
 
     @objc private func seekChanged() {
-        guard let app, app.playback.duration > 0 else { return }
-        let target = seekSlider.doubleValue * app.playback.duration
+        guard let app, let target = PlaybackEngine.clampedSeekTarget(seekSlider.doubleValue * app.playback.duration,
+            duration: app.playback.duration, isSeekable: app.playback.isSeekable) else { return }
         currentTimeLabel.stringValue = PlayerTime.string(from: target)
-        if NSEvent.pressedMouseButtons == 0 {
-            app.seek(to: target)
-        }
+        app.seek(to: target)
     }
 
     @objc private func volumeChanged() {
@@ -295,6 +315,19 @@ final class PlayerControlsBar: NSView {
         }
     }
 
+    /// The engine can publish a non-preset value from a menu or hotkey. Keep that value
+    /// visible without rewriting the engine or changing the fixed selectable presets.
+    static func displayRate(_ rate: Float, in menu: NSPopUpButton, presets: [Float]) {
+        guard rate.isFinite, rate > 0 else { return }
+        if menu.numberOfItems > presets.count { menu.removeItem(at: presets.count) }
+        if let index = presets.firstIndex(where: { abs($0 - rate) < 0.0001 }) {
+            menu.selectItem(at: index)
+        } else {
+            menu.addItem(withTitle: String(format: "%gx", rate))
+            menu.selectItem(at: presets.count)
+        }
+    }
+
     @objc private func speedChanged() {
         let index = speedPopup.indexOfSelectedItem
         guard index >= 0, index < speeds.count else { return }
@@ -303,25 +336,15 @@ final class PlayerControlsBar: NSView {
 
     @objc private func audioChanged() {
         guard let app else { return }
-        let index = audioPopup.indexOfSelectedItem
-        if index <= 0 {
-            app.selectAudioTrack(nil)
-        } else {
-            let tracks = app.availableAudioTracks
-            let trackIndex = index - 1
-            if trackIndex < tracks.count { app.selectAudioTrack(tracks[trackIndex]) }
-        }
+        guard let id = audioPopup.selectedItem?.tag else { return }
+        if id == -1 { app.selectAudioTrack(nil) }
+        else if let track = app.availableAudioTracks.first(where: { $0.id == id }) { app.selectAudioTrack(track) }
     }
 
     @objc private func subtitleChanged() {
         guard let app else { return }
-        let index = subtitlePopup.indexOfSelectedItem
-        if index <= 0 {
-            app.selectSubtitleTrack(nil)
-        } else {
-            let tracks = app.availableSubtitleTracks
-            let trackIndex = index - 1
-            if trackIndex < tracks.count { app.selectSubtitleTrack(tracks[trackIndex]) }
-        }
+        guard let id = subtitlePopup.selectedItem?.tag else { return }
+        if id == -1 { app.selectSubtitleTrack(nil) }
+        else if let track = app.availableSubtitleTracks.first(where: { $0.id == id }) { app.selectSubtitleTrack(track) }
     }
 }

@@ -150,7 +150,7 @@ public final class FlayerSystemCommandService {
            model.chapters.indices.contains(index), model.chapters[index].title.range(of: Self.skippableChapter, options: .regularExpression) != nil {
             lastSkippedChapter = index
             let target = model.chapters.indices.contains(index + 1) ? model.chapters[index + 1].start : model.duration
-            if let target { coordinator.seek(.absolute(target)); notify(FL("已跳过章节「\(model.chapters[index].title)」")) }
+            if let target { coordinator.seek(.absolute(target)); notify(FL("已跳过章节“\(model.chapters[index].title)”")) }
         }
     }
 

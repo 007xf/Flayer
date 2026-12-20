@@ -255,7 +255,7 @@ private func detailInput(_ entries: [NetworkShareEntry], clicked: Int, watch: [U
 }
 
 @MainActor private func detailYieldUntil(_ condition: () -> Bool) async throws {
-    for _ in 0..<3_000 { if condition() { return }; await Task.yield() }
+    if await wait(until: condition) { return }
     throw MPVBackendError.timedOut
 }
 

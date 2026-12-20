@@ -2,17 +2,20 @@ import AppKit
 import Foundation
 import Combine
 
+/// What the launch step needs from the legacy monitor (a test passes a spy).
+@MainActor public protocol LegacyHotkeyMonitor: AnyObject { func install() }
+
 /// Global (in-app) keyboard shortcut handling reproducing the classic hotkey system.
 /// Bindings are stored in `HotkeySettings.mappings` as `CommandID.rawValue -> "ctrl+shift+s"`.
 @MainActor
-public final class HotkeyManager: ObservableObject {
-    private weak var app: AppState?
+public final class HotkeyManager: ObservableObject, LegacyHotkeyMonitor {
+    private let runCommand: (CommandID) -> Void
     private var monitor: Any?
     private var cancellables = Set<AnyCancellable>()
     private var bindings: [(key: String, modifiers: NSEvent.ModifierFlags, command: CommandID)] = []
 
-    public init(app: AppState) {
-        self.app = app
+    public convenience init(app: AppState) {
+        self.init(hotkeys: app.settings.settings.hotkeys) { [weak app] in app?.handle($0) }
         app.settings.$settings
             .map { $0.hotkeys }
             .removeDuplicates()
@@ -20,14 +23,31 @@ public final class HotkeyManager: ObservableObject {
                 self?.rebuild(hotkeys)
             }
             .store(in: &cancellables)
-        rebuild(app.settings.settings.hotkeys)
+    }
+
+    init(hotkeys: HotkeySettings, runCommand: @escaping (CommandID) -> Void) {
+        self.runCommand = runCommand
+        rebuild(hotkeys)
+    }
+
+    /// Whether the legacy monitor is installed at launch: only for the classic UI, and only while its hotkeys are enabled. The new UI
+    /// routes every key itself (`FlayerKeyRouting`), so a second process-wide monitor would swallow what the router passes through.
+    nonisolated public static func installsOnLaunch(classicUI: Bool, enabled: Bool) -> Bool { classicUI && enabled }
+
+    /// The launch step: installs the monitor for the classic UI with its hotkeys enabled, and never even creates it otherwise (the
+    /// monitor is an autoclosure, so the new UI never builds a `HotkeyManager`). Returns whether it was installed.
+    @discardableResult
+    public static func installAtLaunch(classicUI: Bool, enabled: Bool, monitor: @autoclosure () -> some LegacyHotkeyMonitor) -> Bool {
+        guard installsOnLaunch(classicUI: classicUI, enabled: enabled) else { return false }
+        monitor().install()
+        return true
     }
 
     public func install() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            return self.handle(event) ? nil : event
+            return self.handle(event, keyWindow: NSApp.keyWindow) ? nil : event
         }
     }
 
@@ -73,23 +93,20 @@ public final class HotkeyManager: ObservableObject {
         "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
     ]
 
-    private func handle(_ event: NSEvent) -> Bool {
-        // Ignore shortcuts while typing into a text field.
-        if let responder = NSApp.keyWindow?.firstResponder,
-           responder is NSTextView || responder is NSTextField {
-            return false
-        }
+    func handle(_ event: NSEvent, keyWindow: NSWindow?) -> Bool {
+        FlayerInputOwnership.observe(event, keyWindow: keyWindow)
+        guard FlayerInputOwnership.playerMayHandle(event, keyWindow: keyWindow) else { return false }
         let relevantModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
         let pressed = event.modifierFlags.intersection(relevantModifiers)
         for binding in bindings where binding.modifiers == pressed {
             if let code = Self.keyCodes[binding.key] {
                 if event.keyCode == code {
-                    app?.handle(binding.command)
+                    runCommand(binding.command)
                     return true
                 }
             } else if let characters = event.charactersIgnoringModifiers?.lowercased(),
                       characters == binding.key {
-                app?.handle(binding.command)
+                runCommand(binding.command)
                 return true
             }
         }

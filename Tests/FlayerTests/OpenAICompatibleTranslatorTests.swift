@@ -129,6 +129,12 @@ private func timingLines(_ text: String) -> [String] { text.components(separated
 
 @Suite("OpenAI-compatible translation engine", .serialized)
 struct OpenAICompatibleTranslatorTests {
+    @Test func httpDateRetryAfterAndSlowLocalDefaults() throws {
+        let now = Date(timeIntervalSince1970: 0)
+        #expect(SubtitleHTTPBody.retryAfter("Thu, 01 Jan 1970 00:00:08 GMT", now: now) == 8)
+        #expect(SubtitleHTTPBody.retryAfter("-1", now: now) == nil)
+        #expect(try OpenAICompatibleConfiguration(baseURL: "http://localhost:11434/v1", model: "test").timeout >= 90)
+    }
 
     // Request shape
 

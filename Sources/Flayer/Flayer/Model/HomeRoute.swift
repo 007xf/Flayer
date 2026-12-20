@@ -7,6 +7,10 @@ enum HomeRoute: Equatable, Sendable {
     case recents
     /// The drive browser (NAS 与媒体库), a page of the column like 最近播放. Its own levels live in `NASBrowserState`.
     case drives
+    /// The 影视 section (a page of the column; its detail layer is the VOD store's own state, not a route).
+    case vod
+    /// The private cinema (影院), a page of the column like 最近播放. Its own state lives in the cinema service.
+    case cinema
     case title(key: String, from: HomePage)
 
     /// The sidebar row that is selected: the title page belongs to the page it was opened from.
@@ -15,6 +19,8 @@ enum HomeRoute: Equatable, Sendable {
         case .home: return .home
         case .recents: return .recents
         case .drives: return .drives
+        case .vod: return .vod
+        case .cinema: return .cinema
         case .title(_, let from): return from
         }
     }
@@ -25,12 +31,23 @@ enum HomeRoute: Equatable, Sendable {
         case .home: return .home
         case .recents: return .recents
         case .drives: return .drives
+        case .vod: return .vod
+        case .cinema: return .cinema
         }
     }
 
     var titleKey: String? {
         if case .title(let key, _) = self { return key }
         return nil
+    }
+}
+
+/// Whether the cinema page can be reached. With the cinema switched off (or the 影视 master switch, which it hangs under) there is no
+/// sidebar row and no route into the page.
+enum CinemaPageAccess {
+    /// `page` itself when it can be shown, the home page when it is the cinema and the cinema is switched off.
+    static func page(_ page: HomePage, cinemaEnabled: Bool) -> HomePage {
+        page == .cinema && !cinemaEnabled ? .home : page
     }
 }
 
@@ -58,6 +75,20 @@ struct HomeNavigation: Equatable, Sendable {
     /// Transient `HomeTitle` used when opening a related series' standalone page (`打开单独页面`) whose episodes
     /// are discovered on disk/drive and may not yet be in `HomeModel.allTitles`. Cleared on leaving that title route.
     private(set) var transientTitle: HomeTitle?
+    /// Set by `replaceTitle(key:selectingSeason:)`: the page of `key` opens on the group of this folder season once it has loaded.
+    private(set) var pendingSeason: PendingSeason?
+    /// Set while a split unit's own page is about to be replaced by its anchor's page (a merge back is being written): the home page must
+    /// not read the unit's disappearance from the library as a stale page and go back before the replacement happens.
+    private(set) var isReplacingTitle = false
+    /// The user hid the sidebar (显示 › 隐藏侧栏, and the cinema's full browse). Lives only as long as the session and is never written
+    /// to the preferences; `select`, `back` and `mediaChanged` leave it alone.
+    private(set) var sidebarHidden = false
+
+    /// A season (a folder season of a series) the page of `key` selects when it opens.
+    struct PendingSeason: Equatable, Sendable {
+        var key: String
+        var season: Int
+    }
 
     /// The sidebar's choice (a click on a sidebar row or the switch in the compact top row).
     mutating func select(_ page: HomePage) {
@@ -66,7 +97,11 @@ struct HomeNavigation: Equatable, Sendable {
         pendingRestore = nil
         armedDoubleClick = nil
         transientTitle = nil
+        pendingSeason = nil
+        isReplacingTitle = false
     }
+
+    mutating func setSidebarHidden(_ hidden: Bool) { sidebarHidden = hidden }
 
     /// The home page has put its scroll offset and focus back.
     mutating func takeRestore() -> String? {
@@ -79,7 +114,62 @@ struct HomeNavigation: Equatable, Sendable {
         focusKey = key
         route = .title(key: key, from: route.page)
         armedDoubleClick = nil
+        pendingSeason = nil
+        isReplacingTitle = false
         if transientTitle?.key != key { transientTitle = nil }
+    }
+
+    /// A split unit's own page is gone (the unit was merged back into its anchor): the anchor's page takes the top of the stack, with
+    /// `season` selected once it has loaded. The page it was opened from does not change, so the back pill still returns to where the
+    /// user came from. Outside a title page this just opens the page.
+    mutating func replaceTitle(key: String, selectingSeason season: Int?) {
+        isReplacingTitle = false
+        guard case .title(_, let from) = route else {
+            // The page was already left (a stale-page drop got there first): open it from the home page, leaving no restore behind.
+            pendingRestore = nil
+            openTitle(key: key)
+            pendingSeason = season.map { PendingSeason(key: key, season: $0) }
+            return
+        }
+        route = .title(key: key, from: from)
+        focusKey = key
+        pendingRestore = nil
+        armedDoubleClick = nil
+        pendingSeason = season.map { PendingSeason(key: key, season: $0) }
+        if transientTitle?.key != key { transientTitle = nil }
+    }
+
+    /// A merge back is being written on a split unit's own page: the page is about to be replaced (see `isReplacingTitle`).
+    mutating func beginReplacingTitle() { if route.titleKey != nil { isReplacingTitle = true } }
+
+    /// The merge is written: if the page of `unitKey` is still the one shown, `key`'s page replaces it (see `replaceTitle`). If the user
+    /// went elsewhere meanwhile, nothing is replaced and nothing is opened unasked; the replacement only ends. Returns whether it replaced.
+    @discardableResult
+    mutating func replaceTitle(ifShowing unitKey: String, with key: String, selectingSeason season: Int?) -> Bool {
+        guard route.titleKey == unitKey else {
+            isReplacingTitle = false
+            return false
+        }
+        replaceTitle(key: key, selectingSeason: season)
+        return true
+    }
+
+    /// The merge did not replace the page (the unit stayed split, or it failed): the page is judged stale again as usual.
+    mutating func endReplacingTitle() { isReplacingTitle = false }
+
+    /// The home page found the title page's title missing from the library. Goes back to the page it was opened from, except while the
+    /// page is being replaced by another one. Returns whether it went back.
+    @discardableResult
+    mutating func dropMissingTitle() -> Bool {
+        guard !isReplacingTitle else { return false }
+        return back()
+    }
+
+    /// The season the page of `key` was asked to open on, once (the request is spent).
+    mutating func takePendingSeason(for key: String) -> Int? {
+        guard let pending = pendingSeason, pending.key == key else { return nil }
+        pendingSeason = nil
+        return pending.season
     }
 
     /// Opens the standalone detail page of a related series (`打开单独页面`, UI spec §1), supplying a synthesized
@@ -89,6 +179,8 @@ struct HomeNavigation: Equatable, Sendable {
         transientTitle = title
         route = .title(key: title.key, from: route.page)
         armedDoubleClick = nil
+        pendingSeason = nil
+        isReplacingTitle = false
     }
 
     /// A mouse click on the poster of `title` opened its page at once. The click may be the first half of a double-click, whose second
@@ -118,6 +210,8 @@ struct HomeNavigation: Equatable, Sendable {
         pendingRestore = focusKey
         armedDoubleClick = nil
         transientTitle = nil
+        pendingSeason = nil
+        isReplacingTitle = false
         return true
     }
 
@@ -149,22 +243,25 @@ struct HomeNavigation: Equatable, Sendable {
         guard let url else { return }   // still opening: nothing to judge yet
         if let origin, origin.urls.contains(url), route.titleKey == origin.key { return }
         origin = nil
-        if case .title(_, let from) = route { route = HomeRoute.root(of: from) }
+        if case .title(_, let from) = route {
+            route = HomeRoute.root(of: from)
+            pendingSeason = nil
+            isReplacingTitle = false
+        }
     }
 }
 
 // MARK: - Click rule
 
 /// What a click on a poster does. A plain click opens the title's page (the poster is the object); a double-click, the play button
-/// that shows on a wall poster under the pointer and ⌘Return play. The small posters of the hero's 接着看 strip are a "continue"
-/// control and play on a click.
+/// that shows on a wall poster under the pointer and ⌘Return play. The small posters of the hero's 接着看 strip follow the same rule
+/// (every item there is a title with a page); the hero's own 继续播放 button is the immediate play button.
 enum HomePosterRule {
     enum Surface: Equatable { case wallTile, heroPoster, stripPoster }
     enum Gesture: Equatable { case click, doubleClick, hoverPlayButton, returnKey, spaceKey, commandReturn }
     enum Outcome: Equatable { case openDetail, play }
 
     static func outcome(on surface: Surface, _ gesture: Gesture) -> Outcome {
-        if surface == .stripPoster { return .play }
         switch gesture {
         case .click, .returnKey, .spaceKey: return .openDetail
         case .doubleClick, .hoverPlayButton, .commandReturn: return .play

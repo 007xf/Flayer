@@ -112,7 +112,9 @@ enum FlayerRenderUI {
                     let env = FlayerRenderEnv(fixture: fixture, options: surfaceOptions, appearance: appearance, frame: frame,
                                               size: options.size.flatMap { surface.usesWindowSize ? $0 : nil } ?? surface.size)
                     do {
-                        let entry = try render(surface, env: env, out: out)
+                        // The run is one long call on the main thread, so nothing else drains its pool: without this every window, view
+                        // graph and bitmap stays until the process ends, and a run of a few hundred pictures slows down and then crashes.
+                        let entry = try autoreleasepool { try render(surface, env: env, out: out) }
                         index.append(entry)
                     } catch {
                         failures += 1
@@ -147,6 +149,11 @@ enum FlayerRenderUI {
     }
 
     private static func render(_ surface: FlayerRenderSurface, env: FlayerRenderEnv, out: URL) throws -> [String: Any] {
+        guard let language = surface.language, env.options.language == nil else { return try renderPicture(surface, env: env, out: out) }
+        return try FlayerL10n.$override.withValue(language) { try renderPicture(surface, env: env, out: out) }
+    }
+
+    private static func renderPicture(_ surface: FlayerRenderSurface, env: FlayerRenderEnv, out: URL) throws -> [String: Any] {
         FlayerSnapshotRecorder.reset()
         env.fixture.reset()
         let built = try surface.build(env)
@@ -258,10 +265,17 @@ struct FlayerRenderEnv {
 
     var session: FlayerSession { fixture.session }
 
+    func snapshotContext(expandedControls: Bool = false, launchProgress: Double? = nil) -> FlayerSnapshotContext {
+        var context = FlayerSnapshotContext(standInGlass: true, legacyMaterials: options.legacyMaterials,
+                                            expandedControls: expandedControls, launchProgress: launchProgress)
+        if case .properties = session.ui.overlay { context.propertiesFolder = FlayerRenderPath.media.path }
+        return context
+    }
+
     /// The environment every hosted view gets: the stand-ins and the accessibility switches the options ask for.
     func decorate<V: View>(_ view: V, expandedControls: Bool = false, launchProgress: Double? = nil) -> AnyView {
         AnyView(view
-            .environment(\.flayerSnapshot, FlayerSnapshotContext(standInGlass: true, legacyMaterials: options.legacyMaterials, expandedControls: expandedControls, launchProgress: launchProgress))
+            .environment(\.flayerSnapshot, snapshotContext(expandedControls: expandedControls, launchProgress: launchProgress))
             .environment(\.flayerAccessibility, options.accessibilityOverride)
             .environment(\.locale, options.language == nil ? Locale.current : FlayerL10n.locale))
     }
@@ -307,5 +321,7 @@ struct FlayerRenderSurface {
     var fixedFrame: FlayerRenderImages.Frame?
     /// The surface is photographed with Increase Contrast whatever the run asks for (its picture name says so, as `--increase-contrast` does).
     var forcesIncreaseContrast = false
+    /// The surface is photographed in this language when the run does not choose one (its picture name does not change).
+    var language: FlayerL10n.Language?
     let build: @MainActor (FlayerRenderEnv) throws -> FlayerRenderBuilt
 }

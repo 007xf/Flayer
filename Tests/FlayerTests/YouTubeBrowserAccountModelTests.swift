@@ -16,7 +16,7 @@ struct YouTubeBrowserAccountModelTests {
             self.holdFirstCall = holdFirstCall
         }
 
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             callCount += 1
             if callCount == 1, holdFirstCall {
                 await withCheckedContinuation { continuation in

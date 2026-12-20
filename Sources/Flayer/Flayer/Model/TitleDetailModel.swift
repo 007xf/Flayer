@@ -37,6 +37,8 @@ struct TitleDetailFixture {
     var filmLocalPosters: [String: NSImage] = [:]
     /// Snapshot selected film id when `.films` is selected.
     var selectedFilmKey: String? = nil
+    /// Snapshot selected collection part id when `local.isCollection` is true.
+    var selectedCollectionPartKey: String? = nil
     /// Snapshot TMDB title details for `.related(key:)` groups, keyed by unit key.
     var relatedDetails: [String: TMDBTitleDetails] = [:]
     /// Snapshot TMDB enrichment states for `.related(key:)` groups (e.g. `.loading` or `.unavailable`), keyed by unit key.
@@ -56,13 +58,21 @@ extension EnvironmentValues {
     }
 }
 
+/// Outcome of changing membership of a film inside a collection page (UI spec §7).
+enum CollectionMembershipOutcome: Equatable, Sendable {
+    /// The collection still has at least two owned parts (`tileKey` is its updated Home tile key).
+    case updated(remainingCount: Int, tileKey: String)
+    /// Fewer than two owned parts remain, so the collection dissolved (`remainingTileKey` is the surviving film tile key if any).
+    case dissolved(remainingTileKey: String?)
+}
+
 /// The state of one title's page and the work that fills it. The local reading comes first (a provisional one is built from the wall's
 /// own title at once, so that the first frame is complete), TMDB enrichment follows as a stream, and pictures arrive as they are decoded.
 /// Local content never waits for TMDB.
 @MainActor
 final class TitleDetailModel: ObservableObject {
     /// The library title the page shows; nil on a drive page.
-    let title: HomeTitle?
+    private(set) var title: HomeTitle?
     /// The drive item the page shows (drive-browser spec 5); nil on a library page.
     let drive: DriveDetailBinding?
     private let home: FlayerHomeService?
@@ -89,8 +99,14 @@ final class TitleDetailModel: ObservableObject {
     @Published private(set) var completedSeasonLoads = Set<Int>()
     /// TMDB movie search candidates for this series (cached 7 days in `TitleDetailCache`, Decision 5).
     @Published private(set) var movieCandidates: [TMDBMovieCandidate] = []
-    /// Full TMDB movie details keyed by TMDB movie ID (loaded on demand for matched/selected films or length fallback).
+    /// Full TMDB movie details keyed by TMDB movie ID (loaded on demand for matched/selected films, collection parts, or length fallback).
     @Published private(set) var filmDetails: [String: TMDBTitleDetails] = [:]
+    /// TMDB movie detail enrichment state keyed by TMDB movie ID (for collection parts).
+    @Published private(set) var filmEnrichments: [String: TitleDetailEnrichment<TMDBTitleDetails>] = [:]
+    /// Owned parts of a film collection ordered by release date ascending (empty for non-collection pages, 070-decision §5).
+    @Published private(set) var collectionParts: [TitleDetailCollection.Part] = []
+    /// Currently selected part key on a film collection page, remembered while the page stays open.
+    @Published var selectedCollectionPartKey: String?
     /// Per-film TMDB match results keyed by `TitleDetailMemberFilm.id`.
     @Published private(set) var filmMatches: [String: SeriesFilmMatcher.FilmMatchResult] = [:]
     /// Films sorted by release date, part number, then name (Decisions 5, 10).
@@ -141,6 +157,8 @@ final class TitleDetailModel: ObservableObject {
 
     private var children: [Task<Void, Never>] = []
     private var missingTask: Task<Void, Never>?
+    /// In-flight lazy duration-0 repair task for local files with a resume position; exposed for tests (070-decision §6).
+    private(set) var localDurationRepairTask: Task<Void, Never>?
     /// In-flight bounded duration probe task; exposed for tests to await without polling sleeps.
     private(set) var durationProbeTask: Task<Void, Never>?
     /// In-flight season load tasks; exposed for tests to await without polling sleeps.
@@ -182,13 +200,20 @@ final class TitleDetailModel: ObservableObject {
     private var unitOfflineStateLoaded = false
     private var persistedKnownUnitRoles: [String: String] = [:]
     private var requestedDurationProbePaths = Set<String>()
+    private var attemptedDurationRepairPaths = Set<String>()
     private var probedDurations: [String: Double] = [:]
+    /// Optional refusal callback wired by views to surface the existing "无法更新观看状态" OSD on failed marks.
+    var onMarkRefused: (() -> Void)?
     /// True once the user explicitly selected a film row (until then, defaultFilmKey re-evaluates after sort updates).
     /// Preserved across `run()` restarts for the same `title.key` (e.g. poster decisions or preference toggles).
     private var userSelectedFilm = false
     /// The film ID explicitly selected by the user; restored if a `run()` restart briefly passes through a DB-only phase
     /// before folder discovery finishes.
     private var userSelectedFilmKey: String?
+    /// True once the user explicitly selected a part on a collection page.
+    private var userSelectedCollectionPart = false
+    /// The collection part ID explicitly selected by the user while the page stays open.
+    private var userSelectedCollectionPartKey: String?
     /// Last `title.key` that ran on this model, so `userSelectedFilm` only resets when a different title is loaded.
     private var lastRunTitleKey: String?
     private static let maximumDurationProbes = 8
@@ -207,6 +232,8 @@ final class TitleDetailModel: ObservableObject {
     private var driveAnchorProviderID: String?
     private var driveDiscoveredUnits: [TitleDetailDiscoveredUnit] = []
     private var driveDiscoveredExtraEpisodes: [TitleDetailFile] = []
+    /// A drive predecessor's split season folders found by the page's unit discovery (`K#sN` related groups, 070 decision 1).
+    private var driveDiscoveredSplitUnits: [DriveDetailSplitSeasonUnit] = []
     private var driveDiscoveredWatchPaths: [Int64: String] = [:]
     private var gradedSource: NSImage?
 
@@ -248,9 +275,92 @@ final class TitleDetailModel: ObservableObject {
         return nil
     }
 
-    /// Active sharp backdrop shown on the right side of the header card: the selected film's backdrop while
-    /// `剧场版` is selected, the related series' backdrop while `.related` is selected, else the series' backdrop.
+    /// True when this detail page shows a TMDB film collection (070-decision §5, UI spec §7).
+    var isCollection: Bool { local.isCollection }
+    /// TMDB collection ID when `isCollection` is true.
+    var collectionID: String? { local.collectionID }
+    /// Localized collection name when `isCollection` is true.
+    var collectionName: String? { local.collectionName }
+    /// Part picker options ordered by release date ascending (disambiguating duplicate titles with year).
+    var collectionPartOptions: [TitleDetailCollection.PartOption] {
+        TitleDetailCollection.partOptions(parts: collectionParts)
+    }
+    /// The currently selected part on a film collection page.
+    var selectedCollectionPart: TitleDetailCollection.Part? {
+        guard local.isCollection else { return nil }
+        if let key = selectedCollectionPartKey, let hit = collectionParts.first(where: { $0.id == key }) { return hit }
+        return collectionParts.first
+    }
+    /// Loaded TMDB movie details for `selectedCollectionPart`.
+    var selectedCollectionPartDetails: TMDBTitleDetails? {
+        guard let movieID = selectedCollectionPart?.tmdbMovieID else { return nil }
+        return filmDetails[movieID]
+    }
+    /// TMDB enrichment state for `selectedCollectionPart`.
+    var selectedCollectionPartEnrichment: TitleDetailEnrichment<TMDBTitleDetails>? {
+        guard let movieID = selectedCollectionPart?.tmdbMovieID else { return nil }
+        return filmEnrichments[movieID] ?? filmDetails[movieID].map { .ready($0, freshness: .fresh) }
+    }
+    /// Single-film `TitleDetailLocal` projection of `selectedCollectionPart` for reusing film header, cast, and details views.
+    var selectedCollectionPartLocal: TitleDetailLocal? {
+        guard let part = selectedCollectionPart else { return nil }
+        return TitleDetailCollection.selectedPartLocal(from: local, part: part)
+    }
+    /// File rows for `selectedCollectionPart` (two copies of one part yield two `TitleDetailFiles.Row`s).
+    func selectedCollectionPartFileRows(
+        drives: (any RemoteDriveResolving)? = nil
+    ) -> [TitleDetailFiles.Row] {
+        guard let partLocal = selectedCollectionPartLocal else { return [] }
+        return TitleDetailFiles.rows(
+            local: partLocal,
+            tmdb: selectedCollectionPartDetails,
+            missing: missing,
+            drives: drives ?? self.drives
+        )
+    }
+    /// Eyebrow for `selectedCollectionPart`: `合集 · <collection name> · <year> · <runtime>`.
+    var selectedCollectionPartEyebrow: String? {
+        guard let part = selectedCollectionPart else { return nil }
+        return TitleDetailCollection.eyebrow(collectionName: local.collectionName, part: part, details: selectedCollectionPartDetails)
+    }
+    /// Summary line under the `电影` heading for `selectedCollectionPart`.
+    var selectedCollectionPartSummary: String? {
+        guard let part = selectedCollectionPart else { return nil }
+        return TitleDetailCollection.summary(part: part)
+    }
+    /// Poster for `selectedCollectionPart`: part's local/cached/user poster first, then TMDB movie poster, then tile poster for display part.
+    var selectedCollectionPartPoster: NSImage? {
+        guard let part = selectedCollectionPart else { return nil }
+        if let localPoster = filmLocalPosters[part.id] { return localPoster }
+        if let poster = selectedCollectionPartDetails?.poster, let img = images[poster] { return img }
+        if part.id == title?.key { return poster }
+        return nil
+    }
+    /// Backdrop for `selectedCollectionPart`: TMDB backdrop, else extracted local frame.
+    var selectedCollectionPartBackdrop: NSImage? {
+        guard let part = selectedCollectionPart else { return nil }
+        if let bd = selectedCollectionPartDetails?.backdrop, let img = images[bd] { return img }
+        if let frame = part.playbackFile.frameThumbnailFile.flatMap({ frames[$0] }) { return frame }
+        return nil
+    }
+    /// Card fade transition key for the selected collection part (`"part:<key>"`, UI spec §7).
+    var selectedCollectionPartTransitionKey: String? {
+        selectedCollectionPart.map { "part:\($0.id)" }
+    }
+
+    /// Active sharp backdrop shown on the right side of the header card: the selected collection part's backdrop on
+    /// a collection page, the selected film's backdrop while `剧场版` is selected, the related series' backdrop while
+    /// `.related` is selected, else the title's backdrop.
     var activeSharpBackdrop: NSImage? {
+        if local.isCollection, let part = selectedCollectionPart {
+            if let bd = selectedCollectionPartDetails?.backdrop.flatMap({ images[$0] }) {
+                return bd
+            }
+            if let frame = part.playbackFile.frameThumbnailFile.flatMap({ frames[$0] }) {
+                return frame
+            }
+            return part.id == title?.key ? (tmdbBackdrop ?? backdrop) : nil
+        }
         if selectedSeason == .films, let film = selectedFilm {
             if let filmBackdrop = (selectedFilmDetails?.backdrop ?? selectedFilmMatch?.candidate?.backdrop).flatMap({ images[$0] }) {
                 return filmBackdrop
@@ -341,6 +451,9 @@ final class TitleDetailModel: ObservableObject {
             )
             userSelectedFilm = fixture.selectedFilmKey != nil
             userSelectedFilmKey = fixture.selectedFilmKey
+            userSelectedCollectionPart = fixture.selectedCollectionPartKey != nil
+            userSelectedCollectionPartKey = fixture.selectedCollectionPartKey
+            selectedCollectionPartKey = fixture.selectedCollectionPartKey
             lastRunTitleKey = title.key
             if !fixture.hidesPoster { poster = fixture.poster ?? home?.posters.cachedUpdate(for: title, pixelWidth: FlayerMetrics.posterPixelWidth)?.image }
             recomputeFixtureFilms()
@@ -352,7 +465,10 @@ final class TitleDetailModel: ObservableObject {
             let initial = Self.provisional(title)
             baseLocal = initial
             local = initial
-            sortedFilms = initial.films
+            sortedFilms = initial.isCollection ? [] : initial.films
+            let initialParts = TitleDetailCollection.parts(from: initial)
+            collectionParts = initialParts
+            selectedCollectionPartKey = TitleDetailCollection.defaultPartKey(in: initialParts, initialKey: initial.initialFilmKey)
             selectedSeason = TitleDetailEpisodes.initialSeason(initial)
             selectedFilmKey = TitleDetailEpisodes.defaultFilmKey(in: initial.films, initialFilmKey: initial.initialFilmKey)
             lastRunTitleKey = title.key
@@ -412,7 +528,7 @@ final class TitleDetailModel: ObservableObject {
     /// A reading built from the wall's own title: the files it knows, with no technical facts. It is replaced by the real one.
     static func provisional(_ title: HomeTitle) -> TitleDetailLocal {
         let files = title.items.map { item in
-            let parsed = item.url.isFileURL ? MediaTitleParser.parse(url: item.url) : MediaTitleParser.parse(path: item.url.path)
+            let parsed = MediaTitleParser.parse(url: item.url)
             let isSpecial = item.season == 0 || (item.season == nil && parsed.kind == .special)
             return TitleDetailFile(id: item.id, url: item.url, title: item.title, season: item.season, episode: item.episode,
                                    episodeTitle: parsed.episodeTitle, isSpecial: isSpecial,
@@ -421,34 +537,61 @@ final class TitleDetailModel: ObservableObject {
                                    resumePosition: item.resumePosition, watched: item.watched, lastPlayed: item.lastPlayed)
         }
         let seriesTitles = [title.displayTitle].filter { !$0.isEmpty }
-        let films: [TitleDetailMemberFilm] = title.kind == .series ? title.memberFilms.compactMap { member in
+        let films: [TitleDetailMemberFilm] = (title.kind == .series || title.isCollection) ? title.memberFilms.compactMap { member in
             let filmFiles = member.title.items.map { item in
                 TitleDetailFile(id: item.id, url: item.url, title: item.title, duration: item.duration,
                                 resumePosition: item.resumePosition, watched: item.watched, lastPlayed: item.lastPlayed)
             }
             guard let primary = filmFiles.first(where: { $0.id == member.title.resumeItem.id }) ?? filmFiles.first else { return nil }
             let note: TitleDetailPlacementNote? = member.isManual ? .manual : nil
-            let descriptor = SeriesFilmRules.parseFilmDescriptor(from: primary.url, seriesTitles: seriesTitles)
-            let matchedTitle = member.matchedTitle ?? (descriptor.isEmpty ? member.title.displayTitle : nil)
+            let descriptor = title.isCollection
+                ? SeriesFilmRules.ParsedFilmDescriptor(partNumber: nil, subtitle: nil)
+                : SeriesFilmRules.parseFilmDescriptor(from: primary.url, seriesTitles: seriesTitles)
+            let matchedTitle = member.matchedTitle ?? (title.isCollection || descriptor.isEmpty ? member.title.displayTitle : nil)
             return TitleDetailMemberFilm(
                 id: member.title.key,
                 homeKey: member.title.key,
                 memberKeys: member.title.memberKeys,
                 file: primary,
                 files: filmFiles,
+                lockedTMDBMovieID: member.tmdbMovieID,
+                isUserLocked: member.title.isUserLocked,
                 matchedTitle: matchedTitle,
-                matchedYear: member.matchedYear,
+                matchedYear: member.matchedYear ?? member.title.year,
                 placementNote: note,
-                descriptor: descriptor
+                descriptor: descriptor,
+                releaseDate: member.releaseDate
             )
         } : []
+        let provisionalKind: TitleDetailKind = {
+            if HomeModelBuilder.isNetworkKey(title.key) { return .other }
+            return title.kind == .series ? .series : .film
+        }()
         return TitleDetailLocal(titleKey: title.key, displayTitle: title.displayTitle, year: title.year,
-                                kind: title.kind == .series ? .series : .film, files: files, preferredFileID: title.resumeItem.id,
+                                kind: provisionalKind, files: files, preferredFileID: title.resumeItem.id,
                                 films: films, initialFilmKey: title.resumesMemberFilmKey,
+                                isUserLocked: title.isUserLocked,
+                                isCollection: title.isCollection,
+                                collectionID: title.collectionID,
+                                collectionName: title.collectionName,
                                 fileExists: { _ in true })
     }
 
     private func recomputeFixtureFilms() {
+        if local.isCollection {
+            filmMatches = [:]
+            sortedFilms = []
+            let parts = TitleDetailCollection.parts(from: local, movieDetails: filmDetails)
+            collectionParts = parts
+            if let pinned = userSelectedCollectionPartKey, parts.contains(where: { $0.id == pinned }) {
+                selectedCollectionPartKey = pinned
+            } else if !userSelectedCollectionPart || selectedCollectionPartKey == nil || !parts.contains(where: { $0.id == selectedCollectionPartKey }) {
+                selectedCollectionPartKey = TitleDetailCollection.defaultPartKey(in: parts, initialKey: local.initialFilmKey)
+            }
+            return
+        }
+        collectionParts = []
+        selectedCollectionPartKey = nil
         let allowsDriveFixtureFilms = local.isDrive && (!local.films.isEmpty || !local.relatedSeries.isEmpty)
         guard (!local.isDrive || allowsDriveFixtureFilms), local.kind == .series else {
             filmMatches = [:]
@@ -499,6 +642,7 @@ final class TitleDetailModel: ObservableObject {
         requestedMovieDetails = []
         requestedTVFilmDetails = []
         settledMovieDetails = []
+        filmEnrichments = [:]
         requestedFilmPosterFiles = []
         requestedRelatedPosterFiles = []
         requestedRelatedDetails = []
@@ -512,10 +656,13 @@ final class TitleDetailModel: ObservableObject {
         unitOfflineStateLoaded = false
         persistedKnownUnitRoles = [:]
         requestedDurationProbePaths = []
+        attemptedDurationRepairPaths = []
         probedDurations = [:]
         if lastRunTitleKey != title.key {
             userSelectedFilm = false
             userSelectedFilmKey = nil
+            userSelectedCollectionPart = false
+            userSelectedCollectionPartKey = nil
             lastRunTitleKey = title.key
         }
         completedSeasonLoads = []
@@ -532,34 +679,38 @@ final class TitleDetailModel: ObservableObject {
             // A row action that reloaded the list in the meantime owns the rows; the online details and the backdrop still start here.
             if localReloadGeneration == reloadSeq { await applyHomeLocal(detail) }
             if tmdbTask == nil {
-                children.append(Task { [weak self] in
-                    let image = await service.localBackdrop(for: detail)
-                    guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
-                    self.setBackdrop(image)
-                })
-                let task = Task { [weak self] in
-                    for await state in service.titleDetails(for: title) {
-                        guard !Task.isCancelled, let self, self.runGeneration == generation, self.title?.key == title.key else { break }
-                        self.enrichment = state
-                        switch state {
-                        case .ready(let details, _):
-                            if !details.seasons.isEmpty,
-                               !details.seasons.contains(where: { $0.seasonNumber == 0 }) {
+                if !title.isCollection {
+                    children.append(Task { [weak self] in
+                        let image = await service.localBackdrop(for: detail)
+                        guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
+                        self.setBackdrop(image)
+                    })
+                }
+                if !HomeModelBuilder.isNetworkKey(title.key) && !title.isCollection {
+                    let task = Task { [weak self] in
+                        for await state in service.titleDetails(for: title) {
+                            guard !Task.isCancelled, let self, self.runGeneration == generation, self.title?.key == title.key else { break }
+                            self.enrichment = state
+                            switch state {
+                            case .ready(let details, _):
+                                if !details.seasons.isEmpty,
+                                   !details.seasons.contains(where: { $0.seasonNumber == 0 }) {
+                                    self.completedSeasonLoads.insert(0)
+                                }
+                                self.recomputeSeriesFilmsAndLengthRules()
+                                self.requestSeasonForSelection()
+                                self.loadArt(details)
+                            case .unavailable, .none:
                                 self.completedSeasonLoads.insert(0)
+                                self.recomputeSeriesFilmsAndLengthRules()
+                            case .loading:
+                                break
                             }
-                            self.recomputeSeriesFilmsAndLengthRules()
-                            self.requestSeasonForSelection()
-                            self.loadArt(details)
-                        case .unavailable, .none:
-                            self.completedSeasonLoads.insert(0)
-                            self.recomputeSeriesFilmsAndLengthRules()
-                        case .loading:
-                            break
                         }
                     }
+                    tmdbTask = task
+                    children.append(task)
                 }
-                tmdbTask = task
-                children.append(task)
             }
         }
         if let tmdbTask {
@@ -586,6 +737,46 @@ final class TitleDetailModel: ObservableObject {
         requestSeasonForSelection()
         missingTask?.cancel()
         missingTask = Task { [weak self] in await self?.refreshMissing() }
+        scheduleLocalDurationRepairIfNeeded(for: detail)
+    }
+
+    /// Lazily repairs local files with stored `duration == 0` and `resumePosition > 0` when their page opens (070-decision §6, F5).
+    /// Probes off the main thread, skips files that are still growing/downloading, writes only with history on, and reloads Home + page.
+    private func scheduleLocalDurationRepairIfNeeded(for detail: TitleDetailLocal) {
+        guard fixture == nil, drive == nil, let home,
+              home.preferences.value.persistHistory, !home.posters.isPassive else { return }
+        var seen = Set<String>()
+        var candidates: [URL] = []
+        for file in detail.files + detail.films.flatMap(\.files) where file.url.isFileURL && file.duration <= 0 && file.resumePosition > 0 {
+            let key = TitleDetailFolderDiscoverer.normalizedPath(for: file.url)
+            guard !attemptedDurationRepairPaths.contains(key), seen.insert(key).inserted else { continue }
+            attemptedDurationRepairPaths.insert(key)
+            candidates.append(file.url)
+        }
+        guard !candidates.isEmpty else { return }
+        let generation = runGeneration
+        let previousTask = localDurationRepairTask
+        let task = Task { @MainActor [weak self] in
+            if let previousTask { await previousTask.value }
+            guard let self, !Task.isCancelled, self.runGeneration == generation else { return }
+            var repairedAny = false
+            for url in candidates {
+                guard !Task.isCancelled, self.runGeneration == generation,
+                      home.preferences.value.persistHistory else { break }
+                guard let duration = await home.titleDetail.probeLocalDurationForRepair(for: url) else { continue }
+                guard !Task.isCancelled, self.runGeneration == generation,
+                      home.preferences.value.persistHistory else { break }
+                if home.library.repairLocalDuration(url: url, duration: duration, persistHistory: home.preferences.value.persistHistory) {
+                    repairedAny = true
+                }
+            }
+            guard repairedAny, !Task.isCancelled, self.runGeneration == generation else { return }
+            await home.model.refreshAndWait()
+            guard !Task.isCancelled, self.runGeneration == generation else { return }
+            await self.reloadHomeLocal()
+        }
+        localDurationRepairTask = task
+        children.append(task)
     }
 
     private func refreshUnitOfflineStateOffMain() async {
@@ -621,6 +812,24 @@ final class TitleDetailModel: ObservableObject {
             recomputeFixtureFilms()
             return
         }
+        if baseLocal.isCollection {
+            local = baseLocal
+            filmMatches = [:]
+            sortedFilms = []
+            selectedSeason = nil
+            let parts = TitleDetailCollection.parts(from: baseLocal, movieDetails: filmDetails)
+            collectionParts = parts
+            if let pinned = userSelectedCollectionPartKey, parts.contains(where: { $0.id == pinned }) {
+                selectedCollectionPartKey = pinned
+            } else if !userSelectedCollectionPart || selectedCollectionPartKey == nil || !parts.contains(where: { $0.id == selectedCollectionPartKey }) {
+                selectedCollectionPartKey = TitleDetailCollection.defaultPartKey(in: parts, initialKey: baseLocal.initialFilmKey)
+            }
+            requestSelectedCollectionPartAssetsIfNeeded()
+            regrade()
+            return
+        }
+        collectionParts = []
+        selectedCollectionPartKey = nil
         let hasDriveUnits = baseLocal.isDrive
             && (!baseLocal.discoveredUnits.isEmpty || !baseLocal.relatedSeries.isEmpty || !baseLocal.films.isEmpty)
         guard (!baseLocal.isDrive || hasDriveUnits), baseLocal.kind == .series else {
@@ -783,7 +992,9 @@ final class TitleDetailModel: ObservableObject {
         // (`"film"` / `"series"`) off the main actor so Home folds it accordingly.
         if unitOfflineStateLoaded, historyOn, (home != nil || drive != nil) {
             var roleUpdates: [OnlineMatchCacheRecord] = []
-            for unit in discoveredUnitsWithProbes where !unit.compositeKey.isEmpty {
+            for rawUnit in discoveredUnitsWithProbes {
+                let unit = offlineUnits.effectiveUnits[rawUnit.key] ?? rawUnit
+                guard !unit.files.isEmpty, !unit.compositeKey.isEmpty else { continue }
                 guard let cached = unitOfflineState.cache[unit.compositeKey],
                       !cached.isMiss,
                       cached.unitRole?.hasPrefix("season:") != true,
@@ -829,7 +1040,103 @@ final class TitleDetailModel: ObservableObject {
         var excludedEpisodeURLs = Set<String>()
         var unitMatchedCandidates: [String: SeriesFilmMatcher.FilmMatchResult] = [:]
 
-        for unit in discoveredUnitsWithProbes {
+        // 0.7.0 BE3 part 4: files extracted from partially-placed or mixed-placement units follow their own placement.
+        if !offlineUnits.extractedPlacedFiles.isEmpty {
+            var seriesKeys = Set([baseLocal.titleKey])
+            if let title { seriesKeys.formUnion(title.memberKeys) }
+            let existingBaseEpisodePaths = Set(episodesWithProbes.map { TitleDetailFolderDiscoverer.normalizedPath(for: $0.url) })
+            let existingBaseFilmPaths = Set(filmsWithProbes.flatMap(\.files).map { TitleDetailFolderDiscoverer.normalizedPath(for: $0.url) })
+            var seenExtractedEpisodePaths = Set<String>()
+            var seenExtractedFilmPaths = Set<String>()
+
+            func belongsToThisSeries(_ record: MediaPlacementRecord) -> Bool {
+                guard let target = record.seriesKey, !target.isEmpty else { return true }
+                return seriesKeys.contains(target)
+            }
+
+            for extracted in offlineUnits.extractedPlacedFiles {
+                let file = extracted.file
+                let record = extracted.placement
+                let normPath = TitleDetailFolderDiscoverer.normalizedPath(for: file.url)
+                switch record.role {
+                case .standalone:
+                    excludedUnitURLs.insert(normPath)
+                    excludedEpisodeURLs.insert(normPath)
+                case .film:
+                    excludedEpisodeURLs.insert(normPath)
+                    guard belongsToThisSeries(record) else {
+                        excludedUnitURLs.insert(normPath)
+                        continue
+                    }
+                    guard !existingBaseFilmPaths.contains(normPath),
+                          seenExtractedFilmPaths.insert(normPath).inserted else { continue }
+                    let lockedID = record.tmdbRef.flatMap { TMDBClient.validDetailProviderID($0) ? $0 : nil }
+                    let updatedFile = file.updating(
+                        season: .some(nil),
+                        seasonEnd: .some(nil),
+                        episode: .some(nil),
+                        episodeEnd: .some(nil),
+                        isSpecial: false,
+                        fractionalEpisode: .some(nil),
+                        placementNote: .some(.manual),
+                        manualPlacement: .some(record)
+                    )
+                    unitFilms.append(TitleDetailMemberFilm(
+                        id: "film-manual:\(record.path)",
+                        file: updatedFile,
+                        lockedTMDBMovieID: lockedID,
+                        isUserLocked: lockedID != nil,
+                        manualPlacement: record,
+                        placementNote: .manual,
+                        descriptor: SeriesFilmRules.parseFilmDescriptor(from: file.url, seriesTitles: seriesTitles)
+                    ))
+                case .special:
+                    excludedUnitURLs.insert(normPath)
+                    guard belongsToThisSeries(record) else {
+                        excludedEpisodeURLs.insert(normPath)
+                        continue
+                    }
+                    guard !existingBaseEpisodePaths.contains(normPath),
+                          seenExtractedEpisodePaths.insert(normPath).inserted else { continue }
+                    let wasAutoSpecial = file.isSpecialGroupMember
+                    let note: TitleDetailPlacementNote? = (wasAutoSpecial && record.tmdbRef != nil) ? nil : .manual
+                    extraUnitEpisodes.append(file.updating(
+                        season: .some(0),
+                        seasonEnd: .some(nil),
+                        episode: wasAutoSpecial ? nil : .some(nil),
+                        episodeEnd: wasAutoSpecial ? nil : .some(nil),
+                        isSpecial: true,
+                        placementNote: .some(note),
+                        manualPlacement: .some(record)
+                    ))
+                case .episode:
+                    excludedUnitURLs.insert(normPath)
+                    guard belongsToThisSeries(record) else {
+                        excludedEpisodeURLs.insert(normPath)
+                        continue
+                    }
+                    guard !existingBaseEpisodePaths.contains(normPath),
+                          seenExtractedEpisodePaths.insert(normPath).inserted else { continue }
+                    let parentName = file.url.deletingLastPathComponent().lastPathComponent
+                    let folderSeason = MediaTitleParser.seasonNumber(ofFolderName: parentName)
+                    let targetSeason: Int? = (folderSeason != nil && folderSeason! > 0) ? folderSeason : nil
+                    extraUnitEpisodes.append(file.updating(
+                        season: .some(targetSeason),
+                        seasonEnd: .some(nil),
+                        episode: file.isSpecialGroupMember ? .some(nil) : nil,
+                        episodeEnd: file.isSpecialGroupMember ? .some(nil) : nil,
+                        isSpecial: false,
+                        fractionalEpisode: .some(nil),
+                        placementNote: .some(.manual),
+                        manualPlacement: .some(record)
+                    ))
+                }
+            }
+        }
+
+        for rawUnit in discoveredUnitsWithProbes {
+            let unit = offlineUnits.effectiveUnits[rawUnit.key] ?? rawUnit
+            guard !unit.files.isEmpty else { continue }
             // A3: a specials folder whose Season 0 check either hasn't finished or matched Season 0 stays in Season 0.
             if unit.roleWord == .specials {
                 let hasActiveResolution = resolvedUnits[unit.key] != nil
@@ -865,13 +1172,16 @@ final class TitleDetailModel: ObservableObject {
                 }
             case .anchorSpecial:
                 for file in unit.files {
+                    let placement = file.manualPlacement ?? file.allURLs.lazy.compactMap {
+                        MediaLibrary.placementPath(for: $0, drives: self.drives).flatMap { unitOfflineState.placements[$0] }
+                    }.first
                     extraUnitEpisodes.append(TitleDetailFile(
                         id: file.id, url: file.url, title: file.title, season: 0, seasonEnd: nil,
                         episode: file.episode, episodeEnd: file.episodeEnd, episodeTitle: file.episodeTitle,
                         isSpecial: true, fractionalEpisode: file.fractionalEpisode, specialTag: file.specialTag,
                         duration: file.duration, resumePosition: file.resumePosition, watched: file.watched,
                         lastPlayed: file.lastPlayed, technical: file.technical, frameThumbnailFile: file.frameThumbnailFile,
-                        alternateSources: file.alternateSources, placementNote: file.placementNote, manualPlacement: file.manualPlacement
+                        alternateSources: file.alternateSources, placementNote: file.placementNote, manualPlacement: placement
                     ))
                 }
             case .relatedTV(let provider, let providerID, let matchedTitle, let matchedYear, let posterPath, _, _, let isLocked):
@@ -1045,17 +1355,19 @@ final class TitleDetailModel: ObservableObject {
         let unsettledRuntimeIDs = neededRuntimeIDs.filter { !settledMovieDetails.contains($0) }
         let lengthTierReady = unsettledRuntimeIDs.isEmpty
 
-        var baseMatches = SeriesFilmMatcher.matchFilms(
-            films: allFilmsBeforeLength,
-            candidates: movieCandidates,
-            candidateDetails: filmDetails,
-            seriesTitles: seriesTitles,
-            seriesYear: seriesYear,
-            seriesFacts: seriesFacts,
-            medianEpisodeSeconds: median,
-            episodeLikeUnitDirectories: episodeLikeUnitDirs,
-            allowLengthTier: lengthTierReady
-        )
+        var baseMatches: [String: SeriesFilmMatcher.FilmMatchResult] = lengthTierReady
+            ? SeriesFilmMatcher.matchFilms(
+                films: allFilmsBeforeLength,
+                candidates: movieCandidates,
+                candidateDetails: filmDetails,
+                seriesTitles: seriesTitles,
+                seriesYear: seriesYear,
+                seriesFacts: seriesFacts,
+                medianEpisodeSeconds: median,
+                episodeLikeUnitDirectories: episodeLikeUnitDirs,
+                allowLengthTier: true
+            )
+            : nonLengthMatches
         for (filmID, unitMatch) in unitMatchedCandidates where baseMatches[filmID] == nil {
             baseMatches[filmID] = unitMatch
         }
@@ -1109,19 +1421,15 @@ final class TitleDetailModel: ObservableObject {
             return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
         }
 
-        let effectiveLocal = TitleDetailLocal(
-            titleKey: baseLocal.titleKey,
-            displayTitle: baseLocal.displayTitle,
-            year: baseLocal.year,
-            kind: baseLocal.kind,
-            posterFile: baseLocal.posterFile,
+        // A split season folder stays reachable as a related group of the predecessor: the groups the reader (local) or the drive
+        // discovery built are carried over next to the ones resolved from discovered units (070 decision 1).
+        for group in baseLocal.relatedSeries where group.isSplitUnit && !relatedGroups.contains(where: { $0.key == group.key }) {
+            relatedGroups.append(group)
+        }
+        let effectiveLocal = baseLocal.replacing(
             files: lengthResult.episodeFiles,
             preferredFileID: baseLocal.playbackFile?.id,
-            pinnedFileID: baseLocal.pinnedFileID,
-            isDrive: baseLocal.isDrive,
-            matchedTitle: baseLocal.matchedTitle,
             films: sorted,
-            initialFilmKey: baseLocal.initialFilmKey,
             relatedSeries: relatedGroups,
             discoveredUnits: baseLocal.discoveredUnits,
             fileExists: { _ in true }
@@ -1669,6 +1977,34 @@ final class TitleDetailModel: ObservableObject {
         }
     }
 
+    private func requestSelectedCollectionPartAssetsIfNeeded() {
+        guard fixture == nil, drive == nil, local.isCollection, let home else { return }
+        let generation = runGeneration
+        for part in collectionParts {
+            if let posterFile = part.film.posterFile,
+               filmLocalPosters[part.id] == nil,
+               requestedFilmPosterFiles.insert(part.id).inserted {
+                children.append(Task { [weak self] in
+                    guard let image = await home.posters.image(at: posterFile, pixelWidth: FlayerMetrics.posterPixelWidth),
+                          !Task.isCancelled, let self, self.runGeneration == generation else { return }
+                    self.filmLocalPosters[part.id] = image
+                    self.regrade()
+                })
+            }
+        }
+        if let part = selectedCollectionPart {
+            if let movieID = part.tmdbMovieID {
+                requestMovieDetails(movieID: movieID)
+                if let details = filmDetails[movieID] {
+                    loadFilmArt(details)
+                }
+            }
+            if let frame = part.playbackFile.frameThumbnailFile {
+                requestFrame(frame)
+            }
+        }
+    }
+
     private func requestMovieDetails(movieID: String) {
         guard fixture == nil,
               TMDBClient.validDetailProviderID(movieID),
@@ -1676,11 +2012,15 @@ final class TitleDetailModel: ObservableObject {
         let generation = runGeneration
         if let drive {
             let task = Task { [weak self] in
+                self?.filmEnrichments[movieID] = .loading
                 let details = await drive.movieDetails(movieID)
                 guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
                 if let details {
                     self.filmDetails[movieID] = details
+                    self.filmEnrichments[movieID] = .ready(details, freshness: .fresh)
                     self.loadFilmArt(details)
+                } else {
+                    self.filmEnrichments[movieID] = .unavailable
                 }
                 self.settledMovieDetails.insert(movieID)
                 self.recomputeSeriesFilmsAndLengthRules()
@@ -1693,6 +2033,7 @@ final class TitleDetailModel: ObservableObject {
         let task = Task { [weak self] in
             for await state in home.titleDetail.movieDetails(movieID: movieID) {
                 guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+                self.filmEnrichments[movieID] = state
                 switch state {
                 case .ready(let details, let freshness):
                     self.filmDetails[movieID] = details
@@ -1725,7 +2066,10 @@ final class TitleDetailModel: ObservableObject {
         if let backdrop = details.backdrop {
             request(backdrop, width: FlayerMetrics.detailBackdropPixelWidth)
         }
-        if selectedSeason == .films, selectedFilmMatch?.tmdbMovieID != nil {
+        let isSelectedCollectionPart = local.isCollection
+            && selectedCollectionPart?.tmdbMovieID != nil
+            && selectedCollectionPartDetails == details
+        if (selectedSeason == .films && selectedFilmMatch?.tmdbMovieID != nil) || isSelectedCollectionPart {
             for member in TitleDetailCast.items(details) {
                 if let profile = member.profile {
                     request(profile, width: FlayerMetrics.detailProfilePixelWidth)
@@ -1817,6 +2161,8 @@ final class TitleDetailModel: ObservableObject {
         localReloadTask = nil
         missingTask?.cancel()
         missingTask = nil
+        localDurationRepairTask?.cancel()
+        localDurationRepairTask = nil
         durationProbeTask?.cancel()
         durationProbeTask = nil
         seasonLoadTasks = [:]
@@ -1890,6 +2236,17 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private var activeBackdropGroundSource: NSImage? {
+        if local.isCollection, let part = selectedCollectionPart {
+            if let img = selectedCollectionPartDetails?.backdrop.flatMap({ images[$0] }) {
+                return img
+            }
+            if let frame = part.playbackFile.frameThumbnailFile.flatMap({ frames[$0] }) {
+                return frame
+            }
+            if let img = selectedCollectionPartPoster {
+                return img
+            }
+        }
         if selectedSeason == .films, let film = selectedFilm {
             if let img = (selectedFilmDetails?.backdrop ?? selectedFilmMatch?.candidate?.backdrop).flatMap({ images[$0] }) {
                 return img
@@ -1960,14 +2317,31 @@ final class TitleDetailModel: ObservableObject {
         })
     }
 
-    /// The frame of a local file (an episode row's still when TMDB has none), decoded off the main actor.
+    /// The frame of a local file (an episode or film row's still when TMDB has none), decoded or extracted off the main actor.
     func requestFrame(_ url: URL, width: Int = FlayerMetrics.detailStillPixelWidth) {
         if let drive { requestDriveFrame(url, drive: drive); return }
         guard fixture == nil, let home, requestedFrames.insert(url).inserted else { return }
         children.append(Task { [weak self] in
-            guard let decoded = await home.posters.image(at: url, pixelWidth: width), !Task.isCancelled else { return }
+            guard let decoded = await home.titleDetail.localFrame(for: url, pixelWidth: width), !Task.isCancelled else { return }
             self?.frames[url] = decoded
         })
+    }
+
+    /// Resolves the best ready `NSImage` for a film file row following 070-decision §6's priority order:
+    /// matched 16:9 backdrop -> extracted frame (local thumbnail cache or drive picture) -> poster -> nil.
+    func fileRowImage(for row: TitleDetailFiles.Row, posterOverride: NSImage? = nil) -> NSImage? {
+        if let still = row.still, let image = images[still] {
+            return image
+        }
+        if row.isDrive {
+            if let picture = drivePicture(for: row.id, order: row.order),
+               let image = picture.image {
+                return image
+            }
+        } else if let frameURL = row.localFrame, let image = frames[frameURL] {
+            return image
+        }
+        return posterOverride ?? poster
     }
 
     private func fetch(_ image: TMDBDetailImage, width: Int) async -> NSImage? {
@@ -2046,6 +2420,138 @@ final class TitleDetailModel: ObservableObject {
         regrade()
     }
 
+    // MARK: Unit scope (0.7.0 decision 3: `匹配本季…`, restore for a unit)
+
+    /// The unit `(K, N)` the selected group is, or nil. Non-nil when
+    /// - the page itself is a split unit's own page (`local.splitUnitScope`), whatever is selected;
+    /// - the selection is a split unit's related group (`.related(key:)` of the predecessor's page);
+    /// - the selection is a numbered season N >= 2 whose files take N from a folder label, of a key with two or more units
+    ///   (`local.hasMultipleUnits`).
+    /// Nil for season 1, specials, unnumbered files, films and a conventional layout (season written in the file names).
+    var selectedUnitScope: SeriesUnitScope? {
+        guard local.kind == .series else { return nil }
+        if let scope = local.splitUnitScope { return scope }
+        guard let id = selectedSeason else { return nil }
+        if let key = id.relatedKey {
+            return local.relatedGroup(for: key)?.splitUnitScope
+        }
+        guard case .numbered(let season) = id, season >= 2, local.hasMultipleUnits,
+              local.hasFolderSeasonFiles(season: season) else { return nil }
+        return SeriesUnitScope(anchorKey: local.titleKey, season: season)
+    }
+
+    /// The selected unit is user-locked: its `K#sN` artwork row (a hand match) or its `(K, N)` decision row is locked, so
+    /// `恢复本季自动识别` may be offered. False when there is no selected unit.
+    var isSelectedUnitLocked: Bool {
+        guard let scope = selectedUnitScope else { return false }
+        if let group = local.relatedGroup(forSplitSeason: scope.season), group.splitUnitScope == scope, group.isUserLocked { return true }
+        if let decision = local.unitDecisionsBySeason[scope.season], decision.anchorKey == scope.anchorKey, decision.userLocked { return true }
+        return local.splitUnitScope == scope && local.isUserLocked
+    }
+
+    /// What the season-scoped match dialog needs for the selected unit; nil when `selectedUnitScope` is nil.
+    func unitMatchContext() -> UnitMatchContext? {
+        guard let scope = selectedUnitScope else { return nil }
+        let files: [TitleDetailFile]
+        var folderName: String?
+        var storedTitle: String?
+        let decision = local.unitDecisionsBySeason[scope.season].flatMap { $0.anchorKey == scope.anchorKey ? $0 : nil }
+        if local.splitUnitScope != nil {
+            files = local.files
+            storedTitle = decision?.isSplit == true ? decision?.matchedTitle : nil
+        } else if let key = selectedSeason?.relatedKey, let group = local.relatedGroup(for: key) {
+            files = group.episodes
+            folderName = group.folderName
+            storedTitle = group.matchedTitle ?? (decision?.isSplit == true ? decision?.matchedTitle : nil)
+        } else {
+            files = local.seasons.first { $0.id == .numbered(scope.season) }?.episodes ?? []
+        }
+        if folderName?.isEmpty != false {
+            let names = Dictionary(grouping: files) { $0.url.deletingLastPathComponent().lastPathComponent }
+            folderName = names.filter { !$0.key.isEmpty && $0.key != "/" }
+                .max { lhs, rhs in lhs.value.count != rhs.value.count ? lhs.value.count < rhs.value.count : lhs.key > rhs.key }?.key
+        }
+        let pageIsUnit = local.splitUnitScope != nil
+        let anchor = anchorCandidate(for: scope, anchorTitle: pageIsUnit ? nil : local.displayTitle)
+        let anchorTitle = anchor.title
+        let anchorNorm = ArtworkTitleMatcher.normalize(anchorTitle)
+        var query = "\(anchorTitle) \(scope.season)"
+        if let stored = storedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty {
+            query = stored
+        } else if let alternate = Self.dominantAlternateTitle(of: files) {
+            let unit1 = Set(local.files.filter { $0.season == 1 }.compactMap { Self.alternateTitle(of: $0) }.map(ArtworkTitleMatcher.normalize))
+            let norm = ArtworkTitleMatcher.normalize(alternate)
+            if !norm.isEmpty, norm != anchorNorm, !unit1.contains(norm) { query = alternate }
+        }
+        return UnitMatchContext(scope: scope, folderName: folderName ?? "", fileCount: files.count, season: scope.season,
+                                initialQuery: query, anchorCandidate: anchor)
+    }
+
+    private func anchorCandidate(for scope: SeriesUnitScope, anchorTitle: String?) -> ArtworkSearchCandidate {
+        let posterFile = local.splitUnitScope == nil ? local.posterFile : nil
+        if let home {
+            let fallback = driveAnchorProvider.flatMap { provider in driveAnchorProviderID.map { (provider: provider, providerID: $0) } }
+            return home.anchorCandidate(for: scope, anchorTitle: anchorTitle, posterFile: posterFile, fallback: fallback)
+        }
+        let keyBase = scope.anchorKey.split(separator: "|", maxSplits: 1).first.map(String.init) ?? scope.anchorKey
+        let trimmed = anchorTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ArtworkSearchCandidate(
+            service: driveAnchorProvider.flatMap(ArtworkService.init(rawValue:)) ?? .tmdb,
+            providerID: driveAnchorProviderID ?? "", title: trimmed.isEmpty ? keyBase : trimmed,
+            year: SeriesUnitScope.year(ofKey: scope.anchorKey), kind: .series,
+            posterURL: posterFile ?? FlayerHomeService.noPosterURL)
+    }
+
+    private static func alternateTitle(of file: TitleDetailFile) -> String? {
+        let value = MediaTitleParser.parse(url: file.url).alternateTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
+    }
+
+    /// The alternate title most of the files carry (first seen wins a tie); nil when none has one.
+    private static func dominantAlternateTitle(of files: [TitleDetailFile]) -> String? {
+        var counts: [String: (raw: String, count: Int, order: Int)] = [:]
+        for (order, file) in files.enumerated() {
+            guard let alternate = alternateTitle(of: file) else { continue }
+            let norm = ArtworkTitleMatcher.normalize(alternate)
+            guard !norm.isEmpty else { continue }
+            if var entry = counts[norm] { entry.count += 1; counts[norm] = entry } else { counts[norm] = (alternate, 1, order) }
+        }
+        return counts.values.max { $0.count != $1.count ? $0.count < $1.count : $0.order > $1.order }?.raw
+    }
+
+    /// The segment that shows folder season `season` of this page: the numbered season, or the split unit's related group.
+    /// After `.mergedIntoAnchor` the view opens the anchor's page and selects this. Nil when the page has no such group yet.
+    func seasonID(forFolderSeason season: Int) -> TitleDetailSeason.ID? { Self.seasonID(forFolderSeason: season, in: local) }
+
+    /// The same for a given page content (the view reads the new content, not the model's value from before the change).
+    static func seasonID(forFolderSeason season: Int, in local: TitleDetailLocal) -> TitleDetailSeason.ID? {
+        if local.seasons.contains(where: { $0.id == .numbered(season) }) { return .numbered(season) }
+        return local.relatedGroup(forSplitSeason: season)?.seasonID
+    }
+
+    /// `匹配本季…`: matches the selected unit and reloads the page. Choosing the anchor's own entry (`isAnchorCandidate`) writes a
+    /// locked `merge`. On a split the related group is selected once the page has reloaded.
+    func matchSelectedUnit(_ candidate: ArtworkSearchCandidate, isAnchorCandidate: Bool = false) async -> Result<UnitMatchOutcome, HomeActionError> {
+        guard let home, let scope = selectedUnitScope else { return .failure(.posterStoreUnavailable) }
+        let result = await home.choose(candidate, forUnit: scope, isAnchorCandidate: isAnchorCandidate)
+        if case .success(let outcome) = result {
+            await reloadHomeLocal()
+            if case .split = outcome, let id = seasonID(forFolderSeason: scope.season), local.splitUnitScope == nil { select(season: id) }
+        }
+        return result
+    }
+
+    /// `恢复本季自动识别`: deletes the selected unit's lock and decision and reloads the page.
+    func restoreSelectedUnit() async -> Result<UnitMatchOutcome, HomeActionError> {
+        guard let home, let scope = selectedUnitScope else { return .failure(.posterStoreUnavailable) }
+        let result = await home.restoreAutomaticUnit(scope)
+        if case .success = result {
+            await reloadHomeLocal()
+            if local.splitUnitScope == nil, let id = seasonID(forFolderSeason: scope.season) { select(season: id) }
+        }
+        return result
+    }
+
     func select(filmKey id: String) {
         userSelectedFilm = true
         userSelectedFilmKey = id
@@ -2053,6 +2559,157 @@ final class TitleDetailModel: ObservableObject {
         selectedFilmKey = id
         requestSelectedFilmAssetsIfNeeded()
         regrade()
+    }
+
+    // MARK: Film collection parts (070-decision §5, UI spec §3 & §7)
+
+    /// Selects a part on a film collection page, loading its TMDB details/art and regrading the backdrop ground.
+    func selectCollectionPart(key: String) {
+        guard local.isCollection else { return }
+        userSelectedCollectionPart = true
+        userSelectedCollectionPartKey = key
+        guard selectedCollectionPartKey != key else { return }
+        selectedCollectionPartKey = key
+        requestSelectedCollectionPartAssetsIfNeeded()
+        regrade()
+    }
+
+    /// `不并入合集` from the collection page's poster menu: keeps ONLY the selected part out of collection folding.
+    @discardableResult
+    func keepSelectedCollectionPartOutOfCollection() async -> Result<CollectionMembershipOutcome, HomeActionError> {
+        guard fixture == nil, drive == nil, let home, let currentTitle = title,
+              local.isCollection, let part = selectedCollectionPart else {
+            return .failure(.saveFailed)
+        }
+        let otherPartKeys = Set(collectionParts.filter { $0.id != part.id }.map(\.id))
+        let result = await home.keepPartOutOfCollection(partKey: part.id, in: currentTitle)
+        switch result {
+        case .failure(let error):
+            return .failure(error)
+        case .success:
+            return await finishCollectionMembershipMutation(
+                previousCollectionID: currentTitle.collectionID,
+                otherPartKeys: otherPartKeys,
+                mutatedPartKey: part.id,
+                home: home
+            )
+        }
+    }
+
+    /// `匹配海报…` on a collection page: matches the selected part's key. Moving the film to an entry outside the
+    /// collection removes it from the fold (and dissolves the collection if fewer than two parts remain, d4-refute #7/#11).
+    @discardableResult
+    func matchSelectedCollectionPart(_ candidate: ArtworkSearchCandidate) async -> Result<CollectionMembershipOutcome, HomeActionError> {
+        guard fixture == nil, drive == nil, let home, let currentTitle = title,
+              local.isCollection, let part = selectedCollectionPart,
+              let memberTitle = currentTitle.memberFilms.first(where: { $0.title.key == part.id })?.title else {
+            return .failure(.posterStoreUnavailable)
+        }
+        let otherPartKeys = Set(collectionParts.filter { $0.id != part.id }.map(\.id))
+
+        let result = await home.choose(candidate, for: memberTitle)
+
+        switch result {
+        case .failure(let error):
+            return .failure(error)
+        case .success:
+            await home.model.refreshAndWait()
+            filmLocalPosters.removeValue(forKey: part.id)
+            requestedFilmPosterFiles.remove(part.id)
+            if let oldID = part.tmdbMovieID {
+                requestedMovieDetails.remove(oldID)
+                settledMovieDetails.remove(oldID)
+                filmEnrichments.removeValue(forKey: oldID)
+            }
+            if candidate.service == .tmdb, candidate.kind != .series {
+                requestedMovieDetails.remove(candidate.providerID)
+                settledMovieDetails.remove(candidate.providerID)
+                filmEnrichments.removeValue(forKey: candidate.providerID)
+            }
+            return await finishCollectionMembershipMutation(
+                previousCollectionID: currentTitle.collectionID,
+                otherPartKeys: otherPartKeys,
+                mutatedPartKey: part.id,
+                home: home
+            )
+        }
+    }
+
+    /// `选择图片…` on a collection page: chooses a custom image for the selected part's key (UI spec §3).
+    @discardableResult
+    func chooseImageForSelectedCollectionPart(at fileURL: URL) async -> Result<Void, HomeActionError> {
+        guard fixture == nil, drive == nil, let home, let currentTitle = title,
+              local.isCollection, let part = selectedCollectionPart,
+              let memberTitle = currentTitle.memberFilms.first(where: { $0.title.key == part.id })?.title else {
+            return .failure(.posterStoreUnavailable)
+        }
+
+        let result = await home.chooseImage(for: memberTitle, at: fileURL)
+
+        if case .success = result {
+            await home.model.refreshAndWait()
+            filmLocalPosters.removeValue(forKey: part.id)
+            requestedFilmPosterFiles.remove(part.id)
+            syncCollectionTitleFromHome()
+            await reloadHomeLocal()
+        }
+        return result
+    }
+
+    /// `恢复自动海报` on a collection page: restores the selected part's key (UI spec §3).
+    @discardableResult
+    func restoreAutomaticPosterForSelectedCollectionPart() async -> Result<Void, HomeActionError> {
+        guard fixture == nil, drive == nil, let home, let currentTitle = title,
+              local.isCollection, let part = selectedCollectionPart,
+              let memberTitle = currentTitle.memberFilms.first(where: { $0.title.key == part.id })?.title else {
+            return .failure(.posterStoreUnavailable)
+        }
+
+        let result = await home.restoreAutomaticPoster(for: memberTitle)
+
+        if case .success = result {
+            await home.model.refreshAndWait()
+            filmLocalPosters.removeValue(forKey: part.id)
+            requestedFilmPosterFiles.remove(part.id)
+            syncCollectionTitleFromHome()
+            await reloadHomeLocal()
+        }
+        return result
+    }
+
+    private func finishCollectionMembershipMutation(
+        previousCollectionID: String?,
+        otherPartKeys: Set<String>,
+        mutatedPartKey: String,
+        home: FlayerHomeService
+    ) async -> Result<CollectionMembershipOutcome, HomeActionError> {
+        if let updated = home.model.model.allTitles.first(where: {
+            $0.isCollection && previousCollectionID != nil && $0.collectionID == previousCollectionID
+        }) {
+            title = updated
+            lastRunTitleKey = updated.key
+            if !updated.memberFilms.contains(where: { $0.title.key == mutatedPartKey }),
+               userSelectedCollectionPartKey == mutatedPartKey {
+                userSelectedCollectionPart = false
+                userSelectedCollectionPartKey = nil
+            }
+            await reloadHomeLocal()
+            return .success(.updated(remainingCount: updated.collectionPartCount, tileKey: updated.key))
+        }
+        let surviving = home.model.model.allTitles.first { otherPartKeys.contains($0.key) }
+            ?? home.model.model.allTitles.first { $0.key == mutatedPartKey }
+        return .success(.dissolved(remainingTileKey: surviving?.key))
+    }
+
+    private func syncCollectionTitleFromHome() {
+        guard local.isCollection, let home, let currentID = title?.collectionID ?? local.collectionID else { return }
+        if let updated = home.model.model.allTitles.first(where: { $0.isCollection && $0.collectionID == currentID }) {
+            let keyChanged = updated.key != title?.key
+            title = updated
+            if keyChanged {
+                lastRunTitleKey = updated.key
+            }
+        }
     }
 
     /// A numbered season (and the specials) asks for its TMDB data when it is shown. The unnumbered group (file names without a
@@ -2179,8 +2836,88 @@ final class TitleDetailModel: ObservableObject {
                 ?? MediaSource(url: url, kind: .url, title: url.deletingPathExtension().lastPathComponent)
         }
         let result = home.library.setWatched(sources, watched: watched, persistHistory: home.preferences.value.persistHistory)
-        guard !result.historyOff else { return result }
-        home.model.refresh()
+        guard !result.historyOff else {
+            onMarkRefused?()
+            return result
+        }
+        if result.marked.isEmpty {
+            onMarkRefused?()
+            return result
+        }
+        if local.isCollection {
+            await home.model.refreshAndWait()
+            syncCollectionTitleFromHome()
+        } else {
+            home.model.refresh()
+        }
+        await reloadHomeLocal()
+        return result
+    }
+
+    /// Marks every copy of this Home film page (or the active target on a drive page) watched or unwatched in one
+    /// transaction and reloads both Home and the page (070-decision §6, UI spec §2).
+    func markFilmWatched(_ watched: Bool, drives: (any RemoteDriveResolving)? = nil) {
+        if let drive {
+            guard let target = local.playbackFile else {
+                onMarkRefused?()
+                return
+            }
+            drive.setWatched(target, watched)
+            return
+        }
+        children.append(Task { [weak self] in
+            await self?.markFilmWatchedAndReload(watched, drives: drives)
+        })
+    }
+
+    @discardableResult
+    func markFilmWatchedAndReload(_ watched: Bool,
+                                  drives: (any RemoteDriveResolving)? = nil) async -> DriveMarkResult {
+        if let drive {
+            guard let target = local.playbackFile else {
+                onMarkRefused?()
+                return DriveMarkResult()
+            }
+            drive.setWatched(target, watched)
+            return DriveMarkResult()
+        }
+        guard let home else {
+            onMarkRefused?()
+            return DriveMarkResult()
+        }
+        let driveResolver = drives ?? home.drives
+        var seen = Set<String>()
+        var urls: [URL] = []
+        let targetFiles: [TitleDetailFile] = {
+            if local.isCollection, let part = selectedCollectionPart {
+                return part.film.files.isEmpty ? [part.film.file] : part.film.files
+            }
+            return local.files
+        }()
+        for file in targetFiles {
+            for url in file.allURLs {
+                let key = TitleDetailFolderDiscoverer.normalizedPath(for: url)
+                if seen.insert(key).inserted { urls.append(url) }
+            }
+        }
+        guard !urls.isEmpty else {
+            onMarkRefused?()
+            return DriveMarkResult()
+        }
+        let sources: [MediaSource] = urls.map { url in
+            if url.isFileURL {
+                return MediaSource(url: url, kind: .file, title: url.deletingPathExtension().lastPathComponent)
+            }
+            return MediaPersistence.source(forURL: url, drives: driveResolver)
+                ?? MediaSource(url: url, kind: .url, title: url.deletingPathExtension().lastPathComponent)
+        }
+        let result = home.library.setWatched(sources, watched: watched, persistHistory: home.preferences.value.persistHistory)
+        guard !result.historyOff, !result.marked.isEmpty else {
+            onMarkRefused?()
+            return result
+        }
+        await home.model.refreshAndWait()
+        syncCollectionTitleFromHome()
         await reloadHomeLocal()
         return result
     }
@@ -2349,7 +3086,7 @@ final class TitleDetailModel: ObservableObject {
         guard fixture == nil, drive == nil, let home, let title,
               let artworkStore = home.library.artworkStore else { return false }
         let persist = home.preferences.value.persistHistory
-        guard persist else { return false }
+        guard persist, let permit = try? artworkStore.choicePermit() else { return false }
         let paths = film.allURLs.compactMap { MediaLibrary.placementPath(for: $0, drives: drives) }
         guard !paths.isEmpty else { return false }
         if let homeKey = film.homeKey, let filmTitle = title.memberFilms.first(where: { $0.title.key == homeKey })?.title {
@@ -2357,16 +3094,20 @@ final class TitleDetailModel: ObservableObject {
         }
         if let compositeKey = film.unitCompositeKey, !compositeKey.isEmpty {
             if let resolver = home.resolver {
-                _ = try? await resolver.choose(candidate, forKey: compositeKey)
+                do { _ = try await resolver.choose(candidate, forKey: compositeKey) }
+                catch is CancellationError { return false }
+                catch let e as ArtworkStoreError where e == .historyOff || e == .cleared { return false }
+                catch ArtworkChoiceError.historyOff { return false }
+                catch { /* A film placement may still be recorded without a poster. */ }
             } else {
-                try? artworkStore.lockMatch(
+                do { try artworkStore.lockMatch(
                     key: compositeKey,
                     provider: candidate.service.rawValue,
                     providerID: candidate.providerID,
                     contentFacts: candidate.contentFacts ?? PosterContentFacts(media: candidate.kind == .series ? .tv : .movie, genreIDs: []),
                     matchedTitle: candidate.title,
-                    matchedYear: candidate.year
-                )
+                    matchedYear: candidate.year, ifGeneration: permit.generation, ifFrameToken: permit.epoch
+                ) } catch { return false }
             }
         }
         do {
@@ -2376,7 +3117,7 @@ final class TitleDetailModel: ObservableObject {
                 seriesKey: title.key,
                 tmdbRef: candidate.providerID,
                 preserveExistingTMDBRef: false,
-                persistHistory: persist
+                persistHistory: home.preferences.value.persistHistory, ifGeneration: permit.generation, ifFrameToken: permit.epoch
             )
         } catch {
             return false
@@ -2404,32 +3145,25 @@ final class TitleDetailModel: ObservableObject {
               let artworkStore = home.library.artworkStore,
               let group = local.relatedGroup(for: key),
               !group.compositeKey.isEmpty else { return false }
-        guard home.preferences.value.persistHistory else { return false }
+        guard home.preferences.value.persistHistory, let permit = try? artworkStore.choicePermit() else { return false }
         let isMovieChoice = (candidate.contentFacts?.media == .movie) || (candidate.contentFacts == nil && candidate.kind == .film)
         let facts = candidate.contentFacts ?? PosterContentFacts(media: isMovieChoice ? .movie : .tv, genreIDs: [])
-        if let resolver = home.resolver {
-            do {
-                _ = try await resolver.choose(candidate, forKey: group.compositeKey)
-            } catch {
-                try? artworkStore.lockMatch(
-                    key: group.compositeKey,
-                    provider: candidate.service.rawValue,
-                    providerID: candidate.providerID,
-                    contentFacts: facts,
-                    matchedTitle: candidate.title,
-                    matchedYear: candidate.year
-                )
+        do {
+            if let resolver = home.resolver {
+                do {
+                    _ = try await resolver.choose(candidate, forKey: group.compositeKey)
+                } catch let reason as ArtworkChoiceError where reason == .noPicture || reason == .unusablePicture || reason == .matchingOff {
+                    guard !Task.isCancelled, home.preferences.value.persistHistory else { return false }
+                    try artworkStore.lockMatch(key: group.compositeKey, provider: candidate.service.rawValue, providerID: candidate.providerID,
+                        contentFacts: facts, matchedTitle: candidate.title, matchedYear: candidate.year,
+                        ifGeneration: permit.generation, ifFrameToken: permit.epoch)
+                }
+            } else {
+                try artworkStore.lockMatch(key: group.compositeKey, provider: candidate.service.rawValue, providerID: candidate.providerID,
+                    contentFacts: facts, matchedTitle: candidate.title, matchedYear: candidate.year,
+                    ifGeneration: permit.generation, ifFrameToken: permit.epoch)
             }
-        } else {
-            try? artworkStore.lockMatch(
-                key: group.compositeKey,
-                provider: candidate.service.rawValue,
-                providerID: candidate.providerID,
-                contentFacts: facts,
-                matchedTitle: candidate.title,
-                matchedYear: candidate.year
-            )
-        }
+        } catch { return false }
         if isMovieChoice {
             onlineUnitResolutions[key] = .filmMovie(
                 provider: candidate.service.rawValue,
@@ -2695,6 +3429,7 @@ final class TitleDetailModel: ObservableObject {
         driveAnchorProviderID = nil
         driveDiscoveredUnits = []
         driveDiscoveredExtraEpisodes = []
+        driveDiscoveredSplitUnits = []
         driveDiscoveredWatchPaths = [:]
         movieCandidates = []
         filmDetails = [:]
@@ -2729,24 +3464,19 @@ final class TitleDetailModel: ObservableObject {
     private func runDriveUnitDiscovery(_ drive: DriveDetailBinding, generation: Int) async {
         let discovered = await drive.discoverUnits()
         guard !Task.isCancelled, runGeneration == generation else { return }
-        // S1 + S1-b: keep 0.6.1 drive pages unchanged unless at least one real (non-specials) unit was discovered.
-        guard discovered.units.contains(where: { $0.roleWord != .specials }) else { return }
+        // S1 + S1-b: keep 0.6.1 drive pages unchanged unless at least one real (non-specials) unit was discovered
+        // (or a split season folder: it is the predecessor's related group, 070 decision 1).
+        guard discovered.units.contains(where: { $0.roleWord != .specials }) || !discovered.splitSeasonUnits.isEmpty else { return }
         drive.mergeDiscoveredEntries(discovered)
+        driveDiscoveredSplitUnits = discovered.splitSeasonUnits
         driveDiscoveredUnits = discovered.units
         driveDiscoveredExtraEpisodes = discovered.extraEpisodes
         driveDiscoveredWatchPaths = discovered.stableSourcesByID.mapValues { DriveFileIdentity.libraryPath(for: $0) }
         let mergedFiles = drive.local.files + discovered.extraEpisodes
-        baseLocal = TitleDetailLocal(
-            titleKey: drive.local.titleKey,
-            displayTitle: drive.local.displayTitle,
-            year: drive.local.year,
-            kind: drive.local.kind,
-            posterFile: drive.local.posterFile,
+        baseLocal = drive.local.replacing(
             files: mergedFiles,
             preferredFileID: drive.local.playbackFile?.id,
-            pinnedFileID: drive.local.pinnedFileID,
-            isDrive: true,
-            matchedTitle: drive.local.matchedTitle,
+            relatedSeries: driveSplitRelatedGroups(for: drive.local),
             discoveredUnits: discovered.units,
             fileExists: { _ in true }
         )
@@ -2759,7 +3489,7 @@ final class TitleDetailModel: ObservableObject {
     /// without listing the drive again (S2).
     private func scheduleDriveDiscoveredWatchRefresh() {
         guard let drive, fixture == nil,
-              (!driveDiscoveredUnits.isEmpty || !driveDiscoveredExtraEpisodes.isEmpty) else { return }
+              (!driveDiscoveredUnits.isEmpty || !driveDiscoveredExtraEpisodes.isEmpty || !driveDiscoveredSplitUnits.isEmpty) else { return }
         driveWatchRefreshTask?.cancel()
         let generation = runGeneration
         driveWatchRefreshTask = Task { [weak self] in
@@ -2788,7 +3518,9 @@ final class TitleDetailModel: ObservableObject {
                 audioCodec: file.technical.audioCodec,
                 resolution: resolution,
                 audioTrackCount: state?.audioTrackCount ?? file.technical.audioTrackCount,
-                subtitleTrackCount: state?.subtitleTrackCount ?? file.technical.subtitleTrackCount
+                subtitleTrackCount: state?.subtitleTrackCount ?? file.technical.subtitleTrackCount,
+                // nil is unknown and stays unknown; only a known 0 or a positive count is carried (back-end item R7).
+                chapterCount: state?.chapterCount ?? file.technical.chapterCount
             )
             let duration = (state?.duration ?? 0) > 0 ? (state?.duration ?? file.duration) : file.duration
             return TitleDetailFile(
@@ -2831,21 +3563,20 @@ final class TitleDetailModel: ObservableObject {
             )
         }
         let refreshedExtras = driveDiscoveredExtraEpisodes.map(applyWatch)
+        let refreshedSplits = driveDiscoveredSplitUnits.map { unit -> DriveDetailSplitSeasonUnit in
+            var copy = unit
+            copy.files = unit.files.map(applyWatch)
+            return copy
+        }
         driveDiscoveredUnits = refreshedUnits
         driveDiscoveredExtraEpisodes = refreshedExtras
-        drive.updateDiscoveredFiles(refreshedUnits.flatMap(\.files) + refreshedExtras)
+        driveDiscoveredSplitUnits = refreshedSplits
+        drive.updateDiscoveredFiles(refreshedUnits.flatMap(\.files) + refreshedExtras + refreshedSplits.flatMap(\.files))
 
-        baseLocal = TitleDetailLocal(
-            titleKey: drive.local.titleKey,
-            displayTitle: drive.local.displayTitle,
-            year: drive.local.year,
-            kind: drive.local.kind,
-            posterFile: drive.local.posterFile,
+        baseLocal = drive.local.replacing(
             files: drive.local.files + refreshedExtras,
             preferredFileID: drive.local.playbackFile?.id,
-            pinnedFileID: drive.local.pinnedFileID,
-            isDrive: true,
-            matchedTitle: drive.local.matchedTitle,
+            relatedSeries: driveSplitRelatedGroups(for: drive.local),
             discoveredUnits: refreshedUnits,
             fileExists: { _ in true }
         )
@@ -2948,19 +3679,32 @@ final class TitleDetailModel: ObservableObject {
         requestDriveFrame(file.url, drive: drive)
     }
 
+    /// The predecessor's split season folders of a drive page as related groups (`K#sN`), built from the decisions the page's
+    /// reading carries and the folders its discovery listed. Empty for a unit's own page and when nothing was discovered.
+    private func driveSplitRelatedGroups(for local: TitleDetailLocal) -> [TitleDetailRelatedSeries] {
+        guard local.kind == .series, local.splitUnitScope == nil, !driveDiscoveredSplitUnits.isEmpty else { return [] }
+        var filesBySeason: [Int: [TitleDetailFile]] = [:]
+        var folders: [Int: (folderName: String, folderURL: URL)] = [:]
+        for unit in driveDiscoveredSplitUnits {
+            filesBySeason[unit.seasonNumber, default: []].append(contentsOf: unit.files)
+            folders[unit.seasonNumber] = (unit.folderName, unit.folderURL)
+        }
+        return TitleDetailLocalReader.buildSplitRelatedSeries(
+            decisions: local.unitDecisionsBySeason.filter { $0.value.isSplit },
+            filesBySeason: filesBySeason,
+            folderInfoBySeason: folders,
+            artworkByKey: [:],
+            posterFiles: [:],
+            anchorTitle: local.displayTitle
+        )
+    }
+
     private func driveLocalChanged(_ next: TitleDetailLocal) {
-        if next.kind == .series && (!driveDiscoveredUnits.isEmpty || !driveDiscoveredExtraEpisodes.isEmpty) {
-            baseLocal = TitleDetailLocal(
-                titleKey: next.titleKey,
-                displayTitle: next.displayTitle,
-                year: next.year,
-                kind: next.kind,
-                posterFile: next.posterFile,
+        if next.kind == .series && (!driveDiscoveredUnits.isEmpty || !driveDiscoveredExtraEpisodes.isEmpty || !driveDiscoveredSplitUnits.isEmpty) {
+            baseLocal = next.replacing(
                 files: next.files + driveDiscoveredExtraEpisodes,
                 preferredFileID: next.playbackFile?.id,
-                pinnedFileID: next.pinnedFileID,
-                isDrive: true,
-                matchedTitle: next.matchedTitle,
+                relatedSeries: driveSplitRelatedGroups(for: next),
                 discoveredUnits: driveDiscoveredUnits,
                 fileExists: { _ in true }
             )
@@ -2987,6 +3731,7 @@ final class TitleDetailModel: ObservableObject {
     deinit {
         localReloadTask?.cancel()
         missingTask?.cancel()
+        localDurationRepairTask?.cancel()
         durationProbeTask?.cancel()
         driveUnitDiscoveryTask?.cancel()
         driveWatchRefreshTask?.cancel()

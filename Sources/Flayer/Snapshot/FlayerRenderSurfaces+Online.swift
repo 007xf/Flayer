@@ -29,7 +29,7 @@ extension FlayerRenderSurfaces {
             let content = Form {
                 Section(FL("隐私")) {
                     Toggle(FL("记录播放历史与媒体库"), isOn: .constant(true))
-                    SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在「播放列表与媒体库」中清除。"))
+                    SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在“播放列表与媒体库”中清除。"))
                     OnlinePosterMatchingSection(session: session, model: model, startsRevealed: key == .builtInFieldOpen)
                 }
             }

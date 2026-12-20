@@ -26,7 +26,9 @@ struct YouTubeSignInStatus: Equatable {
             // The picker's own note under it already says what to do, so the line carries none.
             return .init(symbol: "exclamationmark.triangle", text: FL("未选择浏览器"), tone: .warning, showsProgress: false, note: nil, checkEnabled: canCheck)
         case .notChecked:
-            let note = browser.map { FL("将检测 \(verbatim: $0.displayName) 中的 Google 登录。") }
+            let note = browser.map {
+                FlayerAppNameSpacing.format(FL("将检测 \(verbatim: $0.displayName) 中的 Google 登录。"), appName: $0.displayName)
+            }
             return .init(symbol: "questionmark.circle", text: text, tone: .neutral, showsProgress: false, note: note, checkEnabled: canCheck)
         case .checking:
             return .init(symbol: "arrow.triangle.2.circlepath", text: text, tone: .neutral, showsProgress: true, note: nil, checkEnabled: canCheck)
@@ -49,7 +51,7 @@ struct YouTubeSignInStatus: Equatable {
     }
 
     static func defaultTimeText(_ date: Date) -> String {
-        date.formatted(.dateTime.month().day().hour().minute())
+        date.formatted(.dateTime.month().day().hour().minute().locale(FlayerL10n.locale))
     }
 
     var color: AnyShapeStyle {

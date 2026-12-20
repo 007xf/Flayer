@@ -21,17 +21,148 @@ final class FlayerSession {
     private let clearClassicRecentURLs: @MainActor () -> Void
 
     var model: FlayerPlayerModel { controller.model }
+    /// Non-contract buffer metrics (forward bytes, read speed, bitrate estimate) and buffer-ahead progress.
+    var bufferStatus: PlaybackBufferState { controller.bufferStatus }
+
+    /// Pause until `targetSeconds` of media are buffered ahead (or the cache horizon fills), then resume.
+    @discardableResult
+    func bufferAheadThenPlay(targetSeconds: Double) -> Task<Bool, Never> {
+        controller.bufferAheadThenPlay(targetSeconds: targetSeconds)
+    }
+
+    func playNowFromBufferAhead() { controller.playNowFromBufferAhead() }
+    func cancelBufferAhead() { controller.cancelBufferAhead() }
     /// Album chosen in the quick-search navigator (feeds album rename/delete commands).
     var selectedAlbumID: Int64?
     /// Jellyfin/Emby stream being played or opened (FlayerMediaServerPlayback.swift).
     var mediaServer = FlayerMediaServerState()
+    /// The composed feature service injects individual opt-ins; old/public configurations enable none.
+    var vodPlayerFeatureEnabled: (@MainActor (VodPlayerFeature) -> Bool)? {
+        didSet { controller.vodPlayer?.skipPermissionsDidChange() }
+    }
+    lazy var vodPlayback: VodPlaybackBackend = {
+        let p = VodPlaybackBackend(databaseURL: controller.library.databaseURL, enabled: { [weak self] f in
+            guard let self else { return false }
+            let prefs = self.attachedPreferences ?? FlayerPreferencesStore.shared
+            if let override = self.vodPlayerFeatureEnabled { return prefs.value.vodEnabled && override(f) }
+            return prefs.value.allowsVod(f.appFeature)
+        }, historyAllowed: { [weak self] in self?.controller.configuration.persistHistory == true })
+        p.onEvent = { [weak self] in self?.handleVodPlayerEvent($0) }
+        p.skipPreferences = { [weak self] in
+            guard let self else { return nil }
+            return self.attachedPreferences ?? .shared
+        }
+        p.resolveNext = { [weak self] url in await self?.resolveVodNextEpisode(url) }
+        p.hlsRulesChanged = { [weak self] in self?.refreshVodPlaybackFeatureSettings(rulesChanged: true) }
+        p.activeMarkContext = { [weak self] in
+            guard let self, self.controller.item.stage == .ready,
+                  let url = self.controller.originalSource?.url else { return nil }
+            return (url, self.controller.generation, self.model.position)
+        }
+        p.validateAnime = { [weak self] chain, url in
+            guard let c = self?.controller, c.originalSource?.url == url, c.item.stage == .ready else {
+                return .notVodPlayback
+            }
+            guard c.model.engine == .mpv, let effects = c.commandRuntime?.videoService?.pictureEffects else {
+                return .effectsUnavailable
+            }
+            return effects.vodSelectionError(chain, for: url)
+        }
+        p.applyAnime = { [weak self, weak p] chain, url in
+            guard let effects = self?.controller.commandRuntime?.videoService?.pictureEffects else { return false }
+            effects.onVodChainCleared = { [weak p] url in p?.didClearAnime(for: url) }
+            if chain == nil { effects.clearVodChain(for: url); return true }
+            return effects.selectVodChain(chain, for: url)
+        }
+        return p
+    }()
+    /// Call after a change of the unified feature mask. Deactivating a live private derivative drops its local routes.
+    /// If VOD itself is still enabled, reopen the original at the corresponding *source* time.
+    func refreshVodPlaybackFeatureSettings(rulesChanged: Bool = false) {
+        vodPlayback.refreshFeatures()
+        guard let lease = controller.vodHLSLease, let media = controller.originalSource?.url,
+              VodURLCodec.isVodURL(media), rulesChanged || !vodPlayback.isHLSRuleActive(lease.rule) else { return }
+        let position = vodSourceSeconds(atPlayerTime: controller.model.position)
+        let playing = controller.isPlaybackRunning
+        if (attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled {
+            _ = open(.init(source: .url(media), autoplay: playing, startTime: position))
+        } else { controller.close() }
+    }
+    /// Reopening another line uses the original source clock; series marks do not.
+    func vodSourceSeconds(atPlayerTime seconds: Double) -> Double {
+        controller.vodSourceSeconds(atPlayerTime: seconds)
+    }
+    private var vodStorage: VodStore?
+    /// Optional transport injection before the session creates its VOD store.
+    var vodCMSClient: VodCMSClient?
+    var vodLineProbe: VodProbe?
+    /// Watches a playing 影视 item for a stall (automatic line fail-over); built together with `vod`.
+    private var vodStallWatcher: VodStallWatcher?
+    /// True once `vod` has been instantiated (lets launch-time preference sync skip allocation when VOD is off).
+    var hasVodLoaded: Bool { vodStorage != nil }
+    /// VOD catalog façade (search, detail, probing, line switching, source management); created on first use.
+    var vod: VodStore {
+        if let existing = vodStorage { return existing }
+        let created = VodStore(
+            preferences: { [weak self] in self?.attachedPreferences ?? .shared },
+            library: controller.library,
+            client: vodCMSClient ?? VodCMSClient(),
+            probe: vodLineProbe ?? VodProbe(),
+            currentPlaybackURL: { [weak self] in
+                guard let self else { return nil }
+                if let url = self.model.media?.sourceURL { return url }
+                guard self.model.phase != .idle else { return nil }
+                if case .url(let url)? = self.controller.lastOpenRequest?.source { return url }
+                return nil
+            },
+            currentPlaybackPosition: { [weak self] in
+                guard let self, self.model.media != nil else { return nil }
+                let position = self.model.position
+                guard position.isFinite, position >= 0 else { return nil }
+                return self.vodSourceSeconds(atPlayerTime: position)
+            },
+            reopenOutcome: { [weak self] url in
+                guard let self, case .url(let requested)? = self.controller.lastOpenRequest?.source, requested == url else { return nil }
+                if case .failed = self.model.phase { return false }
+                guard self.controller.item.stage == .ready, self.model.media?.sourceURL == url else { return nil }
+                return true
+            },
+            reopen: { [weak self] url, position in
+                guard let self else { return Task {} }
+                let request = FlayerOpenRequest(source: .url(url), startTime: position,
+                                                enginePreference: self.controller.lastOpenRequest?.enginePreference)
+                return self.open(request, attachingSubtitles: [], continuingVodLine: true)
+            }
+        )
+        vodStorage = created
+        vodPlayback.promotionStore = created
+        controller.onVodSubscriptionPlayback = { [weak created] url, finished,height in
+            created?.recordSubscriptionPlayback(for: url, finished: finished,observedHeight:height)
+        }
+        let watcher = VodStallWatcher()
+        vodStallWatcher = watcher
+        watcher.start(session: self)
+        return created
+    }
+
+    /// Created when the application preferences register the drive groups.
+    private(set) var cloudAccounts: CloudAccountsStore?
+
+    func attachCloudAccounts(to preferences: FlayerPreferencesStore) {
+        cloudAccounts = CloudAccountsStore(preferences: preferences, library: controller.library, notice: { [weak controller] text in
+            Task { @MainActor in controller?.announceMessage(text, symbol: "exclamationmark.triangle") }
+        })
+    }
     /// The home screen's data and actions (prepared model, posters, per-title actions); created on first use.
     lazy var home = FlayerHomeService(library: controller.library, online: FlayerHomeService.defaultOnlineService(),
                                       opener: { [weak self] request in self?.open(request) },
                                       queueWidener: { [weak self] title, detail, playingURL, queue in
                                           self?.widenTileQueue(title: title, detail: detail, playingURL: playingURL, queue: queue)
                                       },
-                                      thumbnailCacheClearer: { FlayerThumbnailCache.shared.clear() },
+                                      thumbnailCacheClearer: { [weak self] in
+                                          FlayerThumbnailCache.shared.clear()
+                                          self?.cinemaStorage?.artwork.clearRemoteCache()
+                                      },
                                       transcriptCache: .shared,
                                       translationCacheDirectory: { [weak controller] in controller?.translationService.configuration.cacheDirectory },
                                       classicRecentURLsClearer: clearClassicRecentURLs,
@@ -39,7 +170,24 @@ final class FlayerSession {
                                       artworkPlaybackCaptureInvalidator: { [weak controller] in controller?.invalidateArtworkPlaybackCapture() },
                                       remoteCacheClearer: { [weak controller] in controller?.clearRemoteCache() })
 
+    /// Hand-off of magnet links, `.torrent` files and cloud share links to another application (Flayer/Handoff).
+    lazy var handoff: HandoffCoordinator = makeHandoffCoordinator()
+    /// Videos that finished downloading in the folders the user chose to watch.
+    lazy var handoffArrivals = HandoffArrivalWatcher(opener: { [weak self] request in self?.open(request) })
+    /// Shows the hand-off sheet and the messages around it (set by `startHandoffWatching`).
+    var handoffPresenter: HandoffSheetPresenter?
+
     private var driveBrowserStorage: NASBrowserState?
+    var cinemaStorage: CinemaService?
+    /// State that belongs to one feature (the cinema page, the offline list, snapshot fields), kept here without a stored property each.
+    /// Render fixtures empty it between surfaces.
+    let slots = FlayerSessionSlots()
+    /// The cinema page's key handler, registered while the page is on screen. The window calls it and knows nothing of the page itself.
+    var cinemaPageKeys: ((CinemaPageKey) -> Bool)?
+    /// Builds the 影视 store for the follow feature at launch (see `startFollowLaunch`).
+    private(set) var followLaunchTask: Task<Void, Never>?
+    /// The PanSou connection the 影视 settings and the 网盘资源 tab of the 影视 detail share.
+    lazy var vodPanSou = VodPanSouConnection(preferences: { [weak self] in self?.attachedPreferences ?? FlayerPreferencesStore.shared })
 
     /// True once `driveBrowser` has been created or replaced (lets window/menu hooks skip lazy creation at launch).
     var hasDriveBrowserLoaded: Bool { driveBrowserStorage != nil }
@@ -101,6 +249,67 @@ final class FlayerSession {
         }
     }
 
+    /// The sidebar row 影视: the page of the home column. With the section switched off there is no such page, so nothing happens
+    /// (`VodAvailability` is the rule; the sidebar does not list the row then either).
+    func presentVod() {
+        let enabled = (attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
+        guard VodAvailability.page(.vod, vodEnabled: enabled) == .vod else { return }
+        ui.overlay = .none
+        ui.navigation.select(.vod)
+    }
+
+    /// 影院: the page of the home column. With the cinema switched off (or the 影视 master switch it hangs under) there is no such page,
+    /// so nothing happens (`CinemaPageAccess` is the rule; the sidebar does not list the row then either). Nothing plays over it.
+    func presentCinema() {
+        let enabled = (attachedPreferences ?? FlayerPreferencesStore.shared).value.allowsLocal(.cinema)
+        guard CinemaPageAccess.page(.cinema, cinemaEnabled: enabled) == .cinema, !hasMedia else { return }
+        ui.overlay = .none
+        ui.navigation.select(.cinema)
+    }
+
+    /// The notification service of the follow feature (C1). Tests put a fake here before `startFollowLaunch`; the application uses the
+    /// system adapter, built on first use (building it neither asks for permission nor touches the system's notification center).
+    lazy var followNotifier: any VodFollowNotifying = VodSystemFollowNotifier()
+
+    /// Called when the preferences attach and when the follow switch changes: with the follow feature on, the 影视 store is built now
+    /// (the follow check runs from it, even if the user never opens the 影视 page), the notifier is installed before any check, and the
+    /// notification route is bound. This happens only while `allowsVod(.seriesSubscriptions)` is true; with it false nothing is built,
+    /// installed or bound here (the discovery centre ignores a callback while the switch is off, so a callback bound earlier is inert).
+    func startFollowLaunch() {
+        followLaunchTask?.cancel()
+        followLaunchTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            if (self.attachedPreferences ?? FlayerPreferencesStore.shared).value.allowsVod(.seriesSubscriptions) {
+                self.vod.discovery.installFollowNotifier(self.followNotifier)
+                self.bindFollowNotificationOpened()
+            }
+        }
+    }
+
+    /// Told of every call of `localFeaturesChanged`, before it acts. For tests; nothing in the app sets it.
+    var localFeaturesObserver: (@MainActor (FlayerPreferences, FlayerPreferences) -> Void)?
+
+    /// The effective value of a local feature changed (`FlayerPreferences.changed(from:)`): what the feature left open or running goes
+    /// away at once. A feature turned off while its page is the route sends the column back to the home page.
+    func localFeaturesChanged(from old: FlayerPreferences, to new: FlayerPreferences) {
+        localFeaturesObserver?(old, new)
+        for change in FlayerLocalFeature.changes(from: old, to: new) where !change.enabled {
+            switch change.feature {
+            case .cinema:
+                cinemaFeatureChanged(enabled: false)
+                if ui.navigation.route.page == .cinema { ui.navigation.select(.home) }
+            case .subtitleSync, .smartPlaylists, .episodePatterns:
+                LocalToolsHooks.closeLocalTools(disabledIn: new)
+            case .fileOrganizer:
+                FileOrganizerDialog.dismissIfOpen(session: self)
+            case .offlinePrefetch:
+                OfflineEpisodesSheet.dismissIfOpen(session: self)
+            case .seriesTracks:
+                break
+            }
+        }
+    }
+
     init(controller: PlaybackCoordinator, ui: FlayerUIState? = nil,
          clearClassicRecentURLs: @escaping @MainActor () -> Void = {}) {
         self.controller = controller
@@ -112,7 +321,10 @@ final class FlayerSession {
         // Auto-hide follows playback that is really running (playing, or a short buffering stall), not the pause control:
         // while a source opens or loads the controls stay visible.
         ui.isPlaying = { [weak controller] in controller?.isPlaybackRunning ?? false }
-        ui.onDisarmDoubleClick = { [weak self] in self?.disarmDriveDoubleClick() }
+        ui.onDisarmDoubleClick = { [weak self] in
+            self?.disarmDriveDoubleClick()
+            self?.cinemaDisarm()
+        }
         controller.onArtworkPlaybackSourceChanged = { [weak controller] url in
             controller?.library.artworkStore?.setArtworkPlaybackSource(url)
         }
@@ -126,8 +338,16 @@ final class FlayerSession {
             self.danmakuLoad &+= 1
             self.ui.vodDanmaku = nil
             self.ui.manualSubtitle = nil
+            self.offlineIfLoaded?.itemChanged(url: nil) // Invalidate pending automatic work, not a manual prefetch.
+        }
+        controller.onNewItemOpened = { [weak self] url in
+            self?.offlineIfLoaded?.itemChanged(url: url)
+        }
+        controller.bufferStatus.onBufferAheadCompleted = { [weak self] in
+            self?.ui.showOSD(FL("缓存好了，开始播放"), symbol: "checkmark.circle")
         }
         installCommandRuntime()
+        controller.vodPlayer = vodPlayback
         consumeEvents()
         observeMedia()
         observeHold()
@@ -163,7 +383,12 @@ final class FlayerSession {
     }
 
     /// Preferences store attached to this session (isolated stores in tests; `.shared` in the live app).
-    weak var attachedPreferences: FlayerPreferencesStore?
+    weak var attachedPreferences: FlayerPreferencesStore? {
+        didSet {
+            guard oldValue !== attachedPreferences else { return }
+            controller.vodPlayer?.skipPermissionsDidChange()
+        }
+    }
 
     /// Keeps the drive browser's picture policy in sync with playback and preference state even when no browser view is mounted.
     func syncDrivePicturePolicy(preferences: FlayerPreferences? = nil) {
@@ -182,6 +407,7 @@ final class FlayerSession {
                 await FlayerObservation.nextChange { _ = model.media?.sourceURL; _ = model.phase }
                 guard let self else { return }
                 self.mediaServerMediaChanged()
+                self.vodStallWatcher?.sync(session: self)
                 self.ui.navigation.mediaChanged(url: model.media?.sourceURL, hasMedia: self.hasMedia)
                 if self.hasMedia { self.disarmDriveDoubleClick() }
                 if model.phase == .playing, let url = model.media?.sourceURL {
@@ -215,6 +441,45 @@ final class FlayerSession {
     @discardableResult
     func open(_ request: FlayerOpenRequest) -> Task<Void, Never> { open(request, attachingSubtitles: []) }
 
+    /// Reserve the same open slot before the asynchronous inventory lookup, not just when it returns.
+    /// A second title tap, normal open or cancellation supersedes the entire choice.
+    func openTitleCopy(_ url: URL, mediaID: Int64, startTime: Double?,
+                       fallback: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        openTask?.cancel()
+        let before = controller.generation
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.controller.generation == before else { return }
+            let copy = await self.offline.playableCopy(forURL: url, mediaID: mediaID)
+            guard !Task.isCancelled, self.controller.generation == before else { return }
+            guard let copy else { fallback(); return }
+            let opening = before &+ 1
+            do {
+                // The session slot is already ours; openOfflineEpisode on the session would cancel this task.
+                try await self.controller.openOfflineEpisode(copy.identity, using: copy.service, autoplay: true, startTime: startTime)
+                guard !Task.isCancelled, self.controller.generation == opening else { return }
+                self.ui.showOSD(FL("正在播放存在本机的副本"), symbol: "arrow.down.circle")
+            } catch is CancellationError { return }
+              catch let error as FlayerError where error.category == .cancelled { return }
+              catch {
+                // The selection may fail validation before the coordinator increments its generation.
+                guard !Task.isCancelled, self.controller.generation == before || self.controller.generation == opening else { return }
+                self.controller.discardFailedTitleCopy(for: url)
+                fallback()
+            }
+        }
+        openTask = task
+        return task
+    }
+
+    /// Explicit Offline Library action. No UI-owned leases, temporary paths or network retries.
+    func openOfflineEpisode(_ identity: OfflineEpisodeIdentity, using store: OfflineEpisodeService,
+                            autoplay: Bool = true, startTime: Double? = nil,
+                            enginePreference: FlayerEngineKind? = nil) async throws {
+        openTask?.cancel()
+        try await controller.openOfflineEpisode(identity, using: store, autoplay: autoplay, startTime: startTime,
+                                                 enginePreference: enginePreference)
+    }
+
     /// Subtitle files among the opened files are attached to the video instead of being
     /// opened as media; on their own they attach to the video that is playing or opening.
     /// `extra` (/sub=) always attaches.
@@ -222,9 +487,12 @@ final class FlayerSession {
     /// `subtitleLanguages`) and the subtitle language preference chooses among them.
     @discardableResult
     func open(_ request: FlayerOpenRequest, attachingSubtitles extra: [URL], selectingSubtitles: Bool = true,
-              subtitleLanguages: [URL: String] = [:]) -> Task<Void, Never> {
-        var routed = request, subtitles = extra
-        if case .files(let urls) = request.source, !request.appendToPlaylist {
+              subtitleLanguages: [URL: String] = [:], handoffOrigin: HandoffOrigin = .inApp,
+              continuingVodLine: Bool = false) -> Task<Void, Never> {
+        // Magnet links, .torrent files and share links are handed to another application, never played.
+        guard let remaining = handingOffRecognisedItems(in: request, origin: handoffOrigin) else { return Task {} }
+        var routed = remaining, subtitles = extra
+        if case .files(let urls) = remaining.source, !remaining.appendToPlaylist {
             let routing = Self.routeFiles(urls)
             subtitles = routing.subtitles + extra
             if let media = routing.media {
@@ -242,10 +510,17 @@ final class FlayerSession {
         openTask?.cancel()
         ui.lastError = nil
         let original = routed
-        let request = applyingPreferences(to: routed)
-        let resumed = original.startTime == nil ? request.startTime : nil
+        let prepared = applyingPreferences(to: routed, continuingVodLine: continuingVodLine)
+        let resumed = original.startTime == nil ? prepared.startTime : nil
+        let requestedGeneration = controller.generation
         let task = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            var request = prepared
+            if continuingVodLine {
+                // A pause or play between selecting a line and starting its reopen wins.
+                guard self.controller.generation == requestedGeneration else { return }
+                request.autoplay = self.controller.userWantsPlayback
+            }
             defer { self.syncDrivePicturePolicy() }
             let generation = self.controller.generation &+ (request.appendToPlaylist ? 0 : 1)
             do {
@@ -274,6 +549,8 @@ final class FlayerSession {
     /// One request of an outside batch (Finder, Dock, a second instance). Throws CancellationError
     /// when the user cancelled, closed or opened something else meanwhile, so the batch stops.
     func openForBatch(_ request: FlayerOpenRequest) async throws {
+        // Everything that arrives here came from outside the app: its hand-off always asks first.
+        guard let request = handingOffRecognisedItems(in: request, origin: .external) else { return }
         // Subtitles alone attach to the current video; an engine switch they cause is not a superseded batch.
         if case .files(let urls) = request.source, !request.appendToPlaylist, SubtitleImportRouting.isSubtitleOnly(urls) {
             await open(request).value
@@ -292,12 +569,13 @@ final class FlayerSession {
     /// `/add` and `/insert` add to the queue without interrupting playback (insert positions are
     /// not modelled by the open request, so both append).
     @discardableResult
-    func openLaunchFiles(_ options: LaunchOptions) -> Bool {
+    func openLaunchFiles(_ launch: LaunchOptions, handoffOrigin: HandoffOrigin = .inApp) -> Bool {
+        let options = handingOffLaunchItems(in: launch, origin: handoffOrigin)
         registerLaunchOverrides(options)
         let playlists = options.playlistFiles.filter(PlaylistCodec.isPlaylistFile)
         let files = options.files.map(\.url) + options.playlistFiles.filter { !PlaylistCodec.isPlaylistFile($0) }
         if options.add || options.insert {
-            appendFromLaunch(files, named: playlists)
+            appendFromLaunch(files, named: playlists, origin: handoffOrigin)
             return !files.isEmpty || !playlists.isEmpty
         }
         let source: FlayerOpenRequest.Source
@@ -318,7 +596,7 @@ final class FlayerSession {
         // /aud= (and /same) audio needs mpv too, the engine that adds external audio tracks.
         let audio = options.audioURLs, volume = options.volume
         let opening = open(.init(source: source, startTime: options.seekTo, enginePreference: audio.isEmpty ? nil : .mpv),
-                           attachingSubtitles: options.subtitleURLs)
+                           attachingSubtitles: options.subtitleURLs, handoffOrigin: handoffOrigin)
         if !audio.isEmpty || volume != nil {
             Task { [weak self] in
                 await opening.value
@@ -350,11 +628,12 @@ final class FlayerSession {
     /// `openedMedia` is whether the launch already opened something: then /clipboard appends, and
     /// the open dialogs, /cap, /cam and /autoplay stay out of the way. `reopeningLast`
     /// (启动时打开上次的文件) plays the last item only when no switch asked for another source.
-    func applyLaunchActions(_ options: LaunchOptions, openedMedia: Bool, reopeningLast: Bool = false) {
+    /// `handoffOrigin` is `.external` for a launch forwarded from another process: what it hands off always asks first.
+    func applyLaunchActions(_ options: LaunchOptions, openedMedia: Bool, reopeningLast: Bool = false, handoffOrigin: HandoffOrigin = .inApp) {
         var opened = openedMedia
         if options.fromClipboard {
             let append = opened || options.add || options.insert
-            if openClipboardAtLaunch(append: append), !append { opened = true }
+            if openClipboardAtLaunch(append: append, origin: handoffOrigin), !append { opened = true }
         }
         if !opened, !hasMedia, options.autoplayRequested || (reopeningLast && !options.requestsOtherSource) { opened = reopenLastPlayed() }
         if !opened, options.screenshot || options.camera {
@@ -367,6 +646,7 @@ final class FlayerSession {
             else if options.showFolderDialog { Task { @MainActor [weak self] in self?.presentOpenPanel(folders: true) } }
             else if options.showURLDialog { presentURL() }
         }
+        if options.invalidMagnetCount > 0 { ui.showOSD(FL("这不是有效的磁力链接"), symbol: "exclamationmark.triangle") }
         if options.dvd || options.cdDrive != nil || options.analogTVChannel != nil || options.digitalTVChannel != nil {
             ui.showOSD(FL("macOS 上没有 DVD、CD 或电视设备可用，已忽略对应的启动参数"), symbol: "exclamationmark.triangle")
         } else if options.configName != nil {
@@ -374,31 +654,47 @@ final class FlayerSession {
         }
     }
 
-    /// /clipboard: links or absolute paths on the pasteboard, one per line. Returns whether any were found.
-    private func openClipboardAtLaunch(append: Bool) -> Bool {
-        let urls = Self.clipboardURLs(from: NSPasteboard.general.string(forType: .string) ?? "")
+    /// /clipboard: links or absolute paths on the pasteboard, one per line. Returns whether any were found. Magnet links, share links
+    /// (cloud mode) and `.torrent` paths are taken out of the text first and handed off with `origin`; the other lines open or queue.
+    @discardableResult
+    func openClipboardAtLaunch(append: Bool, text: String? = nil, origin: HandoffOrigin = .inApp) -> Bool {
+        let raw = text ?? NSPasteboard.general.string(forType: .string) ?? ""
+        let split = HandoffRecogniser.split(text: raw, cloudAvailable: cloudModeMatters(for: raw) && handoff.cloudAvailable)
+        handOff(split.items, invalidMagnets: split.invalidMagnetLines, origin: origin)
+        let urls = Self.clipboardURLs(from: split.rest)
         guard !urls.isEmpty else {
-            ui.showOSD(FL("剪贴板中没有可播放的地址"), symbol: "doc.on.clipboard")
-            return false
+            if !split.tookSomething { ui.showOSD(FL("剪贴板中没有可播放的地址"), symbol: "doc.on.clipboard") }
+            return !split.items.isEmpty
         }
-        if append { appendFromLaunch(urls, named: []) }
-        else if urls.count == 1 { open(.init(source: .url(urls[0]))) }
-        else { open(.init(source: .files(urls))) }
+        if append { appendFromLaunch(urls, named: [], origin: origin) }
+        else if urls.count == 1 { open(.init(source: .url(urls[0])), attachingSubtitles: [], handoffOrigin: origin) }
+        else { open(.init(source: .files(urls)), attachingSubtitles: [], handoffOrigin: origin) }
         return true
     }
 
     /// The links and paths in clipboard text, one entry per line; a line that carries a web address (a shared sentence
     /// with its title and codes) gives the cleaned address (`LinkExtractor`).
     static func clipboardURLs(from text: String) -> [URL] {
-        text.split(whereSeparator: \.isNewline).prefix(256).compactMap { line -> URL? in
+        text.split(whereSeparator: \.isNewline).prefix(256).flatMap { line -> [URL] in
             let text = line.trimmingCharacters(in: .whitespaces)
-            switch LinkExtractor.target(of: text) {
-            case .address(let url): return url
-            case .refused: return nil
-            case .other:
-                if text.hasPrefix("/") || text.hasPrefix("~") { return URL(fileURLWithPath: (text as NSString).expandingTildeInPath) }
-                return URL(string: text).flatMap { $0.scheme == nil ? nil : $0 }
+            // A magnet link stays a magnet URL, which the open path hands off; its tracker addresses are not links to play.
+            let magnets = HandoffRecogniser.recognise(in: text, cloudAvailable: false).compactMap { item -> URL? in
+                if case .magnet(let magnet) = item { return URL(string: magnet.link) }
+                return nil
             }
+            if !magnets.isEmpty { return magnets }
+            if HandoffRecogniser.mentionsMagnet(in: text) { return [] }
+            return clipboardURL(inLine: text).map { [$0] } ?? []
+        }
+    }
+
+    private static func clipboardURL(inLine text: String) -> URL? {
+        switch LinkExtractor.target(of: text) {
+        case .address(let url): return url
+        case .refused: return nil
+        case .other:
+            if text.hasPrefix("/") || text.hasPrefix("~") { return URL(fileURLWithPath: (text as NSString).expandingTildeInPath) }
+            return URL(string: text).flatMap { $0.scheme == nil ? nil : $0 }
         }
     }
 
@@ -413,8 +709,13 @@ final class FlayerSession {
 
     /// /add, /insert: straight to the coordinator's append, which leaves the current item, its
     /// position, comments and any open in progress alone (session.open would not).
-    private func appendFromLaunch(_ files: [URL], named playlists: [URL]) {
+    private func appendFromLaunch(_ all: [URL], named playlists: [URL], origin: HandoffOrigin = .inApp) {
+        // Straight to the coordinator, so the hand-off filter that `open` applies is applied here.
+        let split = HandoffRecogniser.split(files: all, cloudAvailable: all.contains { HandoffRecogniser.mentionsShareHost($0.absoluteString) } && handoff.cloudAvailable)
+        handOff(split.items, invalidMagnets: split.invalidMagnets, origin: origin)
+        let files = split.rest
         guard !files.isEmpty else {
+            if split.tookSomething { return }
             if !playlists.isEmpty { ui.showOSD(FL("播放列表为空或无法读取，没有添加任何项目"), symbol: "exclamationmark.triangle") }
             return
         }
@@ -439,11 +740,11 @@ final class FlayerSession {
     }
 
     /// Live quality, autoplay and resume position from settings; explicit request values win.
-    private func applyingPreferences(to request: FlayerOpenRequest) -> FlayerOpenRequest {
+    private func applyingPreferences(to request: FlayerOpenRequest, continuingVodLine: Bool = false) -> FlayerOpenRequest {
         let prefs = FlayerPreferencesStore.shared.value
         var request = request
         if request.livePolicy == .best { request.livePolicy = prefs.liveQualityPolicy }
-        if !prefs.autoplay { request.autoplay = false }
+        if !continuingVodLine && !prefs.autoplay { request.autoplay = false }
         if request.startTime == nil, !prefs.resumePlayback {
             // The coordinator resumes local files by default; the setting turns that off.
             switch request.source {
@@ -566,12 +867,26 @@ final class FlayerSession {
     /// What typed, pasted or dropped text opens: the address inside it (a shared sentence carries a title, codes and
     /// tags around the address), a path as before, or nothing with a message.
     enum TextOpening {
+        /// Magnet links (and, with the cloud mode available, share links) in the text: handed to another application.
+        case handoff(HandoffTextSplit)
         case open(FlayerOpenRequest)
         case refuse(String)
         case ignore
     }
 
-    static func textOpening(for text: String) -> TextOpening {
+    static func textOpening(for text: String, cloudAvailable: Bool = false) -> TextOpening {
+        let split = HandoffRecogniser.split(text: text, cloudAvailable: cloudAvailable)
+        if split.tookSomething {
+            if split.items.isEmpty, split.rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .refuse(FL("这不是有效的磁力链接"))
+            }
+            return .handoff(split)
+        }
+        return ordinaryTextOpening(for: text)
+    }
+
+    /// The original single-address route. Never pass it the text of a hand-off or its embedded tracker addresses.
+    private static func ordinaryTextOpening(for text: String) -> TextOpening {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .ignore }
         switch LinkExtractor.target(of: trimmed) {
@@ -582,12 +897,38 @@ final class FlayerSession {
         }
     }
 
-    func openText(_ text: String) {
-        switch Self.textOpening(for: text) {
-        case .open(let request): open(request)
+    /// `handoffOrigin` is `.external` for text that did not come from the user's own typing or paste (a link on a web page): what it
+    /// holds is always confirmed first.
+    func openText(_ text: String, handoffOrigin: HandoffOrigin = .inApp) {
+        let opening = Self.textOpening(for: text, cloudAvailable: cloudModeMatters(for: text) && handoff.cloudAvailable)
+        applyTextOpening(opening, origin: handoffOrigin)
+    }
+
+    /// Split once and submit once; all ordinary entries form a single open so later ones don't cancel the first.
+    func applyTextOpening(_ opening: TextOpening, origin: HandoffOrigin) {
+        switch opening {
+        case .handoff(let split):
+            handOff(split.items, invalidMagnets: split.invalidMagnetLines, origin: origin)
+            applyTextOpening(Self.openingForRemainingLines(split.rest), origin: origin)
+        case .open(let request): open(request, attachingSubtitles: [], handoffOrigin: origin)
         case .refuse(let message): ui.showOSD(message, symbol: "exclamationmark.triangle")
         case .ignore: return
         }
+    }
+
+    /// Only used after hand-offs have been removed. Keep single-line behaviour, including path and URL validation.
+    /// For multiple remaining entries, use the same per-line URL/path checks as a pasted playlist.
+    static func openingForRemainingLines(_ text: String) -> TextOpening {
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = lines.first else { return .ignore }
+        guard lines.count > 1 else { return ordinaryTextOpening(for: first) }
+        let urls = lines.compactMap { line -> URL? in
+            guard let url = clipboardURL(inLine: line),
+                  url.scheme == "http" || url.scheme == "https" || LinkExtractor.looksLikeLocation(line) else { return nil }
+            return url
+        }
+        return urls.isEmpty ? ordinaryTextOpening(for: first) : .open(.init(source: .files(urls)))
     }
 
     func presentOpenPanel(folders: Bool = false) {
@@ -710,6 +1051,15 @@ final class FlayerSession {
     /// What the open-URL field is prefilled with: the web address on the pasteboard, if any.
     static func prefillAddress(from text: String?) -> String {
         guard let text, text.count < 4096 else { return "" }
+        // A magnet link is offered as itself, which opening hands off; its tracker addresses are never offered as links.
+        let split = HandoffRecogniser.split(text: text, cloudAvailable: false, torrentPaths: false)
+        if split.tookSomething {
+            let hasOrdinary: Bool
+            if case .open = openingForRemainingLines(split.rest) { hasOrdinary = true } else { hasOrdinary = false }
+            if split.items.count > 1 || hasOrdinary { return text }
+            if case .magnet(let magnet)? = split.items.first { return magnet.link }
+            return ""
+        }
         return LinkExtractor.url(in: text)?.absoluteString ?? ""
     }
 
@@ -793,6 +1143,12 @@ final class FlayerSession {
 
     /// Snapshots name the drive of the failed request here (their registry has no drives); nil in the app.
     var snapshotFailedOpenDriveName: String?
+    /// Snapshots only: the 影视 page as the render fixture fixes it, in place of `vod`.
+    var snapshotVodPage: VodPageFixture?
+    /// Snapshots only: the 影视 detail layer as the render fixture fixes it, in place of the store.
+    var snapshotVodDetail: VodDetailFixture?
+    /// Snapshots only: the transport bar's line menu as the render fixture fixes it, in place of the store.
+    var snapshotVodLineMenu: VodLineMenuModel?
 
     /// The display name of the drive that served the request that failed to open (for example "PikPak WebDAV"); nil when that
     /// request was not a drive file.
@@ -836,6 +1192,8 @@ final class FlayerSession {
     var isPlaybackRunning: Bool { controller.isPlaybackRunning }
 
     func togglePlay() {
+        // While the player waits for 先缓存一段再播, Space is 现在就播 (the wait only exists for an open item).
+        if bufferStatus.isBufferingAhead { playNowFromBufferAhead(); return }
         guard model.media != nil || controller.hasOpenInFlight else { return }
         controller.togglePlayPause()
     }
@@ -858,6 +1216,22 @@ final class FlayerSession {
         if let last = lastSeekRefusalFeedback, last.reason == reason, now - last.time < 1 { return }
         lastSeekRefusalFeedback = (reason, now)
         ui.showOSD(reason.message, symbol: "exclamationmark.triangle")
+    }
+
+    /// The coordinator generation (one per opened or closed file) the 内置单键快捷键已停用 notice was last shown for.
+    private var builtInKeysNoticeGeneration: UInt64?
+
+    /// A built-in playback key (Space, an arrow, F, M) was pressed with 停用 Flayer 内置单键快捷键 on and nothing bound to it. While media
+    /// is loaded the press explains itself once per opened file, whatever 显示操作提示（OSD） says: a switch that makes the player's
+    /// keys do nothing must never be silent. True when the notice was shown.
+    @discardableResult
+    func noteBuiltInKeyIgnored(keyCode: UInt16, generation: UInt64? = nil) -> Bool {
+        let generation = generation ?? controller.generation
+        guard FlayerBuiltInKeyNotice.keyCodes.contains(keyCode), model.media != nil,
+              builtInKeysNoticeGeneration != generation else { return false }
+        builtInKeysNoticeGeneration = generation
+        ui.showOSD(FL("内置单键快捷键已停用（设置 › 键盘与鼠标）"), symbol: "keyboard", ignoringSetting: true)
+        return true
     }
 
     /// Whether a catalog command is the play/pause toggle (the classic layout binds Space to it).
@@ -921,13 +1295,13 @@ final class FlayerSession {
     func toggleABLoop() {
         let loop = model.abLoop
         if loop.start == nil {
-            controller.setABLoop(.init(start: model.position, end: nil))
+            perform(ABLoopCommands.markA)
             ui.showOSD(FL("A 点 \(FlayerFormat.time(model.position))"), symbol: "repeat")
         } else if loop.end == nil {
-            controller.setABLoop(.init(start: loop.start, end: max(model.position, (loop.start ?? 0) + 0.5)))
+            perform(ABLoopCommands.markB)
             ui.showOSD(FL("A-B 循环已开启"), symbol: "repeat")
         } else {
-            controller.setABLoop(.init())
+            perform(ABLoopCommands.clear)
             ui.showOSD(FL("A-B 循环已关闭"), symbol: "repeat")
         }
     }
@@ -948,13 +1322,20 @@ final class FlayerSession {
     }
 
     func togglePictureInPicture() {
+        let generation = controller.generation
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.controller.generation == generation, !Task.isCancelled else { return }
             if self.controller.isPictureInPictureActive {
                 self.controller.stopPictureInPicture()
             } else {
                 do { try await self.controller.startPictureInPicture() }
-                catch { self.ui.showOSD(FL("画中画不可用：\(error.localizedDescription)"), symbol: "pip") }
+                catch {
+                    guard self.controller.generation == generation, !Task.isCancelled else { return }
+                    // A rejected start on the current item is not a stale request.
+                    let cancelled = error is CancellationError || (error as? FlayerError)?.category == .cancelled
+                    let reason = cancelled ? FL("当前设备或媒体不支持画中画") : error.localizedDescription
+                    self.ui.showOSD(FL("画中画不可用：\(reason)"), symbol: "pip")
+                }
             }
         }
     }
@@ -991,6 +1372,9 @@ final class FlayerSession {
     }
 
     func perform(_ id: FlayerCommandID) {
+        // A key binding, the menu, the palette and the status item reach the toggle here: while the wait runs it is 现在就播 too. The
+        // coordinator's own toggle would see the phase "buffering" as playing and pause, which leaves the wait running.
+        if bufferStatus.isBufferingAhead, isPlayPauseToggle(id) { playNowFromBufferAhead(); return }
         controller.perform(id)
     }
 
@@ -1015,6 +1399,11 @@ final class FlayerSession {
             guard let self else { return nil }
             // A sheet on the desktop-level window would sit below every other window.
             return try await FlayerInputPrompts.value(for: request, window: self.ui.isDesktopMode ? nil : self.window, session: self)
+        }
+        runtime.handoffHandler = { [weak self] items in self?.handoff.submit(items, origin: .inApp) }
+        runtime.handoffCloudAvailable = { [weak self] text in
+            guard let self else { return false }
+            return self.cloudModeMatters(for: text) && self.handoff.cloudAvailable
         }
         runtime.selectionProvider = { [weak self] in self?.ui.playlistSelection ?? [] }
         runtime.selectedAlbumProvider = { [weak self] in self?.selectedAlbumID }
@@ -1066,7 +1455,9 @@ final class FlayerSession {
         case .rateChanged(let rate):
             ui.showOSD(FL("播放速度 \(FlayerFormat.rate(rate))"), symbol: "speedometer")
         case .seeked:
+            vodStallWatcher?.afterSeek(session: self)
             ui.danmakuEpoch &+= 1
+            bufferStatus.noteSeek()
         case .trackChanged(let kind, let title):
             let label = kind == .audio ? FL("音轨") : kind == .subtitle ? FL("字幕") : FL("视频")
             ui.showOSD(FL("\(label)：\(title)"), symbol: kind == .subtitle ? "captions.bubble" : "waveform")

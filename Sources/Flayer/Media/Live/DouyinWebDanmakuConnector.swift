@@ -115,6 +115,7 @@ private actor DouyinWebDanmakuLifecycle {
             guard Self.allowedHost(url.host), url.scheme == "https" else { throw NativeLiveError(.livePlatformChanged,FL("抖音弹幕仅接受平台公开 HTTPS 房间")) }
             let cookies = await http.store.cookiesForPlatform("douyin").filter { Self.allowedHost($0.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))) }
             let page = await DouyinDanmakuPage(presentationHost:presentationHost)
+            guard !closed, !Task.isCancelled else { _ = await page.shutdown(); return }
             self.page = page
             let events = try await page.start(url:url,cookies:cookies)
             if closed { _ = await page.shutdown(); return }
@@ -129,13 +130,13 @@ private actor DouyinWebDanmakuLifecycle {
                 case .frame(let data):
                     status.receivedPackets += 1
                     do {
-                        if let summary = try? DouyinDanmakuProtocol.summarize(data) {
-                            diagnostics.payloadTypeMask |= summary.payloadTypeMask
-                            diagnostics.nonemptyPayloads += summary.nonemptyPayload
-                            diagnostics.webcastEnvelopes += summary.envelopes; diagnostics.chatEnvelopes += summary.chats
-                            diagnostics.likeEnvelopes += summary.likes; diagnostics.memberEnvelopes += summary.members; diagnostics.otherEnvelopes += summary.other
-                        }
-                        for item in try DouyinDanmakuProtocol.decode(data) {
+                        let frame = try DouyinDanmakuProtocol.inspect(data)
+                        let summary = frame.summary
+                        diagnostics.payloadTypeMask |= summary.payloadTypeMask
+                        diagnostics.nonemptyPayloads += summary.nonemptyPayload
+                        diagnostics.webcastEnvelopes += summary.envelopes; diagnostics.chatEnvelopes += summary.chats
+                        diagnostics.likeEnvelopes += summary.likes; diagnostics.memberEnvelopes += summary.members; diagnostics.otherEnvelopes += summary.other
+                        for item in frame.items {
                             guard seen.insert(item.id).inserted else { continue }
                             order.append(item.id); if order.count > 4096 { seen.remove(order.removeFirst()) }
                             status.receivedMessages += 1; continuation.yield(item)
@@ -192,7 +193,9 @@ private final class DouyinDanmakuPage: NSObject, WKScriptMessageHandler, WKNavig
         webView.customUserAgent = nil
         view = webView
         await webView.setAllMediaPlaybackSuspended(true)
-        presentationHost?.attachDanmakuWebView(webView)
+        guard !stopped, !Task.isCancelled, view === webView else { throw CancellationError() }
+        guard let presentationHost else { throw DouyinWebDanmakuFailure.requiresPresentationHost }
+        presentationHost.attachDanmakuWebView(webView)
         webView.load(URLRequest(url:url))
         return stream
     }

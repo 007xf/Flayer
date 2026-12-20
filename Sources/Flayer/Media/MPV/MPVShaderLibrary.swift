@@ -337,7 +337,7 @@ public enum MPVShaderLibrary {
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let file = canonicalRoot.appendingPathComponent(name).resolvingSymlinksInPath().standardizedFileURL
         guard file.path.hasPrefix(canonicalRoot.path + "/"), FileManager.default.isReadableFile(atPath: file.path) else {
-            throw FlayerError(category: .fileNotFound, message: FL("着色器尚未安装或文件无法访问"), recoveries: [.openSettings(.video)])
+            throw FlayerError(category: .fileNotFound, message: FL("着色器尚未安装或文件无法访问"), recoveries: [.openSettings(.engine)])
         }
         return file
     }

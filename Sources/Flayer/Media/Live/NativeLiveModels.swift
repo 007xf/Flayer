@@ -7,6 +7,8 @@ public struct NativeLiveError: LocalizedError, Sendable {
     /// Recovery actions that replace the ones the category implies.
     public let recoveries: [FlayerRecovery]?
     var browserCookieReadFailure: BrowserCookieReadFailure?
+    /// Platform back-pressure is a terminal answer for this attempt, not a reason to fall back to a helper.
+    var rateLimited = false
     public init(_ category: FlayerError.Category, _ message: String, recoveries: [FlayerRecovery]? = nil) {
         self.category = category; self.message = message; self.recoveries = recoveries
     }
@@ -156,7 +158,7 @@ public struct LiveRoomResolution: Sendable {
         self.browserCookieReadFailure = browserCookieReadFailure; self.webCacheScope = webCacheScope
     }
 
-    public func toFlayerState(selected candidate: LiveStreamCandidate? = nil) -> FlayerLiveState {
+    public func toFlayerState(selected candidate: LiveStreamCandidate? = nil, hasDouyinPresentationHost: Bool = false) -> FlayerLiveState {
         let active = candidate ?? selected
         var variants: [FlayerLiveVariant] = [], lines: [FlayerLiveLine] = []
         var variantIDs = Set<String>(), lineIDs = Set<String>()
@@ -167,7 +169,7 @@ public struct LiveRoomResolution: Sendable {
         return FlayerLiveState(platform: room.platform, roomID: room.roomID, roomTitle: room.title,
             streamer: room.streamer, avatarURL: room.avatarURL, viewerCount: room.viewerCount,
             startedAt: room.startedAt, variants: variants, selectedVariantID: active.variantID,
-            lines: lines, selectedLineID: active.lineID, danmakuAvailable: ["bilibili", "douyu", "twitch"].contains(room.platform.id))
+            lines: lines, selectedLineID: active.lineID, danmakuAvailable: LiveDanmakuSources.isAvailable(platformID: room.platform.id, hasDouyinPresentationHost: hasDouyinPresentationHost))
     }
 }
 

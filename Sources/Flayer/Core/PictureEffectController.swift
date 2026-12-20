@@ -45,6 +45,36 @@ final class PictureEffectController {
     private var bitrateReplanned = false
     private var noticeShown = false
     private var lastPowerState: PictureEffectPowerState?
+    var onVodChainCleared: (@MainActor (URL) -> Void)?
+    private var vodChain: (url: URL, value: PictureEffectAnimeChain)? {
+        didSet {
+            if let oldValue, oldValue.url != vodChain?.url { onVodChainCleared?(oldValue.url) }
+        }
+    }
+
+    func vodSelectionError(_ value: PictureEffectAnimeChain?, for url: URL) -> VodPlayerError? {
+        guard host.media?.sourceURL == url, VodURLCodec.isVodURL(url) else { return .notVodPlayback }
+        guard value != nil else { return nil }
+        guard host.supportsEffects, host.media?.isAudioOnly != true, let settings else { return .effectsUnavailable }
+        guard settings.mode != .off, settings.mode != .custom else { return .incompatiblePictureMode }
+        return nil
+    }
+
+    /// A close may invalidate the source before the session asks to clear the old choice.
+    func clearVodChain(for url: URL) {
+        guard vodChain?.url == url else { return }
+        vodChain = nil
+        if host.media?.sourceURL == url, isControlling, host.supportsEffects { enqueueEvaluate(.animeHint) }
+    }
+
+    /// Temporary explicit VOD choice. Never changes the global mode/chain or overrides off/custom, HDR, thermal or tier limits.
+    func selectVodChain(_ value: PictureEffectAnimeChain?, for url: URL) -> Bool {
+        guard vodSelectionError(value, for: url) == nil else { return false }
+        guard let value else { clearVodChain(for: url); return true }
+        vodChain = (url, value)
+        if isControlling, host.supportsEffects { enqueueEvaluate(.animeHint) }
+        return true
+    }
     private var hints: (url: URL, dandan: Bool, genres: Bool)?
     private var sampleTimer: PictureEffectTimer?
     private var debounceTimer: PictureEffectTimer?
@@ -125,6 +155,7 @@ final class PictureEffectController {
     }
 
     private func settingsDidChange(wasControlling: Bool) {
+        if mode == .custom || mode == .off { vodChain = nil }
         let token = epoch
         if !isControlling {
             guard wasControlling else { return }
@@ -177,6 +208,7 @@ final class PictureEffectController {
         failedShaders = []; fileCeilingCap = nil; fileStepDowns = 0; bitrateKnown = false; bitrateReplanned = false; noticeShown = false
         samples = []; evaluationToken += 1
         if let hints, hints.url != host.media?.sourceURL { self.hints = nil }
+        if let vodChain, vodSelectionError(vodChain.value, for: vodChain.url) != nil { self.vodChain = nil }
         if host.coreIdentity != writtenCore { writtenShaders = nil; writtenCore = host.coreIdentity }
         writtenOptions = nil
         stopObserving()          // registered again by the evaluation, on the renderer of the current core
@@ -192,6 +224,7 @@ final class PictureEffectController {
 
     /// Engine switch, close or a media change: nothing of ours may keep running.
     private func cancelAll() {
+        vodChain = nil
         epoch &+= 1
         cancelTimers()
         stopObserving()
@@ -382,6 +415,9 @@ final class PictureEffectController {
         i.tierCeiling = host.qualityCeiling
         i.gpuClass = power.gpuClass
         i.mode = settings.mode; i.animeChain = settings.animeChain; i.sharpenLevel = settings.sharpenLevel
+        if let choice = vodChain, choice.url == facts?.sourceURL, i.mode != .off, i.mode != .custom {
+            i.mode = .anime; i.animeChain = choice.value; i.animeHint = .explicit
+        }
         if facts?.isAudioOnly == true { i.mode = .off }
         let learned = PictureEffectSettings.learnedKey(for: i).flatMap { settings.learnedCeilings[$0] }
         i.learnedCeiling = [learned, fileCeilingCap].compactMap { $0 }.min()
@@ -406,8 +442,11 @@ final class PictureEffectController {
 
     private func playbackDidChange() {
         guard host.supportsEffects else {
-            if appliedPlan != nil || observing { cancelAll() }
+            if appliedPlan != nil || observing || vodChain != nil { cancelAll() }
             return
+        }
+        if let vodChain, vodChain.url != host.media?.sourceURL || host.media?.isAudioOnly == true {
+            self.vodChain = nil
         }
         samples = []
         quietSince = scheduler.now

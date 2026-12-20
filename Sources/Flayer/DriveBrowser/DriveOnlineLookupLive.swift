@@ -258,7 +258,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         return await Task.detached(priority: .utility) {
             var state = DriveUnitOfflineState()
             if !anchorKey.isEmpty {
-                if let art = store.record(forKey: anchorKey), art.userLocked || art.source == .online, !art.providerID.isEmpty {
+                if let art = store.record(forKey: anchorKey), !art.isPendingRescope, art.userLocked || art.source == .online, !art.providerID.isEmpty {
                     state.anchorProvider = art.provider
                     state.anchorProviderID = art.providerID
                     state.anchorGenreIDs = art.contentFacts?.genreIDs ?? []
@@ -463,6 +463,14 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         }
     }
 
+    /// The unit decisions stored for an anchor key (a plain read of the shared store; no request, no write).
+    nonisolated func unitDecisions(forAnchorKey anchorKey: String) -> [Int: SeriesUnitDecision] {
+        guard let artworkStore else { return [:] }
+        var result: [Int: SeriesUnitDecision] = [:]
+        for decision in artworkStore.unitDecisions(forAnchorKey: anchorKey) { result[decision.season] = decision }
+        return result
+    }
+
     func movieDetails(movieID: String, policy: DrivePicturePolicy) async -> TMDBTitleDetails? {
         guard effectiveAllowsLookup(passed: policy),
               TMDBClient.validDetailProviderID(movieID),
@@ -607,6 +615,12 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             case .none:
                 break
             }
+        }
+
+        // 070 decision 1: a split season folder (`K#sN`) is resolved from its own rows and decision only. It never falls through
+        // to the name-based lookups below, which would find the anchor's own entry.
+        if query.unitKey != nil {
+            return effectiveAllowsLookup(passed: policy) ? .noMatch : .notAllowed
         }
 
         if effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
@@ -1030,13 +1044,14 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
 
     /// D5.2 read order across all surfaces: user-locked artwork row -> unexpired online artwork row -> online_match_cache.
     private func resolveFromSharedStore(query: DriveLookupQuery, store: ArtworkStore) -> SharedStoreLookup {
+        if let unitKey = query.unitKey { return resolveUnitFromSharedStore(query: query, unitKey: unitKey, store: store) }
         let titleKey = query.titleKey
         let alternateKind = query.cacheKind == "series" ? "film" : "series"
         let cachedMeta = store.onlineMatch(forKey: titleKey, kind: query.cacheKind)
             ?? (query.composite != nil ? store.onlineMatch(forKey: titleKey, kind: alternateKind) : nil)
 
         // 1. User-locked online artwork row always wins.
-        if let record = store.record(forKey: titleKey), record.userLocked,
+        if let record = store.record(forKey: titleKey), !record.isPendingRescope, record.userLocked,
            record.source == .online, !record.provider.isEmpty, !record.providerID.isEmpty {
             let matchingCache = (cachedMeta?.isMiss == false && cachedMeta?.provider == record.provider && cachedMeta?.providerID == record.providerID) ? cachedMeta : nil
             return .hit(Self.driveMatch(fromArtwork: record, query: query, extra: matchingCache), originalLanguage: matchingCache?.originalLanguage)
@@ -1082,6 +1097,39 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             return .hit(match, originalLanguage: cached.originalLanguage)
         }
         return .none
+    }
+
+    /// A unit's answer in the order: its own locked online row, its own unexpired online row, the decision's entry. Anything
+    /// else is a miss: the anchor's title is never searched for a unit.
+    private func resolveUnitFromSharedStore(query: DriveLookupQuery, unitKey: String, store: ArtworkStore) -> SharedStoreLookup {
+        if let record = store.record(forKey: unitKey), !record.isPendingRescope, record.userLocked,
+           record.source == .online, !record.provider.isEmpty, !record.providerID.isEmpty {
+            return .hit(Self.driveMatch(fromArtwork: record, query: query, extra: nil), originalLanguage: nil)
+        }
+        if case .ready(let record, _) = store.lookup(key: unitKey),
+           record.source == .online, !record.provider.isEmpty, !record.providerID.isEmpty {
+            return .hit(Self.driveMatch(fromArtwork: record, query: query, extra: nil), originalLanguage: nil)
+        }
+        guard let scope = SeriesUnitScope.parse(unitKey),
+              let decision = store.unitDecision(anchorKey: scope.anchorKey, season: scope.season), decision.isSplit,
+              let provider = decision.provider, !provider.isEmpty,
+              let providerID = decision.providerID, !providerID.isEmpty else { return .miss }
+        let isTMDB = provider == ArtworkService.tmdb.rawValue
+        let media: TMDBMediaType = decision.media ?? .tv
+        let title = decision.matchedTitle ?? query.title
+        let year = decision.matchedYear ?? query.year
+        return .hit(DriveLookupMatch(
+            titleKey: unitKey,
+            provider: provider,
+            providerID: providerID,
+            title: title,
+            year: year,
+            overview: nil,
+            poster: nil,
+            backdrop: nil,
+            hasEpisodeStills: isTMDB && media == .tv,
+            details: nil
+        ), originalLanguage: nil)
     }
 
     private static func driveMatch(fromArtwork record: ArtworkRecord, query: DriveLookupQuery, extra: OnlineMatchCacheRecord?) -> DriveLookupMatch {
@@ -1188,6 +1236,28 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             if let data = try? JSONEncoder().encode(entry), tmdb.detailCacheDataIsSafe(data),
                effectivePersistHistory(passed: policy) {
                 cache.write(data, key: cacheKey, extension: "json", generation: generation)
+            }
+        }
+        if media == .movie, effectivePersistHistory(passed: policy), generation == currentGeneration,
+           let store = artworkStore {
+            if details.collectionID == nil {
+                _ = try? store.saveFilmNoCollection(memberID: providerID, checkedAt: clock(), persistHistory: true, ifGeneration: generation)
+            } else {
+                let nowFn = clock
+                Task { [weak self] in
+                    guard let self else { return }
+                    _ = await ArtworkResolver.writeThroughFilmCollection(
+                        movieID: providerID,
+                        details: details,
+                        tmdb: tmdb,
+                        store: store,
+                        language: lang,
+                        generation: generation,
+                        persistHistory: { [weak self] in await self?.effectivePersistHistory(passed: policy) ?? false },
+                        isAllowed: { [weak self] in await self?.effectiveAllowsLookup(passed: policy) ?? false },
+                        now: nowFn
+                    )
+                }
             }
         }
         return .details(details)

@@ -11,9 +11,7 @@ import Testing
 struct DriveFileBodyFailureTests {
     private static let expectedTitle = "网盘没有送来这个文件的数据"
     private static let expectedQuarkFSDetail =
-        "QuarkFS 回了文件信息，但没有送来数据。夸克会拒绝通过下载接口读取较大的文件（代码 23018），具体原因见 QuarkFS 的运行记录。更新到 QuarkFS 1.2.0 或更高版本后可读取。"
-    private static let expectedQuarkFS120Detail =
-        "QuarkFS 回了文件信息，但没有送来数据。具体原因见 QuarkFS 的运行记录。"
+        "QuarkFS 返回了文件信息，但收到的数据不足以播放。请查看 QuarkFS 运行记录，并在夸克官方应用中确认此文件能否下载。"
     private static let expectedGenericDetail = "服务器回了文件信息，但没有送来数据。"
 
     private static let silentWAV: Data = {
@@ -43,7 +41,7 @@ struct DriveFileBodyFailureTests {
                                  _ body: (PlaybackCoordinator, URL) async throws -> Void) async throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let config = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                       persistHistory: true, playbackRangeStorageURL: nil)
         let library = MediaLibrary(databaseURL: dir.appendingPathComponent("library.sqlite"))
@@ -110,15 +108,8 @@ struct DriveFileBodyFailureTests {
         }
         #expect(flayer.category == .network)
         #expect(flayer.message == Self.expectedTitle)
-        let expectedDetail: String
-        if !isQuarkFS {
-            expectedDetail = Self.expectedGenericDetail
-        } else if QuarkFSBridge.hasLargeFileLimitation(quarkFSVersion) {
-            expectedDetail = Self.expectedQuarkFSDetail
-        } else {
-            expectedDetail = Self.expectedQuarkFS120Detail
-        }
-        #expect(flayer.detail == expectedDetail)
+        let expectedDetail = isQuarkFS ? Self.expectedQuarkFSDetail : Self.expectedGenericDetail
+        #expect(flayer.detail == expectedDetail, "Body diagnostics must not infer the cause from version \(quarkFSVersion ?? "unknown")")
         #expect(flayer.recoveries == [.retry])
         let combined = flayer.message + "\n" + (flayer.detail ?? "")
         #expect(!combined.lowercased().contains("unrecognized file format"))
@@ -172,13 +163,14 @@ struct DriveFileBodyFailureTests {
             let err = DriveFileBodyFailure(isQuarkFS: true, quarkFSVersion: oldVer).flayerError
             assertBodyFailure(err, isQuarkFS: true, quarkFSVersion: oldVer)
             #expect(DriveFileBodyFailure.isBodyFailure(err))
-            #expect(err.detail?.contains("23018") == true)
+            #expect(err.detail?.contains("23018") == false)
+            #expect(err.detail?.contains("1.2.0") == false)
         }
         for newVer in ["1.2.0", "1.2.1", "2.0", "1.2.0-beta"] {
             let err = DriveFileBodyFailure(isQuarkFS: true, quarkFSVersion: newVer).flayerError
             assertBodyFailure(err, isQuarkFS: true, quarkFSVersion: newVer)
             #expect(DriveFileBodyFailure.isBodyFailure(err))
-            #expect(err.detail == Self.expectedQuarkFS120Detail)
+            #expect(err.detail == Self.expectedQuarkFSDetail)
             #expect(err.detail?.contains("23018") == false)
         }
 
@@ -374,7 +366,7 @@ struct DriveFileBodyFailureTests {
             #expect(server.requests.isEmpty, "stranger listener must never receive QuarkFS credentials")
         }
 
-        // QuarkFS 1.2.0+ omits the obsolete 23018 sentence in both direct resolve and coordinator confirmation.
+        // A failed transfer does not identify a provider refusal, including on modern versions.
         let v120World = try BodyFailureQuarkWorld(port: port, version: "1.2.0", withCredentials: true)
         let v120Registry = RemoteDriveRegistry()
         v120Registry.setProviders([v120World.provider()], for: .quarkFS)
@@ -389,6 +381,285 @@ struct DriveFileBodyFailureTests {
                 assertBodyFailure(error, isQuarkFS: true, quarkFSVersion: "1.2.0", forbiddenSubstrings: [v120World.password, "quarkuser", "23018"])
             }
         }
+    }
+
+    @Test func quarkFSScopedForbiddenIsNotEmptyOrSizeCode() async throws {
+        let server = try RawLoopbackBodyServer { request in
+            if request.path == "/redirect" {
+                return .init(statusLine: "HTTP/1.1 302 Found", headers: [("Location", "/forbidden")], body: Data())
+            }
+            if request.path == "/login" {
+                return .init(statusLine: "HTTP/1.1 401 Unauthorized", headers: [], body: Data())
+            }
+            return .init(statusLine: "HTTP/1.1 403 Forbidden", headers: [], body: Data())
+        }
+        defer { server.stop() }
+        let origin = try await server.start()
+        let port = try #require(origin.port)
+        let world = try BodyFailureQuarkWorld(port: port, version: "2.0.0", withCredentials: true)
+        let provider = world.provider()
+        let file = MediaSource(url: origin.appendingPathComponent("forbidden"), kind: .url)
+        for wait in [false, true] {
+            server.clearRequests()
+            do {
+                _ = try await provider.resolveForOpen(file, knownFile: true, waitForBody: wait)
+                Issue.record("A forbidden GET must not resolve")
+            } catch let error as FlayerError {
+                #expect(error.category == .permissionDenied && error.recoveries.isEmpty)
+                #expect(error.detail == "QuarkFS WebDAV GET · HTTP 403")
+                #expect(error.message.contains("QuarkFS") && !error.message.contains("密码"))
+                #expect(!error.message.contains("23018") && !error.message.contains(world.password))
+                #expect(!DriveFileBodyFailure.isBodyFailure(error))
+                #expect(provider.issue(for: error)?.message == error.message)
+            }
+            #expect(Self.getCount(server) == 1)
+        }
+
+        // HTTP 401 still takes the login path. An anonymous or redirected response is not
+        // evidence of a refusal by the authenticated drive at the stable address.
+        let legacy = try BodyFailureQuarkWorld(port: port, version: "1.1.2", withCredentials: false)
+        for (drive, path, expected) in [(provider, "login", 401), (provider, "redirect", 403),
+                                         (legacy.provider(), "forbidden", 403)] {
+            do {
+                _ = try await drive.resolveForOpen(.init(url: origin.appendingPathComponent(path), kind: .url), knownFile: true)
+                Issue.record("Expected failure")
+            } catch let error as FlayerError {
+                #expect(error == WebDAVClient.error(forStatus: expected, context: .file))
+            }
+        }
+        // Confirmation remains advisory for arbitrary WebDAV, legacy, redirects and login errors.
+        for (path, quark, auth) in [("forbidden", false, true), ("forbidden", true, false),
+                                    ("redirect", true, true), ("login", true, true)] {
+            try await DriveFileBodyFailure.confirmBody(for: .init(url: origin.appendingPathComponent(path), kind: .url),
+                isQuarkFS: quark, proxy: nil, quarkFSReadScope: { $0 == origin.appendingPathComponent(path) },
+                authorize: { _ in auth ? "Basic Zml4dHVyZQ==" : nil })
+        }
+    }
+
+    @Test func quarkFSRefusalBelongsOnlyToTheAuthenticatedOriginalRead() async throws {
+        // These requests are values only: no connection to the non-loopback URL below.
+        let remote = try #require(URL(string: "https://example.invalid/file"))
+        var request = URLRequest(url: remote)
+        request.setValue("Basic Zml4dHVyZQ==", forHTTPHeaderField: "Authorization")
+        #expect(QuarkFSBridge.readRefusal(for: request, status: 403) == nil)
+        request.url = URL(string: "http://127.0.0.1:14141/file")
+        for method in ["HEAD", "PROPFIND"] {
+            request.httpMethod = method
+            #expect(QuarkFSBridge.readRefusal(for: request, status: 403) == nil)
+        }
+        request.httpMethod = "GET"
+        for status in [200, 206, 401, 404, 410, 416, 429, 503] {
+            #expect(QuarkFSBridge.readRefusal(for: request, status: status) == nil)
+        }
+
+        let fixture = try RawLoopbackBodyServer { _ in
+            .init(statusLine: "HTTP/1.1 403 Forbidden", headers: [], body: Data())
+        }
+        defer { fixture.stop() }
+        let origin = try await fixture.start()
+        let file = MediaSource(url: origin.appendingPathComponent("file"), kind: .url)
+        // Pre-resolved delivery path and previously supplied credentials are not a verified fresh read.
+        try await DriveFileBodyFailure.confirmBody(for: file, isQuarkFS: true, proxy: nil,
+            quarkFSReadScope: { $0 == origin.appendingPathComponent("other") }, authorize: { _ in "Basic Zml4dHVyZQ==" })
+        var stale = file
+        stale.headers = ["Authorization": "Basic Zml4dHVyZQ=="]
+        try await DriveFileBodyFailure.confirmBody(for: stale, isQuarkFS: true, proxy: nil, quarkFSReadScope: { $0 == file.url })
+        #expect(Self.getCount(fixture) == 2)
+    }
+
+    @Test func quarkFSConfirmedForbiddenStopsEngineAndCacheFallback() async throws {
+        let body = Self.silentWAV
+        for cacheEnabled in [false, true] {
+            let transfers = OSAllocatedUnfairLock(initialState: 0)
+            let fixture = try RawLoopbackBodyServer { request in
+                if request.method == "PROPFIND" {
+                    return .init(statusLine: "HTTP/1.1 207 Multi-Status", headers: [("Content-Type", "application/xml")],
+                                 body: Self.propfindBody(path: request.path, size: Int64(body.count)))
+                }
+                if request.headers["range"] == "bytes=0-3" {
+                    return .init(statusLine: "HTTP/1.1 206 Partial Content",
+                                 headers: [("Content-Type", "video/mp4"), ("Accept-Ranges", "bytes"), ("Content-Range", "bytes 0-3/\(body.count)"), ("ETag", "\"v1\"")],
+                                 body: body.prefix(4))
+                }
+                if cacheEnabled && transfers.withLock({ $0 += 1; return $0 }) == 1 {
+                    return .init(statusLine: "HTTP/1.1 206 Partial Content",
+                                 headers: [("Content-Type", "video/mp4"), ("Accept-Ranges", "bytes"), ("Content-Range", "bytes 0-\(body.count - 1)/\(body.count)"),
+                                           ("Content-Length", "\(body.count)"), ("ETag", "\"v1\""),
+                                           ("Connection", "close")], body: Data(), closeImmediatelyAfterBody: true)
+                }
+                return .init(statusLine: "HTTP/1.1 403 Forbidden", headers: [], body: Data())
+            }
+            defer { fixture.stop() }
+            let origin = try await fixture.start()
+            let world = try BodyFailureQuarkWorld(port: try #require(origin.port), version: "2.0.0", withCredentials: true)
+            let registry = RemoteDriveRegistry()
+            registry.setProviders([world.provider()], for: .quarkFS)
+            let directory = try tempDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = RemoteMediaCache(root: directory, enabled: true)
+            try await withCoordinator(cache: cacheEnabled ? cache : nil) { coordinator, _ in
+                coordinator.drives = registry
+                coordinator.forceAutomaticAVFoundationForTesting = true
+                var attempts = 0
+                coordinator.scriptedEngineOpen = { engine, media in
+                    attempts += 1
+                    #expect(engine == .avfoundation)
+                    #expect(RemoteCacheRouting.isCacheAddress(media.url) == cacheEnabled)
+                    if RemoteCacheRouting.isCacheAddress(media.url) { _ = try await self.readURLOnce(media.url) }
+                    throw FlayerError(category: .decoderFailure, message: "fixture")
+                }
+                do {
+                    try await coordinator.open(.init(source: .url(origin.appendingPathComponent("Movie.mp4")), autoplay: false))
+                    Issue.record("Expected a refusal")
+                } catch let error as FlayerError {
+                    #expect(error.category == .permissionDenied)
+                    #expect(error.detail == "QuarkFS WebDAV GET · HTTP 403")
+                    #expect(!error.message.contains("23018") && error.recoveries.isEmpty)
+                }
+                #expect(attempts == 1, "A confirmed refusal must not start another engine or direct fallback")
+            }
+            let reads = fixture.requests.filter { $0.method == "GET" }.map { $0.headers["range"] ?? "-" }
+            #expect(reads.count == (cacheEnabled ? 3 : 2), "GET ranges: \(reads)")
+            #expect(await cache.usage() == 0)
+        }
+    }
+
+    @Test func quarkFSNameAloneCannotStopOrdinaryWebDAVEngineFallback() async throws {
+        let fixture = try RawLoopbackBodyServer { request in
+            if request.headers["range"] == "bytes=0-3" {
+                return .init(statusLine: "HTTP/1.1 206 Partial Content",
+                             headers: [("Content-Type", "video/mp4"), ("Content-Range", "bytes 0-3/128")],
+                             body: Data([1, 2, 3, 4]))
+            }
+            return .init(statusLine: "HTTP/1.1 403 Forbidden", headers: [], body: Data())
+        }
+        defer { fixture.stop() }
+        let origin = try await fixture.start()
+        let registry = RemoteDriveRegistry()
+        let ordinary = WebDAVDriveProvider(id: "quarkfs", displayName: "Unrelated", baseURL: { origin },
+            requestCredentials: { _ in .init(username: "fixture", password: "unrelated") })
+        registry.setProviders([ordinary], for: .webDAV)
+        try await withCoordinator { coordinator, _ in
+            coordinator.drives = registry
+            coordinator.forceAutomaticAVFoundationForTesting = true
+            var engines: [FlayerEngineKind] = []
+            coordinator.scriptedEngineOpen = { engine, _ in
+                engines.append(engine)
+                if engine == .avfoundation { throw FlayerError(category: .decoderFailure, message: "fixture") }
+            }
+            try await coordinator.open(.init(source: .url(origin.appendingPathComponent("Movie.mp4")), autoplay: false))
+            #expect(engines == [.avfoundation, .mpv])
+            #expect(Self.getCount(fixture) == 2)
+        }
+    }
+
+    @Test func quarkFSFirstCacheRangeRefusalDoesNotRefreshOrPoisonAReopen() async throws {
+        let body = Self.silentWAV
+        // A normal WebDAV provider deliberately uses the same id, address shape and auth scheme.
+        // Deny at GET 2 (actual Range), 3 (renewal probe) or 4 (renewed Range).
+        let cases: [(quark: Bool, status: Int, deniedAt: Int?)] = [
+            (true, 403, 2), (true, 401, 3), (true, 401, 4),
+            (true, 401, nil), (true, 410, nil), (false, 403, nil)
+        ]
+        for (quark, status, deniedAt) in cases {
+            let requests = OSAllocatedUnfairLock(initialState: 0)
+            let fixture = try RawLoopbackBodyServer { request in
+                if request.method == "PROPFIND" {
+                    return .init(statusLine: "HTTP/1.1 207 Multi-Status", headers: [("Content-Type", "application/xml")],
+                                 body: Self.propfindBody(path: request.path, size: Int64(body.count)))
+                }
+                let probe = request.headers["range"] == "bytes=0-3"
+                let attempt = requests.withLock { $0 += 1; return $0 }
+                if attempt == 2 || attempt == deniedAt {
+                    return .init(statusLine: "HTTP/1.1 \(attempt == 2 ? status : 403) Denied", headers: [], body: Data())
+                }
+                let length = probe ? 4 : body.count
+                return .init(statusLine: "HTTP/1.1 206 Partial Content",
+                             headers: [("Content-Type", "video/mp4"), ("Accept-Ranges", "bytes"),
+                                       ("Content-Range", "bytes 0-\(length - 1)/\(body.count)"), ("ETag", "\"v1\"")],
+                             body: body.prefix(length))
+            }
+            defer { fixture.stop() }
+            let origin = try await fixture.start()
+            let world = try BodyFailureQuarkWorld(port: try #require(origin.port), version: "2.0.0", withCredentials: true)
+            let registry = RemoteDriveRegistry()
+            let ordinary = WebDAVDriveProvider(id: "quarkfs", displayName: "Unrelated", baseURL: { origin },
+                requestCredentials: { _ in .init(username: "fixture", password: "unrelated") })
+            registry.setProviders([quark ? world.provider() : ordinary], for: quark ? .quarkFS : .webDAV)
+            let directory = try tempDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = RemoteMediaCache(root: directory, enabled: true)
+            try await withCoordinator(cache: cache) { coordinator, _ in
+                coordinator.drives = registry
+                coordinator.forceAutomaticAVFoundationForTesting = true
+                var engines: [FlayerEngineKind] = []
+                var expectRefusal = deniedAt != nil
+                coordinator.scriptedEngineOpen = { engine, media in
+                    engines.append(engine)
+                    #expect(RemoteCacheRouting.isCacheAddress(media.url))
+                    if expectRefusal {
+                        // Simulate a second engine read of the same loopback registration.
+                        for _ in 0..<2 {
+                            let retry = try? await self.readURLOnce(media.url)
+                            #expect(retry == nil)
+                        }
+                        throw FlayerError(category: .decoderFailure, message: "fixture")
+                    }
+                    let bytes = try await self.readURLOnce(media.url)
+                    #expect(bytes == body)
+                }
+                let file = origin.appendingPathComponent("Movie.mp4")
+                if let deniedAt {
+                    do {
+                        try await coordinator.open(.init(source: .url(file), autoplay: false))
+                        Issue.record("A confirmed cache GET 403 must not refresh the drive or switch engine")
+                    } catch let error as FlayerError {
+                        #expect(error.category == .permissionDenied && error.detail == "QuarkFS WebDAV GET · HTTP 403")
+                        #expect(error.recoveries.isEmpty && !error.message.contains("23018"))
+                    }
+                    #expect(engines == [.avfoundation])
+                    let ranges = fixture.requests.filter { $0.method == "GET" }.map { $0.headers["range"] ?? "-" }
+                    #expect(ranges.count == deniedAt, "Stop on the exact refusal, including repeated reads")
+                    #expect(ranges.first == "bytes=0-3" && ranges.dropFirst().first != "bytes=0-3")
+                    if deniedAt >= 3 { #expect(ranges.dropFirst(2).first == "bytes=0-3") }
+                    #expect(await cache.usage() == 0)
+                    await coordinator.waitForRemoteCacheReleases()
+                    engines.removeAll()
+                    expectRefusal = false
+                }
+                try await coordinator.open(.init(source: .url(file), autoplay: false))
+                #expect(engines == [.avfoundation])
+                let expected = deniedAt.map { $0 + 2 } ?? 4
+                #expect(Self.getCount(fixture) == expected, "A new open or the one legitimate renewal should succeed")
+            }
+        }
+    }
+
+    @Test func quarkFSNoDataIsBoundedAndNotASizeVerdict() async throws {
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let server = try RawLoopbackBodyServer { request in
+            let hit = count.withLock { $0 += 1; return $0 }
+            if hit == 3 { return .init(statusLine: "HTTP/1.1 503 Service Unavailable", headers: [], body: Data()) }
+            return .init(statusLine: "HTTP/1.1 206 Partial Content",
+                         headers: [("Content-Type", "video/mp4"), ("Accept-Ranges", "bytes"), ("Content-Range", "bytes 0-3/9000000000"), ("Content-Length", "4"), ("Connection", "close")],
+                         body: hit < 3 ? Data() : Data([0x1A, 0x45, 0xDF, 0xA3]), closeImmediatelyAfterBody: true)
+        }
+        defer { server.stop() }
+        let origin = try await server.start()
+        let world = try BodyFailureQuarkWorld(port: try #require(origin.port), version: "2.0.0", withCredentials: true)
+        let provider = world.provider()
+        let file = MediaSource(url: origin.appendingPathComponent("Movie.mkv"), kind: .url)
+        do {
+            _ = try await provider.resolveForOpen(file, knownFile: true)
+            Issue.record("Expected early EOF")
+        } catch {
+            assertBodyFailure(error, isQuarkFS: true, quarkFSVersion: "2.0.0",
+                              forbiddenSubstrings: ["23018", "1.2.0", world.password])
+        }
+        #expect(Self.getCount(server) == 2)
+        let resolved = try await provider.resolveForOpen(file, knownFile: true)
+        #expect(resolved.url == file.url)
+        #expect(Self.getCount(server) == 4, "A temporary 503 should still retry and accept a valid 206")
     }
 
     @Test func quarkFSVersionIsReadLazilyOnlyWhenBodyFailureBuilds() async throws {
@@ -428,7 +699,7 @@ struct DriveFileBodyFailureTests {
         _ = try await provider.resolve(MediaSource(url: base.appendingPathComponent("ok.mkv"), kind: .url, title: "ok"))
         #expect(calls.withLock { $0 } == 0, "healthy resolve must not touch quarkFSVersion")
 
-        // Empty-body failure invokes quarkFSVersion lazily and formats the 1.2.0+ wording.
+        // Keep the lazy provider version contract without using it to diagnose an upstream limit.
         do {
             _ = try await provider.resolve(MediaSource(url: base.appendingPathComponent("empty.mkv"), kind: .url, title: "empty"))
             Issue.record("Expected body failure")

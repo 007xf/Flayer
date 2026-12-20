@@ -168,9 +168,9 @@ public struct SubtitleSettings: Codable, Equatable {
     public var aiLanguage: String = "auto"
     public var translateEnabled: Bool = false
     public var translateTargetLanguage: String = "zh-Hans"
-    // Online subtitle services
-    // (OpenSubtitles XML-RPC, LibreTranslate / LM Studio translator plugins).
-    public var onlineSearchEnabled: Bool = true
+    // Classic online search is opt-in. Saved choices still decode unchanged.
+    // Opening media discovers local sidecars; it never starts an OpenSubtitles search.
+    public var onlineSearchEnabled: Bool = false
     public var openSubtitlesUserAgent: String = "TemporaryUserAgent"
     public var translationProvider: TranslationProviderKind = .libreTranslate
     public var translationEndpoint: String = "http://localhost:5000"

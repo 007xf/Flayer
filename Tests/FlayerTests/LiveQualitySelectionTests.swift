@@ -416,7 +416,7 @@ private actor RecordingHelperRunner: LiveToolRunning {
     private let outputs: [String: LiveToolOutput]
     private(set) var calls: [Call] = []
     init(_ outputs: [String: LiveToolOutput]) { self.outputs = outputs }
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         var jar: String?, mode: Int?
         if let index = arguments.firstIndex(where: { $0 == "--cookies" || $0 == "--http-cookies-file" }), index + 1 < arguments.count {
             let path = arguments[index + 1]

@@ -35,6 +35,42 @@ import Testing
         #expect(offenders.isEmpty, "use TemporaryDefaults.make() instead of a named suite: \(offenders)")
     }
 
+    // A few leak checks are allowed to inspect one synthetic suite, never to write or capture
+    // the global store. Remove the *call*, not the line, so a write on that line is still caught.
+    private static func forbiddenStoreLine(_ lines: [String], file: String) -> Int? {
+        var source = lines.map { $0.trimmingCharacters(in: .whitespaces).hasPrefix("//") ? "" : $0 }
+            .joined(separator: "\n")
+        if ["FlayerRenderUITests.swift", "FlayerTestStorageTests.swift"].contains(file) {
+            source = source.replacingOccurrences(of: "UserDefaults.standard.persistentDomain(forName: suite)", with: "")
+        }
+        let pattern = #"\bUserDefaults\s*\.\s*standard\b|\b(?:commandDefaults|userDefaults|defaults)\s*:\s*\.\s*standard\b|\bUserDefaults\s*=\s*\.\s*standard\b|\bclass\s+\w+\s*:\s*(?:Foundation\s*\.\s*)?UserDefaults\b"#
+        guard let match = source.range(of: pattern, options: .regularExpression) else { return nil }
+        return 1 + source[..<match.lowerBound].filter { $0 == "\n" }.count
+    }
+
+    @Test func noTestUsesGlobalPreferencesOrDefinesAPartialDefaultsDouble() throws {
+        var offenders: [String] = []
+        for file in try Self.sources() where file.name != "TestDefaultsGuardTests.swift" {
+            if let line = Self.forbiddenStoreLine(file.lines, file: file.name) {
+                offenders.append("\(file.name):\(line)")
+            }
+        }
+        #expect(offenders.isEmpty, "use TemporaryDefaults.make(); unsafe preferences at \(offenders)")
+    }
+
+    @Test func guardRecognizesWritesShorthandMultilineAndPartialStoresButNotOtherStandardEnums() {
+        let file = "FlayerRenderUITests.swift"
+        let allowed = "let ok = UserDefaults.standard.persistentDomain(forName: suite)"
+        #expect(Self.forbiddenStoreLine([allowed], file: file) == nil)
+        #expect(Self.forbiddenStoreLine([allowed], file: "Odd.swift") == 1)
+        #expect(Self.forbiddenStoreLine([allowed + "; UserDefaults.standard.set(1, forKey: key)"], file: file) == 1)
+        #expect(Self.forbiddenStoreLine(["let a = ", "UserDefaults .", "standard"], file: file) == 2)
+        #expect(Self.forbiddenStoreLine(["foo(commandDefaults:", " .standard)"], file: file) == 1)
+        #expect(Self.forbiddenStoreLine(["let a: UserDefaults = .standard"], file: file) == 1)
+        #expect(Self.forbiddenStoreLine(["class Partial: Foundation.UserDefaults {}"], file: file) == 1)
+        #expect(Self.forbiddenStoreLine(["let a = FlayerTextSize.standard", "// unused: UserDefaults.standard"], file: file) == nil)
+    }
+
     @Test func everyListedExceptionStillExistsAndStillNeedsItsSuite() throws {
         let files = try Self.sources()
         for (name, reason) in Self.suiteExceptions {

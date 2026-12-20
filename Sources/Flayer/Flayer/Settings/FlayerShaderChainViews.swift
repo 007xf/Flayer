@@ -75,7 +75,7 @@ struct ShaderChainSettingsSection: View {
                     SettingsButton(FL("打开着色器文件夹")) { session.perform(ShaderChainCommands.openFolder) }
                 }
             }
-            SettingsNote(text: FL("仅 mpv 内核可用。两条链依次交给 mpv；放进着色器文件夹的 mpv GLSL 文件（.glsl）会出现在「我的着色器」中。"))
+            SettingsNote(text: FL("仅 mpv 内核可用。两条链依次交给 mpv；放进着色器文件夹的 mpv GLSL 文件（.glsl）会出现在“我的着色器”中。"))
         }
     }
 

@@ -29,6 +29,11 @@ public struct PlaybackTimeline: Sendable, Equatable {
     private var pendingTask: Task<PlaybackTimeline, Error>?
     private var pendingSourceURL: URL?
     private var pendingID: UUID?
+    var durationProbe: (URL, URL) async throws -> Double? = { probe, source in
+        let result = try await BackendProcess.run(executable: probe, arguments: ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", source.path], timeout: 30, outputLimit: 64 * 1024)
+        guard result.status == 0 else { return nil }
+        return Double(String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     public init(owner: PlaybackCoordinator) { self.owner = owner }
 
     @discardableResult public func open(_ requested: [PlaybackTimelineSegment], title: String = FL("合并播放"), autoplay: Bool = true) async throws -> PlaybackTimeline {
@@ -39,6 +44,9 @@ public struct PlaybackTimeline: Sendable, Equatable {
         let task = Task { @MainActor () throws -> PlaybackTimeline in
             guard let owner = self.owner, let probe = BackendToolLocator.executable("ffprobe") else { throw self.failure(FL("合并播放需要 FFprobe 和 mpv")) }
             var segments: [PlaybackTimelineSegment] = [], offsets: [Double] = [], total = 0.0
+            // Open-local only: never reuse durations across requests or after a file replacement.
+            struct ProbeKey: Hashable { let url: URL; let size: Int?; let modified: Date?; let identity: AnyHashable? }
+            var rawDurations: [ProbeKey: Double] = [:]
             for request in requested {
                 try Task.checkCancellation()
                 let source = request.source.resolvingSymlinksInPath().standardizedFileURL
@@ -46,10 +54,20 @@ public struct PlaybackTimeline: Sendable, Equatable {
                       !source.path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
                       request.start.isFinite, request.start >= 0,
                       request.duration.map({ $0.isFinite && $0 > 0 }) ?? true,
-                      (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { throw self.failure(FL("合并播放仅接受可访问的本地媒体和有效区间")) }
-                let result = try await BackendProcess.run(executable: probe, arguments: ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", source.path], timeout: 30, outputLimit: 64 * 1024)
-                guard result.status == 0, let duration = Double(String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
-                      duration.isFinite, duration > request.start else { throw self.failure(FL("无法读取其中一个本地媒体的时长")) }
+                      let props = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]),
+                      props.isRegularFile == true else { throw self.failure(FL("合并播放仅接受可访问的本地媒体和有效区间")) }
+                let key = ProbeKey(url: source, size: props.fileSize, modified: props.contentModificationDate,
+                                   identity: props.fileResourceIdentifier as? AnyHashable)
+                let duration: Double
+                if let cached = rawDurations[key] { duration = cached }
+                else {
+                    guard let value = try await self.durationProbe(probe, source), value.isFinite else {
+                        throw self.failure(FL("无法读取其中一个本地媒体的时长"))
+                    }
+                    duration = value
+                    if key.modified != nil, key.size != nil, key.identity != nil { rawDurations[key] = duration }
+                }
+                guard duration > request.start else { throw self.failure(FL("无法读取其中一个本地媒体的时长")) }
                 let length = request.duration ?? (duration - request.start)
                 guard request.start + length <= duration + 0.001, total + length <= 86400 else { throw self.failure(FL("合并区间超出源时长，或总长度超过24小时")) }
                 offsets.append(total); total += length

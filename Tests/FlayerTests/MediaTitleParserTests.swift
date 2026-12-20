@@ -230,6 +230,65 @@ struct MediaTitleParserTests {
         #expect(parsed.titleKey == "nightshift|2015")
     }
 
+    /// A mounted volume/account is never a title, but an identically named directory inside the
+    /// library must not discard its child. All paths are synthetic; no share or mount is opened.
+    @Test(arguments: ["Users", "Volumes"])
+    func filesystemRootIsStrippedOnlyAtTheLocalRoot(_ label: String) throws {
+        let children = ["Night Shift (2015)", "Season 02"]
+        let leaf = "07.mkv"
+        let parents = [label] + children
+        let relative = (parents + [leaf]).joined(separator: "/")
+        let reference = MediaTitleParser.parse(path: (children + [leaf]).joined(separator: "/"))
+        #expect(reference.title == "Night Shift" && reference.year == 2015 && reference.season == 2 && reference.episode == 7)
+
+        #expect(MediaTitleParser.parse(name: leaf, parents: parents) == reference)
+        #expect(MediaTitleParser.parse(path: relative) == reference)
+        let remote = try #require(URL(string: "https://catalog.invalid")).appendingPathComponent(relative)
+        #expect(MediaTitleParser.parse(url: remote) == reference)
+
+        for localRoot in [["Volumes", "FixtureMount"], ["Users", "FixtureAccount"], ["private", "fixture", "mount"]] {
+            let local = "/" + (localRoot + parents + [leaf]).joined(separator: "/")
+            #expect(MediaTitleParser.parse(path: local) == reference, "path under \(localRoot)")
+            #expect(MediaTitleParser.parse(url: URL(fileURLWithPath: local)) == reference, "file URL under \(localRoot)")
+        }
+
+        // A dated account/volume is still not a movie title. Non-root generic folders remain
+        // boundaries: information from *above* them cannot become a media title.
+        let loose = MediaTitleParser.parse(path: leaf)
+        for base in [[], ["System", "Volumes", "Data"]] {
+            let labels = base + [label, "Fixture (2015)"]
+            let absolute = "/" + (labels + [leaf]).joined(separator: "/")
+            #expect(MediaTitleParser.parse(path: absolute) == loose)
+            #expect(MediaTitleParser.parse(url: URL(fileURLWithPath: absolute)) == loose)
+            #expect(MediaTitleParser.parse(name: leaf, parents: ["/"] + labels) == loose)
+        }
+        #expect(MediaTitleParser.parse(path: "Night Shift (2015)/" + label + "/" + leaf) == loose)
+    }
+
+    @Test(arguments: ["Users", "Volumes"])
+    func specialOriginSeasonIgnoresTheMountNameButKeepsAnIdenticalRemoteSeason(_ label: String) throws {
+        let components = [label, "Season 03", "OVA 01.mkv"]
+        let local = URL(fileURLWithPath: "/" + components.joined(separator: "/"))
+        let server = try #require(URL(string: "https://catalog.invalid"))
+        let remote = components.reduce(server) { $0.appendingPathComponent($1) }
+        #expect(MediaTitleParser.specialOriginSeason(of: local) == nil)
+        #expect(MediaTitleParser.specialOriginSeason(of: remote) == 3)
+    }
+
+    @Test func rootAwareVideoHandlingDoesNotChangeTheFrozenAudioParser() {
+        for ext in ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape", "wv", "alac"] {
+            let leaf = "07." + ext
+            for parents in [["/", "Season 02"], ["Users", "Night Shift (2015)", "Season 02"]] {
+                #expect(MediaTitleParser.parse(name: leaf, parents: parents) ==
+                        MediaTitleParserAudio061.parse(name: leaf, parents: Array(parents.suffix(2))))
+            }
+            let path = ["Volumes", "Night Shift (2015)", "Season 02", leaf].joined(separator: "/")
+            #expect(MediaTitleParser.parse(path: path) == MediaTitleParserAudio061.parse(path: path))
+            let file = URL(fileURLWithPath: "/" + path)
+            #expect(MediaTitleParser.parse(url: file) == MediaTitleParserAudio061.parse(url: file))
+        }
+    }
+
     @Test func titleKeyFoldsCaseWidthPunctuationAndDiacritics() {
         #expect(MediaTitleParser.titleKey(title: "Night Shift", year: 2015) == "nightshift|2015")
         #expect(MediaTitleParser.titleKey(title: "NIGHT-SHIFT!", year: 2015) == "nightshift|2015")
@@ -246,19 +305,64 @@ struct MediaTitleParserTests {
         #expect(Set(keys) == ["nightshift"])
     }
 
+    private struct ParserSeededRNG: RandomNumberGenerator {
+        private var state: UInt64
+
+        init(seed: UInt64) {
+            self.state = seed == 0 ? 0x9E37_79B9_7F4A_7C15 : seed
+        }
+
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    private static func parserTestSeed(defaultSeed: UInt64) -> UInt64 {
+        if let raw = ProcessInfo.processInfo.environment["FLAYER_PARSER_TEST_SEED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            if raw.hasPrefix("0x") || raw.hasPrefix("0X"), let parsed = UInt64(raw.dropFirst(2), radix: 16) {
+                return parsed
+            }
+            if let parsed = UInt64(raw) {
+                return parsed
+            }
+        }
+        return defaultSeed
+    }
+
     @Test func hostileNamesNeitherCrashNorStall() {
-        let started = Date()
-        let samples = [String(repeating: "(", count: 100_000), String(repeating: "[a ", count: 20_000), String(repeating: "第", count: 50_000),
-                       String(repeating: "S01E01", count: 10_000), "", "/", "////", ".mkv", ".", "-", "（）【】", String(repeating: "x.", count: 100_000)]
-        for sample in samples { _ = MediaTitleParser.parse(path: sample); _ = MediaTitleParser.parse(path: sample + "/") }
-        var generator = SystemRandomNumberGenerator()
-        let alphabet = Array("abc XYZ 0123456789.-_[](){}第集季S E p x/\u{3000}！：1080pS01E02")
+        let seed = Self.parserTestSeed(defaultSeed: 0x5EED_0701_2026_0001)
+        let started = ContinuousClock.now
+        let samples = [
+            String(repeating: "(", count: 100_000),
+            String(repeating: "[a ", count: 20_000),
+            String(repeating: "第", count: 50_000),
+            String(repeating: "S01E01", count: 10_000),
+            "", "/", "////", ".mkv", ".", "-", "（）【】",
+            String(repeating: "x.", count: 100_000),
+            "S01E" + String(repeating: "1", count: 80) + "x.mkv",
+            "S01E" + String(repeating: "1", count: 80) + "x.flac",
+            "01｜“" + String(repeating: "“”\"", count: 200) + ".mkv",
+            "01|" + String(repeating: "「」『』《》‘’", count: 100) + ".mkv",
+            "第01集 " + String(repeating: "晴空 ", count: 200) + "第一季 01 归航.mp4",
+        ]
+        for sample in samples {
+            _ = MediaTitleParser.parse(path: sample)
+            _ = MediaTitleParser.parse(path: sample + "/")
+        }
+        var generator = ParserSeededRNG(seed: seed)
+        let alphabet = Array("abc XYZ 0123456789０１２.-_[](){}|｜“”\"‘’「」『』《》第集季S E p x/\u{3000}！：1080pS01E02")
         for _ in 0..<2000 {
             let length = Int.random(in: 0..<60, using: &generator)
             let text = String((0..<length).map { _ in alphabet.randomElement(using: &generator)! })
             _ = MediaTitleParser.parse(path: text)
         }
-        #expect(Date().timeIntervalSince(started) < 5)
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed < .seconds(5), "seed=\(seed) hostile names took \(elapsed)")
     }
 
     @Test func kindGuessSeparatesFilmSeriesAndAnime() {
@@ -844,5 +948,790 @@ struct MediaTitleParserTests {
         // File URL overload routes directly to verbatim 0.6.1 without 0.6.2 parent sanitization/folder titling.
         let viaURL = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Music/专辑/【01】【晨雾小调】.mp3"), maxYear: 2027)
         #expect(viaURL.title == "晨雾小调" && viaURL.episode == nil && viaURL.kind == .movie && viaURL.titleKey == "晨雾小调")
+
+        // BE1: quoted-ordinal and leading-第NN集 video rules never apply to audio files (frozen 0.6.1 path).
+        let quotedFlac = MediaTitleParser.parse(path: "Downloads/01 ｜“晴空物语”.flac", maxYear: 2027)
+        #expect(quotedFlac.title == "01 |“晴空物语”")
+        #expect(quotedFlac.listOrdinal == nil && quotedFlac.episode == nil && quotedFlac.season == nil && quotedFlac.part == nil && quotedFlac.kind == .movie)
+
+        let quotedMp3 = MediaTitleParser.parse(path: "02 |\"雾港的回声\".mp3", maxYear: 2027)
+        #expect(quotedMp3.title == "02 |\"雾港的回声\"")
+        #expect(quotedMp3.listOrdinal == nil && quotedMp3.episode == nil && quotedMp3.kind == .movie)
+
+        let leadingChineseAudio = MediaTitleParser.parse(path: "第01集 星环战记 第一季 01 那些年的放学时间.flac", maxYear: 2027)
+        #expect(leadingChineseAudio.title.isEmpty && leadingChineseAudio.season == 1 && leadingChineseAudio.episode == 1 && leadingChineseAudio.episodeTitle == nil)
+    }
+
+    // MARK: BE1 — Quoted list ordinal, leading 第NN集…第N季 NN, regex stall, and seeded property tests
+
+    @Test func quotedListOrdinalShapeInPlainAndTitledFolders() {
+        struct PlainCase {
+            let path: String
+            let title: String
+            let year: Int?
+            let listOrdinal: Int
+            let ids: [String: String]
+            init(_ path: String, title: String, year: Int? = nil, listOrdinal: Int, ids: [String: String] = [:]) {
+                self.path = path; self.title = title; self.year = year; self.listOrdinal = listOrdinal; self.ids = ids
+            }
+        }
+
+        let plainCases: [PlainCase] = [
+            // Every quote pair (all 6) and both bars (`｜` U+FF5C and ASCII `|`), 1–3 digits, ASCII & full-width, spacing variants.
+            PlainCase("01 ｜“晴空物语”.mkv", title: "晴空物语", listOrdinal: 1),
+            PlainCase("Downloads/01｜“晴空物语”.mkv", title: "晴空物语", listOrdinal: 1),
+            PlainCase("Downloads/02 |\"雾港的回声\" 1995 1080p.mkv", title: "雾港的回声", year: 1995, listOrdinal: 2),
+            PlainCase("Videos/０２｜\"雾港的回声\".mkv", title: "雾港的回声", listOrdinal: 2),
+            PlainCase("Movies/3｜「灯塔的约定」.mp4", title: "灯塔的约定", listOrdinal: 3),
+            PlainCase("04|‘时轨之门’.mkv", title: "时轨之门", listOrdinal: 4),
+            PlainCase("Downloads/05 ｜ 『星环战记』.mkv", title: "星环战记", listOrdinal: 5),
+            PlainCase("Downloads/006 |《归航》.mkv", title: "归航", listOrdinal: 6),
+            PlainCase("１２３ | “Sky Tale”.mkv", title: "Sky Tale", listOrdinal: 123),
+            PlainCase("Downloads/9｜“Harbor Echo”.mkv", title: "Harbor Echo", listOrdinal: 9),
+            PlainCase("999|\"灯塔的约定\".mkv", title: "灯塔的约定", listOrdinal: 999),
+            // Trailing years, glued tags, provider IDs, and lone apostrophe in tail.
+            PlainCase("Downloads/02｜“雾港的回声”（1995）.mkv", title: "雾港的回声", year: 1995, listOrdinal: 2),
+            PlainCase("03|\"灯塔的约定\"1080p.mkv", title: "灯塔的约定", listOrdinal: 3),
+            PlainCase("Downloads/04｜“晴空物语”(2009) [tmdbid=12345] WEB-DL.mkv", title: "晴空物语", year: 2009, listOrdinal: 4, ids: ["tmdb": "12345"]),
+            PlainCase("05｜“归航” (2013) Director’s Cut.mkv", title: "归航", year: 2013, listOrdinal: 5),
+            // Films folder (Case B) keeps film title & listOrdinal (never collapses to episode).
+            PlainCase("动漫/（2012）星环战记/剧场版/02 |\"雾港的回声\" 1995 1080p.mkv", title: "雾港的回声", year: 1995, listOrdinal: 2),
+        ]
+
+        for tc in plainCases {
+            let parsed = MediaTitleParser.parse(path: tc.path, maxYear: 2027)
+            #expect(parsed.title == tc.title, "\(tc.path): title got '\(parsed.title)' want '\(tc.title)'")
+            #expect(parsed.year == tc.year, "\(tc.path): year got \(String(describing: parsed.year)) want \(String(describing: tc.year))")
+            #expect(parsed.listOrdinal == tc.listOrdinal, "\(tc.path): listOrdinal got \(String(describing: parsed.listOrdinal)) want \(tc.listOrdinal)")
+            #expect(parsed.season == nil, "\(tc.path): plain folder must not set season")
+            #expect(parsed.episode == nil, "\(tc.path): plain folder must not set episode")
+            #expect(parsed.part == nil, "\(tc.path): quoted ordinal must never set part")
+            #expect(parsed.episodeTitle == nil, "\(tc.path): plain folder must not set episodeTitle")
+            #expect(parsed.kind == .movie, "\(tc.path): plain folder must keep .movie kind, got \(parsed.kind)")
+            #expect(parsed.providerIDs == tc.ids, "\(tc.path): ids got \(parsed.providerIDs) want \(tc.ids)")
+            #expect(PreparedTitle.looksLikeATitle(parsed.title), "\(tc.path): cleaned title should be eligible for online matching")
+
+            let urlParsed = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Drive/" + tc.path), maxYear: 2027)
+            #expect(urlParsed == parsed, "\(tc.path): URL overload should match path overload")
+        }
+
+        struct TitledCase {
+            let path: String
+            let title: String
+            let year: Int?
+            let season: Int?
+            let episode: Int
+            let episodeTitle: String
+            let kind: MediaTitleKind
+            init(_ path: String, title: String, year: Int? = nil, season: Int? = nil, episode: Int, episodeTitle: String, kind: MediaTitleKind = .episode) {
+                self.path = path; self.title = title; self.year = year; self.season = season
+                self.episode = episode; self.episodeTitle = episodeTitle; self.kind = kind
+            }
+        }
+
+        let titledCases: [TitledCase] = [
+            // Case D: dated series folder, undated series folder, season-pack folder, and composite subfolder.
+            TitledCase("动漫/（2009）晴空物语/01 ｜“归航”.mkv", title: "晴空物语", year: 2009, episode: 1, episodeTitle: "归航"),
+            TitledCase("星环战记 (2012)/02 |\"雾港的回声\" 1995 1080p.mkv", title: "星环战记", year: 2012, episode: 2, episodeTitle: "雾港的回声"),
+            TitledCase("星环战记/3｜「灯塔的约定」.mp4", title: "星环战记", episode: 3, episodeTitle: "灯塔的约定"),
+            TitledCase("星环战记 S01/04|‘时轨之门’.mkv", title: "星环战记", season: 1, episode: 4, episodeTitle: "时轨之门"),
+            TitledCase("动漫/（2012）星环战记/晴空物语/05｜『归航』.mkv", title: "星环战记 晴空物语", episode: 5, episodeTitle: "归航"),
+            // Case A: season folder (English & Chinese), specials folder, and bare season folder.
+            TitledCase("晴空物语 (2009)/Season 1/01 ｜“归航”.mkv", title: "晴空物语", year: 2009, season: 1, episode: 1, episodeTitle: "归航"),
+            TitledCase("动漫/（2009）晴空物语/第一季/０２ |\"雾港的回声\" 1080p.mkv", title: "晴空物语", year: 2009, season: 1, episode: 2, episodeTitle: "雾港的回声"),
+            TitledCase("星环战记/Specials/03｜「灯塔的约定」.mp4", title: "星环战记", season: 0, episode: 3, episodeTitle: "灯塔的约定", kind: .special),
+            TitledCase("晴空物语 (2009)/Season 2/006 |《星环战记》 (1995) WEB-DL.mkv", title: "晴空物语", year: 2009, season: 2, episode: 6, episodeTitle: "星环战记"),
+            TitledCase("Season 1/01｜“归航”.mkv", title: "", season: 1, episode: 1, episodeTitle: "归航"),
+            // Case C: weak unit folder under dated series root.
+            TitledCase("动漫/（2011）时轨之门/ 0/01 ｜“归航”.mkv", title: "时轨之门 0", episode: 1, episodeTitle: "归航"),
+        ]
+
+        for tc in titledCases {
+            let parsed = MediaTitleParser.parse(path: tc.path, maxYear: 2027)
+            #expect(parsed.title == tc.title, "\(tc.path): title got '\(parsed.title)' want '\(tc.title)'")
+            #expect(parsed.year == tc.year, "\(tc.path): year got \(String(describing: parsed.year)) want \(String(describing: tc.year))")
+            #expect(parsed.season == tc.season, "\(tc.path): season got \(String(describing: parsed.season)) want \(String(describing: tc.season))")
+            #expect(parsed.episode == tc.episode, "\(tc.path): episode got \(String(describing: parsed.episode)) want \(tc.episode)")
+            #expect(parsed.episodeTitle == tc.episodeTitle, "\(tc.path): episodeTitle got \(String(describing: parsed.episodeTitle)) want '\(tc.episodeTitle)'")
+            #expect(parsed.listOrdinal == nil, "\(tc.path): titled/season folder must clear listOrdinal")
+            #expect(parsed.part == nil, "\(tc.path): titled/season folder must keep part nil")
+            #expect(parsed.kind == tc.kind, "\(tc.path): kind got \(parsed.kind) want \(tc.kind)")
+
+            let urlParsed = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Drive/" + tc.path), maxYear: 2027)
+            #expect(urlParsed == parsed, "\(tc.path): URL overload should match path overload")
+        }
+    }
+
+    @Test func quotedListOrdinalNegativeAndEdgeCases() {
+        struct RejectedCase {
+            let name: String
+            let plainTitle: String
+            let titledTitle: String
+            let titledYear: Int?
+            init(_ name: String, plainTitle: String, titledTitle: String = "晴空物语", titledYear: Int? = 2009) {
+                self.name = name
+                self.plainTitle = plainTitle
+                self.titledTitle = titledTitle
+                self.titledYear = titledYear
+            }
+        }
+
+        let rejectedCases: [RejectedCase] = [
+            // 4-digit years / 4-digit numbers
+            RejectedCase("2009 | \"晴空物语\".mkv", plainTitle: "2009 | \"晴空物语\"", titledTitle: "2009 | \"晴空物语\"", titledYear: nil),
+            RejectedCase("2009｜“晴空物语”.mkv", plainTitle: "2009|“晴空物语”", titledTitle: "2009|“晴空物语”", titledYear: nil),
+            RejectedCase("２００９｜“晴空物语”.mkv", plainTitle: "2009|“晴空物语”", titledTitle: "2009|“晴空物语”", titledYear: nil),
+            RejectedCase("0001 | \"晴空物语\".mkv", plainTitle: "0001 | \"晴空物语\""),
+            // Zero ordinals
+            RejectedCase("0 | \"晴空物语\".mkv", plainTitle: "0 | \"晴空物语\"", titledTitle: "0 | \"晴空物语\"", titledYear: nil),
+            RejectedCase("00｜“晴空物语”.mkv", plainTitle: "00|“晴空物语”"),
+            RejectedCase("000｜「灯塔的约定」.mkv", plainTitle: "000| 灯塔的约定"),
+            RejectedCase("００｜“晴空物语”.mkv", plainTitle: "00|“晴空物语”"),
+            // Unclosed quotes
+            RejectedCase("01｜“晴空物语.mkv", plainTitle: "01|“晴空物语"),
+            RejectedCase("02 | \"雾港的回声.mkv", plainTitle: "02 | \"雾港的回声"),
+            RejectedCase("03｜「灯塔的约定.mp4", plainTitle: "03| 灯塔的约定"),
+            // Mismatched quotes
+            RejectedCase("01｜“晴空物语\".mkv", plainTitle: "01|“晴空物语\""),
+            RejectedCase("02｜「雾港的回声』.mkv", plainTitle: "02| 雾港的回声"),
+            RejectedCase("03｜《灯塔的约定」.mkv", plainTitle: "03| 灯塔的约定"),
+            RejectedCase("04｜‘归航\".mkv", plainTitle: "04|‘归航\""),
+            // Empty or whitespace-only quotes
+            RejectedCase("01｜“”.mkv", plainTitle: "01|“”"),
+            RejectedCase("02 | \"   \".mkv", plainTitle: "02 | \" \""),
+            RejectedCase("03｜「」.mkv", plainTitle: "03|"),
+            RejectedCase("04｜《 》.mkv", plainTitle: "04|"),
+            // Two quoted phrases or nested same-kind quotes
+            RejectedCase("01｜\"晴空物语\" and \"归航\".mkv", plainTitle: "01|\"晴空物语\" and \"归航\""),
+            RejectedCase("01｜“晴空物语” 与 “归航”.mkv", plainTitle: "01|“晴空物语” 与 “归航”"),
+            RejectedCase("01｜“晴空物语” \"归航\".mkv", plainTitle: "01|“晴空物语” \"归航\""),
+            RejectedCase("01｜“晴空“物语””.mkv", plainTitle: "01|“晴空“物语””"),
+        ]
+
+        for tc in rejectedCases {
+            #expect(!MediaTitleParser.hasQuotedListOrdinal(tc.name), "\(tc.name) must not match quoted list ordinal")
+            let parsed = MediaTitleParser.parse(path: "Downloads/" + tc.name, maxYear: 2027)
+            #expect(parsed.title == tc.plainTitle, "\(tc.name) plain title got '\(parsed.title)' want '\(tc.plainTitle)'")
+            #expect(parsed.listOrdinal == nil, "\(tc.name) must keep listOrdinal nil")
+            #expect(parsed.episode == nil, "\(tc.name) must not become an episode")
+            #expect(parsed.part == nil, "\(tc.name) must not set part")
+
+            let inTitled = MediaTitleParser.parse(path: "晴空物语 (2009)/" + tc.name, maxYear: 2027)
+            #expect(inTitled.title == tc.titledTitle, "晴空物语 (2009)/\(tc.name) title got '\(inTitled.title)' want '\(tc.titledTitle)'")
+            #expect(inTitled.year == tc.titledYear, "晴空物语 (2009)/\(tc.name) year got \(String(describing: inTitled.year)) want \(String(describing: tc.titledYear))")
+            #expect(inTitled.listOrdinal == nil, "晴空物语 (2009)/\(tc.name) must keep listOrdinal nil")
+            #expect(inTitled.episode == nil, "晴空物语 (2009)/\(tc.name) must not become an episode")
+            #expect(inTitled.episodeTitle == nil, "晴空物语 (2009)/\(tc.name) must keep episodeTitle nil")
+            #expect(inTitled.part == nil, "晴空物语 (2009)/\(tc.name) must not set part")
+        }
+
+        // Files only: a folder named `01｜“晴空物语”` must never strip the prefix/quotes.
+        let folderFromPath = MediaTitleParser.parse(path: "01｜“晴空物语”/", maxYear: 2027)
+        let folderDirect = MediaTitleParser.parse(name: "01｜“晴空物语”", isFolder: true, maxYear: 2027)
+        let folderSpaced = MediaTitleParser.parse(path: "01 ｜“晴空物语”/", maxYear: 2027)
+        #expect(folderFromPath.listOrdinal == nil && folderFromPath.title == "01|“晴空物语”")
+        #expect(folderDirect.listOrdinal == nil && folderDirect.title == "01|“晴空物语”")
+        #expect(folderSpaced.listOrdinal == nil && folderSpaced.title == "01 |“晴空物语”")
+
+        // Audio files stay on the frozen 061 path.
+        #expect(!MediaTitleParser.hasQuotedListOrdinal("01 ｜“晴空物语”.flac"))
+        #expect(!MediaTitleParser.hasQuotedListOrdinal("02 |\"雾港的回声\".mp3"))
+    }
+
+    @Test func quotedListOrdinalWithEpisodeTokensAndUnsplitTitlesInFolders() {
+        // 1.1: Quoted-ordinal leaves carrying explicit episode tokens stay inside series/season folders,
+        // preserve their explicit episode number, capture the quoted episodeTitle, and clear listOrdinal.
+        let bracketEp = MediaTitleParser.parse(path: "晴空物语 (2009)/Season 1/01｜“开端” [01].mkv", maxYear: 2027)
+        #expect(bracketEp.title == "晴空物语")
+        #expect(bracketEp.year == 2009)
+        #expect(bracketEp.season == 1)
+        #expect(bracketEp.episode == 1)
+        #expect(bracketEp.episodeTitle == "开端")
+        #expect(bracketEp.listOrdinal == nil)
+        #expect(bracketEp.part == nil)
+        #expect(bracketEp.kind == .episode)
+
+        let dashEp = MediaTitleParser.parse(path: "晴空物语 (2009)/01｜“终章 - 1”.mkv", maxYear: 2027)
+        #expect(dashEp.title == "晴空物语")
+        #expect(dashEp.year == 2009)
+        #expect(dashEp.season == nil)
+        #expect(dashEp.episode == 1)
+        #expect(dashEp.episodeTitle == "终章")
+        #expect(dashEp.listOrdinal == nil)
+        #expect(dashEp.part == nil)
+        #expect(dashEp.kind == .episode)
+
+        let seInSeries = MediaTitleParser.parse(path: "晴空物语 (2009)/01｜“开端” S01E02.mkv", maxYear: 2027)
+        #expect(seInSeries.title == "晴空物语")
+        #expect(seInSeries.year == 2009)
+        #expect(seInSeries.season == 1)
+        #expect(seInSeries.episode == 2)
+        #expect(seInSeries.episodeTitle == "开端")
+        #expect(seInSeries.listOrdinal == nil)
+        #expect(seInSeries.part == nil)
+        #expect(seInSeries.kind == .episode)
+
+        // Plain-folder leaf with explicit S01E02 keeps leaf title and nil listOrdinal.
+        let seInPlain = MediaTitleParser.parse(path: "Downloads/01｜“开端” S01E02.mkv", maxYear: 2027)
+        #expect(seInPlain.title == "开端")
+        #expect(seInPlain.year == nil)
+        #expect(seInPlain.season == 1)
+        #expect(seInPlain.episode == 2)
+        #expect(seInPlain.episodeTitle == nil)
+        #expect(seInPlain.listOrdinal == nil)
+        #expect(seInPlain.part == nil)
+        #expect(seInPlain.kind == .episode)
+
+        // Unusable quoted stem inside a series/season folder is not promoted into episodeTitle.
+        let unusableQuoted = MediaTitleParser.parse(path: "晴空物语 (2009)/Season 1/01｜“video”.mkv", maxYear: 2027)
+        #expect(unusableQuoted.title == "晴空物语" && unusableQuoted.year == 2009 && unusableQuoted.season == 1 && unusableQuoted.episode == 1)
+        #expect(unusableQuoted.episodeTitle == nil && unusableQuoted.listOrdinal == nil && unusableQuoted.kind == .episode)
+
+        // 1.2: Mixed-script, slash, and AKA episode titles survive intact in series/season folders.
+        let mixedCjkLatin = MediaTitleParser.parse(path: "晴空物语/01｜“序章 Prologue”.mkv", maxYear: 2027)
+        #expect(mixedCjkLatin.title == "晴空物语" && mixedCjkLatin.year == nil && mixedCjkLatin.season == nil && mixedCjkLatin.episode == 1)
+        #expect(mixedCjkLatin.episodeTitle == "序章 Prologue" && mixedCjkLatin.alternateTitle == nil && mixedCjkLatin.listOrdinal == nil && mixedCjkLatin.kind == .episode)
+
+        let mixedLatinCjk = MediaTitleParser.parse(path: "晴空物语/Season 1/01｜“Hello 世界”.mkv", maxYear: 2027)
+        #expect(mixedLatinCjk.title == "晴空物语" && mixedLatinCjk.year == nil && mixedLatinCjk.season == 1 && mixedLatinCjk.episode == 1)
+        #expect(mixedLatinCjk.episodeTitle == "Hello 世界" && mixedLatinCjk.alternateTitle == nil && mixedLatinCjk.listOrdinal == nil && mixedLatinCjk.kind == .episode)
+
+        let fullWidthSlash = MediaTitleParser.parse(path: "晴空物语/01｜“光 ／ 影”.mkv", maxYear: 2027)
+        #expect(fullWidthSlash.title == "晴空物语" && fullWidthSlash.episode == 1 && fullWidthSlash.episodeTitle == "光 / 影")
+        #expect(fullWidthSlash.alternateTitle == nil && fullWidthSlash.listOrdinal == nil && fullWidthSlash.kind == .episode)
+
+        let asciiSlash = MediaTitleParser.parse(name: "01｜“光 / 影”.mkv", parents: ["晴空物语"], maxYear: 2027)
+        #expect(asciiSlash.title == "晴空物语" && asciiSlash.episode == 1 && asciiSlash.episodeTitle == "光 / 影")
+        #expect(asciiSlash.alternateTitle == nil && asciiSlash.listOrdinal == nil && asciiSlash.kind == .episode)
+
+        let akaEpTitle = MediaTitleParser.parse(path: "晴空物语/01｜“Harbor AKA Echo”.mkv", maxYear: 2027)
+        #expect(akaEpTitle.title == "晴空物语" && akaEpTitle.episode == 1 && akaEpTitle.episodeTitle == "Harbor AKA Echo")
+        #expect(akaEpTitle.alternateTitle == nil && akaEpTitle.listOrdinal == nil && akaEpTitle.kind == .episode)
+
+        // Plain-folder dual-language quoted-ordinal file still splits title + alternateTitle.
+        let plainDual = MediaTitleParser.parse(path: "Downloads/01｜“雾港的回声 Harbor Echo”.mkv", maxYear: 2027)
+        #expect(plainDual.title == "雾港的回声" && plainDual.alternateTitle == "Harbor Echo" && plainDual.listOrdinal == 1)
+        #expect(plainDual.episode == nil && plainDual.season == nil && plainDual.part == nil && plainDual.kind == .movie)
+
+        // 1.5: Undated series/season folders do not inherit a quoted leaf's year.
+        let undatedSeriesTailYear = MediaTitleParser.parse(path: "星环战记/02 |\"雾港的回声\" 1995 1080p.mkv", maxYear: 2027)
+        #expect(undatedSeriesTailYear.title == "星环战记" && undatedSeriesTailYear.year == nil && undatedSeriesTailYear.titleKey == "星环战记")
+        #expect(undatedSeriesTailYear.season == nil && undatedSeriesTailYear.episode == 2 && undatedSeriesTailYear.episodeTitle == "雾港的回声")
+        #expect(undatedSeriesTailYear.listOrdinal == nil && undatedSeriesTailYear.kind == .episode)
+
+        let undatedSeasonTailYear = MediaTitleParser.parse(path: "星环战记/Season 1/02 |\"雾港的回声\" 1995 1080p.mkv", maxYear: 2027)
+        #expect(undatedSeasonTailYear.title == "星环战记" && undatedSeasonTailYear.year == nil && undatedSeasonTailYear.titleKey == "星环战记")
+        #expect(undatedSeasonTailYear.season == 1 && undatedSeasonTailYear.episode == 2 && undatedSeasonTailYear.episodeTitle == "雾港的回声")
+        #expect(undatedSeasonTailYear.listOrdinal == nil && undatedSeasonTailYear.kind == .episode)
+
+        let undatedSeriesInnerYear = MediaTitleParser.parse(path: "星环战记/01｜“晴空物语 (1995)”.mkv", maxYear: 2027)
+        #expect(undatedSeriesInnerYear.title == "星环战记" && undatedSeriesInnerYear.year == nil && undatedSeriesInnerYear.titleKey == "星环战记")
+        #expect(undatedSeriesInnerYear.season == nil && undatedSeriesInnerYear.episode == 1 && undatedSeriesInnerYear.episodeTitle == "晴空物语")
+        #expect(undatedSeriesInnerYear.listOrdinal == nil && undatedSeriesInnerYear.kind == .episode)
+    }
+
+    @Test func quotedListOrdinalCornerBracketTagsApostrophesAndCameraNames() {
+        // 1.7(a): Technical CJK corner-bracket metadata tags in the tail are accepted and stripped.
+        for path in [
+            "Downloads/01｜“晴空物语” 「中文字幕」.mkv",
+            "Downloads/01｜“晴空物语” 「中文字幕 1080p」.mkv",
+            "Downloads/01｜“晴空物语” 『简日双语』.mkv",
+            "Downloads/01｜“晴空物语” 『无字』.mkv",
+        ] {
+            let name = String(path.split(separator: "/").last!)
+            #expect(MediaTitleParser.hasQuotedListOrdinal(name), "\(name) should match quoted list ordinal")
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            #expect(parsed.title == "晴空物语", "\(path): title got '\(parsed.title)'")
+            #expect(parsed.alternateTitle == nil, "\(path): unexpected alternateTitle \(String(describing: parsed.alternateTitle))")
+            #expect(parsed.listOrdinal == 1 && parsed.episode == nil && parsed.season == nil && parsed.part == nil && parsed.kind == .movie, "\(path)")
+        }
+
+        // Non-tag corner-bracket / guillemet tails and same-kind bracket tails stay rejected.
+        let rejectedTails: [(name: String, expectedTitle: String)] = [
+            ("01｜“晴空物语” 「归航」.mkv", "01|“晴空物语” 归航"),
+            ("01｜“晴空物语” 《归航》.mkv", "01|“晴空物语” 归航"),
+            ("01｜「晴空物语」 「归航」.mkv", "01| 晴空物语 归航"),
+        ]
+        for tc in rejectedTails {
+            #expect(!MediaTitleParser.hasQuotedListOrdinal(tc.name), "\(tc.name) must remain rejected")
+            let parsed = MediaTitleParser.parse(path: "Downloads/" + tc.name, maxYear: 2027)
+            #expect(parsed.title == tc.expectedTitle, "\(tc.name): title got '\(parsed.title)' want '\(tc.expectedTitle)'")
+            #expect(parsed.listOrdinal == nil && parsed.episode == nil && parsed.part == nil, "\(tc.name)")
+        }
+
+        // 1.7(b): Intra-word typographic apostrophes (`’`) inside `‘…’` and in the tail (`Director’s Cut`) work,
+        // while multi-quote and stray-quote forms stay rejected.
+        let possessiveInner = MediaTitleParser.parse(path: "Downloads/01｜‘Harbor’s Echo’.mkv", maxYear: 2027)
+        #expect(MediaTitleParser.hasQuotedListOrdinal("01｜‘Harbor’s Echo’.mkv"))
+        #expect(possessiveInner.title == "Harbor’s Echo" && possessiveInner.listOrdinal == 1)
+        #expect(possessiveInner.episode == nil && possessiveInner.season == nil && possessiveInner.part == nil && possessiveInner.kind == .movie)
+
+        let possessiveTail = MediaTitleParser.parse(path: "Downloads/01｜‘Harbor Echo’ Director’s Cut.mkv", maxYear: 2027)
+        #expect(MediaTitleParser.hasQuotedListOrdinal("01｜‘Harbor Echo’ Director’s Cut.mkv"))
+        #expect(possessiveTail.title == "Harbor Echo" && possessiveTail.edition == "Director’s Cut" && possessiveTail.listOrdinal == 1)
+        #expect(possessiveTail.episode == nil && possessiveTail.season == nil && possessiveTail.part == nil && possessiveTail.kind == .movie)
+
+        let rejectedSingles: [(name: String, expectedTitle: String)] = [
+            ("01｜‘晴空物语’ and ‘归航’.mkv", "01|‘晴空物语’ and ‘归航’"),
+            ("01｜‘晴空物语’ and ’归航.mkv", "01|‘晴空物语’ and ’归航"),
+        ]
+        for tc in rejectedSingles {
+            #expect(!MediaTitleParser.hasQuotedListOrdinal(tc.name), "\(tc.name) must remain rejected")
+            let parsed = MediaTitleParser.parse(path: "Downloads/" + tc.name, maxYear: 2027)
+            #expect(parsed.title == tc.expectedTitle, "\(tc.name): title got '\(parsed.title)' want '\(tc.expectedTitle)'")
+            #expect(parsed.listOrdinal == nil && parsed.episode == nil && parsed.part == nil, "\(tc.name)")
+        }
+
+        // 1.9(a): Camera/device stems inside quoted-ordinal wrappers stay homeVideo and fail hasQuotedListOrdinal.
+        #expect(!MediaTitleParser.hasQuotedListOrdinal("01 ｜“IMG_20240101”.mkv"))
+        for path in [
+            "Downloads/01 ｜“IMG_20240101”.mkv",
+            "星环战记 (2012)/晴空物语/01 ｜“IMG_20240101”.mkv",
+        ] {
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            #expect(parsed.kind == .homeVideo && parsed.episode == nil && parsed.listOrdinal == nil, "\(path)")
+        }
+    }
+
+    @Test func leadingChineseEpisodeSeasonTitleShape() {
+        struct PositiveCase {
+            let path: String
+            let title: String
+            let year: Int?
+            let season: Int
+            let episode: Int
+            let episodeTitle: String?
+            let kind: MediaTitleKind
+            init(_ path: String, title: String, year: Int? = nil, season: Int, episode: Int, episodeTitle: String?, kind: MediaTitleKind = .episode) {
+                self.path = path; self.title = title; self.year = year
+                self.season = season; self.episode = episode; self.episodeTitle = episodeTitle; self.kind = kind
+            }
+        }
+
+        let positiveCases: [PositiveCase] = [
+            // Plain folder / bare file, Chinese & Arabic seasons, zero-padded & single-digit episode numbers.
+            PositiveCase("Downloads/第01集 星环战记 第一季 01 那些年的放学时间.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "那些年的放学时间"),
+            PositiveCase("第01集 星环战记 第一季 01 那些年的放学时间.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "那些年的放学时间"),
+            PositiveCase("Downloads/第02集 晴空物语 第2季 02 雾港清晨.mkv",
+                         title: "晴空物语", season: 2, episode: 2, episodeTitle: "雾港清晨"),
+            PositiveCase("Downloads/第02集 晴空物语 第 2 季 02 雾港清晨.mkv",
+                         title: "晴空物语", season: 2, episode: 2, episodeTitle: "雾港清晨"),
+            PositiveCase("Downloads/第3集 灯塔的约定 第一季 03 归航.mp4",
+                         title: "灯塔的约定", season: 1, episode: 3, episodeTitle: "归航"),
+            PositiveCase("Downloads/第03集 灯塔的约定 第1季 3 归航.mp4",
+                         title: "灯塔的约定", season: 1, episode: 3, episodeTitle: "归航"),
+            PositiveCase("Downloads/第三集 时轨之门 第十二季 03 序幕.mp4",
+                         title: "时轨之门", season: 12, episode: 3, episodeTitle: "序幕"),
+            PositiveCase("Downloads/第01集 星环战记 第一季 01 那些年的放学时间 1080p.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "那些年的放学时间"),
+            PositiveCase("Downloads/第04集 Sky Tale 第2季 04 Harbor Echo.mkv",
+                         title: "Sky Tale", season: 2, episode: 4, episodeTitle: "Harbor Echo"),
+            PositiveCase("Downloads/第01集 星环战记 第一季 01.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: nil),
+            // Middle-title years, weak/strong tags before 第N季 (1.6), season 0 specials, full-width digits,
+            // and attached repeat delimiters (1.8).
+            PositiveCase("Downloads/第01集 星环战记 (2012) 第一季 01 开端.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 2012 第一季 01 开端.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 HDR 1080p 第一季 01 开端.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 2012 HDR 1080p 第一季 01 开端.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 第0季 01 序幕.mp4",
+                         title: "星环战记", season: 0, episode: 1, episodeTitle: "序幕", kind: .special),
+            PositiveCase("Downloads/第01集 星环战记 第零季 01 序幕.mp4",
+                         title: "星环战记", season: 0, episode: 1, episodeTitle: "序幕", kind: .special),
+            PositiveCase("Downloads/第０１集 星环战记 第一季 01 开端.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 第一季 01-开端.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 第一季 01：开端.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("Downloads/第01集 星环战记 第一季 01-1080p.mp4",
+                         title: "星环战记", season: 1, episode: 1, episodeTitle: nil),
+            // Inside a titled / series / season / different-title / conflicting-season folder.
+            PositiveCase("星环战记 (2012)/第01集 星环战记 第一季 01 那些年的放学时间.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "那些年的放学时间"),
+            PositiveCase("星环战记 (2012)/Season 1/第01集 星环战记 第一季 01 那些年的放学时间.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "那些年的放学时间"),
+            PositiveCase("动漫/（2009）晴空物语/第二季/第05集 晴空物语 第2季 05 灯塔的约定.mkv",
+                         title: "晴空物语", year: 2009, season: 2, episode: 5, episodeTitle: "灯塔的约定"),
+            PositiveCase("晴空物语 (2009)/第01集 星环战记 第一季 01 开端.mp4",
+                         title: "星环战记", year: nil, season: 1, episode: 1, episodeTitle: "开端"),
+            PositiveCase("星环战记 (2012)/Season 2/第01集 星环战记 第一季 01 开端.mp4",
+                         title: "星环战记", year: 2012, season: 1, episode: 1, episodeTitle: "开端"),
+        ]
+
+        for tc in positiveCases {
+            let parsed = MediaTitleParser.parse(path: tc.path, maxYear: 2027)
+            #expect(parsed.title == tc.title, "\(tc.path): title got '\(parsed.title)' want '\(tc.title)'")
+            #expect(parsed.year == tc.year, "\(tc.path): year got \(String(describing: parsed.year)) want \(String(describing: tc.year))")
+            #expect(parsed.season == tc.season, "\(tc.path): season got \(String(describing: parsed.season)) want \(tc.season)")
+            #expect(parsed.episode == tc.episode, "\(tc.path): episode got \(String(describing: parsed.episode)) want \(tc.episode)")
+            #expect(parsed.episodeTitle == tc.episodeTitle, "\(tc.path): episodeTitle got \(String(describing: parsed.episodeTitle)) want \(String(describing: tc.episodeTitle))")
+            #expect(parsed.alternateTitle == nil, "\(tc.path): subtitle must go to episodeTitle, never alternateTitle")
+            #expect(parsed.kind == tc.kind, "\(tc.path): kind got \(parsed.kind) want \(tc.kind)")
+
+            let urlParsed = MediaTitleParser.parse(url: URL(fileURLWithPath: "/Volumes/Drive/" + tc.path), maxYear: 2027)
+            #expect(urlParsed == parsed, "\(tc.path): URL overload should match path overload")
+        }
+
+        // Negative cases: missing 第N季, missing repeated NN, mismatched repeated NN, conflicting markers in middle span (1.6),
+        // multi-episode leading/repeated ranges (1.8 / 4.2), empty middle title, and folder form.
+        let missingSeason = MediaTitleParser.parse(path: "Downloads/第01集 星环战记 01 那些年的放学时间.mp4", maxYear: 2027)
+        #expect(missingSeason.title.isEmpty && missingSeason.season == nil && missingSeason.episode == 1 && missingSeason.episodeTitle == nil)
+
+        let missingRepeatBare = MediaTitleParser.parse(path: "Downloads/第01集 开端 第一季.mp4", maxYear: 2027)
+        #expect(missingRepeatBare.title.isEmpty && missingRepeatBare.season == 1 && missingRepeatBare.episode == 1 && missingRepeatBare.episodeTitle == nil)
+
+        let missingRepeatInSeries = MediaTitleParser.parse(path: "星环战记/Season 1/第01集 开端 第一季.mp4", maxYear: 2027)
+        #expect(missingRepeatInSeries.title == "星环战记" && missingRepeatInSeries.season == 1 && missingRepeatInSeries.episode == 1 && missingRepeatInSeries.episodeTitle == nil)
+
+        let mismatchedRepeat = MediaTitleParser.parse(path: "Downloads/第01集 星环战记 第一季 02 那些年的放学时间.mp4", maxYear: 2027)
+        #expect(mismatchedRepeat.title.isEmpty && mismatchedRepeat.season == 1 && mismatchedRepeat.episode == 1 && mismatchedRepeat.episodeTitle == nil)
+
+        let personalInBareSeason = MediaTitleParser.parse(path: "Season 1/第01集 小明的生日.mp4", maxYear: 2027)
+        #expect(personalInBareSeason.title.isEmpty && personalInBareSeason.season == 1 && personalInBareSeason.episode == 1 && personalInBareSeason.episodeTitle == nil)
+
+        // 1.6: Conflicting markers between `第NN集` and `第N季` must reject Shape 2.
+        for conflictingPath in [
+            "Downloads/第01集 星环战记 - 05 第一季 01 开端.mp4",
+            "Downloads/第01集 时轨之门 - 0 第一季 01 开端.mp4",
+            "Downloads/第01集 星环战记 S02 第一季 01 开端.mp4",
+            "Downloads/第01集 星环战记 Part 2 第一季 01 开端.mp4",
+        ] {
+            let parsed = MediaTitleParser.parse(path: conflictingPath, maxYear: 2027)
+            #expect(parsed.title.isEmpty && parsed.episodeTitle == nil, "\(conflictingPath): must reject Shape 2")
+        }
+
+        // 1.8: Repeated episode range (`01-02`) must not be misread as a single episode + subtitle.
+        let repeatRange = MediaTitleParser.parse(path: "Downloads/第01集 星环战记 第一季 01-02 开端.mp4", maxYear: 2027)
+        #expect(repeatRange.title.isEmpty && repeatRange.season == 1 && repeatRange.episode == 1 && repeatRange.episodeTitle == nil)
+
+        // 4.2: Multi-episode leading `第01-02集` and empty middle title stay rejected.
+        let leadingMultiEp = MediaTitleParser.parse(path: "Downloads/第01-02集 星环战记 第一季 01 开端.mp4", maxYear: 2027)
+        #expect(leadingMultiEp.title.isEmpty && leadingMultiEp.season == 1 && leadingMultiEp.episode == 1 && leadingMultiEp.episodeEnd == 2 && leadingMultiEp.episodeTitle == nil)
+
+        let emptyMiddleTitle = MediaTitleParser.parse(path: "Downloads/第01集 第一季 01 开端.mp4", maxYear: 2027)
+        #expect(emptyMiddleTitle.title.isEmpty && emptyMiddleTitle.season == 1 && emptyMiddleTitle.episode == 1 && emptyMiddleTitle.episodeTitle == nil)
+
+        let folderShape = MediaTitleParser.parse(path: "第01集 星环战记 第一季 01 那些年的放学时间/", maxYear: 2027)
+        #expect(folderShape.title.isEmpty)
+        #expect(folderShape.season == 1 && folderShape.episode == 1 && folderShape.episodeTitle == nil)
+    }
+
+    @Test func unchangedBehaviorGuardsForBE1() {
+        // 1. `01 Title.mkv` keeps today's exact output (quotes + bar are required), while bare `01.mkv` in a series/season folder is episode 1.
+        let leadingNumPlain = MediaTitleParser.parse(path: "Downloads/01 Title.mkv", maxYear: 2027)
+        #expect(leadingNumPlain.title == "01 Title" && leadingNumPlain.season == nil && leadingNumPlain.episode == nil && leadingNumPlain.listOrdinal == nil && leadingNumPlain.kind == .movie)
+        #expect(!PreparedTitle.looksLikeATitle(leadingNumPlain.title))
+
+        let leadingNumDatedSeries = MediaTitleParser.parse(path: "晴空物语 (2009)/01 Title.mkv", maxYear: 2027)
+        #expect(leadingNumDatedSeries.title == "晴空物语" && leadingNumDatedSeries.year == 2009 && leadingNumDatedSeries.season == nil && leadingNumDatedSeries.episode == nil && leadingNumDatedSeries.listOrdinal == nil && leadingNumDatedSeries.kind == .movie)
+
+        let leadingNumSeason = MediaTitleParser.parse(path: "晴空物语/Season 1/01 Title.mkv", maxYear: 2027)
+        #expect(leadingNumSeason.title == "晴空物语" && leadingNumSeason.season == 1 && leadingNumSeason.episode == nil && leadingNumSeason.episodeTitle == "01 Title" && leadingNumSeason.listOrdinal == nil && leadingNumSeason.kind == .episode)
+
+        let bareEpisodeInSeason = MediaTitleParser.parse(path: "晴空物语/Season 1/01.mkv", maxYear: 2027)
+        #expect(bareEpisodeInSeason.title == "晴空物语" && bareEpisodeInSeason.season == 1 && bareEpisodeInSeason.episode == 1 && bareEpisodeInSeason.listOrdinal == nil && bareEpisodeInSeason.kind == .episode)
+
+        let bareEpisodeInSeriesPack = MediaTitleParser.parse(path: "晴空物语 S01/01.mkv", maxYear: 2027)
+        #expect(bareEpisodeInSeriesPack.title == "晴空物语" && bareEpisodeInSeriesPack.season == 1 && bareEpisodeInSeriesPack.episode == 1 && bareEpisodeInSeriesPack.listOrdinal == nil && bareEpisodeInSeriesPack.kind == .episode)
+
+        // 2. `01 | Intro.mp4` and `01 ｜ Intro.mp4` (bar without quotes) keep today's exact result and stay ineligible for online lookup.
+        for path in ["01 | Intro.mp4", "Downloads/01 | Intro.mp4", "01 ｜ Intro.mp4", "Downloads/01 ｜ Intro.mp4"] {
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            #expect(parsed.title == "01 | Intro", "\(path): got '\(parsed.title)'")
+            #expect(parsed.season == nil && parsed.episode == nil && parsed.part == nil && parsed.listOrdinal == nil && parsed.kind == .movie)
+            #expect(!PreparedTitle.looksLikeATitle(parsed.title))
+        }
+
+        let barInDatedSeries = MediaTitleParser.parse(path: "晴空物语 (2009)/01 | Intro.mp4", maxYear: 2027)
+        #expect(barInDatedSeries.title == "晴空物语" && barInDatedSeries.year == 2009 && barInDatedSeries.season == nil && barInDatedSeries.episode == nil && barInDatedSeries.listOrdinal == nil && barInDatedSeries.kind == .movie)
+
+        let barInSeason = MediaTitleParser.parse(path: "晴空物语/Season 1/01 | Intro.mp4", maxYear: 2027)
+        #expect(barInSeason.title == "晴空物语" && barInSeason.season == 1 && barInSeason.episode == nil && barInSeason.episodeTitle == "01 | Intro" && barInSeason.listOrdinal == nil && barInSeason.kind == .episode)
+
+        // 3. A quoted phrase without a leading ordinal and bar keeps today's exact result (plain, series, and season folders).
+        let curlyQuoted = MediaTitleParser.parse(path: "“晴空物语”.mkv", maxYear: 2027)
+        #expect(curlyQuoted.title == "“晴空物语”" && curlyQuoted.listOrdinal == nil && curlyQuoted.episode == nil && curlyQuoted.kind == .movie)
+
+        let curlyQuotedInSeries = MediaTitleParser.parse(path: "晴空物语 (2009)/“晴空物语”.mkv", maxYear: 2027)
+        #expect(curlyQuotedInSeries.title == "“晴空物语”" && curlyQuotedInSeries.year == 2009 && curlyQuotedInSeries.season == nil && curlyQuotedInSeries.episode == nil && curlyQuotedInSeries.listOrdinal == nil && curlyQuotedInSeries.kind == .movie)
+
+        let curlyQuotedInSeason = MediaTitleParser.parse(path: "晴空物语/Season 1/“晴空物语”.mkv", maxYear: 2027)
+        #expect(curlyQuotedInSeason.title == "晴空物语" && curlyQuotedInSeason.season == 1 && curlyQuotedInSeason.episode == nil && curlyQuotedInSeason.episodeTitle == "“晴空物语”" && curlyQuotedInSeason.listOrdinal == nil && curlyQuotedInSeason.kind == .episode)
+
+        let asciiQuoted = MediaTitleParser.parse(path: "\"雾港的回声\".mkv", maxYear: 2027)
+        #expect(asciiQuoted.title == "\"雾港的回声\"" && asciiQuoted.listOrdinal == nil && asciiQuoted.episode == nil && asciiQuoted.kind == .movie)
+
+        let embeddedQuoted = MediaTitleParser.parse(path: "星环战记 “归航”.mkv", maxYear: 2027)
+        #expect(embeddedQuoted.title == "星环战记 “归航”" && embeddedQuoted.listOrdinal == nil && embeddedQuoted.episode == nil && embeddedQuoted.kind == .movie)
+
+        // 4. `第03集 Title.mkv` in a series/season folder keeps today's exact result.
+        let cnEpDatedSeries = MediaTitleParser.parse(path: "星环战记 (2012)/第03集 归航.mkv", maxYear: 2027)
+        #expect(cnEpDatedSeries.title == "星环战记" && cnEpDatedSeries.year == 2012 && cnEpDatedSeries.season == nil && cnEpDatedSeries.episode == 3 && cnEpDatedSeries.episodeTitle == nil && cnEpDatedSeries.kind == .episode)
+
+        let cnEpSeasonFolder = MediaTitleParser.parse(path: "星环战记/Season 1/第03集 归航.mkv", maxYear: 2027)
+        #expect(cnEpSeasonFolder.title == "星环战记" && cnEpSeasonFolder.season == 1 && cnEpSeasonFolder.episode == 3 && cnEpSeasonFolder.episodeTitle == nil && cnEpSeasonFolder.kind == .episode)
+    }
+
+    @Test func seasonEpisodeRegexDoesNotStallAndPreservesMultiEpisodeParsing() {
+        // Adversarial backtracking inputs for both video (`MediaTitleParser`) and audio (`MediaTitleParserAudio061`).
+        let started = ContinuousClock.now
+        for digitsCount in [40, 60, 80] {
+            let digits = String(repeating: "1", count: digitsCount)
+            for ext in ["mkv", "flac"] {
+                let adversarial = "S01E\(digits)x.\(ext)"
+                let parsed = MediaTitleParser.parse(path: adversarial, maxYear: 2027)
+                #expect(parsed.season == nil && parsed.episode == nil, "\(adversarial) must not parse as an episode")
+            }
+        }
+        for repCount in [20, 40, 60] {
+            let repeatedDash = String(repeating: "-1", count: repCount)
+            let repeatedE = String(repeating: "e01", count: repCount)
+            for ext in ["mkv", "flac"] {
+                for stem in ["S01E01\(repeatedDash)x", "S01E01\(repeatedE)x"] {
+                    let adversarial = "\(stem).\(ext)"
+                    let parsed = MediaTitleParser.parse(path: adversarial, maxYear: 2027)
+                    #expect(parsed.season == nil && parsed.episode == nil, "\(adversarial) must not parse as an episode")
+                }
+            }
+        }
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed < .seconds(1), "seasonEpisodeRegex stall check took \(elapsed)")
+
+        // Valid multi-episode forms keep identical results on both video and audio paths.
+        let validCases: [(stem: String, season: Int, episode: Int, episodeEnd: Int)] = [
+            ("Night Shift S01E01-E02", 1, 1, 2),
+            ("Night Shift S01E01E02", 1, 1, 2),
+            ("Night Shift S01E01-02-03", 1, 1, 3),
+            ("Night Shift S01E05E06E07", 1, 5, 7),
+        ]
+        for tc in validCases {
+            for ext in ["mkv", "flac"] {
+                let parsed = MediaTitleParser.parse(path: "\(tc.stem).\(ext)", maxYear: 2027)
+                #expect(parsed.title == "Night Shift", "\(tc.stem).\(ext): title got '\(parsed.title)'")
+                #expect(parsed.season == tc.season && parsed.episode == tc.episode && parsed.episodeEnd == tc.episodeEnd && parsed.kind == .episode,
+                        "\(tc.stem).\(ext): got S\(String(describing: parsed.season))E\(String(describing: parsed.episode))-\(String(describing: parsed.episodeEnd)) \(parsed.kind)")
+            }
+        }
+
+        // Audio061 single-episode, multi-episode, and 4-digit episode coverage.
+        let audioSingle = MediaTitleParser.parse(path: "S01E01.flac", maxYear: 2027)
+        #expect(audioSingle.title.isEmpty && audioSingle.season == 1 && audioSingle.episode == 1 && audioSingle.episodeEnd == nil && audioSingle.kind == .episode)
+
+        let audioMulti = MediaTitleParser.parse(path: "S01E01-02.flac", maxYear: 2027)
+        #expect(audioMulti.title.isEmpty && audioMulti.season == 1 && audioMulti.episode == 1 && audioMulti.episodeEnd == 2 && audioMulti.kind == .episode)
+
+        let audioFourDigit = MediaTitleParser.parse(path: "S01E1001-1002.flac", maxYear: 2027)
+        #expect(audioFourDigit.title.isEmpty && audioFourDigit.season == 1 && audioFourDigit.episode == 1001 && audioFourDigit.episodeEnd == 1002 && audioFourDigit.kind == .episode)
+    }
+
+    @Test func quotedListOrdinalPropertyTestNeverBecomesEpisodeOrPart() {
+        let seed = Self.parserTestSeed(defaultSeed: 0x5EED_0701_2026_0002)
+        var rng = ParserSeededRNG(seed: seed)
+
+        let bars = ["|", "｜"]
+        let quotePairs: [(String, String)] = [
+            ("“", "”"), ("\"", "\""), ("‘", "’"), ("「", "」"), ("『", "』"), ("《", "》"),
+        ]
+        let plainFolders = ["", "Downloads/", "Videos/", "Movies/"]
+        let fullWidthDigits = Array("０１２３４５６７８９")
+        let safeConsonants = Array("bcdfghklmnprstvz")
+        let safeVowels = Array("aeiou")
+        let safeCJK = Array("晴空物语时轨之门星环战记雾港回声灯塔约定归航海风林川月影晨光山谷溪流")
+
+        func randomLatinWord() -> String {
+            while true {
+                let syllableCount = Int.random(in: 2...3, using: &rng)
+                var out = ""
+                for s in 0..<syllableCount {
+                    let c = safeConsonants.randomElement(using: &rng)!
+                    let v = safeVowels.randomElement(using: &rng)!
+                    out.append(s == 0 && Bool.random(using: &rng) ? Character(String(c).uppercased()) : c)
+                    out.append(v)
+                }
+                let check = MediaTitleParser.parse(path: "Downloads/\(out).mkv", maxYear: 2027)
+                if check.title == out && check.kind == .movie && check.season == nil && check.episode == nil && check.part == nil {
+                    return out
+                }
+            }
+        }
+
+        func randomCJKWord() -> String {
+            let length = Int.random(in: 2...5, using: &rng)
+            return String((0..<length).map { _ in safeCJK.randomElement(using: &rng)! })
+        }
+
+        func formatOrdinal(_ value: Int) -> String {
+            var ascii = String(value)
+            let padWidth = Int.random(in: ascii.count...3, using: &rng)
+            if ascii.count < padWidth {
+                ascii = String(repeating: "0", count: padWidth - ascii.count) + ascii
+            }
+            let widthStyle = Int.random(in: 0...2, using: &rng)
+            switch widthStyle {
+            case 0:
+                return ascii
+            case 1:
+                return String(ascii.map { ch in fullWidthDigits[Int(ch.asciiValue! - 48)] })
+            default:
+                return String(ascii.map { ch in
+                    Bool.random(using: &rng) ? fullWidthDigits[Int(ch.asciiValue! - 48)] : ch
+                })
+            }
+        }
+
+        for iteration in 0..<600 {
+            let ordinal: Int = {
+                switch iteration % 3 {
+                case 0: return Int.random(in: 1...9, using: &rng)
+                case 1: return Int.random(in: 10...99, using: &rng)
+                default: return Int.random(in: 100...999, using: &rng)
+                }
+            }()
+            let ordinalText = formatOrdinal(ordinal)
+            let bar = bars.randomElement(using: &rng)!
+            let (openQuote, closeQuote) = quotePairs.randomElement(using: &rng)!
+            let folder = plainFolders.randomElement(using: &rng)!
+            let spBeforeBar = Bool.random(using: &rng) ? " " : ""
+            let spAfterBar = Bool.random(using: &rng) ? " " : ""
+
+            let style = iteration % 3
+            let words: [String] = {
+                let count = Int.random(in: 1...3, using: &rng)
+                switch style {
+                case 0:
+                    return (0..<count).map { _ in randomLatinWord() }
+                case 1:
+                    return (0..<count).map { _ in randomCJKWord() }
+                default:
+                    return [randomCJKWord(), randomLatinWord()]
+                }
+            }()
+            let inner = words.joined(separator: " ")
+            let path = "\(folder)\(ordinalText)\(spBeforeBar)\(bar)\(spAfterBar)\(openQuote)\(inner)\(closeQuote).mkv"
+
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            let baseline = MediaTitleParser.parse(path: "\(folder)\(inner).mkv", maxYear: 2027)
+            let context = "seed=\(seed) iter=\(iteration) input=\(path)"
+
+            #expect(!parsed.title.isEmpty, "\(context): empty title")
+            #expect(parsed.title == baseline.title, "\(context): title got '\(parsed.title)' want '\(baseline.title)'")
+            #expect(PreparedTitle.looksLikeATitle(parsed.title), "\(context): cleaned title '\(parsed.title)' must pass looksLikeATitle")
+            if style != 2 {
+                #expect(parsed.title == inner, "\(context): pure-script title got '\(parsed.title)' want '\(inner)'")
+            } else {
+                #expect(parsed.alternateTitle == baseline.alternateTitle, "\(context): alternateTitle got \(String(describing: parsed.alternateTitle)) want \(String(describing: baseline.alternateTitle))")
+            }
+            #expect(parsed.listOrdinal == ordinal, "\(context): listOrdinal got \(String(describing: parsed.listOrdinal)) want \(ordinal)")
+            #expect(parsed.season == nil, "\(context): unexpected season \(String(describing: parsed.season))")
+            #expect(parsed.episode == nil, "\(context): unexpected episode \(String(describing: parsed.episode))")
+            #expect(parsed.part == nil, "\(context): unexpected part \(String(describing: parsed.part))")
+            #expect(parsed.kind != .episode && parsed.kind == .movie, "\(context): unexpected kind \(parsed.kind)")
+        }
+    }
+
+    // MARK: 0.7.0 parser follow-ups (review of the quoted-ordinal and 第NN集 … 第N季 NN work)
+
+    /// Item 1: a folder whose parsed title is empty or only a year cannot adopt a quoted-ordinal file.
+    @Test func quotedOrdinalNotAdoptedByYearOnlyFolder() {
+        for path in [
+            "2024/02｜“晴空物语”.mkv",
+            "Downloads/2024/02｜“晴空物语”.mkv",
+            "（2024）/02｜“晴空物语”.mkv",
+            "Downloads/(2024)/02｜“晴空物语”.mkv",
+        ] {
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            #expect(parsed.title == "晴空物语", "\(path): title got '\(parsed.title)'")
+            #expect(parsed.listOrdinal == 2, "\(path): listOrdinal got \(String(describing: parsed.listOrdinal))")
+            #expect(parsed.episode == nil && parsed.season == nil && parsed.episodeTitle == nil && parsed.part == nil, "\(path)")
+            #expect(parsed.kind == .movie, "\(path): kind \(parsed.kind)")
+        }
+        // A folder with a real title keeps today's behaviour: the folder title wins, the ordinal is the episode.
+        let real = MediaTitleParser.parse(path: "星环战记/02｜“晴空物语”.mkv", maxYear: 2027)
+        #expect(real.title == "星环战记" && real.episode == 2 && real.episodeTitle == "晴空物语" && real.listOrdinal == nil)
+    }
+
+    /// Item 2: `’` is an apostrophe only between Latin letters followed by a short suffix; otherwise it closes `‘…’`.
+    @Test func rightSingleQuoteClosesAfterCJKOrGluedWord() {
+        for (curly, single) in [
+            ("08｜“灯塔的约定”第2集.mp4", "08｜‘灯塔的约定’第2集.mp4"),
+            ("06｜“Sky Tale”Remastered.mp4", "06｜‘Sky Tale’Remastered.mp4"),
+        ] {
+            #expect(MediaTitleParser.hasQuotedListOrdinal(single), "\(single) must match")
+            for dir in ["", "Downloads/"] {
+                let a = MediaTitleParser.parse(path: dir + single, maxYear: 2027)
+                let b = MediaTitleParser.parse(path: dir + curly, maxYear: 2027)
+                #expect(a == b, "\(dir + single): got \(a) want \(b)")
+                #expect(a.title == (single.contains("Sky") ? "Sky Tale" : "灯塔的约定"), "\(dir + single): title \(a.title)")
+            }
+        }
+        let cjk = MediaTitleParser.parse(path: "08｜‘灯塔的约定’第2集.mp4", maxYear: 2027)
+        #expect(cjk.title == "灯塔的约定" && cjk.episode == 2)  // the glued 第2集 is the episode, as with “ ”
+        let latin = MediaTitleParser.parse(path: "06｜‘Sky Tale’Remastered.mp4", maxYear: 2027)
+        #expect(latin.title == "Sky Tale" && latin.listOrdinal == 6 && latin.episode == nil)
+        // Real apostrophes keep working; two quote pairs stay rejected.
+        #expect(MediaTitleParser.hasQuotedListOrdinal("01｜‘Harbor’s Echo’.mkv"))
+        #expect(MediaTitleParser.hasQuotedListOrdinal("01｜‘Harbor Echo’ Director’s Cut.mkv"))
+        #expect(MediaTitleParser.hasQuotedListOrdinal("01｜‘Don’t Look’.mkv"))
+        #expect(!MediaTitleParser.hasQuotedListOrdinal("01｜‘灯塔的约定’ and ‘归航’.mkv"))
+        #expect(!MediaTitleParser.hasQuotedListOrdinal("01｜‘Sky Tale’Remastered ‘归航’.mkv"))
+    }
+
+    /// Item 3: a same-kind corner-bracket group in the tail is a tag when its interior is technical, otherwise a second phrase.
+    @Test func cornerQuotedTitleAcceptsSameKindTechnicalTag() {
+        for (name, title) in [
+            ("03｜「灯塔的约定」「1080p」.mp4", "灯塔的约定"),
+            ("03｜「灯塔的约定」 「中文字幕」.mp4", "灯塔的约定"),
+            ("01｜「晴空物语」 「中文字幕」.mkv", "晴空物语"),
+            ("04｜『星环战记』『简日双语』.mkv", "星环战记"),
+            ("03｜「灯塔的约定」『1080p』.mp4", "灯塔的约定"),
+        ] {
+            #expect(MediaTitleParser.hasQuotedListOrdinal(name), "\(name) must match")
+            let parsed = MediaTitleParser.parse(path: "Downloads/" + name, maxYear: 2027)
+            #expect(parsed.title == title, "\(name): title got '\(parsed.title)'")
+            #expect(parsed.alternateTitle == nil && parsed.listOrdinal != nil && parsed.episode == nil && parsed.kind == .movie, "\(name)")
+        }
+        for name in [
+            "01｜「晴空物语」 「归航」.mkv",
+            "01｜「晴空物语」「中文字幕」「归航」.mkv",
+            "01｜「晴空物语」 「中文字幕.mkv",
+            "01｜「晴空物语」 中文字幕」.mkv",
+            "01｜『星环战记』 『归航』.mkv",
+        ] {
+            #expect(!MediaTitleParser.hasQuotedListOrdinal(name), "\(name) must stay rejected")
+            let parsed = MediaTitleParser.parse(path: "Downloads/" + name, maxYear: 2027)
+            #expect(parsed.listOrdinal == nil && parsed.episode == nil, "\(name)")
+        }
+    }
+
+    /// Item 4: a bracket group before any title word in the `第NN集 … 第N季 NN` span is a release group, not the title.
+    @Test func leadingChineseEpisodeSeasonSkipsReleaseGroupBeforeTitle() {
+        for path in [
+            "Downloads/第01集 [GRP] 星环战记 第1季 01 开端.mp4",
+            "第01集 {GRP} 星环战记 第1季 01 开端.mp4",
+        ] {
+            let parsed = MediaTitleParser.parse(path: path, maxYear: 2027)
+            #expect(parsed.title == "星环战记", "\(path): title got '\(parsed.title)'")
+            #expect(parsed.alternateTitle == nil, "\(path): alternate \(String(describing: parsed.alternateTitle))")
+            #expect(parsed.season == 1 && parsed.episode == 1 && parsed.episodeTitle == "开端" && parsed.kind == .episode, "\(path)")
+            #expect(parsed.hasReleaseGroup, "\(path)")
+        }
+        // Without a group the result is unchanged.
+        let plain = MediaTitleParser.parse(path: "Downloads/第01集 星环战记 第1季 01 开端.mp4", maxYear: 2027)
+        #expect(plain.title == "星环战记" && plain.season == 1 && plain.episode == 1 && plain.episodeTitle == "开端" && !plain.hasReleaseGroup)
+    }
+
+    /// Item 5: a real part marker inside or after the quotes in the film-descriptor rule (pins current behaviour).
+    @Test func quotedOrdinalFilmDescriptorPartMarkers() {
+        let inside = MediaTitleParser.parse(path: "Movies/01｜“归航 Part 2”.mkv", maxYear: 2027)
+        #expect(inside.title == "归航" && inside.part == 2 && inside.listOrdinal == 1 && inside.episode == nil && inside.kind == .movie, "inside: \(inside)")
+        let after = MediaTitleParser.parse(path: "Movies/03｜“归航” Part 2.mkv", maxYear: 2027)
+        #expect(after.title == "归航" && after.part == 2 && after.listOrdinal == 3 && after.episode == nil && after.kind == .movie, "after: \(after)")
     }
 }

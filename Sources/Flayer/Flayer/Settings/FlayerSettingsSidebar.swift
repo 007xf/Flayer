@@ -117,15 +117,31 @@ struct SettingsSidebarRow: View {
 /// has the keyboard focus; the list is one accessibility group whose rows carry the selected state.
 struct FlayerSettingsSidebar: View {
     @Bindable var state: FlayerSettingsState
+    var matchPages: (String, FlayerSettingsSearchScope) -> [FlayerSettingsPage] = FlayerSettingsPage.matching(_:scope:)
     @FocusState private var listFocused: Bool
     /// True while the list is scrolled away from its top: the rows then fade out under the search field instead of being cut.
     @StateObject private var scrolled = FlayerLocal(false)
+    @StateObject private var scopeObserver: FlayerSettingsSearchScopeObserver
     private var scrolledFromTop: Bool { scrolled.value }
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
-    private var pages: [FlayerSettingsPage] { FlayerSettingsPage.matching(state.search) }
+    init(state: FlayerSettingsState,
+         scopeObserver: FlayerSettingsSearchScopeObserver? = nil,
+         matchPages: @escaping (String, FlayerSettingsSearchScope) -> [FlayerSettingsPage] = FlayerSettingsPage.matching(_:scope:)) {
+        self.state = state
+        self.matchPages = matchPages
+        if let scopeObserver {
+            _scopeObserver = StateObject(wrappedValue: scopeObserver)
+        } else {
+            let store = state.session.attachedPreferences ?? FlayerPreferencesStore.shared
+            // Compute initial scope here (outside SwiftUI `body` observation tracking) so `body` never registers a dependency on `store.value`.
+            let initial = FlayerSettingsSearchScope(store.value)
+            _scopeObserver = StateObject(wrappedValue: FlayerSettingsSearchScopeObserver(store: store, initialScope: initial))
+        }
+    }
 
     var body: some View {
+        let pages = matchPages(state.search, scopeObserver.scope)
         VStack(spacing: 0) {
             FlayerField(placeholder: FL("搜索设置"), text: $state.search, style: .search)
                 .padding(.horizontal, FlayerMetrics.settingsSidebarInset)
@@ -134,23 +150,25 @@ struct FlayerSettingsSidebar: View {
                 FlayerEmptyState(symbol: "magnifyingglass", title: FL("没有匹配的设置"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                list
+                list(pages: pages)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onAppear { scopeObserver.attach(to: state.session.attachedPreferences ?? FlayerPreferencesStore.shared) }
+        .onDisappear { scopeObserver.stop() }
     }
 
-    private var list: some View {
+    private func list(pages: [FlayerSettingsPage]) -> some View {
         ScrollViewReader { proxy in
-            listContent
-                .onAppear { reveal(animated: false) { proxy.scrollTo($0) } }
-                .onChange(of: state.selection) { reveal(animated: true) { proxy.scrollTo($0) } }
-                .onChange(of: pages) { reveal(animated: false) { proxy.scrollTo($0) } }
+            listContent(pages: pages)
+                .onAppear { reveal(pages: pages, animated: false) { proxy.scrollTo($0) } }
+                .onChange(of: state.selection) { reveal(pages: pages, animated: true) { proxy.scrollTo($0) } }
+                .onChange(of: pages) { reveal(pages: pages, animated: false) { proxy.scrollTo($0) } }
         }
     }
 
     /// Scrolls the selected row into view (the least movement: it stays where it is when it is already visible).
-    private func reveal(animated: Bool, scrollTo: @escaping (FlayerSettingsPage) -> Void) {
+    private func reveal(pages: [FlayerSettingsPage], animated: Bool, scrollTo: @escaping (FlayerSettingsPage) -> Void) {
         guard let target = FlayerSettingsSidebarNavigation.scrollTarget(selection: state.selection, in: pages) else { return }
         // After the layout of this change, so that a row that has just appeared can be found.
         DispatchQueue.main.async {
@@ -169,7 +187,7 @@ struct FlayerSettingsSidebar: View {
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolledFromTop)
     }
 
-    private var listContent: some View {
+    private func listContent(pages: [FlayerSettingsPage]) -> some View {
         FlayerScrollView {
             VStack(spacing: FlayerMetrics.settingsSidebarRowGap) {
                 ForEach(pages, id: \.self) { page in
@@ -184,7 +202,9 @@ struct FlayerSettingsSidebar: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(FL("设置"))
         }
-        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > FlayerMetrics.settingsSidebarFadeHeight / 2 } action: { _, new in scrolled.value = new }
+        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > FlayerMetrics.settingsSidebarFadeHeight / 2 } action: { _, new in
+            if scrolled.value != new { scrolled.value = new }
+        }
         .mask(alignment: .top) { topFade }
         .focusable()
         .focused($listFocused)

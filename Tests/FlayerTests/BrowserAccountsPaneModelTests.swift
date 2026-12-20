@@ -14,7 +14,7 @@ struct BrowserAccountsPaneModelTests {
 
         init(holdFirstCheck: Bool) { self.holdFirstCheck = holdFirstCheck }
 
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             let browser = arguments.firstIndex(of: "--cookies-from-browser").flatMap { arguments.dropFirst($0 + 1).first }
             browsers.append(browser ?? "")
             if holdFirstCheck, browsers.count == 1 {

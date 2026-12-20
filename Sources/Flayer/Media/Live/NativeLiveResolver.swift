@@ -93,7 +93,7 @@ public actor NativeLiveResolver {
             streamsFinished = ProcessInfo.processInfo.systemUptime
         } catch is CancellationError { throw CancellationError() }
         catch let error as NativeLiveError where adapter is HelperLiveAdapter { throw error }
-        catch let error as NativeLiveError where [.liveOffline, .liveLoginRequired, .drmProtected].contains(error.category) { throw error }
+        catch let error as NativeLiveError where error.rateLimited || [.liveOffline, .liveLoginRequired, .liveRegionBlocked, .permissionDenied, .timeout, .drmProtected].contains(error.category) { throw error }
         catch {
             room = .init(platform: adapter.platform, roomID: match.roomID ?? "", pageURL: validated, title: adapter.platform.displayName)
             let result = try await Self.helperResolution(room: room, session: session, capabilities: capabilities ?? .discover(), runner: runner ?? LiveProcessRunner(), options: options, cookieProvider: cookieProvider)
@@ -125,10 +125,10 @@ public actor NativeLiveResolver {
             throw carried
         }
         let selected: LiveStreamCandidate
-        if probe { selected = try await selector.select(ranked, session: session, platformID: room.platform.id) }
+        if probe { selected = try await selector.select(ranked, session: session, platformID: room.platform.id, probeSingleTiers: room.isLive == true) }
         else { selected = ranked[0] }
         if selected.variantID != ranked[0].variantID {
-            warnings.append(FL("平台拒绝了「\(ranked[0].label)」档（可能需要登录或会员），已改用「\(selected.label)」。"))
+            warnings.append(FL("平台拒绝了“\(ranked[0].label)”档（可能需要登录或会员），已改用“\(selected.label)”。"))
         }
         if let requested = selected.requestedQualityRank, let confirmed = selected.confirmedQualityRank, requested != confirmed {
             warnings.append(FL("平台实际返回的画质与请求档位不同，界面以服务端确认档位为准。"))
@@ -221,7 +221,7 @@ public actor NativeLiveResolver {
                     let input = try LivePrivateToolInput(provider: provider, url: helperURL, cookies: usedCookies, twitchCodecs: twitchCodecs,
                                                          jsRuntime: capabilities.ytDLPJSRuntime, browserCookies: browser)
                     defer { input.cleanup() }
-                    output = try await runner.run(executable: executable, arguments: input.arguments, timeout: remaining)
+                    output = try await runner.run(executable: executable, arguments: input.arguments, timeout: remaining, privateDirectory: input.directory)
                     try Task.checkCancellation()
                     if let activeBrowser = browser,
                        let failure = BrowserCookieReadFailure.classify(browser: activeBrowser, stdout: Data(), stderr: output.stderr)
@@ -306,13 +306,14 @@ public actor NativeLiveResolver {
 
 public actor LiveStreamSelector {
     public typealias ProbeOperation = @Sendable (LiveStreamCandidate, TimeInterval) async throws -> Int
-    private var lineHistory: [String: Double] = [:]
+    private struct Sample { var latency: Double; var measuredAt: Double }
+    private var lineHistory: [String: Sample] = [:]
     private let probeTimeout: TimeInterval
     private let probeOperation: ProbeOperation
-    public init(probeTimeout: TimeInterval = 0.6, probe: @escaping ProbeOperation = { candidate, timeout in
+    public init(probeTimeout: TimeInterval = 1.5, probe: @escaping ProbeOperation = { candidate, timeout in
         try await LiveStreamProbe.probe(candidate, timeout: timeout)
     }) {
-        self.probeTimeout = probeTimeout.isFinite ? max(0.1, min(2.5, probeTimeout)) : 0.6
+        self.probeTimeout = probeTimeout.isFinite ? max(0.1, min(2.5, probeTimeout)) : 1.5
         self.probeOperation = probe
     }
     /// The returned order is deterministic and never compares resolution labels lexically:
@@ -380,18 +381,18 @@ public actor LiveStreamSelector {
     /// The first tier whose lines are not all refused by the platform. A tier whose
     /// probes only time out or fail on the network keeps its place: slowness never
     /// lowers the quality, only an explicit refusal (401/403/404/410) does.
-    public func select(_ ranked: [LiveStreamCandidate], session: LiveHTTPSession, platformID: String) async throws -> LiveStreamCandidate {
+    public func select(_ ranked: [LiveStreamCandidate], session: LiveHTTPSession, platformID: String, probeSingleTiers: Bool = true) async throws -> LiveStreamCandidate {
         try Task.checkCancellation()
-        guard let first = ranked.first else { throw NativeLiveError(.liveNoPlayableStream, FL("没有可探测的直播流")) }
+        guard !ranked.isEmpty else { throw NativeLiveError(.liveNoPlayableStream, FL("没有可探测的直播流")) }
         var variants: [String] = []
         for candidate in ranked where !variants.contains(candidate.variantID) { variants.append(candidate.variantID) }
         for variant in variants.prefix(4) {
             let lines = ranked.filter { $0.variantID == variant }
-            let outcome = try await selectLine(lines, session: session, platformID: platformID)
+            let outcome = try await selectLine(lines, session: session, platformID: platformID, checkSingle: probeSingleTiers && variants.count > 1)
             if let selected = outcome.selected { return selected }
             if !outcome.refused { return outcome.unrefused ?? lines[0] }
         }
-        return first
+        throw NativeLiveError(.permissionDenied, FL("平台拒绝了这条直播流"))
     }
 
     /// Probes the lines of one tier, three at a time. Returns the fastest working
@@ -399,17 +400,20 @@ public actor LiveStreamSelector {
     /// slow), and whether every probed line was refused. A second batch is probed
     /// only when the whole first batch was refused.
     private func selectLine(_ sameQuality: [LiveStreamCandidate], session: LiveHTTPSession,
-                            platformID: String) async throws -> (selected: LiveStreamCandidate?, unrefused: LiveStreamCandidate?, refused: Bool) {
+                            platformID: String, checkSingle: Bool) async throws -> (selected: LiveStreamCandidate?, unrefused: LiveStreamCandidate?, refused: Bool) {
         guard let first = sameQuality.first else { return (nil, nil, false) }
-        // One line has nothing to compare against; it is used without a probe, as before.
-        guard sameQuality.count > 1 else { return (first, nil, false) }
+        // Only a tier with no alternatives and no lower tier may skip the probe.
+        guard sameQuality.count > 1 || checkSingle else { return (first, nil, false) }
+        let now = ProcessInfo.processInfo.systemUptime
+        lineHistory = lineHistory.filter { now - $0.value.measuredAt < 600 }
         var remaining = sameQuality.sorted { lhs, rhs in
             let a = lineHistory[platformID + "." + lhs.lineID]
             let b = lineHistory[platformID + "." + rhs.lineID]
-            if let a, let b, a != b { return a < b }
+            if let a, let b, a.latency != b.latency { return a.latency < b.latency }
             return a != nil && b == nil
         }
         let operation = probeOperation, timeout = probeTimeout
+        var slowFallback: LiveStreamCandidate?
         for _ in 0..<2 where !remaining.isEmpty {
             // Several platform line labels can share one CDN origin. Give each
             // origin a chance before spending the three-probe budget on alternate
@@ -452,12 +456,16 @@ public actor LiveStreamSelector {
             }
             try Task.checkCancellation()
             if let (candidate, seconds) = outcome.0 {
-                lineHistory[platformID + "." + candidate.lineID] = seconds
+                let key = platformID + "." + candidate.lineID
+                if lineHistory.count >= 256, lineHistory[key] == nil,
+                   let oldest = lineHistory.min(by: { $0.value.measuredAt < $1.value.measuredAt }) { lineHistory.removeValue(forKey: oldest.key) }
+                let latency = lineHistory[key].map { 0.6 * seconds + 0.4 * $0.latency } ?? seconds
+                lineHistory[key] = Sample(latency: latency, measuredAt: ProcessInfo.processInfo.systemUptime)
                 return (candidate, nil, false)
             }
-            if let unrefused = outcome.1 { return (nil, unrefused, false) }
+            if slowFallback == nil { slowFallback = outcome.1 }
         }
-        return (nil, nil, true)
+        return (nil, slowFallback, slowFallback == nil)
     }
 }
 
@@ -468,21 +476,40 @@ public enum LiveStreamProbe {
     /// cost thousands of async calls per probe and sat on a task-allocator SIGBUS
     /// seen in Swift 6.4.2 debug test builds.
     public static func probe(_ candidate: LiveStreamCandidate, timeout: TimeInterval = 2.5) async throws -> Int {
-        _ = try LiveURLPolicy.validatedURL(candidate.url.absoluteString)
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout; config.timeoutIntervalForResource = timeout
-        config.httpCookieStorage = nil; config.urlCache = nil
-        var request = URLRequest(url: candidate.url)
-        // Live FLV endpoints may reject Range even though ordinary playback
-        // succeeds. The response is bounded by cancelling after a short prefix.
-        for (key, value) in try LiveURLPolicy.safeHeaders(candidate.headers) { request.setValue(value, forHTTPHeaderField: key) }
-        let reader = ProbePrefixReader(limit: prefixLimit)
-        let session = URLSession(configuration: config, delegate: reader, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let task = session.dataTask(with: request)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { reader.start(task, continuation: $0) }
-        } onCancel: { reader.cancel() }
+        try await probe(candidate, timeout: timeout, pool: pool)
+    }
+    private static let pool = LiveHTTPBodyPool(configuration: .ephemeral)
+    static func permitsRedirect(from original: URL, to proposed: URL, count: Int) -> Bool {
+        guard count < 3, let next = try? LiveURLPolicy.validatedURL(proposed.absoluteString),
+              let scheme = original.scheme?.lowercased(), next.scheme?.lowercased() == scheme,
+              original.host?.lowercased() == next.host?.lowercased() else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (original.port ?? defaultPort) == (next.port ?? defaultPort)
+    }
+    static func probe(_ candidate: LiveStreamCandidate, timeout: TimeInterval, pool: LiveHTTPBodyPool) async throws -> Int {
+        let original = try LiveURLPolicy.validatedURL(candidate.url.absoluteString)
+        var url = original
+        let headers = try LiveURLPolicy.safeHeaders(candidate.headers)
+        let deadline = ProcessInfo.processInfo.systemUptime + (timeout.isFinite ? min(15, max(0.1, timeout)) : 1.5)
+        for hop in 0...3 {
+            try Task.checkCancellation()
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw URLError(.timedOut) }
+            var request = URLRequest(url: url); request.timeoutInterval = remaining
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            let response = try await pool.load(request, limit: prefixLimit, prefix: true)
+            switch response.http.statusCode {
+            case 200...299: return try completion(received: response.data.count, limit: prefixLimit, error: nil).get()
+            case 301, 302, 303, 307, 308:
+                guard let location = response.http.value(forHTTPHeaderField: "Location"),
+                      let next = URL(string: location, relativeTo: url)?.absoluteURL,
+                      permitsRedirect(from: original, to: next, count: hop) else { throw NativeLiveError(.network, FL("候选线路暂不可用")) }
+                url = next
+            case 401, 403, 404, 410: throw NativeLiveError(.permissionDenied, FL("平台拒绝了这条直播流"))
+            default: throw NativeLiveError(.network, FL("候选线路暂不可用"))
+            }
+        }
+        throw NativeLiveError(.network, FL("候选线路暂不可用"))
     }
     /// How a finished transfer settles the probe. A transfer that breaks before the
     /// prefix limit fails the line, as the old byte iterator's thrown error did; a
@@ -493,58 +520,6 @@ public enum LiveStreamProbe {
         return .failure(NativeLiveError(.network, FL("候选线路没有返回媒体数据")))
     }
 }
-/// Completes once with the received prefix length (at most `limit`) or an error.
-private final class ProbePrefixReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let limit: Int
-    private var continuation: CheckedContinuation<Int, Error>?
-    private var task: URLSessionDataTask?
-    private var received = 0
-    private var cancelled = false
-    init(limit: Int) { self.limit = limit }
-
-    func start(_ task: URLSessionDataTask, continuation: CheckedContinuation<Int, Error>) {
-        lock.lock()
-        guard !cancelled else { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
-        self.task = task; self.continuation = continuation
-        lock.unlock()
-        task.resume()
-    }
-    func cancel() {
-        lock.lock(); cancelled = true; let task = self.task; lock.unlock()
-        finish(.failure(CancellationError())); task?.cancel()
-    }
-    private func finish(_ result: Result<Int, Error>) {
-        lock.lock(); let continuation = self.continuation; self.continuation = nil; lock.unlock()
-        continuation?.resume(with: result)
-    }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        // A signed stream must not transfer auth to a redirect origin. Resolution
-        // can provide the final CDN URL on the next attempt instead.
-        completionHandler(nil)
-    }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            // 401/403/404/410: the platform refuses this stream (often a tier that needs an account).
-            let refused = (response as? HTTPURLResponse).map { [401, 403, 404, 410].contains($0.statusCode) } ?? false
-            finish(.failure(refused ? NativeLiveError(.permissionDenied, FL("平台拒绝了这条直播流"))
-                                    : NativeLiveError(.network, FL("候选线路暂不可用"))))
-            completionHandler(.cancel); return
-        }
-        completionHandler(.allow)
-    }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock(); received += data.count; let total = received; lock.unlock()
-        if total >= limit { finish(.success(limit)); dataTask.cancel() }
-    }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock(); let total = received; lock.unlock()
-        finish(LiveStreamProbe.completion(received: total, limit: limit, error: error))
-    }
-}
-
 public struct LiveRetryBudget: Sendable {
     private var attempts: [Date] = []
     public let maximumAttempts: Int

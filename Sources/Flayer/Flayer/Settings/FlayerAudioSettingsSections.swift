@@ -259,7 +259,7 @@ struct AudioEffectsSettingsSection: View {
                     SettingsHelpLabel(FL("均衡器频段"), help: SettingsHelpText.equalizerBands)
                 }
             }
-            SettingsNote(text: FL("智能：按输出设备（扬声器、耳机、蓝牙）和片源（声道、类型、实时响度）自动调整。音量标准化选「自动」时，音乐不做标准化，直播用快速平衡。手动改任何一项会切换到自定义。"))
+            SettingsNote(text: FL("智能：按输出设备（扬声器、耳机、蓝牙）和片源（声道、类型、实时响度）自动调整。音量标准化选“自动”时，音乐不做标准化，直播用快速平衡。手动改任何一项会切换到自定义。"))
         }
     }
 }

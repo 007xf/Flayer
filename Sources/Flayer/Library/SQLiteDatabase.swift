@@ -32,7 +32,8 @@ public enum SQLiteValue: Equatable, Sendable {
     public var intValue: Int64? {
         switch self {
         case .integer(let value): return value
-        case .real(let value): return Int64(value)
+        // SQLite may store an out-of-range number in an INTEGER-affinity column as REAL.
+        case .real(let value): return Int64(exactly: value.rounded(.towardZero))
         case .text(let value): return Int64(value)
         default: return nil
         }
@@ -93,6 +94,8 @@ public final class SQLiteStatement {
     deinit {
         if let statement { sqlite3_finalize(statement) }
     }
+
+    var virtualMachineSteps: Int { Int(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0)) }
 
     public var columnCount: Int { columnNames.count }
     public func columnName(_ index: Int) -> String { columnNames[index] }
@@ -178,14 +181,16 @@ public final class SQLiteStatement {
 /// Small synchronous SQLite3 database wrapper (thread-confined to its owner).
 public final class SQLiteDatabase {
     public let path: String
+    let openedForReading: Bool
     private var handle: OpaquePointer?
     private let queue = DispatchQueue(label: "app.flayer.library.sqlite")
 
-    public init(path: String, readOnly: Bool = false) throws {
+    public init(path: String, readOnly: Bool = false, createIfMissing: Bool = true) throws {
         self.path = path
+        self.openedForReading = readOnly
         var connection: OpaquePointer?
-        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        let flags = access | SQLITE_OPEN_FULLMUTEX
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | (createIfMissing ? SQLITE_OPEN_CREATE : 0)
+        let flags = access | SQLITE_OPEN_FULLMUTEX | (createIfMissing ? 0 : SQLITE_OPEN_NOFOLLOW)
         let result = sqlite3_open_v2(path, &connection, flags, nil)
         guard result == SQLITE_OK, let connection else {
             let message = connection.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
@@ -194,7 +199,11 @@ public final class SQLiteDatabase {
         }
         self.handle = connection
         sqlite3_busy_timeout(connection, 2000)
-        if !readOnly { try execute("PRAGMA journal_mode=WAL;") }
+        // SQLite can fall back to read-only even when opened with SQLITE_OPEN_READWRITE.
+        if !readOnly, sqlite3_db_readonly(connection, "main") == 0 {
+            try execute("PRAGMA journal_mode=WAL;")
+            try execute("PRAGMA synchronous=NORMAL;")
+        }
         try execute("PRAGMA foreign_keys=ON;")
     }
 
@@ -223,6 +232,21 @@ public final class SQLiteDatabase {
             if let errorPointer { sqlite3_free(errorPointer) }
             throw SQLiteError.execute(message)
         }
+    }
+
+    typealias ScalarCallback = @convention(c) (OpaquePointer?, Int32, UnsafeMutablePointer<OpaquePointer?>?) -> Void
+
+    /// No capture, database access or schema-level execution. A caller owns the connection
+    /// on which it installs its domain-specific scalar functions.
+    func registerDirectScalar(_ name: String, arity: Int32, _ callback: ScalarCallback) throws {
+        guard let handle else { throw SQLiteError.prepare("database closed") }
+        let rc = sqlite3_create_function_v2(handle, name, arity, SQLITE_UTF8 | SQLITE_DIRECTONLY, nil,
+                                           callback, nil, nil, nil)
+        guard rc == SQLITE_OK else { throw SQLiteError.prepare(errorMessage()) }
+    }
+
+    static func returnText(_ value: String, to context: OpaquePointer?) {
+        sqlite3_result_text(context, value, -1, SQLITE_TRANSIENT)
     }
 
     public func prepare(_ sql: String) throws -> SQLiteStatement {
@@ -263,6 +287,14 @@ public final class SQLiteDatabase {
     public var changes: Int {
         guard let handle else { return 0 }
         return Int(sqlite3_changes(handle))
+    }
+
+    /// PRAGMA data_version changes for commits by *other* connections; the per-connection
+    /// total also sees writes made by this instance. Neither requires scanning the catalog.
+    struct ObservationStamp: Equatable { let peer: Int64; let own: Int64 }
+    func observationStamp() throws -> ObservationStamp {
+        guard let handle, let peer = try scalarInt("PRAGMA data_version") else { throw SQLiteError.execute("database unavailable") }
+        return ObservationStamp(peer:peer,own:sqlite3_total_changes64(handle))
     }
 
     public var lastInsertRowID: Int64 {

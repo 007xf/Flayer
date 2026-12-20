@@ -55,7 +55,12 @@ public struct LivePlatformRecents: Sendable {
 
     /// Empties the store: the file is removed.
     public func clear() {
-        try? FileManager.default.removeItem(at: url)
+        try? clearChecked()
+    }
+
+    func clearChecked() throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch let e as CocoaError where e.code == .fileNoSuchFile { }
     }
 
     private func write(_ list: [Entry]) -> Bool {

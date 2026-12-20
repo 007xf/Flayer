@@ -116,6 +116,46 @@ struct FlayerSettingsLayoutTests {
         }
     }
 
+    /// The boss key's rows: in every language at the window's least pane width the form is as high as its rows' texts need, and without
+    /// the master switch it is exactly as high as before.
+    @Test func theBossKeyRowsKeepRoomForTheirTextsInEveryLanguage() {
+        let states: [(String, BossKeySettingsData)] = [
+            ("not set", BossKeySettingsData(masterOn: true, optedIn: true, status: .notSet)),
+            ("active", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active)),
+            ("refused", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", recording: true, rejection: BossKeyRejection(hint: .needsModifiers, pressed: "⌘B"))),
+            ("in use", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active, attempt: .inUse("⌥⌘K"))),
+            ("unavailable", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .unavailable)),
+            ("overlap", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌘F", status: .active, inAppConflict: BossKeyConflict(title: "全屏", chord: "⌃⌘F"))),
+        ]
+        let base = InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [])
+        for language in FlayerL10n.Language.allCases {
+            inLanguage(language) {
+                for (name, data) in states {
+                    let rows = BossKeyRules.rows(for: data)
+                    let addition = BossKeyRules.formHeightAddition(data: data, paneWidth: 520)
+                    let font = FlayerFit.nsFont(.cardCaption)
+                    var needed: CGFloat = 0
+                    for row in rows {
+                        switch row {
+                        case .toggle:
+                            needed += CGFloat(FlayerFit.lineCount(BossKeyRules.toggleCaption, font: font, width: 520 - InputPaneLayout.toggleInset)) * InputPaneLayout.lineHeight(font)
+                        case .recorder: break
+                        default:
+                            if let text = BossKeyRules.text(for: row, data: data) {
+                                needed += CGFloat(FlayerFit.lineCount(text, font: font, width: 520 - InputPaneLayout.noteInset)) * InputPaneLayout.lineHeight(font)
+                            }
+                        }
+                    }
+                    #expect(addition >= needed, "\(language.rawValue) \(name)")
+                    #expect(InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [], extraHeight: addition) == base + addition)
+                }
+                var off = states[1].1
+                off.masterOn = false
+                #expect(InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [], extraHeight: BossKeyRules.formHeightAddition(data: off, paneWidth: 520)) == base, "\(language.rawValue)")
+            }
+        }
+    }
+
     // MARK: About (P4) and the Google notice (P13)
 
     @Test func theAboutCapsulesStayInsideTheWindowInEveryLanguage() {
@@ -155,6 +195,155 @@ struct FlayerSettingsLayoutTests {
         }
         host.layoutSubtreeIfNeeded()
         return host
+    }
+
+    // MARK: Settings readouts and the ad-rules sheet
+
+    @Test func stepperReadoutStaysNextToTheControlNotTheLabel() {
+        final class Frames: @unchecked Sendable { var title = CGRect.zero, number = CGRect.zero, stepper = CGRect.zero }
+        let frames = Frames()
+        let title = FL("每次搜索最多翻页")
+        let number = FL("\(12) 页")
+        let row = SettingsValueControlRow {
+            Text(title).onGeometryChange(for: CGRect.self) { $0.frame(in: .named("stepperRow")) } action: { frames.title = $0 }
+        } readout: {
+            Text(verbatim: number).monospacedDigit().fixedSize()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("stepperRow")) } action: { frames.number = $0 }
+        } control: {
+            Stepper(title, value: .constant(12), in: 1...20).labelsHidden()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("stepperRow")) } action: { frames.stepper = $0 }
+        }
+        let width: CGFloat = 520
+        _ = settled(row.coordinateSpace(name: "stepperRow"), width: width)
+        #expect(frames.title.width > 0 && frames.number.width > 0 && frames.stepper.width > 0)
+        #expect(abs(frames.title.minX) <= 1 && abs(frames.stepper.maxX - width) <= 1)
+        #expect(abs(frames.stepper.minX - frames.number.maxX - FlayerSpace.sm) <= 1)
+        #expect(frames.number.minX > frames.title.maxX + FlayerSpace.lg)
+    }
+
+    @Test(arguments: [FlayerL10n.Language.de, .ru])
+    func savedKeyStatusWrapsInsteadOfShrinkingRemove(_ language: FlayerL10n.Language) {
+        inLanguage(language) {
+            // The narrowest pane is 420; the card and the row inset take 30 each side.
+            let row = SavedTMDBKeyRow(remove: {})
+            let narrow = fitted(row, width: 360), wide = fitted(row, width: 640)
+            let twoLines = NSHostingView(rootView: Text(verbatim: "X\nX").fixedSize()).fittingSize.height
+            #expect(narrow.width <= 360.5 && narrow.height > wide.height)
+            #expect(narrow.height >= twoLines - 2 && narrow.height <= twoLines + 4, "\(language): \(narrow), \(wide)")
+            final class Frame: @unchecked Sendable { var button = CGRect.zero }
+            let frame = Frame()
+            let remove = SettingsButton(FL("移除")) {}
+            let natural = NSHostingView(rootView: remove.fixedSize()).fittingSize.width
+            let placement = SettingsValueControlRow {
+                Text(FL("TMDB 密钥")).fixedSize()
+            } readout: {
+                Text(FL("正在使用你自己的密钥")).fixedSize(horizontal: false, vertical: true)
+            } control: {
+                remove.onGeometryChange(for: CGRect.self) { $0.frame(in: .named("savedKey")) } action: { frame.button = $0 }
+            }
+            _ = settled(placement.coordinateSpace(name: "savedKey"), width: 360)
+            #expect(abs(frame.button.width - natural) <= 1 && abs(frame.button.maxX - 360) <= 1)
+        }
+    }
+
+    @Test(arguments: [FlayerL10n.Language.de, .ru])
+    func adRuleFieldsShareAColumnAndTheFooterEndsAtTheCardEdge(_ language: FlayerL10n.Language) {
+        inLanguage(language) {
+            let fields = VodHLSRuleFields(address: .constant(""), paths: .constant(""), invalidAddress: false)
+            let a = fields.address, b = fields.paths
+            #expect(a.outlined && b.outlined)
+            #expect(a.column.map(\.label) == [a.label, b.label] && b.column.map(\.label) == [a.label, b.label])
+            let shared = SettingsFieldRow.labelColumnWidth(label: a.label, column: a.column)
+            #expect(shared == SettingsFieldRow.labelColumnWidth(label: b.label, column: b.column))
+            let width = FlayerMetrics.vodHLSRulesSheetWidth
+            let rows = Form {
+                Section {
+                    FlayerArrangementGroup {
+                        a
+                        Toggle(FL("识别成对的 CUE-OUT / CUE-IN 标记"), isOn: .constant(true))
+                        b
+                    }
+                }
+            }.formStyle(.grouped)
+            let size = settled(rows, width: width).fittingSize
+            #expect(size.width <= width + 0.5 && size.height.isFinite && size.height > 0)
+            final class Frame: @unchecked Sendable { var add = CGRect.zero }
+            let frame = Frame()
+            let footer = VodHLSRulesFooter {
+                FlayerPillButton(title: FL("取消"), size: .regular, isCancel: true) {}
+                FlayerPillButton(title: FL("添加"), style: .prominent, size: .regular, isDefault: true) {}
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("adFooter")) } action: { frame.add = $0 }
+            }
+            _ = settled(footer.coordinateSpace(name: "adFooter"), width: width)
+            #expect(frame.add.width > 0 && abs(width - frame.add.maxX - FlayerMetrics.settingsCardInset) <= 1)
+        }
+    }
+
+    @Test(arguments: [FlayerL10n.Language.de, .ru])
+    func emptyAdRulesShowMostOfTheFormInALowWindow(_ language: FlayerL10n.Language) async throws {
+        let folder = try ArtworkTestSupport.scratchFolder("ad-rules-layout")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let controller = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
+                                             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json")),
+                                             library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")))
+        let session = FlayerSession(controller: controller)
+        let sample = VodSettingsSample.empty
+        let measurement = Result {
+            try inLanguage(language) {
+                let size = sample.size
+                #expect(size == CGSize(width: 520, height: 560), "never taller than the list of rules, so that the sheet fits a small screen")
+                #expect(VodSettingsSample.rules.size == CGSize(width: 520, height: 560))
+                #expect(VodSettingsSample.readError.size == CGSize(width: 520, height: 420))
+                #expect(FlayerMetrics.vodHLSRulesSheetHeight(ruleCount: 0, language: .en) == 560)
+                #expect([FlayerL10n.Language.zhHans, .zhHant, .ja, .ko].allSatisfy { FlayerMetrics.vodHLSRulesSheetHeight(ruleCount: 0, language: $0) == 420 })
+                #expect(FlayerMetrics.vodHLSRulesSheetHeight(ruleCount: 2) == 434)
+                @MainActor func measure(windowHeight: CGFloat) throws -> (viewport: CGFloat, document: CGFloat) {
+                    // Set the true content height before layout, and keep the offscreen window alive while reading the clip.
+                    // The borderless host represents only the content below the real utility window's title bar.
+                    let height = windowHeight - FlayerUtilityWindows.titleBarHeight
+                    let sheet = VodHLSRulesSheet(session: session, fixture: sample.panelFixture(height: windowHeight), close: {})
+                    let root = sheet.frame(width: size.width, height: height, alignment: .topLeading)
+                        .tint(FlayerPalette.accent).environment(\.colorScheme, .light)
+                    let host = NSHostingView(rootView: root)
+                    let bounds = NSRect(x: 0, y: 0, width: size.width, height: height)
+                    host.frame = bounds
+                    let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.contentView = host
+                    defer { window.contentView = nil }
+                    host.layoutSubtreeIfNeeded()
+                    try #require(abs(host.bounds.width - size.width) <= 1 && abs(host.bounds.height - height) <= 1,
+                                 "Offscreen ad-rule host must have the proposed content size")
+
+                    @MainActor func scrollers(_ view: NSView) -> [NSScrollView] {
+                        if let scroll = view as? NSScrollView, !scroll.isHiddenOrHasHiddenAncestor { return [scroll] }
+                        return view.subviews.flatMap { scrollers($0) }
+                    }
+
+                    let scroll = try #require(scrollers(host).max(by: { $0.contentView.bounds.width < $1.contentView.bounds.width }),
+                                              "The grouped form must have a scrolling viewport")
+                    let document = try #require(scroll.documentView)
+                    let clip = scroll.contentView
+                    let actual = clip.convert(clip.bounds, to: host)
+                    let visible = scroll.documentVisibleRect
+                    try #require(actual.minY >= -1 && actual.maxY <= height + 1 && actual.width >= size.width * 0.8,
+                                 "The form viewport must be inside the exact-width host, not a nested row")
+                    try #require(actual.height > 0 && visible.height > 0 && document.bounds.height > 0,
+                                 "The form's actual viewport and document must both be laid out")
+                    // Use the clip's available height, even if the document is shorter and documentVisibleRect is intersected.
+                    return (clip.bounds.height, document.bounds.height)
+                }
+
+                let fit = try measure(windowHeight: size.height)
+                // Longer than the window: the form scrolls, and more than half of it is in view.
+                return (height: size.height, share: fit.viewport / fit.document)
+            }
+        }
+        #expect(!session.hasVodLoaded)
+        await controller.shutdown()
+        controller.library.close()
+        let fit = try measurement.get()
+        #expect(fit.share >= 0.55, "\(language.rawValue): only \(fit.share) of the empty rules is in view at \(fit.height) pt")
     }
 
     private let longValues = [(0, "Только выбранный файл"), (1, "Также открыть похожие файлы (из той же серии)"), (2, "Также открыть все файлы из папки")]
@@ -224,6 +413,61 @@ struct FlayerSettingsLayoutTests {
         let narrow = form(width: 380), wide = form(width: 900)
         #expect(narrow.width <= 380.5 && wide.width <= 900.5, "the form keeps the width it is given (\(narrow), \(wide))")
         #expect(narrow.height > wide.height + 25, "stacked rows are taller than inline rows (\(narrow.height) against \(wide.height))")
+    }
+
+    /// Subtract an otherwise identical grouped form, not a stack of rows: AppKit supplies the insets and dividers.
+    /// Never set the height being tested on the host. Both forms keep the permanent note above the boss-key rows.
+    @Test(arguments: [FlayerL10n.Language.zhHans, .de, .ru])
+    func bossKeyAdditionMatchesTheLaidOutSection(_ language: FlayerL10n.Language) {
+        inLanguage(language) {
+            let plain = BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active)
+            func changed(_ edit: (inout BossKeySettingsData) -> Void) -> BossKeySettingsData {
+                var data = plain
+                edit(&data)
+                return data
+            }
+            let cases: [(String, BossKeySettingsData)] = [
+                ("off", BossKeySettingsData(masterOn: true)),
+                ("off with saved key", changed { $0.optedIn = false; $0.status = nil }),
+                ("toggle save failed", BossKeySettingsData(masterOn: true, saveFailed: true)),
+                ("unset", changed { $0.shortcutText = nil; $0.status = .notSet }),
+                ("active", plain),
+                ("without registry", changed { $0.status = nil }),
+                ("occupied", changed { $0.status = .inUse }),
+                ("unavailable", changed { $0.status = .unavailable }),
+                ("recording", changed { $0.recording = true; $0.status = nil }),
+                ("recording without key", changed { $0.recording = true; $0.status = nil; $0.shortcutText = nil }),
+                ("modifiers", changed { $0.recording = true; $0.status = nil; $0.rejection = .init(hint: .needsModifiers, pressed: "⌘B") }),
+                ("nonletter", changed { $0.recording = true; $0.status = nil; $0.rejection = .init(hint: .letterOnly, pressed: "⌃⌥1") }),
+                ("overlap", changed { $0.shortcutText = "⌃⌘F"; $0.inAppConflict = .init(title: FL("全屏"), chord: "⌃⌘F") }),
+                ("refused: taken", changed { $0.attempt = .inUse("⌥⌘K") }),
+                ("refused: unavailable", changed { $0.attempt = .unavailable("⌥⌘K") }),
+                ("refused: invalid", changed { $0.attempt = .invalid("⌘K") }),
+                ("storage", changed { $0.attempt = .storage }),
+                ("disabled", changed { $0.attempt = .disabled }),
+            ]
+            for width in [720, 860] as [CGFloat] {
+                let pane = width - FlayerSettingsSidebarMetrics.current.ideal
+                @MainActor func measured(_ data: BossKeySettingsData) -> CGFloat {
+                    let form = Form {
+                        Section(FL("键位")) {
+                            SettingsNote(text: FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。"))
+                            BossKeySettingsRows(data: data)
+                        }
+                    }.formStyle(.grouped).toggleStyle(SettingsSwitchToggleStyle()).scrollDisabled(true)
+                    return settled(form, width: pane).fittingSize.height
+                }
+                let baseline = measured(BossKeySettingsData())
+                for (name, data) in cases {
+                    let actual = measured(data) - baseline
+                    let counted = BossKeyRules.formHeightAddition(data: data, paneWidth: pane)
+                    let content = BossKeyRules.contentWidth(paneWidth: pane)
+                    let required = BossKeyRules.recorderWidthNeeded(.oneLine, data: data)
+                    #expect(abs(actual - counted) <= 2,
+                            "\(language.rawValue) \(width) \(name): measured \(actual), counted \(counted); one line needs \(required) of \(content)")
+                }
+            }
+        }
     }
 
     @Test func theTextSizeRowFollowsTheOrderSegmentedPopupStacked() {
@@ -527,5 +771,43 @@ struct FlayerSettingsLayoutTests {
         }
         await coordinator.shutdown()
         coordinator.library.close()
+    }
+
+    @Test func nasPerServerOfflineSwitchesAreIndentedUnderTheirParentRow() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-NASIndent-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = FlayerPreferencesStore(fileURL: folder.appendingPathComponent("prefs.json"))
+        let server = FlayerWebDAVServer(name: "Home WebDAV", baseURL: URL(string: "https://dav.example.com/dav")!, userName: "fixture")
+        store.value.vodEnabled = true
+        store.value.offlinePrefetchEnabled = true
+        store.value.webDAVServers = [server]
+
+        final class Frames: @unchecked Sendable { var values: [String: CGRect] = [:] }
+        let frames = Frames()
+        let view = Form {
+            NASSettingsSection(store: store, registeredDrives: { [] })
+        }
+        .formStyle(.grouped)
+        .toggleStyle(SettingsSwitchToggleStyle())
+        .frame(width: 560)
+        .coordinateSpace(name: "flayerLayoutProbe")
+        .environment(\.flayerLayoutProbe) { id, rect in frames.values[id] = rect }
+        .flayerTextScaleRoot()
+        .flayerHostedRoot()
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: max(host.fittingSize.height, 420))
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        for _ in 0..<4 {
+            host.layoutSubtreeIfNeeded()
+            _ = RunLoop.main.run(mode: .default, before: .distantPast)
+        }
+
+        let parent = try #require(frames.values["nas.webdav.parent.\(server.id)"])
+        let child = try #require(frames.values["nas.webdav.offline.\(server.id)"])
+        let indent = child.minX - parent.minX
+        #expect(abs(indent - FlayerMetrics.vodSettingsChildIndent) <= 2,
+                "per-server offline switch indented by \(indent) pt (parent=\(parent.minX), child=\(child.minX)), expected \(FlayerMetrics.vodSettingsChildIndent) pt")
     }
 }

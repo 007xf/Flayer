@@ -37,10 +37,40 @@ public enum NFOReader {
         guard !data.isEmpty, data.count <= maximumBytes else { return nil }
         // A DOCTYPE with entity declarations is how external-entity and expansion attacks are written.
         // Kodi files never need them.
-        if data.range(of: Data("<!ENTITY".utf8)) != nil || data.range(of: Data("<!entity".utf8)) != nil { return nil }
+        // Inspect the same text the XML parser consumes. This also covers UTF-16/32 and avoids
+        // accepting an uninspected legacy encoding with a different representation of markup.
+        let header = Array(data.prefix(4))
+        let text: String?
+        if header.starts(with: [0, 0, 0xFE, 0xFF]) || header.starts(with: [0, 0, 0, 0x3C]) {
+            text = String(data: data, encoding: .utf32BigEndian)
+        } else if header.starts(with: [0xFF, 0xFE, 0, 0]) || header.starts(with: [0x3C, 0, 0, 0]) {
+            text = String(data: data, encoding: .utf32LittleEndian)
+        } else if header.starts(with: [0xFE, 0xFF]) || header.starts(with: [0, 0x3C]) {
+            text = String(data: data, encoding: .utf16BigEndian)
+        } else if header.starts(with: [0xFF, 0xFE]) || header.starts(with: [0x3C, 0]) {
+            text = String(data: data, encoding: .utf16LittleEndian)
+        } else {
+            text = String(data: data, encoding: .utf8)
+        }
+        guard let text, !text.utf8.contains(0),
+              text.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
+              text.range(of: "<!ENTITY", options: .caseInsensitive) == nil else { return nil }
+        // Parse the inspected Unicode text, not a separately auto-detected byte stream. Darwin's
+        // XMLParser does not accept all Foundation UTF-32 output directly. Preserve any XML version/
+        // standalone declaration while retagging the actual normalized input as UTF-8.
+        var xml = text
+        if xml.first == "\u{FEFF}" { xml.removeFirst() }
+        if xml.hasPrefix("<?xml"), let end = xml.range(of: "?>") {
+            let declaration = String(xml[..<end.lowerBound])
+            guard declaration.utf8.count <= 512 else { return nil }
+            let utf8 = declaration.replacingOccurrences(
+                of: #"(?i)(\s+encoding\s*=\s*)(["'])[^"']*\2"#, with: "$1\"UTF-8\"", options: .regularExpression)
+            xml.replaceSubrange(xml.startIndex..<end.lowerBound, with: utf8)
+        }
         let collector = Collector()
-        let parser = XMLParser(data: data)
+        let parser = XMLParser(data: Data(xml.utf8))
         parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
         parser.shouldProcessNamespaces = false
         parser.shouldReportNamespacePrefixes = false
         parser.delegate = collector
@@ -48,7 +78,7 @@ public enum NFOReader {
         var result = collector.metadata
         if result.isEmpty {
             // Some .nfo files are only a pasted address; read ids from it, fetch nothing.
-            let text = String(decoding: data.prefix(4096), as: UTF8.self)
+            let text = String(xml.prefix(4096))
             if let id = firstMatch(in: text, pattern: #"imdb\.com/title/(tt\d{5,10})"#) { result.providerIDs["imdb"] = id }
             if let id = firstMatch(in: text, pattern: #"themoviedb\.org/(?:movie|tv)/(\d{1,10})"#) { result.providerIDs["tmdb"] = id }
             if let id = firstMatch(in: text, pattern: #"thetvdb\.com/\?tab=series&id=(\d{1,10})"#) { result.providerIDs["tvdb"] = id }
@@ -72,12 +102,18 @@ public enum NFOReader {
     /// `tvshow.nfo` for series, `<stem>.nfo` / `movie.nfo` for films and episodes.
     public static func apply(to parsed: ParsedMediaTitle, videoURL: URL,
                              exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> ParsedMediaTitle {
+        apply(to: parsed, videoURL: videoURL, loadNFO: { exists($0) ? read(at: $0) : nil })
+    }
+
+    /// An indexed library supplies its own descriptor-confined reader; neither candidates outside its
+    /// selected root nor symlinked directories/files are opened. Precedence remains identical.
+    static func apply(to parsed: ParsedMediaTitle, videoURL: URL, loadNFO: (URL) -> NFOMetadata?) -> ParsedMediaTitle {
         guard videoURL.isFileURL else { return parsed }
         var result = parsed
         let isSeries = parsed.kind == .episode || parsed.kind == .special || parsed.kind == .seriesFolder
         var show: NFOMetadata?, own: NFOMetadata?
-        for url in candidatePaths(forVideo: videoURL) where exists(url) {
-            guard let nfo = read(at: url) else { continue }
+        for url in candidatePaths(forVideo: videoURL) {
+            guard let nfo = loadNFO(url) else { continue }
             let name = url.lastPathComponent
             if name == "tvshow.nfo" { if show == nil { show = nfo } }
             else if own == nil, name != "movie.nfo" || !isSeries { own = nfo }

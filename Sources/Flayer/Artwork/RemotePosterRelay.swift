@@ -991,7 +991,8 @@ final class RemotePosterRelay: @unchecked Sendable {
 
     init?(bytes: RemotePosterByteSource, requestLimit: Int = 32) {
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        guard let port = try? RelayListenPort.next(.poster) else { return nil }
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
         guard let listener = try? NWListener(using: parameters) else { return nil }
         self.listener = listener
         self.bytes = bytes

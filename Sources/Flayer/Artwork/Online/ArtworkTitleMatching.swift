@@ -222,6 +222,8 @@ enum ArtworkTitleMatcher {
         var similarity: Double
         /// The name carries the very season the title asked for.
         var seasonMatches: Bool
+        /// Both query and name carry the same instalment number directly (without converting a bare number to a season).
+        var exactNumber: Bool = false
     }
 
     /// nil when the two cannot be the same title: no words, other numbers, other seasons.
@@ -231,6 +233,7 @@ enum ArtworkTitleMatcher {
 
     static func compare(_ query: ArtworkTitleForm, _ name: ArtworkTitleForm) -> Comparison? {
         guard !query.core.isEmpty, !name.core.isEmpty, digitRuns(in: query.core) == digitRuns(in: name.core) else { return nil }
+        let exactNumber = query.season == nil && name.season == nil && query.number != nil && query.number == name.number
         var (queryNumber, queryMarker) = (query.number, query.season)
         var (nameNumber, nameMarker) = (name.number, name.season)
         // A bare number on one side stands for the season the other side spells as a season.
@@ -243,7 +246,7 @@ enum ArtworkTitleMatcher {
         case (nil, _?): return nil
         case (_?, nil), (nil, nil): break
         }
-        if query.core == name.core { return Comparison(similarity: 1, seasonMatches: seasonMatches) }
+        if query.core == name.core { return Comparison(similarity: 1, seasonMatches: seasonMatches, exactNumber: exactNumber) }
         let x = Array(query.core), y = Array(name.core)
         var previous = Array(0...y.count)
         for i in 1...x.count {
@@ -253,7 +256,7 @@ enum ArtworkTitleMatcher {
             }
             previous = row
         }
-        return Comparison(similarity: 1 - Double(previous[y.count]) / Double(max(x.count, y.count)), seasonMatches: seasonMatches)
+        return Comparison(similarity: 1 - Double(previous[y.count]) / Double(max(x.count, y.count)), seasonMatches: seasonMatches, exactNumber: exactNumber)
     }
 
     static func similarity(_ a: String, _ b: String) -> Double {
@@ -271,21 +274,34 @@ enum ArtworkTitleMatcher {
         return series ? query >= candidate - 1 : abs(query - candidate) <= 1
     }
 
+    private static func isBetterComparison(_ lhs: Comparison, than rhs: Comparison, preferExactNumber: Bool) -> Bool {
+        if abs(lhs.similarity - rhs.similarity) > 1e-9 { return lhs.similarity > rhs.similarity }
+        if preferExactNumber, lhs.exactNumber != rhs.exactNumber { return lhs.exactNumber }
+        if lhs.seasonMatches != rhs.seasonMatches { return lhs.seasonMatches }
+        return false
+    }
+
     /// The best comparison of either title asked for with any name of the candidate.
-    private static func bestComparison(_ queries: [ArtworkTitleForm], names: [ArtworkTitleForm]) -> Comparison? {
+    private static func bestComparison(_ queries: [ArtworkTitleForm], names: [ArtworkTitleForm], preferExactNumber: Bool = false) -> Comparison? {
         var best: Comparison?
         for (query, name) in queries.flatMap({ query in names.map { (query, $0) } }) {
             guard let result = compare(query, name), result.similarity >= threshold else { continue }
             if let current = best {
-                if result.similarity > current.similarity + 1e-9 || (abs(result.similarity - current.similarity) <= 1e-9 && result.seasonMatches && !current.seasonMatches) { best = result }
+                if isBetterComparison(result, than: current, preferExactNumber: preferExactNumber) { best = result }
             } else { best = result }
         }
         return best
     }
 
-    /// The accepted candidate with the highest similarity, or nil.
+    /// The accepted candidate with the highest similarity and its comparison breakdown, or nil.
     /// When `query.composite` is set, enforces the strict D2.4 composite acceptance rule instead of similarity ratios (D3.5).
-    static func best(for query: ArtworkQuery, among candidates: [ArtworkCandidate]) -> (candidate: ArtworkCandidate, similarity: Double)? {
+    /// When `preferExactNumber` is true (opt-in for the 0.7.0 folder-season auto-split pass), a direct trailing-number match
+    /// (`"Title 2"` vs `"Title 2"`) beats a bare-number-to-season match (`"Title 2"` vs `"Title 第二季"`) on equal similarity.
+    static func bestMatch(
+        for query: ArtworkQuery,
+        among candidates: [ArtworkCandidate],
+        preferExactNumber: Bool = false
+    ) -> (candidate: ArtworkCandidate, comparison: Comparison)? {
         if let composite = query.composite {
             var chosen: (candidate: ArtworkCandidate, quality: CompositeTitleRule.MatchQuality, distance: Int)?
             for candidate in candidates {
@@ -305,18 +321,21 @@ enum ArtworkTitleMatcher {
                     chosen = (candidate, quality, distance)
                 }
             }
-            return chosen.map { ($0.candidate, $0.quality == .exact ? 1.0 : 0.95) }
+            return chosen.map {
+                ($0.candidate, Comparison(similarity: $0.quality == .exact ? 1.0 : 0.95, seasonMatches: false, exactNumber: false))
+            }
         }
         let asked = query.titles.map(form(of:))
         var chosen: (candidate: ArtworkCandidate, comparison: Comparison, distance: Int)?
         for candidate in candidates {
             let series = candidate.isSeries ?? (query.kind == .series || query.kind == .anime)
             guard candidate.kindMatches, yearAgrees(query.year, candidate.year, series: series) else { continue }
-            guard let result = bestComparison(asked, names: candidate.names.map(form(of:))) else { continue }
+            guard let result = bestComparison(asked, names: candidate.names.map(form(of:)), preferExactNumber: preferExactNumber) else { continue }
             let distance = query.year.flatMap { year in candidate.year.map { abs(year - $0) } } ?? Int.max
             if let current = chosen {
                 let better: Bool
                 if abs(result.similarity - current.comparison.similarity) > 1e-9 { better = result.similarity > current.comparison.similarity }
+                else if preferExactNumber, result.exactNumber != current.comparison.exactNumber { better = result.exactNumber }
                 else if result.seasonMatches != current.comparison.seasonMatches { better = result.seasonMatches }
                 else { better = distance < current.distance }
                 if better { chosen = (candidate, result, distance) }
@@ -324,7 +343,17 @@ enum ArtworkTitleMatcher {
                 chosen = (candidate, result, distance)
             }
         }
-        return chosen.map { ($0.candidate, $0.comparison.similarity) }
+        return chosen.map { ($0.candidate, $0.comparison) }
+    }
+
+    /// The accepted candidate with the highest similarity, or nil.
+    /// When `query.composite` is set, enforces the strict D2.4 composite acceptance rule instead of similarity ratios (D3.5).
+    static func best(
+        for query: ArtworkQuery,
+        among candidates: [ArtworkCandidate],
+        preferExactNumber: Bool = false
+    ) -> (candidate: ArtworkCandidate, similarity: Double)? {
+        bestMatch(for: query, among: candidates, preferExactNumber: preferExactNumber).map { ($0.candidate, $0.comparison.similarity) }
     }
 }
 

@@ -15,6 +15,8 @@ struct FlayerIconButton: View {
     /// others faint. Such a symbol is drawn monochrome, because the hierarchical mode would dim the lit layers too. nil: an
     /// ordinary hierarchical symbol, as every other button.
     var variableValue: Double? = nil
+    /// Keep all layers at the label colour beside a single-layer glyph.
+    var monochrome = false
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
@@ -41,7 +43,7 @@ struct FlayerIconButton: View {
         if let variableValue {
             Image(systemName: symbol, variableValue: min(max(variableValue, 0), 1)).symbolRenderingMode(.monochrome)
         } else {
-            Image(systemName: symbol).symbolRenderingMode(.hierarchical)
+            Image(systemName: symbol).symbolRenderingMode(monochrome ? .monochrome : .hierarchical)
         }
     }
 
@@ -239,14 +241,53 @@ extension View {
 
 // MARK: - Pill button
 
-private struct FlayerGhostPillAlignsTextKey: EnvironmentKey { static let defaultValue = false }
+private struct FlayerGhostPillAlignsEdgesKey: EnvironmentKey { static let defaultValue: Edge.Set = [] }
 
 extension EnvironmentValues {
+    /// Edges on which a ghost pill's own horizontal padding hangs outside the layout edge so its text lines up with that edge.
+    /// The hover plate may extend beyond the edge.
+    var flayerGhostPillAlignsEdges: Edge.Set {
+        get { self[FlayerGhostPillAlignsEdgesKey.self] }
+        set { self[FlayerGhostPillAlignsEdgesKey.self] = newValue }
+    }
+
     /// Set by a header that puts a ghost pill at its trailing edge: the pill's own padding then hangs outside the edge, so that its
     /// text ends where the column ends (F5). The hover plate may extend beyond the edge.
     var flayerGhostPillAlignsText: Bool {
-        get { self[FlayerGhostPillAlignsTextKey.self] }
-        set { self[FlayerGhostPillAlignsTextKey.self] = newValue }
+        get { flayerGhostPillAlignsEdges.contains(.trailing) }
+        set {
+            if newValue { flayerGhostPillAlignsEdges.insert(.trailing) }
+            else { flayerGhostPillAlignsEdges.remove(.trailing) }
+        }
+    }
+
+    /// Test-only layout geometry probe; nil in production so no geometry observers are attached.
+    var flayerLayoutProbe: (@MainActor (String, CGRect) -> Void)? {
+        get { self[FlayerLayoutProbeKey.self] }
+        set { self[FlayerLayoutProbeKey.self] = newValue }
+    }
+}
+
+private struct FlayerLayoutProbeKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String, CGRect) -> Void)? = nil
+}
+
+private struct FlayerLayoutProbeModifier: ViewModifier {
+    let id: String
+    @Environment(\.flayerLayoutProbe) private var probe
+
+    func body(content: Content) -> some View {
+        if let probe {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .named("flayerLayoutProbe")) } action: { probe(id, $0) }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func flayerLayoutProbe(_ id: String) -> some View {
+        modifier(FlayerLayoutProbeModifier(id: id))
     }
 }
 
@@ -254,9 +295,9 @@ extension EnvironmentValues {
 /// high, 12 semibold, 12 padding) for dense places such as the inspector, rows, chips inside notices and controls inside
 /// forms. Prominent is the accent (white over video); secondary is the label colour at 8 % (12 % under the pointer); ghost
 /// has no fill (5 % under the pointer); destructive is the secondary fill with the destructive text colour, and
-/// `destructiveConfirm` is the red fill of the confirming button of a destructive dialog. A disabled button of any style is
-/// the 8 % fill with tertiary text. The colours come from the family tokens, so over video the same shapes are drawn in the
-/// on-video colours.
+/// `destructiveConfirm` is the red fill of the confirming button of a destructive dialog. Disabled buttons have tertiary
+/// text and the 8 % fill, except that a disabled ghost stays clear. The colours come from the family tokens, so over video
+/// the same shapes are drawn in the on-video colours.
 struct FlayerPillButton: View {
     enum Style { case prominent, secondary, ghost, destructive, destructiveConfirm }
     enum Size { case regular, compact }
@@ -280,26 +321,29 @@ struct FlayerPillButton: View {
     var reservedTitles: [String] = []
     /// The capsule is at least this wide (its title centred): buttons of a column that must line up on both edges.
     var minWidth: CGFloat? = nil
+    /// Where a title that does not fit is cut. A folder's name is cut in the middle so that its tail stays; every other pill keeps the tail.
+    var truncationMode: Text.TruncationMode = .tail
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
     @Environment(\.flayerHoverOverride) private var hoverOverride
     @Environment(\.flayerReduceMotion) private var reduceMotion
-    @Environment(\.flayerGhostPillAlignsText) private var alignsText
+    @Environment(\.flayerGhostPillAlignsEdges) private var alignsEdges
 
     private var isHovering: Bool { (hoverOverride ?? hovering.value) && isEnabled }
     private var isCompact: Bool { size == .compact }
 
     @ViewBuilder private func label(_ text: String) -> some View {
         if isCompact {
-            Text(text).flayerFont(.cardCaption, emphasized: true).lineLimit(1)
+            Text(text).flayerFont(.cardCaption, emphasized: true).lineLimit(1).truncationMode(truncationMode)
         } else {
-            Text(text).flayerFont(.cardTitle).lineLimit(1)
+            Text(text).flayerFont(.cardTitle).lineLimit(1).truncationMode(truncationMode)
         }
     }
 
     var body: some View {
-        Button(action: action) {
+        let edgeInset = style == .ghost ? (isCompact ? FlayerMetrics.chipPadding : FlayerMetrics.capsulePadding) : 0
+        return Button(action: action) {
             HStack(spacing: FlayerMetrics.capsuleGap) {
                 if let symbol {
                     Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.capsuleGlyph, weight: .semibold)).accessibilityHidden(true)
@@ -308,7 +352,7 @@ struct FlayerPillButton: View {
                     ForEach(Array(reservedTitles.enumerated()), id: \.offset) { _, reserved in
                         label(reserved).hidden().accessibilityHidden(true)
                     }
-                    label(title)
+                    label(title).flayerLayoutProbe("flayer.pill.label.\(title)")
                 }
             }
             .padding(.horizontal, isCompact ? FlayerMetrics.chipPadding : FlayerMetrics.capsulePadding)
@@ -319,7 +363,8 @@ struct FlayerPillButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(FlayerPressStyle(focusShape: .capsule)).focusEffectDisabled()
-        .padding(.trailing, alignsText && style == .ghost ? -(isCompact ? FlayerMetrics.chipPadding : FlayerMetrics.capsulePadding) : 0)
+        .padding(.leading, alignsEdges.contains(.leading) ? -edgeInset : 0)
+        .padding(.trailing, alignsEdges.contains(.trailing) ? -edgeInset : 0)
         .keyboardShortcut(isDefault ? .defaultAction : (isCancel ? .cancelAction : nil))
         .disabled(!isEnabled)
         .onHover { hovering.value = $0 }
@@ -331,9 +376,9 @@ struct FlayerPillButton: View {
         case token(FlayerToken.Role), live, white, clear
     }
 
-    /// The fill of a button. A disabled button of any style is the 8 % fill; ghost has none at rest and 5 % under the pointer.
+    /// Ghost has no fill at rest or while disabled, and 5 % under the pointer when enabled.
     static func fillPaint(style: Style, isEnabled: Bool, isHovering: Bool) -> Paint {
-        guard isEnabled else { return .token(.selectedFill) }
+        guard isEnabled else { return style == .ghost ? .clear : .token(.selectedFill) }
         switch style {
         case .prominent: return .token(.prominentFill)
         case .destructiveConfirm: return .live
@@ -603,6 +648,7 @@ struct FlayerSectionHeader: View {
     let title: String
     var trailing: AnyView? = nil
     var count: String? = nil
+    private var titleStyle: FlayerTextStyle = .sectionTitle
     private let isSurface: Bool
 
     init(title: String, trailing: AnyView? = nil) {
@@ -612,8 +658,9 @@ struct FlayerSectionHeader: View {
     }
 
     /// Section title with an optional count after it (for example 23 titles), baseline-aligned and 10 pt apart.
-    init(title: String, count: String?) {
+    init(title: String, count: String?, titleStyle: FlayerTextStyle = .sectionTitle) {
         self.title = title
+        self.titleStyle = titleStyle
         self.count = count
         self.isSurface = true
     }
@@ -621,7 +668,7 @@ struct FlayerSectionHeader: View {
     var body: some View {
         if isSurface {
             HStack(alignment: .firstTextBaseline, spacing: FlayerMetrics.sectionHeaderGap) {
-                Text(title).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+                Text(title).flayerFont(titleStyle).foregroundStyle(FlayerPalette.textPrimary)
                 if let count, !count.isEmpty { Text(count).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary) }
                 Spacer(minLength: 0)
             }
@@ -635,11 +682,15 @@ struct FlayerSectionHeader: View {
                     .flayerFont(.groupLabel)
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .accessibilityAddTraits(.isHeader)
+                    .padding(.top, FlayerMetrics.groupLabelTop)
+                    .padding(.bottom, FlayerMetrics.groupLabelBottom)
                 Spacer()
-                if let trailing { trailing.environment(\.flayerGhostPillAlignsText, true) }
+                if let trailing {
+                    // Centre the unscaled control on the label, using the label's insets for its hit area.
+                    trailing.environment(\.flayerGhostPillAlignsText, true)
+                        .offset(y: (FlayerMetrics.groupLabelTop - FlayerMetrics.groupLabelBottom) / 2)
+                }
             }
-            .padding(.top, FlayerMetrics.groupLabelTop)
-            .padding(.bottom, FlayerMetrics.groupLabelBottom)
         }
     }
 }
@@ -659,6 +710,10 @@ struct FlayerRow<Accessory: View>: View {
     var showsCheckmark: Bool = false
     /// Draws the subtitle in the secondary text token instead of the tertiary one (a subtitle that carries information, such as a size).
     var subtitleIsSecondary = false
+    var symbolTint: Color? = nil
+    /// The subtitle with some of its words in a colour of their own (the 影视 line status: the words that warn); runs without a colour
+    /// take the subtitle's token. `subtitle` must hold the same text: it decides whether the row has a second line.
+    var subtitleAttributed: AttributedString? = nil
     let accessory: Accessory
     let action: () -> Void
 
@@ -679,8 +734,20 @@ struct FlayerRow<Accessory: View>: View {
         self.accessory = accessory()
     }
 
+    /// A status symbol can keep its own tint without occupying a second column.
+    func symbolTint(_ color: Color?) -> Self { var copy = self; copy.symbolTint = color; return copy }
+
+    private var symbolForeground: AnyShapeStyle {
+        if isSelected || isPlaying { return AnyShapeStyle(FlayerPalette.accent) }
+        if let symbolTint { return AnyShapeStyle(symbolTint) }
+        return AnyShapeStyle(FlayerPalette.textSecondary)
+    }
+
     /// This row with its subtitle in the secondary text token.
     func secondarySubtitle() -> Self { var copy = self; copy.subtitleIsSecondary = true; return copy }
+
+    /// This row with its subtitle drawn from `text`, whose runs may carry a colour.
+    func attributedSubtitle(_ text: AttributedString?) -> Self { var copy = self; copy.subtitleAttributed = text; return copy }
 
     private var hasSubtitle: Bool { !(subtitle ?? "").isEmpty }
     private var isHovering: Bool { hoverOverride ?? hovering.value }
@@ -691,7 +758,7 @@ struct FlayerRow<Accessory: View>: View {
                 if let symbol {
                     Image(systemName: symbol)
                         .font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
-                        .foregroundStyle(isSelected || isPlaying ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(FlayerPalette.textSecondary))
+                        .foregroundStyle(symbolForeground)
                         .frame(width: FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph)
                         .accessibilityHidden(true)
                 }
@@ -702,7 +769,7 @@ struct FlayerRow<Accessory: View>: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if hasSubtitle, let subtitle {
-                        Text(subtitle)
+                        (subtitleAttributed.map { Text($0) } ?? Text(subtitle))
                             .flayerFont(.cardCaption)
                             .foregroundStyle(subtitleIsSecondary ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
                             .lineLimit(1)
@@ -857,8 +924,14 @@ struct FlayerEmptyState: View {
     /// A second capsule next to the first (the drive browser's empty pane offers two ways to add a source).
     var secondActionTitle: String? = nil
     var secondAction: (() -> Void)? = nil
+    /// The style of the second capsule; nil takes the style of the first.
+    var secondActionStyle: FlayerPillButton.Style? = nil
     /// Limits the width of the title and message (long text wraps instead of running across a wide container).
     var textMaxWidth: CGFloat? = nil
+
+    static func symbolColor(_ symbol: String) -> Color {
+        symbol.hasPrefix("exclamationmark.triangle") ? FlayerPalette.warning : FlayerPalette.accent
+    }
 
     /// Whether a container of this size gets the large block.
     static func isLarge(_ size: CGSize) -> Bool {
@@ -867,31 +940,73 @@ struct FlayerEmptyState: View {
 
     var body: some View {
         switch scale {
-        case .small: block(large: false)
-        case .large: block(large: true)
+        case .small:
+            smallBlock
+        case .large:
+            ViewThatFits(in: .vertical) {
+                blockContent(large: true, fullMessage: true, showsHelp: false)
+                blockContent(large: false, fullMessage: true, showsHelp: false)
+                blockContent(large: false, fullMessage: false, showsHelp: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: minHeight, maxHeight: .infinity)
+            .accessibilityElement(children: .contain)
         case .adaptive:
             GeometryReader { proxy in
-                block(large: Self.isLarge(proxy.size))
-                    .frame(width: proxy.size.width, height: proxy.size.height)
+                Group {
+                    if Self.isLarge(proxy.size) {
+                        ViewThatFits(in: .vertical) {
+                            blockContent(large: true, fullMessage: true, showsHelp: false)
+                            blockContent(large: false, fullMessage: true, showsHelp: false)
+                            blockContent(large: false, fullMessage: false, showsHelp: true)
+                        }
+                    } else {
+                        ViewThatFits(in: .vertical) {
+                            blockContent(large: false, fullMessage: true, showsHelp: false)
+                            blockContent(large: false, fullMessage: false, showsHelp: true)
+                        }
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .accessibilityElement(children: .contain)
             }
             .frame(minHeight: minHeight)
         }
     }
 
-    private func block(large: Bool) -> some View {
+    private var smallBlock: some View {
+        blockStack(large: false, fullMessage: false, showsHelp: false)
+            .flayerLayoutProbe("emptyState.block")
+            .frame(maxWidth: .infinity, minHeight: minHeight)
+            .frame(maxHeight: .infinity)
+            .padding(.vertical, FlayerSpace.xl)
+            .padding(.horizontal, FlayerSpace.lg)
+            .accessibilityElement(children: .contain)
+    }
+
+    private func blockContent(large: Bool, fullMessage: Bool, showsHelp: Bool) -> some View {
+        blockStack(large: large, fullMessage: fullMessage, showsHelp: showsHelp)
+            .padding(.vertical, FlayerSpace.xl)
+            .padding(.horizontal, FlayerSpace.lg)
+            .frame(maxWidth: .infinity)
+            .flayerLayoutProbe("emptyState.block")
+    }
+
+    private func blockStack(large: Bool, fullMessage: Bool, showsHelp: Bool) -> some View {
         let tile = large ? FlayerMetrics.emptyTileLarge : FlayerMetrics.actionIconTile
         let radius = large ? FlayerRadius.emptyTileLarge : FlayerRadius.iconTile
         return VStack(spacing: large ? FlayerMetrics.emptyStateLargeGap : FlayerMetrics.emptyStateGap) {
             Image(systemName: symbol)
                 .font(.flayerGlyph(large ? FlayerMetrics.emptyTileLargeSymbolSize : FlayerMetrics.actionIconSymbolSize))
-                .foregroundStyle(FlayerPalette.accent)
+                .foregroundStyle(Self.symbolColor(symbol))
                 .frame(width: tile, height: tile)
                 .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(FlayerPalette.selectedFill))
+                .flayerLayoutProbe("emptyState.tile")
                 .accessibilityHidden(true)
             VStack(spacing: FlayerSpace.xxs) {
                 FlayerBalancedTitle(text: title, style: large ? .sectionTitle : .cardTitle).foregroundStyle(FlayerPalette.textPrimary)
+                    .layoutPriority(1)
                 if let message {
-                    FlayerShortText(text: message, style: large ? .surfaceBody : .cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    messageView(message, large: large, fullMessage: fullMessage, showsHelp: showsHelp)
                 }
             }
             .multilineTextAlignment(.center)
@@ -899,16 +1014,24 @@ struct FlayerEmptyState: View {
             if let actionTitle, let action {
                 HStack(spacing: FlayerSpace.sm) {
                     FlayerPillButton(title: actionTitle, style: actionStyle, action: action)
-                    if let secondActionTitle, let secondAction { FlayerPillButton(title: secondActionTitle, style: actionStyle, action: secondAction) }
+                    if let secondActionTitle, let secondAction { FlayerPillButton(title: secondActionTitle, style: secondActionStyle ?? actionStyle, action: secondAction) }
                 }
                 .padding(.top, FlayerSpace.xs)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: scale == .adaptive ? nil : minHeight)
-        .frame(maxHeight: scale == .adaptive ? nil : .infinity)
-        .padding(.vertical, FlayerSpace.xl)
-        .padding(.horizontal, FlayerSpace.lg)
-        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private func messageView(_ text: String, large: Bool, fullMessage: Bool, showsHelp: Bool) -> some View {
+        let base = FlayerShortText(text: text, style: large ? .surfaceBody : .cardCaption)
+            .foregroundStyle(FlayerPalette.textSecondary)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: fullMessage)
+            .frame(maxWidth: large ? FlayerMetrics.emptyStateLargeContainer.width : nil)
+        if showsHelp {
+            base.help(text)
+        } else {
+            base
+        }
     }
 }
 
@@ -957,7 +1080,7 @@ struct FlayerField: View {
                 .monospaced(monospacedDigits)
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .focused($focused)
-                .onSubmit { onSubmit?() }
+                .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { onSubmit?() } }
                 .accessibilityLabel(placeholder)
             if style == .search, !text.isEmpty { clearButton }
         }

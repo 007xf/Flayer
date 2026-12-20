@@ -8,6 +8,7 @@ struct FlayerWrappingPillButton: View {
     let title: String
     var symbol: String?
     var style: FlayerPillButton.Style = .secondary
+    var size: FlayerPillButton.Size = .regular
     var isEnabled = true
     var maxLines = 2
     /// The capsule takes the width it is offered (the buttons of a column share one width).
@@ -19,6 +20,7 @@ struct FlayerWrappingPillButton: View {
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     private var isHovering: Bool { (hoverOverride ?? hovering.value) && isEnabled }
+    private var isCompact: Bool { size == .compact }
 
     var body: some View {
         Button(action: action) {
@@ -26,13 +28,13 @@ struct FlayerWrappingPillButton: View {
                 if let symbol {
                     Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.capsuleGlyph, weight: .semibold)).accessibilityHidden(true)
                 }
-                Text(title).flayerFont(.cardTitle)
+                Text(title).flayerFont(isCompact ? .cardCaption : .cardTitle, emphasized: isCompact)
                     .lineLimit(maxLines).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, FlayerMetrics.capsulePadding)
+            .padding(.horizontal, isCompact ? FlayerMetrics.chipPadding : FlayerMetrics.capsulePadding)
             .frame(maxWidth: fillsWidth ? .infinity : nil)
-            .padding(.vertical, FlayerMetrics.capsuleVerticalPadding)
-            .frame(minHeight: FlayerMetrics.capsuleHeight)
+            .padding(.vertical, isCompact ? FlayerMetrics.chipVerticalPadding : FlayerMetrics.capsuleVerticalPadding)
+            .frame(minHeight: isCompact ? FlayerMetrics.chipHeight : FlayerMetrics.capsuleHeight)
             .foregroundStyle(Self.shapeStyle(FlayerPillButton.textPaint(style: style, isEnabled: isEnabled)))
             .background(Capsule().fill(Self.shapeStyle(FlayerPillButton.fillPaint(style: style, isEnabled: isEnabled, isHovering: isHovering),
                                                       dimmed: isHovering && (style == .prominent || style == .destructiveConfirm))))

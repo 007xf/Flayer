@@ -46,6 +46,17 @@ struct HomeWindowsL10nTests {
         FlayerL10n.$override.withValue(.ptBR) { #expect(HomeSidebar.width() > FlayerMetrics.homeSidebarWidth) }
     }
 
+    @Test func theCinemaRowKeepsEveryLanguageWithinTheRangeAndInTheTitles() {
+        for language in languages {
+            FlayerL10n.$override.withValue(language) {
+                let titles = HomeSidebar.entryTitles(cinemaEnabled: true)
+                #expect(titles.contains(HomePage.cinema.title) && !HomeSidebar.entryTitles(cinemaEnabled: false).contains(HomePage.cinema.title), "\(language)")
+                let width = HomeSidebar.width(titles: titles)
+                #expect(width >= FlayerMetrics.homeSidebarWidth && width <= FlayerFit.SidebarMaximum.home, "\(language) \(width)")
+            }
+        }
+    }
+
     @Test func aLargerTextSizeWidensTheSidebarAtMostToTheMaximum() {
         FlayerL10n.$override.withValue(.de) {
             #expect(HomeSidebar.width(textScale: 1.3) >= HomeSidebar.width())

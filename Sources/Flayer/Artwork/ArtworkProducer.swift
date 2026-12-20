@@ -53,6 +53,7 @@ public struct PreparedTitle: Sendable {
     /// series. Camera and screen-recording files, hash-like or generic names, and titles that are only the raw file
     /// name are never sent anywhere.
     public var isOnlineEligible: Bool {
+        guard !HomeModelBuilder.isNetworkKey(key) else { return false }
         let parsed = representative.parsed
         guard representative.hasNameTitle else { return false }
         switch parsed.kind {
@@ -108,7 +109,7 @@ public enum ArtworkIdentifier {
         let limited = Array(items.prefix(maximumItems))
         let identified: [IdentifiedItem] = await Task.detached(priority: .utility) {
             limited.map { item in
-                let nameParsed = item.url.isFileURL ? MediaTitleParser.parse(url: item.url) : MediaTitleParser.parse(path: item.url.path)
+                let nameParsed = MediaTitleParser.parse(url: item.url)
                 var parsed = nameParsed
                 var usedNFO = false
                 var size: Int64 = 0
@@ -118,7 +119,7 @@ public enum ArtworkIdentifier {
                         size = Int64(values.fileSize ?? 0)
                         modified = values.contentModificationDate
                     }
-                    let applied = NFOReader.apply(to: parsed, videoURL: item.url)
+                    let applied = CatalogArtwork.automaticNFO(parsed, video: item.url)
                     usedNFO = applied != parsed
                     parsed = applied
                 }
@@ -178,6 +179,8 @@ public struct PosterProductionReport: Sendable {
     /// `none` (online matching off or no provider), `miss`, `partial` (a miss, but a provider of the chain was skipped),
     /// `error`, `hit`.
     public var onlineState = "none"
+    /// True only for a confirmed sidecar whose matching identity actually used a local NFO.
+    var usedSidecarNFO = false
     /// Provider lookups made (each is one or more HTTP requests).
     public var networkRequests = 0
     /// HTTP requests that really went out, in total and per service (`bangumi`, `tvmaze`, `tmdb`), counted by the request
@@ -260,13 +263,14 @@ public struct ArtworkProducer: Sendable {
         // 2. Side-car artwork beside a local file.
         var t = DispatchTime.now().uptimeNanoseconds
         for identified in locals.prefix(8) {
-            guard let match = await probe.lookup(for: identified.item.url, parsed: identified.parsed, role: .poster) else { continue }
-            let stamp = "sc|\(match.size)-\(Int(match.modified.timeIntervalSince1970))|\(match.url.lastPathComponent)"
-            if !force, let existing, existing.source == .sidecar, existing.sourceStamp == stamp {
+            let keep = !force && existing?.source == .sidecar ? existing?.sourceStamp : nil
+            guard let picked = await probe.confirmedPoster(for: identified.item.url, parsed: identified.parsed, keepStamp: keep) else { continue }
+            report.usedSidecarNFO = identified.usedNFO
+            if picked.reused, let existing {
                 lap("sidecar", since: t)
                 return PosterProducerResult(kept: existing, production: nil, report: report)
             }
-            if let artwork = await normalize(fileAt: match.url) {
+            if let artwork = picked.image, let stamp = picked.stamp {
                 lap("sidecar", since: t)
                 return PosterProducerResult(kept: nil, production: PosterProduction(artwork: artwork, source: .sidecar, provider: "", providerID: "", stamp: stamp, expiresAt: nil), report: report)
             }
@@ -563,10 +567,6 @@ public struct ArtworkProducer: Sendable {
     }
 
     // MARK: Helpers
-
-    private func normalize(fileAt url: URL) async -> NormalizedArtwork? {
-        await Task.detached(priority: .utility) { try? ArtworkImageNormalizer.normalize(fileAt: url) }.value
-    }
 
     private func normalize(data: Data) async -> NormalizedArtwork? {
         await Task.detached(priority: .utility) { try? ArtworkImageNormalizer.normalize(data) }.value

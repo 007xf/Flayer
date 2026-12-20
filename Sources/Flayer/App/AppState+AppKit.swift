@@ -53,12 +53,7 @@ extension AppState {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         subtitles.load(url: url, for: AVURLAsset(url: playback.currentSource?.url ?? url))
         osd("Subtitle loaded: \(url.lastPathComponent)")
-        if settings.settings.subtitles.translateEnabled, !subtitles.cues.isEmpty {
-            Task {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                translateCurrentSubtitles()
-            }
-        }
+        autoTranslateSubtitlesIfEnabled()
     }
 
     public func fitToScreen() {

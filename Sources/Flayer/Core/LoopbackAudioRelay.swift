@@ -60,9 +60,10 @@ final class LoopbackAudioRelay: @unchecked Sendable {
         self.onProgress = onProgress
         meter = ProgressMeter(clock: clock)
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        do { listener = try NWListener(using: parameters) }
-        catch { throw AudioExtractionError.network }
+        do {
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: try RelayListenPort.next(.audio))
+            listener = try NWListener(using: parameters)
+        } catch { throw AudioExtractionError.network }
     }
 
     deinit { listener.cancel() }

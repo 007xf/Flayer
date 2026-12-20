@@ -338,7 +338,7 @@ struct TitleDetailSections: View {
 
     private func play(fileID: Int64, fromStart: Bool) {
         guard let file = findFile(fileID: fileID), !model.missing.contains(fileID) else { return }
-        model.play(fromStart ? file.playFromStartRequest : file.continueRequest, session: session)
+        TitleDetailOfflinePlay.play(fromStart ? file.playFromStartRequest : file.continueRequest, model: model, session: session)
     }
 
     private func reveal(fileID: Int64) {

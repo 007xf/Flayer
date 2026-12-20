@@ -70,7 +70,7 @@ enum FlayerLaunchMoment {
 
     /// Whether the launch brings something to open or show, in which case the home screen is not the destination.
     static func launchCarriesItems(options: LaunchOptions, pendingURLs: [URL], reopensLastFile: Bool) -> Bool {
-        !options.files.isEmpty || !options.playlistFiles.isEmpty || !options.directItems.isEmpty || !pendingURLs.isEmpty
+        !options.files.isEmpty || !options.playlistFiles.isEmpty || !options.directItems.isEmpty || !options.handoffItems.isEmpty || !pendingURLs.isEmpty
             || options.autoplayRequested || options.fromClipboard || options.showFileDialog || options.showURLDialog || options.showFolderDialog
             || reopensLastFile
     }

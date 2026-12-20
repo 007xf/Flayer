@@ -18,7 +18,20 @@ struct HomeArt {
     var exposure: Double = 1
     var source: ArtworkSource?
 
-    var hasUserPoster: Bool { source == .user }
+    private var hasUserPoster: Bool { source == .user }
+
+    /// Locked means a poster the user chose or a hand match (0.7.0): either one makes 恢复自动海报 available.
+    func isLocked(_ title: HomeTitle) -> Bool { hasUserPoster || title.isUserLocked }
+
+    /// The groups of a tile's menu (wall tile, hero poster and hero strip, both the context menu and the menu key).
+    func menuGroups(for title: HomeTitle, canAddToSeries: Bool) -> [[HomeTitleAction]] {
+        HomeTitleAction.groups(for: title, isLocked: isLocked(title), canAddToSeries: canAddToSeries)
+    }
+
+    @MainActor
+    func menuGroups(for title: HomeTitle, home: FlayerHomeService) -> [[HomeTitleAction]] {
+        menuGroups(for: title, canAddToSeries: HomeTitleActions.canAddToSeries(title, home: home))
+    }
 
     /// What a view shows in its first frame for `title`: the poster when it is already in the memory cache (then there is no
     /// placeholder and no fade), otherwise nothing, and the placeholder stands until the picture has been read or made.

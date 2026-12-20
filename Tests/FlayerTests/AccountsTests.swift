@@ -238,10 +238,11 @@ struct AccountsFlowTests {
 
     @Test func theAccountsPageSitsAfterLiveAndEveryPaneIsStillThere() {
         let pages = FlayerSettingsPage.all
-        #expect(pages.count == FlayerSettingsPane.allCases.count + 1)
+        #expect(pages.count == FlayerSettingsPane.allCases.count + 2)  // 账号 and 影视 (this branch)
         for pane in FlayerSettingsPane.allCases { #expect(pages.contains(.pane(pane))) }
         let live = pages.firstIndex(of: .pane(.live))!
         #expect(pages[live + 1] == .accounts)
+        #expect(pages[live + 2] == .vod)
         #expect(FlayerSettingsPage.matching("登录").contains(.accounts))
         #expect(FlayerSettingsPage.matching("youtube google").contains(.accounts))
         #expect(FlayerSettingsPage.matching("  ") == pages)
@@ -254,7 +255,7 @@ struct GoogleBrowserLoginTests {
     private actor Helper: LiveToolRunning {
         private(set) var runs: [[String]] = []
         private(set) var cookieFiles: [String?] = []
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             runs.append(arguments)
             let jar = arguments.firstIndex(of: "--cookies").map { arguments[$0 + 1] }
             cookieFiles.append(jar.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) })

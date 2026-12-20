@@ -125,7 +125,7 @@ public struct OpenAICompatibleConfiguration: Equatable, Sendable {
     /// `keyAccount` is for tests; by default it is the account of the address's origin (`OpenAICompatiblePreferences.keyAccount(forBaseURL:)`),
     /// so that the key stored for one address is never read for another.
     public init(baseURL: String, model: String, keyAccount: String? = nil,
-                timeout: TimeInterval = 30, maximumRetries: Int = 2) throws {
+                timeout: TimeInterval = 90, maximumRetries: Int = 2) throws {
         let endpoint = try OpenAICompatibleEndpoint(baseURL: baseURL, keyAccount: keyAccount, timeout: timeout)
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidModelName(name) else { throw SubtitleTranslationError.openAI(.missingModel) }
@@ -265,6 +265,7 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     private let ownsSession: Bool
     private let sleeper: Sleeper
     public let batchLimits: SubtitleBatchLimits?
+    public let maximumConcurrentBatches = 2
 
     public init(configuration: OpenAICompatibleConfiguration,
                 credentials: any TranslationCredentialStoring = TranslationCredentialStore(),
@@ -355,7 +356,7 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     private static func listModels(endpoint: OpenAICompatibleEndpoint, credentials: any TranslationCredentialStoring,
                                    session: URLSession) async throws -> OpenAICompatibleModelListing {
         do {
-            let (request, key) = try Self.request(to: endpoint.modelsURL, method: "GET", endpoint: endpoint, credentials: credentials)
+            let (request, key) = try await Self.request(to: endpoint.modelsURL, method: "GET", endpoint: endpoint, credentials: credentials)
             let (data, http) = try await send(request, using: session, ignoringBodyFor: unsupportedListingStatuses)
             if unsupportedListingStatuses.contains(http.statusCode) { return .unsupported }
             guard (200..<300).contains(http.statusCode) else { throw failure(status: http.statusCode, headers: http, body: data, key: key) }
@@ -407,7 +408,7 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     // MARK: One request
 
     private func perform(_ lines: [String], before: [String], after: [String], source: String, target: String) async throws -> [String] {
-        let (baseRequest, key) = try Self.request(to: configuration.requestURL, method: "POST", endpoint: configuration.endpoint, credentials: credentials)
+        let (baseRequest, key) = try await Self.request(to: configuration.requestURL, method: "POST", endpoint: configuration.endpoint, credentials: credentials)
         var request = baseRequest
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = ChatRequest(model: configuration.model, messages: Self.messages(lines: lines, before: before, after: after, source: source, target: target),
@@ -424,14 +425,14 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     }
 
     private static func request(to url: URL, method: String, endpoint: OpenAICompatibleEndpoint,
-                                credentials: any TranslationCredentialStoring) throws -> (URLRequest, String?) {
+                                credentials: any TranslationCredentialStoring) async throws -> (URLRequest, String?) {
         try Task.checkCancellation()
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: endpoint.timeout)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         // Read only the key for this endpoint, at the time of the request.
-        guard let key = try credentials.token(for: endpoint.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let key = try await credentials.tokenForRequest(endpoint.keyAccount)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !key.isEmpty else { return (request, nil) }
         guard !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw OpenAICompatibleFailure.authentication
@@ -444,40 +445,14 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
     /// body) is cut off when the count reaches it, so that a misbehaving server cannot fill memory before a size check. An answer
     /// that declares or reaches more than the limit is not an answer; an error body is simply read no further.
     private static func send(_ request: URLRequest, using session: URLSession, ignoringBodyFor statuses: Set<Int> = []) async throws -> (Data, HTTPURLResponse) {
-        let bytes: URLSession.AsyncBytes, response: URLResponse
-        do { (bytes, response) = try await session.bytes(for: request, delegate: TranslationNoRedirectDelegate()) }
+        let body = SubtitleHTTPBody(maximum: Self.maximumResponseBytes, errorBytes: Self.maximumErrorBytes, ignore: statuses)
+        do { return try await body.read(request, using: session) }
+        catch SubtitleHTTPBody.Failure.tooLarge(let status) { throw OpenAICompatibleFailure.unrecognized(status: status) }
+        catch SubtitleHTTPBody.Failure.invalidResponse { throw OpenAICompatibleFailure.unrecognized(status: nil) }
         catch let error as URLError {
             if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
             throw OpenAICompatibleFailure.unreachable
         }
-        guard let http = response as? HTTPURLResponse else { throw OpenAICompatibleFailure.unrecognized(status: nil) }
-        if statuses.contains(http.statusCode) {
-            bytes.task.cancel()
-            try Task.checkCancellation()
-            return (Data(), http)
-        }
-        let succeeded = (200..<300).contains(http.statusCode)
-        let limit = succeeded ? Self.maximumResponseBytes : Self.maximumErrorBytes
-        if succeeded, http.expectedContentLength > Int64(limit) {
-            bytes.task.cancel()
-            throw OpenAICompatibleFailure.unrecognized(status: http.statusCode)
-        }
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                if data.count >= limit {
-                    bytes.task.cancel()
-                    if succeeded { throw OpenAICompatibleFailure.unrecognized(status: http.statusCode) }
-                    break
-                }
-                data.append(byte)
-            }
-        } catch let error as URLError {
-            if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
-            throw OpenAICompatibleFailure.unreachable
-        }
-        try Task.checkCancellation()
-        return (data, http)
     }
 
     // MARK: Errors
@@ -501,8 +476,7 @@ public final class OpenAICompatibleSubtitleTranslator: SubtitleBatchTranslating 
         case 404: return .modelNotFound
         case 429:
             if quotaWording { return .insufficientQuota }
-            let seconds = headers.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-            return .rateLimited(retryAfter: seconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil })
+            return .rateLimited(retryAfter: SubtitleHTTPBody.retryAfter(headers.value(forHTTPHeaderField: "Retry-After")))
         case 400 where quotaWording: return .insufficientQuota
         default: return .unrecognized(status: status, reason: fields.message.flatMap { OpenAICompatibleServerReason.sanitize($0, key: key) })
         }

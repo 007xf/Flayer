@@ -72,14 +72,19 @@ public enum PlaybackRecordingState: Equatable, Sendable {
     private var frameTaskID: UUID?
     private var cleanupTaskID: UUID?
     private var exportTask: Task<URL, Error>?
+    // A packet finalizer owns the file. Reusing mpv must wait for stream close, not for ffprobe or publication.
+    private var packetClose: Task<Void, Error>?
     private var frameTask: Task<[URL], Error>?
     private var cleanupTask: Task<Void, Never>?
     private var job = UUID()
     private var starting = false
+    /// Test barrier after mpv has relinquished the packet file; absent in normal playback.
+    var didClosePacketStream: (@MainActor (URL) async -> Void)?
     public init(owner: PlaybackCoordinator) { self.owner = owner }
     public var supportsRenderedSnapshot: Bool { owner?.model.engine == .mpv && owner?.configuration.softwareRendering == false }
     public var hasActiveJobs: Bool { starting || recording != nil || exportTask != nil || frameTask != nil }
     public var isRecording: Bool { state == .recording }
+    var isFinishingPackets: Bool { packetClose != nil && state == .exporting }
 
     public func snapshot(_ request: PlaybackSnapshotRequest) async throws -> URL {
         guard let owner, owner.model.capabilities.canSnapshot else { throw failure(FL("当前媒体没有可截图的视频画面")) }
@@ -132,6 +137,7 @@ public enum PlaybackRecordingState: Equatable, Sendable {
 
     public func startRecording(_ request: PlaybackRecordingRequest) async throws {
         guard !starting else { throw failure(FL("正在启动录制")) }
+        guard recording == nil, exportTask == nil else { throw failure(FL("请先结束当前录制并打开媒体")) }
         starting = true
         defer { starting = false }
         let startJob = UUID(); job = startJob
@@ -177,10 +183,12 @@ public enum PlaybackRecordingState: Equatable, Sendable {
         recording = nil; state = .exporting
         let id = UUID(); job = id
         let end = owner.model.position
+        let close = record.core.map { core in Task<Void, Error> { try await core.setProperty("stream-record", string: "") } }
+        packetClose = close
         let task = Task { @MainActor () throws -> URL in
-            defer { try? FileManager.default.removeItem(at: record.directory) }
-            if let core = record.core {
-                try await core.setProperty("stream-record", string: "")
+            if let close {
+                try await close.value
+                if let didClose = self.didClosePacketStream { await didClose(record.staging) }
             } else {
                 guard owner.generation == record.generation, end.isFinite, end > record.position + 0.04, end - record.position <= 21600 else {
                     throw self.failure(FL("录制区间无效；定位或切换媒体会取消当前录制"))
@@ -205,21 +213,34 @@ public enum PlaybackRecordingState: Equatable, Sendable {
             return record.request.destination
         }
         exportTask = task; exportTaskID = id
-        defer { if exportTaskID == id { exportTask = nil; exportTaskID = nil } }
+        defer { if exportTaskID == id { exportTask = nil; exportTaskID = nil; packetClose = nil } }
         do {
-            let output = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+            // A player command can be torn down on close or quit. Only an explicit recording cancel
+            // should discard already captured packets. Interval encodes still belong to playback.
+            let output = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: {
+                if close == nil { task.cancel() }
+            })
+            try? FileManager.default.removeItem(at: record.directory)
             if job == id { state = .saved(output); progress = 1 }
             return output
         } catch {
-            if job == id { state = error is CancellationError ? .cancelled : .failed(error.localizedDescription) }
-            throw error
+            var reported = error
+            if close != nil, !task.isCancelled, FileManager.default.fileExists(atPath: record.staging.path) {
+                let relative = record.directory.lastPathComponent + "/" + record.staging.lastPathComponent
+                let notice = FL("录制未能完成，已在所选文件夹中保留暂存文件：") + "\n" + relative
+                reported = failure([(error as? FlayerError)?.message, notice].compactMap { $0 }.joined(separator: "\n"))
+            } else { try? FileManager.default.removeItem(at: record.directory) }
+            if job == id { state = reported is CancellationError ? .cancelled : .failed(reported.localizedDescription) }
+            throw reported
         }
     }
 
     /// Called synchronously before seek, close, engine/track changes. Cleanup is awaited before the next open/record.
     public func invalidate() {
-        exportTask?.cancel(); frameTask?.cancel()
+        frameTask?.cancel()
         avCapture.clearSnapshotOutput(from: owner?.avEngine.player.currentItem)
+        guard packetClose == nil else { return }
+        exportTask?.cancel()
         let previous = cleanupTask, current = recording
         let wasActive = recording != nil || exportTask != nil || frameTask != nil
         recording = nil; job = UUID(); if wasActive { state = .cancelled }
@@ -230,7 +251,18 @@ public enum PlaybackRecordingState: Equatable, Sendable {
             if let current { try? FileManager.default.removeItem(at: current.directory) }
         }
     }
+    func playbackWillChange(waitForSave: Bool = false) async {
+        guard let close = packetClose else { await cancelRecording(); return }
+        let save = exportTask, frames = frameTask
+        invalidate()
+        _ = try? await close.value
+        if waitForSave { _ = try? await save?.value }
+        _ = try? await frames?.value
+        await awaitCleanup()
+    }
+
     public func cancelRecording() async {
+        packetClose = nil
         let oldExport = exportTask, exportID = exportTaskID
         let oldFrames = frameTask, frameID = frameTaskID
         invalidate()

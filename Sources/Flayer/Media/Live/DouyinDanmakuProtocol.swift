@@ -6,12 +6,23 @@ import zlib
 /// Field reference: ymstar/dyhub src/proto/douyin.proto.ts (MIT project).
 public enum DouyinDanmakuProtocol {
     public static func decode(_ data: Data, maximumExpandedBytes: Int = 4 * 1024 * 1024) throws -> [FlayerDanmakuItem] {
+        try inspect(data, maximumExpandedBytes: maximumExpandedBytes).items
+    }
+    struct Summary {
+        var payloadTypeMask = 0, nonemptyPayload = 0, envelopes = 0, chats = 0, likes = 0, members = 0, other = 0
+    }
+    static func summarize(_ data: Data) throws -> Summary { try inspect(data).summary }
+    /// The connector consumes counters and items from one bounded inflate/parse of its input.
+    static func inspect(_ data: Data, maximumExpandedBytes: Int = 4 * 1024 * 1024) throws -> (summary: Summary, items: [FlayerDanmakuItem]) {
         let limit = max(1024,min(4 * 1024 * 1024,maximumExpandedBytes))
         guard data.count <= 4 * 1024 * 1024 else { throw invalid }
         let frame = try WebcastProtobuf.fields(data)
-        guard let payload = frame[8]?.first?.bytes else { return [] }
         let type = frame[7]?.first?.text ?? ""
-        guard type == "msg" || type == "push" || type.isEmpty else { return [] }
+        var summary = Summary()
+        summary.payloadTypeMask = type == "msg" ? 1:type == "ack" ? 2:type == "hb" ? 4:8
+        guard let payload = frame[8]?.first?.bytes else { return (summary, []) }
+        summary.nonemptyPayload = payload.isEmpty ? 0:1
+        guard type == "msg" || type == "push" || type.isEmpty else { return (summary, []) }
         var compressed = frame[6]?.first?.text?.lowercased() == "gzip" || payload.starts(with:[0x1F,0x8B])
         for header in frame[5] ?? [] {
             guard let bytes = header.bytes else { continue }
@@ -25,34 +36,6 @@ public enum DouyinDanmakuProtocol {
         for entry in response[1] ?? [] {
             guard let messageBytes = entry.bytes else { continue }
             let message = try WebcastProtobuf.fields(messageBytes)
-            guard message[1]?.first?.text == "WebcastChatMessage", let chatBytes = message[2]?.first?.bytes else { continue }
-            let chat = try WebcastProtobuf.fields(chatBytes)
-            guard let content = chat[3]?.first?.text, !content.isEmpty, content.count <= 2000 else { continue }
-            let common = try chat[1]?.first?.bytes.map(WebcastProtobuf.fields) ?? [:]
-            let id = message[3]?.first?.integer ?? common[2]?.first?.integer
-            let identity = id.map(String.init) ?? LiveNativeUtilities.digest(messageBytes.base64EncodedString())
-            let seconds = common[4]?.first?.integer.map { Double($0) } ?? Date().timeIntervalSince1970
-            output.append(.init(id:"douyin." + identity,text:content,time:seconds > 10_000_000_000 ? seconds / 1000 : seconds))
-        }
-        return output
-    }
-    struct Summary {
-        var payloadTypeMask = 0, nonemptyPayload = 0, envelopes = 0, chats = 0, likes = 0, members = 0, other = 0
-    }
-    /// Numeric-only diagnostics. No raw frame, method string or content escapes.
-    static func summarize(_ data:Data) throws -> Summary {
-        let frame = try WebcastProtobuf.fields(data)
-        let type = frame[7]?.first?.text ?? ""
-        var summary = Summary()
-        summary.payloadTypeMask = type == "msg" ? 1:type == "ack" ? 2:type == "hb" ? 4:8
-        guard let payload = frame[8]?.first?.bytes else { return summary }
-        summary.nonemptyPayload = payload.isEmpty ? 0:1
-        let compressed = frame[6]?.first?.text == "gzip" || payload.starts(with:[0x1F,0x8B])
-        let body = compressed ? try gunzip(payload,limit:4 * 1024 * 1024):payload
-        guard let response = try? WebcastProtobuf.fields(body) else { return summary }
-        for entry in response[1] ?? [] {
-            guard let bytes = entry.bytes else { continue }
-            let message = try WebcastProtobuf.fields(bytes)
             guard let method = message[1]?.first?.text else { continue }
             summary.envelopes += 1
             switch method {
@@ -61,8 +44,16 @@ public enum DouyinDanmakuProtocol {
             case "WebcastMemberMessage": summary.members += 1
             default: summary.other += 1
             }
+            guard method == "WebcastChatMessage", let chatBytes = message[2]?.first?.bytes else { continue }
+            let chat = try WebcastProtobuf.fields(chatBytes)
+            guard let content = chat[3]?.first?.text, !content.isEmpty, content.count <= 2000 else { continue }
+            let common = try chat[1]?.first?.bytes.map(WebcastProtobuf.fields) ?? [:]
+            let id = message[3]?.first?.integer ?? common[2]?.first?.integer
+            let identity = id.map(String.init) ?? LiveNativeUtilities.digest(messageBytes.base64EncodedString())
+            let seconds = common[4]?.first?.integer.map { Double($0) } ?? Date().timeIntervalSince1970
+            output.append(.init(id:"douyin." + identity,text:content,time:seconds > 10_000_000_000 ? seconds / 1000 : seconds))
         }
-        return summary
+        return (summary, output)
     }
     private static func gunzip(_ data: Data, limit: Int) throws -> Data {
         var stream = z_stream()

@@ -38,8 +38,8 @@ struct HomeLibraryRig {
     let root: URL
     let library: MediaLibrary
 
-    init(label: String = "home") throws {
-        root = try ArtworkTestSupport.scratchFolder(label)
+    init(label: String = "home", reopeningFixtureRoot: URL? = nil) throws {
+        root = try reopeningFixtureRoot ?? ArtworkTestSupport.scratchFolder(label)
         library = MediaLibrary(databaseURL: root.appendingPathComponent("library.sqlite"))
     }
 

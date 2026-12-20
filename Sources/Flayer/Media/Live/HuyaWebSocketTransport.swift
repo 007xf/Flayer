@@ -5,6 +5,9 @@ import Network
 /// compression. Huya sends application-level Tars bytes; URLSession's negotiated
 /// per-message compression is not required to read them.
 final class HuyaWebSocketTransport: @unchecked Sendable {
+    private static let host = "wsapi.huya.com"
+    // Query the HTTPS proxy policy for the TLS WebSocket origin; no PAC fetch or socket open here.
+    static let proxyLookupURL = URL(string: "https://" + host + "/")!
     private let connection: NWConnection
     private let queue = DispatchQueue(label:"Flayer.Huya.WebSocket")
     init() {
@@ -14,13 +17,13 @@ final class HuyaWebSocketTransport: @unchecked Sendable {
         websocket.setAdditionalHeaders([("Origin","https://www.huya.com"),("User-Agent",LiveNativeUtilities.browserUserAgent)])
         let parameters = NWParameters(tls:NWProtocolTLS.Options(),tcp:NWProtocolTCP.Options())
         parameters.defaultProtocolStack.applicationProtocols.insert(websocket,at:0)
-        connection = NWConnection(host:"wsapi.huya.com",port:443,using:parameters)
+        connection = NWConnection(host:NWEndpoint.Host(Self.host),port:443,using:parameters)
     }
     func open() async throws {
         let gate = HuyaConnectionGate()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
-                gate.continuation = continuation
+                guard gate.install(continuation) else { return }
                 connection.stateUpdateHandler = { state in
                     switch state {
                     case .ready: gate.finish(nil)
@@ -34,7 +37,7 @@ final class HuyaWebSocketTransport: @unchecked Sendable {
                     if gate.finish(NativeLiveError(.network,FL("虎牙弹幕连接超时"))) { self?.connection.cancel() }
                 }
             }
-        } onCancel: { self.connection.cancel() }
+        } onCancel: { gate.finish(CancellationError()); self.connection.cancel() }
     }
     func send(_ data:Data) async throws {
         try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
@@ -68,13 +71,21 @@ final class HuyaWebSocketTransport: @unchecked Sendable {
         return false
     }
 }
-private final class HuyaConnectionGate: @unchecked Sendable {
-    let lock = NSLock()
-    var continuation: CheckedContinuation<Void,Error>?
-    @discardableResult func finish(_ error:Error?) -> Bool {
-        lock.lock(); let value = continuation; continuation = nil; lock.unlock()
-        guard let value else { return false }
-        if let error { value.resume(throwing:error) } else { value.resume() }
-        return true
+/// Cancellation may arrive before a NWConnection installs its continuation.
+final class HuyaConnectionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var result: Result<Void, Error>?
+    func install(_ value: CheckedContinuation<Void, Error>) -> Bool {
+        lock.lock()
+        if let result { lock.unlock(); value.resume(with: result); return false }
+        continuation = value; lock.unlock(); return true
+    }
+    @discardableResult func finish(_ error: Error?) -> Bool {
+        lock.lock()
+        guard result == nil else { lock.unlock(); return false }
+        let done: Result<Void, Error> = error.map { .failure($0) } ?? .success(())
+        result = done; let value = continuation; continuation = nil; lock.unlock()
+        value?.resume(with: done); return true
     }
 }

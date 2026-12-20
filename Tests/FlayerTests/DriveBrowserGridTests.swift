@@ -22,7 +22,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
 }
 
 @MainActor private func yieldUntil(_ condition: () -> Bool) async throws {
-    for _ in 0..<3_000 { if condition() { return }; await Task.yield() }
+    if await wait(until: condition) { return }
     throw MPVBackendError.timedOut
 }
 

@@ -9,6 +9,7 @@ import Translation
 /// Only the account identifier belongs in app settings. The token belongs in Keychain.
 public protocol TranslationCredentialStoring {
     func token(for account: String) throws -> String?
+    func tokenForRequest(_ account: String) async throws -> String?
     func hasToken(for account: String) -> Bool
     func setToken(_ token: String?, for account: String) throws
     func isAccessDenied(for account: String) -> Bool
@@ -16,6 +17,7 @@ public protocol TranslationCredentialStoring {
 }
 
 public extension TranslationCredentialStoring {
+    func tokenForRequest(_ account: String) async throws -> String? { try token(for: account) }
     func hasToken(for account: String) -> Bool { (try? token(for: account)) != nil }
     func isAccessDenied(for account: String) -> Bool { false }
     func retryAfterDenial(account: String) {}
@@ -70,6 +72,13 @@ public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable
         }
     }
 
+    public func tokenForRequest(_ account: String) async throws -> String? {
+        try Task.checkCancellation()
+        let value: String? = try await withCheckedThrowingContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async { c.resume(with: Result { try self.token(for: account) }) }
+        }
+        try Task.checkCancellation(); return value
+    }
     public func hasToken(for account: String) -> Bool {
         entry(for: account).hasToken { backend.readAttributes(service: service, account: account) }
     }
@@ -98,6 +107,7 @@ public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable
         private var activeRead: Read?
         private var cachedToken: TokenResult?
         private var presence: Bool?
+        private var probing = false, writing = false
         private var waiters = 0
         /// Test hook: called under the lock with the number of callers now waiting on the in-flight read.
         var waiterObserver: (@Sendable (Int) -> Void)?
@@ -109,6 +119,7 @@ public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable
         func token(read: () -> Result<String?, SubtitleTranslationError>) throws -> String? {
             condition.lock()
             defer { condition.unlock() }
+            while writing { condition.wait() }
             if let activeRead {
                 // This flight's result still belongs to its waiters even when a transient
                 // error leaves the cache empty for the next caller.
@@ -144,9 +155,15 @@ public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable
         func hasToken(readAttributes: () -> OSStatus) -> Bool {
             condition.lock()
             defer { condition.unlock() }
+            while writing || probing { condition.wait() }
             if let presence { return presence }
             if case .failure? = cachedToken { return false }
-            switch readAttributes() {
+            probing = true; condition.unlock()
+            let status = readAttributes()
+            condition.lock(); probing = false; condition.broadcast()
+            if let presence { return presence }
+            if case .failure? = cachedToken { return false }
+            switch status {
             case errSecSuccess:
                 presence = true
                 return true
@@ -177,8 +194,10 @@ public struct TranslationCredentialStore: TranslationCredentialStoring, Sendable
         func setToken(_ token: String?, write: () -> OSStatus) throws {
             condition.lock()
             defer { condition.unlock() }
-            while activeRead != nil { condition.wait() }
+            while activeRead != nil || probing || writing { condition.wait() }
+            writing = true; condition.unlock()
             let status = write()
+            condition.lock(); writing = false; condition.broadcast()
             guard status == errSecSuccess || (token == nil && status == errSecItemNotFound) else {
                 cachedToken = nil
                 presence = nil
@@ -319,6 +338,8 @@ public final class DeepLXSubtitleTranslator: SubtitleTextTranslating {
     private let configuration: DeepLXConfiguration
     private let credentials: any TranslationCredentialStoring
     private let session: URLSession
+    private let ownsSession: Bool
+    deinit { if ownsSession { session.finishTasksAndInvalidate() } }
     private let maximumResponseBytes = 1024 * 1024
 
     public init(configuration: DeepLXConfiguration,
@@ -331,13 +352,14 @@ public final class DeepLXSubtitleTranslator: SubtitleTextTranslating {
             throw FlayerError(category: .translationAuth, message: FL("翻译凭证格式无效，请重新输入。"), recoveries: [.openSettings(.translation)])
         }
         self.configuration = configuration; self.credentials = credentials
+        ownsSession = session == nil
         if let session { self.session = session }
         else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = configuration.timeout
             config.timeoutIntervalForResource = configuration.timeout
             config.httpCookieStorage = nil
-            config.urlCache = nil
+            config.urlCache = nil; config.urlCredentialStorage = nil; config.httpShouldSetCookies = false
             self.session = URLSession(configuration: config, delegate: TranslationNoRedirectDelegate(), delegateQueue: nil)
         }
     }
@@ -362,29 +384,24 @@ public final class DeepLXSubtitleTranslator: SubtitleTextTranslating {
         request.timeoutInterval = configuration.timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let account = configuration.tokenAccount, let token = try credentials.token(for: account), !token.isEmpty {
+        if let account = configuration.tokenAccount, let token = try await credentials.tokenForRequest(account), !token.isEmpty {
             guard !token.contains("\r"), !token.contains("\n") else { throw SubtitleTranslationError.invalidResponse }
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONEncoder().encode(DeepLXRequest(text: text, source_lang: Self.languageCode(sourceLanguage), target_lang: Self.languageCode(targetLanguage)))
         for attempt in 0...configuration.maximumRetries {
             try Task.checkCancellation()
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw SubtitleTranslationError.invalidResponse }
+            let data: Data, http: HTTPURLResponse
+            do { (data, http) = try await SubtitleHTTPBody(maximum: maximumResponseBytes).read(request, using: session) }
+            catch SubtitleHTTPBody.Failure.tooLarge { throw SubtitleTranslationError.responseTooLarge }
+            catch SubtitleHTTPBody.Failure.invalidResponse { throw SubtitleTranslationError.invalidResponse }
             guard (200..<300).contains(http.statusCode) else {
                 if [429, 503].contains(http.statusCode), attempt < configuration.maximumRetries {
-                    let backoff = min(5, max(0.1, Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? (0.5 * pow(2, Double(attempt)))))
+                    let backoff = min(5, max(0.1, SubtitleHTTPBody.retryAfter(http.value(forHTTPHeaderField: "Retry-After")) ?? (0.5 * pow(2, Double(attempt)))))
                     try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
                     continue
                 }
                 throw SubtitleTranslationError.http(http.statusCode)
-            }
-            if response.expectedContentLength > Int64(maximumResponseBytes) { throw SubtitleTranslationError.responseTooLarge }
-            var data = Data()
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                guard data.count < maximumResponseBytes else { throw SubtitleTranslationError.responseTooLarge }
-                data.append(byte)
             }
             try Task.checkCancellation()
             guard let result = try? JSONDecoder().decode(DeepLXResponse.self, from: data), result.code == 200,

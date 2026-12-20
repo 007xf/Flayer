@@ -40,6 +40,8 @@ struct SharedNetworkPrimitiveTests {
         #expect(!BoundedHTTPTransfer.allows(.sameOrigin(maximum: 5), from: a, to: URL(string: "https://media.example/b"), count: 0))
         #expect(!BoundedHTTPTransfer.allows(.sameOrigin(maximum: 5), from: a, to: URL(string: "http://media.example:8920/b"), count: 0))
         #expect(!BoundedHTTPTransfer.allows(.sameOrigin(maximum: 5), from: a, to: URL(string: "https://media.example:8920/b"), count: 5))
+        #expect(BoundedHTTPTransfer.allows(.sameOrigin(maximum: 1), from: URL(string: "https://media.example/a"), to: URL(string: "https://media.example:443/b"), count: 0))
+        #expect(!BoundedHTTPTransfer.allows(.sameOrigin(maximum: 1), from: URL(string: "https://media.example/a"), to: URL(string: "https://guest@media.example/b"), count: 0))
         let hosts = BoundedHTTPTransfer.RedirectPolicy.httpsHosts(["objects.githubusercontent.com"], maximum: 3)
         #expect(BoundedHTTPTransfer.allows(hosts, from: a, to: URL(string: "https://objects.githubusercontent.com/x"), count: 2))
         #expect(!BoundedHTTPTransfer.allows(hosts, from: a, to: URL(string: "http://objects.githubusercontent.com/x"), count: 0))
@@ -81,6 +83,23 @@ struct SharedNetworkPrimitiveTests {
         TransferFixtureProtocol.reset { _ in (404, [Data("missing".utf8)]) }
         let missing = try await BoundedHTTPTransfer(configuration: config, maximumBytes: 100_000).run(request)
         #expect(missing.http.statusCode == 404 && missing.data.isEmpty)
+        _ = try await BoundedHTTPTransfer(configuration: config, maximumBytes: 100_000, destination: capped).run(request)
+        #expect(!FileManager.default.fileExists(atPath: capped.path))
+        _ = try await BoundedHTTPTransfer(configuration: config, maximumBytes: 100_000, destination: file).run(request)
+        #expect(try Data(contentsOf: file) == body)
+
+    }
+
+    @Test func cloudStatusOnlyAndBoundedErrorPrefixStillWorkWithFileLifetimeFixes() async throws {
+        let config = BoundedHTTPTransfer.hardenedConfiguration(timeout: 5)
+        config.protocolClasses = [TransferFixtureProtocol.self]
+        let request = URLRequest(url: URL(string: "https://fixture.invalid/cloud")!)
+        TransferFixtureProtocol.reset { _ in (429, [Data("server diagnostic".utf8)]) }
+        let error = try await BoundedHTTPTransfer(configuration: config, maximumBytes: 32, errorBodyLimit: 6).run(request)
+        #expect(error.http.statusCode == 429 && error.data == Data("server".utf8) && error.byteCount == 6 && error.sha256.isEmpty)
+        TransferFixtureProtocol.reset { _ in (200, [Data("ignored".utf8)]) }
+        let status = try await BoundedHTTPTransfer(configuration: config, maximumBytes: 1, discardBodyForStatuses: [200]).run(request)
+        #expect(status.http.statusCode == 200 && status.byteCount == 0 && status.data.isEmpty)
     }
 
     private static func shasum(_ data: Data) async throws -> String {

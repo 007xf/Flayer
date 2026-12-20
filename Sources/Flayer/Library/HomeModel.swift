@@ -19,6 +19,12 @@ public enum HomeRules {
         return duration <= 0 || position < duration - endMargin
     }
 
+    /// The single watched predicate shared by Home, detail headers, file/episode rows, and drive items (070-decision §6).
+    /// A re-watched item with a resumable position is in progress, never watched.
+    public static func isWatched(watched: Bool, position: Double, duration: Double) -> Bool {
+        watched && !isResumable(position: position, duration: duration)
+    }
+
     /// The wall is "few" when it would fill at most half a row of `columns` tiles. The design mock-up shows three tiles
     /// at six columns in this state, so exactly half counts. An empty wall is few as well.
     public static func isFewTitles(wallCount: Int, columns: Int) -> Bool {
@@ -52,6 +58,8 @@ public enum HomeCaption: Equatable, Sendable {
     case seriesFilm(title: String)
     /// A series that is finished: how many episodes were played.
     case episodeCount(Int)
+    /// A film collection tile: how many distinct owned parts belong to it (`合集 · N 部`, 070-decision §5, UI spec §6).
+    case collection(count: Int)
 
     public var text: String {
         switch self {
@@ -88,12 +96,14 @@ public enum HomeCaption: Equatable, Sendable {
             if cleaned.hasPrefix(base) { return cleaned }
             return base + " · " + cleaned
         case .episodeCount(let count): return count == 1 ? FL("1 集") : FL("\(count) 集")
+        case .collection(let count): return FL("合集 · \(count) 部")
         }
     }
 }
 
-/// A film attached to a Home series (automatically by folder/title rules or manually via `media_placement`).
-/// Stored separately from `HomeTitle.items` / `memberKeys` / `artworkItems` so the series key, poster, and TMDB lookup stay episode-only.
+/// A film attached to a Home series (automatically by folder/title rules or manually via `media_placement`),
+/// or one owned distinct part of a Home film collection (070-decision §5).
+/// Stored separately from `HomeTitle.items` / `memberKeys` / `artworkItems` so the tile key, poster, and TMDB lookup stay clean.
 public struct HomeMemberFilm: Equatable, Sendable, Identifiable {
     public var title: HomeTitle
     public var isManual: Bool
@@ -101,13 +111,20 @@ public struct HomeMemberFilm: Equatable, Sendable, Identifiable {
     public var matchedTitle: String?
     /// Explicit matched year from `artwork.matched_year` when present; nil avoids leaking a filename-parsed year.
     public var matchedYear: Int?
+    /// Release date from `film_collection_member` (YYYY-MM-DD), used to order collection parts without network calls.
+    public var releaseDate: String?
+    /// TMDB movie ID from `film_collection_member` (used on collection detail pages even when `artwork` is trimmed or user-imaged).
+    public var tmdbMovieID: String?
     public var id: String { title.key }
 
-    public init(title: HomeTitle, isManual: Bool = false, matchedTitle: String? = nil, matchedYear: Int? = nil) {
+    public init(title: HomeTitle, isManual: Bool = false, matchedTitle: String? = nil, matchedYear: Int? = nil,
+                releaseDate: String? = nil, tmdbMovieID: String? = nil) {
         self.title = title
         self.isManual = isManual
         self.matchedTitle = matchedTitle
         self.matchedYear = matchedYear
+        self.releaseDate = releaseDate
+        self.tmdbMovieID = tmdbMovieID
     }
 }
 
@@ -122,8 +139,11 @@ public struct HomeItem: Equatable, Sendable, Identifiable {
     public var resumePosition: Double
     public var watched: Bool
     public var lastPlayed: Date
+    /// Original pre-fold key of this item (empty for legacy call sites). Used to order the display key's own files first for poster runs.
+    public var sourceKey: String = ""
 
     public var isResumable: Bool { HomeRules.isResumable(position: resumePosition, duration: duration) }
+    public var isWatched: Bool { HomeRules.isWatched(watched: watched, position: resumePosition, duration: duration) }
 }
 
 public enum HomeTitleKind: Equatable, Sendable {
@@ -161,38 +181,100 @@ public struct HomeTitle: Equatable, Sendable, Identifiable {
     public var memberFilms: [HomeMemberFilm] = []
     /// Non-nil when `resumeItem` belongs to one of `memberFilms` (resumed more recently than any resumable episode).
     public var resumesMemberFilmKey: String? = nil
+    /// True when the tile or split unit is locked by the user (user-chosen image, hand match, or locked unit decision).
+    /// A tile folded from several keys by online entry (decision 4) is locked when any online-folded member is, so restore on it
+    /// reaches `key` and every key in `onlineFoldedMemberKeys` (`FlayerHomeService.restoreAutomaticPoster` does).
+    public var isUserLocked: Bool = false
+    /// Additional keys absorbed by Pass 3 (online-entry fold, decision 4) — distinct from Pass 1 year-less and A2 alias keys in `memberKeys`.
+    public var onlineFoldedMemberKeys: [String] = []
+    /// Keys absorbed by Pass 2 (A2 numeric-unit season aliases) — kept out of `artworkItems` so tile-wide locks never erase their alias season mapping.
+    public var aliasMemberKeys: [String] = []
+    /// All keys belonging to groups absorbed by Pass 3 (including their own Pass 1 year-less and Pass 2 alias members),
+    /// kept out of `artworkItems` so the winner's poster runs never rewrite absorbed keys' `media_identity.series_key` (N3).
+    public var absorbedFoldedKeys: [String] = []
+    /// True when this tile folds two or more distinct owned films of one TMDB movie collection (070-decision §5).
+    /// `key` stays a real part's key (never synthetic) and `kind` stays `.film`.
+    public var isCollection: Bool = false
+    /// TMDB collection ID (set on collection tiles and on standalone-opted-out films that belong to a collection).
+    public var collectionID: String? = nil
+    /// Localized collection name (set on collection tiles and on standalone-opted-out films that belong to a collection).
+    public var collectionName: String? = nil
+    /// Number of distinct owned films folded into this collection tile (0 when not a collection).
+    public var collectionPartCount: Int = 0
+    /// Display title of the part that `继续播放` targets on a collection tile (for hero / 接着看 meta line `合集 · <part>`).
+    public var collectionTargetPartTitle: String? = nil
+    /// True when this film tile has an explicit `.standalone` `media_placement` keeping it out of folds.
+    public var hasStandalonePlacement: Bool = false
+
+    /// Non-nil when this tile represents a split-off series sub-unit (`K#sN`).
+    public var unitScope: SeriesUnitScope? { SeriesUnitScope.parse(key) }
+    /// True when this tile is a split-off series sub-unit (`K#sN`).
+    public var isSplitUnit: Bool { unitScope != nil }
+    /// True when a plain film tile was kept out of a collection via `.standalone` and may offer `恢复自动判断` (UI spec §6).
+    public var canRestoreCollectionMembership: Bool { !isCollection && hasStandalonePlacement && collectionID != nil }
 
     public var captionText: String { caption.text }
 
     /// "剩余 12 分钟" and the like; nil when there is nothing to say.
     public var remainingText: String? { remainingSeconds.flatMap(HomeRules.remainingText(seconds:)) }
 
-    /// The hero's meta line: the caption, then the time left, joined with " · ".
+    /// The hero's meta line: for a collection tile `合集 · <target part>` plus remaining time; otherwise caption + remaining time.
     public var metaLine: String {
-        [captionText, remainingText ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        if isCollection,
+           let target = collectionTargetPartTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !target.isEmpty {
+            let lead = FL("合集 · \(verbatim: target)")
+            return [lead, remainingText ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        return [captionText, remainingText ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Where "resume" starts: the saved position when the file is resumable, otherwise the start.
     public var resumeStartTime: Double? { resumeItem.isResumable ? resumeItem.resumePosition : nil }
 
     /// The files in the order the poster resolver looks at them (strictly episode-only for series so member films
-    /// never overwrite their own `media_identity.series_key` with the series key).
+    /// never overwrite their own `media_identity.series_key` with the series key). Winner's own files lead, followed by
+    /// the winner's own Pass 1 year-less files (matching 0.6.2 re-keying), while A2 numeric-alias keys and every key of
+    /// a Pass-3 absorbed group stay out so `ArtworkResolver.remember` never corrupts their separate keys (N3).
     public var artworkItems: [ArtworkItem] {
-        let lead: HomeItem
-        if resumesMemberFilmKey != nil {
-            lead = items.first(where: \.isResumable) ?? items[0]
+        let excluded = Set(aliasMemberKeys + onlineFoldedMemberKeys + absorbedFoldedKeys)
+        let own = items.filter { $0.sourceKey.isEmpty || $0.sourceKey == key }
+        let yearLessOthers = items.filter { !$0.sourceKey.isEmpty && $0.sourceKey != key && !excluded.contains($0.sourceKey) }
+        let ordered: [HomeItem]
+        if !own.isEmpty {
+            let lead: HomeItem
+            if resumesMemberFilmKey == nil, resumeItem.sourceKey.isEmpty || resumeItem.sourceKey == key {
+                lead = resumeItem
+            } else {
+                lead = own.first(where: \.isResumable) ?? own[0]
+            }
+            ordered = [lead] + own.filter { $0.id != lead.id } + yearLessOthers
         } else {
-            lead = resumeItem
+            let lead = resumesMemberFilmKey != nil ? (items.first(where: \.isResumable) ?? items[0]) : resumeItem
+            ordered = [lead] + items.filter { $0.id != lead.id }
         }
-        let ordered = [lead] + items.filter { $0.id != lead.id }
         return ordered.prefix(ArtworkIdentifier.maximumItems).map { ArtworkItem(mediaID: $0.id, url: $0.url, libraryTitle: $0.title) }
     }
 
     public var mediaIDs: [Int64] { items.map(\.id) }
-    /// All media ids of the series plus its attached member films (used when removing the whole series tile from Recent).
-    public var allMediaIDsWithFilms: [Int64] { items.map(\.id) + memberFilms.flatMap { $0.title.mediaIDs } }
-    /// All artwork keys of the series plus its attached member films.
-    public var allMemberKeysWithFilms: [String] { memberKeys + memberFilms.flatMap { $0.title.memberKeys } }
+    /// All distinct media ids of the title plus its attached member films / collection parts (used when removing the whole tile from Recent).
+    public var allMediaIDsWithFilms: [Int64] {
+        var seen = Set<Int64>()
+        var result: [Int64] = []
+        for id in items.map(\.id) + memberFilms.flatMap({ $0.title.mediaIDs }) where seen.insert(id).inserted {
+            result.append(id)
+        }
+        return result
+    }
+    /// All distinct artwork keys of the title plus its attached member films / collection parts.
+    public var allMemberKeysWithFilms: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for key in memberKeys + memberFilms.flatMap({ $0.title.memberKeys }) where seen.insert(key).inserted {
+            result.append(key)
+        }
+        return result
+    }
 }
 
 // MARK: - Model
@@ -269,11 +351,34 @@ public struct HomeModelBuilder: Sendable {
         var contentFacts: PosterContentFacts? = nil
         /// Anchor series key when an A2 numeric unit (`2/`, `II/`) resolved to season N of the anchor.
         var anchorAliasKey: String? = nil
+        /// Online match provider & id, user lock flag, and effective media kind (for F3 fold and tile lock state).
+        var provider: String = ""
+        var providerID: String = ""
+        var userLocked: Bool = false
+        var effectiveMedia: TMDBMediaType? = nil
+        /// Pass-3 online-entry fold evidence (N2): active `.online` artwork, or `artwork.fold_entry` on a `.user` row.
+        var canFoldByOnlineEntry: Bool = false
+        var foldProvider: String = ""
+        var foldProviderID: String = ""
+        var foldMedia: TMDBMediaType? = nil
+        var foldMatchedTitle: String? = nil
+        /// Whether this item counts as user-locked for Pass-3 winner selection (preserves pre-image lock state on `.user` rows with valid `fold_entry`).
+        var foldWinnerLocked: Bool = false
+        /// Non-nil when this item was split out of `splitAnchorKey` via `series_unit_decision`.
+        var splitAnchorKey: String? = nil
+        /// Original pre-fold key of this item (preserved across `merged` folds).
+        var sourceKey: String = ""
     }
 
     private struct Group {
         var key: String
         var members: [String]
+        /// Keys absorbed specifically by Pass 3 (online-entry fold, decision 4); excludes Pass 1 year-less and A2 alias keys.
+        var onlineFoldedMembers: [String] = []
+        /// Keys absorbed by Pass 2 (A2 numeric-unit season aliases).
+        var aliasMembers: [String] = []
+        /// Every key carried by groups absorbed in Pass 3 (own key + their year-less/alias/online members), excluded from winner's `artworkItems` (N3).
+        var absorbedFoldedKeys: [String] = []
         var items: [Prepared]
         var isSeries: Bool { items.contains { $0.isSeries } }
     }
@@ -294,6 +399,7 @@ public struct HomeModelBuilder: Sendable {
                 } else {
                     item.key += Self.filmKeySuffix
                 }
+                item.sourceKey = item.key
             }
             if let at = index[item.key] {
                 groups[at].items.append(item)
@@ -303,7 +409,8 @@ public struct HomeModelBuilder: Sendable {
             }
         }
         let mergedGroups = Self.merged(groups)
-        var titles = Self.foldMemberFilms(from: mergedGroups)
+        let afterSeriesFilms = Self.foldMemberFilms(from: mergedGroups)
+        var titles = Self.foldFilmCollections(from: afterSeriesFilms)
         titles.sort { $0.lastPlayed > $1.lastPlayed }
         if titles.count > Self.maximumTitles { titles = Array(titles.prefix(Self.maximumTitles)) }
         let unfinished = titles.filter(\.isUnfinished)
@@ -323,8 +430,9 @@ public struct HomeModelBuilder: Sendable {
               MediaPersistence.resumeSource(MediaSource(url: row.url, kind: .url))?.url == row.url ||
                 MediaPersistence.canonicalWebVideoURL(row.url) == row.url else { return nil }
         let title = row.libraryTitle.isEmpty ? row.url.lastPathComponent : row.libraryTitle
-        return Prepared(row: row, key: "network-\(row.mediaID)", title: title, year: nil, season: nil,
-                        episode: nil, isSeries: false, rawKind: .unknown, guess: .unknown)
+        let netKey = "network-\(row.mediaID)"
+        return Prepared(row: row, key: netKey, title: title, year: nil, season: nil,
+                        episode: nil, isSeries: false, rawKind: .unknown, guess: .unknown, sourceKey: netKey)
     }
 
     static let networkKeyPrefix = "network-"
@@ -385,9 +493,24 @@ public struct HomeModelBuilder: Sendable {
         return n
     }
 
+    private static func nonEmpty(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// A hand placement that names another series (the anchor itself or a different unit) beats the split decision: the file is
+    /// that series' episode and reads its own season again, with none of the unit's title, year or poster. A placement that
+    /// names the unit's own key, or none at all, leaves the split in place.
+    private static func placementOverridesSplit(_ row: HomeMediaRow, _ decision: SeriesUnitDecision) -> Bool {
+        guard let role = row.placement?.role, role == .episode || role == .special,
+              let target = nonEmpty(row.placement?.seriesKey) else { return false }
+        return target != decision.unitKey
+    }
+
     private static func prepare(_ row: HomeMediaRow) -> Prepared {
         let fallbackTitle = row.libraryTitle.isEmpty ? row.url.deletingPathExtension().lastPathComponent : row.libraryTitle
-        let parsed = row.url.isFileURL ? MediaTitleParser.parse(url: row.url) : MediaTitleParser.parse(path: row.url.path)
+        let parsed = MediaTitleParser.parse(url: row.url)
         let manualRole = row.placement?.role
         let isFilmUnitRole = row.unitRole == "film"
         let anchorSeason = Self.anchorSeasonNumber(from: row.unitRole)
@@ -396,10 +519,10 @@ public struct HomeModelBuilder: Sendable {
             : nil
         if let identity = row.identity,
            !shouldHealStoredIdentity(storedKey: identity.seriesKey, sourceRaw: identity.source, userLocked: identity.userLocked, parsed: parsed) {
-            let lockedTitle = identity.userLocked ? identity.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let lockedTitle = identity.userLocked ? Self.nonEmpty(identity.matchedTitle) : nil
             let baseTitle = identity.title.isEmpty ? fallbackTitle : identity.title
-            let title = (lockedTitle?.isEmpty == false ? lockedTitle! : baseTitle)
-            let year = (identity.userLocked ? identity.matchedYear : nil) ?? identity.year
+            var title = lockedTitle ?? baseTitle
+            var year = (identity.userLocked ? identity.matchedYear : nil) ?? identity.year
             var key = identity.seriesKey
             if key.isEmpty { key = MediaTitleParser.titleKey(title: baseTitle, year: identity.year) }
             if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: baseTitle) }
@@ -413,10 +536,11 @@ public struct HomeModelBuilder: Sendable {
             let kind: MediaTitleKind = healSpecial ? parsed.kind : (healEpisode && identity.kind == .unknown ? parsed.kind : identity.kind)
             var season = healSpecial ? parsed.season : (healEpisode ? (parsed.season ?? identity.season) : identity.season)
             let episode = healSpecial ? parsed.episode : (healEpisode ? parsed.episode : identity.episode)
-            // D3.1 + N3 + B1 + S3: an identity whose matched media is `.tv` (from `artwork` or `online_match_cache`)
+            // D3.1 + N3 + B1 + S3: an identity whose matched media is `.tv` (from `artwork`, `.user` `fold_entry`, or `online_match_cache`)
             // is a series unless `media_placement` says film/standalone OR the series-page unit resolver explicitly
             // persisted `unit_role == "film"` (which also overrides `.episode` kind for weak-unit single films).
-            let effectiveMedia = identity.contentFacts?.media ?? row.unitContentMedia
+            let userFoldEntry: ArtworkFoldEntry? = (identity.artworkSource == .user) ? identity.foldEntry : nil
+            var effectiveMedia = identity.contentFacts?.media ?? userFoldEntry?.media ?? row.unitContentMedia
             var isSeries = ([.episode, .special, .seriesFolder].contains(kind) || effectiveMedia == .tv) && !isFilmUnitRole
             var isSpecial = kind == .special || season == 0
             var effectiveAlias: String? = nil
@@ -424,6 +548,73 @@ public struct HomeModelBuilder: Sendable {
                 isSeries = true
                 if season == nil { season = anchorSeason }
                 effectiveAlias = anchorAliasKey
+            }
+            var userLocked = identity.userLocked || identity.artworkSource == .user
+            var hasOnlineMatch = identity.artworkSource == .online
+            var matchedTitle = identity.matchedTitle
+            var matchedYear = identity.matchedYear
+            var contentFacts = identity.contentFacts
+            var provider = identity.provider
+            var providerID = identity.providerID
+            var canFoldByOnlineEntry = false
+            var foldProvider = ""
+            var foldProviderID = ""
+            var foldMedia: TMDBMediaType? = nil
+            var foldMatchedTitle: String? = nil
+            var foldWinnerLocked = userLocked
+            if identity.artworkSource == .online, !identity.provider.isEmpty, !identity.providerID.isEmpty {
+                canFoldByOnlineEntry = true
+                foldProvider = identity.provider
+                foldProviderID = identity.providerID
+                foldMedia = effectiveMedia
+                foldMatchedTitle = identity.matchedTitle
+            } else if let foldEntry = userFoldEntry {
+                // N2: `.user` artwork rows carry Pass-3 fold evidence in `artwork.fold_entry` (bound to `artwork.file`).
+                canFoldByOnlineEntry = true
+                foldProvider = foldEntry.provider
+                foldProviderID = foldEntry.providerID
+                foldMedia = foldEntry.media
+                foldMatchedTitle = foldEntry.matchedTitle
+                foldWinnerLocked = foldEntry.wasUserLocked
+            }
+            var splitAnchorKey: String? = nil
+            // Apply sticky unit split decision BEFORE manual placement switch so manual placements keep winning (decision 1).
+            if manualRole != .film && manualRole != .standalone,
+               let decision = row.unitDecision, decision.isSplit, !Self.placementOverridesSplit(row, decision),
+               decision.anchorKey == key, season == decision.season {
+                key = decision.unitKey
+                season = 1
+                isSeries = true
+                isSpecial = false
+                effectiveAlias = nil
+                splitAnchorKey = decision.anchorKey
+                canFoldByOnlineEntry = false
+                foldProvider = ""
+                foldProviderID = ""
+                foldMedia = nil
+                foldMatchedTitle = nil
+                let unitArt = row.unitArtwork
+                let unitMatchedTitle = Self.nonEmpty(unitArt?.matchedTitle) ?? Self.nonEmpty(decision.matchedTitle)
+                let unitMatchedYear = unitArt?.matchedYear ?? decision.matchedYear
+                title = unitMatchedTitle ?? Self.nonEmpty(identity.alternateTitle) ?? baseTitle
+                year = unitMatchedYear
+                userLocked = (unitArt?.userLocked ?? false) || decision.userLocked
+                foldWinnerLocked = userLocked
+                matchedTitle = unitMatchedTitle
+                matchedYear = unitMatchedYear
+                if let unitArt {
+                    hasOnlineMatch = unitArt.artworkSource == .online
+                    provider = unitArt.provider
+                    providerID = unitArt.providerID
+                    contentFacts = unitArt.contentFacts ?? decision.media.map { PosterContentFacts(media: $0, genreIDs: []) }
+                    effectiveMedia = unitArt.contentFacts?.media ?? decision.media
+                } else {
+                    hasOnlineMatch = false
+                    provider = Self.nonEmpty(decision.provider) ?? ""
+                    providerID = Self.nonEmpty(decision.providerID) ?? ""
+                    contentFacts = decision.media.map { PosterContentFacts(media: $0, genreIDs: []) }
+                    effectiveMedia = decision.media
+                }
             }
             if let manualRole {
                 switch manualRole {
@@ -434,18 +625,24 @@ public struct HomeModelBuilder: Sendable {
                     isSeries = true
                     isSpecial = false
                     if season == 0 { season = nil }
-                    if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                    if let target = row.placement?.seriesKey, !target.isEmpty {
+                        key = target
+                        if SeriesUnitScope.parse(target) == nil { splitAnchorKey = nil }
+                    }
                 case .special:
                     isSeries = true
                     isSpecial = true
                     season = 0
-                    if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                    if let target = row.placement?.seriesKey, !target.isEmpty {
+                        key = target
+                        if SeriesUnitScope.parse(target) == nil { splitAnchorKey = nil }
+                    }
                 }
             }
             let useParsedSpecial = healSpecial || isSpecial
             let resolvedGuess: MediaKindGuess = {
                 if identity.guess != .unknown { return identity.guess }
-                if identity.userLocked, let facts = identity.contentFacts {
+                if userLocked, let facts = contentFacts {
                     if facts.genreIDs.contains(16) { return .anime }
                     return facts.media == .movie ? .film : .series
                 }
@@ -458,18 +655,31 @@ public struct HomeModelBuilder: Sendable {
                             episodeTitle: useParsedSpecial ? parsed.episodeTitle : nil,
                             isSpecial: isSpecial,
                             isSeriesMovie: parsed.isSeriesMovie,
-                            hasOnlineMatch: identity.artworkSource == .online,
-                            matchedTitle: identity.matchedTitle,
-                            matchedYear: identity.matchedYear,
-                            contentFacts: identity.contentFacts,
-                            anchorAliasKey: effectiveAlias)
+                            hasOnlineMatch: hasOnlineMatch,
+                            matchedTitle: matchedTitle,
+                            matchedYear: matchedYear,
+                            contentFacts: contentFacts,
+                            anchorAliasKey: effectiveAlias,
+                            provider: provider,
+                            providerID: providerID,
+                            userLocked: userLocked,
+                            effectiveMedia: effectiveMedia,
+                            canFoldByOnlineEntry: canFoldByOnlineEntry,
+                            foldProvider: foldProvider,
+                            foldProviderID: foldProviderID,
+                            foldMedia: foldMedia,
+                            foldMatchedTitle: foldMatchedTitle,
+                            foldWinnerLocked: foldWinnerLocked,
+                            splitAnchorKey: splitAnchorKey,
+                            sourceKey: key)
         }
         let epFallback = parsed.episodeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = parsed.title.isEmpty
+        var title = parsed.title.isEmpty
             ? ((epFallback?.isEmpty == false) ? epFallback! : fallbackTitle)
             : parsed.title
         var key = parsed.titleKey
         if key.isEmpty { key = ArtworkIdentifier.fallbackKey(forTitle: fallbackTitle) }
+        var year = parsed.year
         var season = parsed.season
         var isSeries = ([.episode, .special, .seriesFolder].contains(parsed.kind) || row.unitContentMedia == .tv) && !isFilmUnitRole
         var isSpecial = parsed.kind == .special || parsed.season == 0
@@ -478,6 +688,47 @@ public struct HomeModelBuilder: Sendable {
             isSeries = true
             if season == nil { season = anchorSeason }
             effectiveAlias = anchorAliasKey
+        }
+        var userLocked = false
+        var hasOnlineMatch = false
+        var matchedTitle: String? = nil
+        var matchedYear: Int? = nil
+        var contentFacts: PosterContentFacts? = nil
+        var provider = ""
+        var providerID = ""
+        var effectiveMedia: TMDBMediaType? = row.unitContentMedia
+        var splitAnchorKey: String? = nil
+        // Apply sticky unit split decision even when no media_identity exists (history off, unplayed, newly added, or healed).
+        if manualRole != .film && manualRole != .standalone,
+           let decision = row.unitDecision, decision.isSplit, !Self.placementOverridesSplit(row, decision),
+           decision.anchorKey == key, season == decision.season {
+            key = decision.unitKey
+            season = 1
+            isSeries = true
+            isSpecial = false
+            effectiveAlias = nil
+            splitAnchorKey = decision.anchorKey
+            let unitArt = row.unitArtwork
+            let unitMatchedTitle = Self.nonEmpty(unitArt?.matchedTitle) ?? Self.nonEmpty(decision.matchedTitle)
+            let unitMatchedYear = unitArt?.matchedYear ?? decision.matchedYear
+            title = unitMatchedTitle ?? Self.nonEmpty(parsed.alternateTitle) ?? title
+            year = unitMatchedYear
+            userLocked = (unitArt?.userLocked ?? false) || decision.userLocked
+            matchedTitle = unitMatchedTitle
+            matchedYear = unitMatchedYear
+            if let unitArt {
+                hasOnlineMatch = unitArt.artworkSource == .online
+                provider = unitArt.provider
+                providerID = unitArt.providerID
+                contentFacts = unitArt.contentFacts ?? decision.media.map { PosterContentFacts(media: $0, genreIDs: []) }
+                effectiveMedia = unitArt.contentFacts?.media ?? decision.media
+            } else {
+                hasOnlineMatch = false
+                provider = Self.nonEmpty(decision.provider) ?? ""
+                providerID = Self.nonEmpty(decision.providerID) ?? ""
+                contentFacts = decision.media.map { PosterContentFacts(media: $0, genreIDs: []) }
+                effectiveMedia = decision.media
+            }
         }
         if let manualRole {
             switch manualRole {
@@ -488,31 +739,58 @@ public struct HomeModelBuilder: Sendable {
                 isSeries = true
                 isSpecial = false
                 if season == 0 { season = nil }
-                if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                if let target = row.placement?.seriesKey, !target.isEmpty {
+                    key = target
+                    if SeriesUnitScope.parse(target) == nil { splitAnchorKey = nil }
+                }
             case .special:
                 isSeries = true
                 isSpecial = true
                 season = 0
-                if let target = row.placement?.seriesKey, !target.isEmpty { key = target }
+                if let target = row.placement?.seriesKey, !target.isEmpty {
+                    key = target
+                    if SeriesUnitScope.parse(target) == nil { splitAnchorKey = nil }
+                }
             }
         }
-        return Prepared(row: row, key: key, title: title, alternateTitle: parsed.alternateTitle ?? "", year: parsed.year, season: season, episode: parsed.episode,
+        return Prepared(row: row, key: key, title: title, alternateTitle: parsed.alternateTitle ?? "", year: year, season: season, episode: parsed.episode,
                         isSeries: isSeries, rawKind: parsed.kind, guess: parsed.kindGuess,
                         fractionalEpisode: parsed.episode == nil ? parsed.fractionalEpisode : nil,
                         specialTag: parsed.specialTag,
                         episodeTitle: parsed.episodeTitle,
                         isSpecial: isSpecial,
                         isSeriesMovie: parsed.isSeriesMovie,
-                        anchorAliasKey: effectiveAlias)
+                        hasOnlineMatch: hasOnlineMatch,
+                        matchedTitle: matchedTitle,
+                        matchedYear: matchedYear,
+                        contentFacts: contentFacts,
+                        anchorAliasKey: effectiveAlias,
+                        provider: provider,
+                        providerID: providerID,
+                        userLocked: userLocked,
+                        effectiveMedia: effectiveMedia,
+                        splitAnchorKey: splitAnchorKey,
+                        sourceKey: key)
+    }
+
+    private struct OnlineFoldKey: Hashable {
+        var provider: String
+        var media: TMDBMediaType
+        var providerID: String
+        var isSeries: Bool
     }
 
     /// Keys of the same series that differ only by a year that some files carry and others lack are one title: the files
     /// without a year join the group that has one. Only when exactly one year occurs for that series (two different years
-    /// may be two series), and only for groups of episodes. Also folds A2 numeric-unit season aliases into their anchor series.
+    /// may be two series), and only for groups of episodes. Also folds A2 numeric-unit season aliases into their anchor series,
+    /// and (pass 3, decision 4) folds distinct keys that resolved to the same online entry.
     private static func merged(_ groups: [Group]) -> [Group] {
         func base(_ key: String) -> String { String(key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first ?? "") }
         var byBase: [String: [Int]] = [:]
-        for (at, group) in groups.enumerated() where group.isSeries { byBase[base(group.key), default: []].append(at) }
+        // Skip K#sN split unit keys so they neither disable year-less folding on anchor K nor absorb undated anchor files (d2.md H6).
+        for (at, group) in groups.enumerated() where group.isSeries && !SeriesUnitScope.isUnitKey(group.key) {
+            byBase[base(group.key), default: []].append(at)
+        }
         var absorbed = Set<Int>()
         var result = groups
         for (name, members) in byBase where members.count > 1 {
@@ -524,7 +802,7 @@ public struct HomeModelBuilder: Sendable {
             absorbed.insert(source)
         }
         // A2: fold composite numeric-unit keys (`2/`, `II/`) that resolved to season N of an anchor series into the anchor group.
-        for source in result.indices where !absorbed.contains(source) && result[source].isSeries {
+        for source in result.indices where !absorbed.contains(source) && result[source].isSeries && !SeriesUnitScope.isUnitKey(result[source].key) {
             guard let aliasKey = result[source].items.compactMap(\.anchorAliasKey).first, !aliasKey.isEmpty else { continue }
             let target = result.indices.first(where: { idx in
                 guard idx != source, !absorbed.contains(idx), result[idx].isSeries else { return false }
@@ -541,7 +819,142 @@ public struct HomeModelBuilder: Sendable {
             for memberKey in result[source].members where !result[target].members.contains(memberKey) {
                 result[target].members.append(memberKey)
             }
+            for aliasMember in [result[source].key] + result[source].aliasMembers
+            where aliasMember != result[target].key && !result[target].aliasMembers.contains(aliasMember) {
+                result[target].aliasMembers.append(aliasMember)
+            }
             absorbed.insert(source)
+        }
+        // Pass 3 (F3, decision 4): fold groups sharing the same online entry `(provider, media kind, id)` and `isSeries`.
+        // Split units (`K#sN`) never participate in Pass 3 with keys outside their unit (Ruling 2: S3/F3).
+        var byOnline: [OnlineFoldKey: [Int]] = [:]
+        for idx in result.indices where !absorbed.contains(idx) {
+            let group = result[idx]
+            guard !isNetworkKey(group.key), !group.members.contains(where: isNetworkKey),
+                  !SeriesUnitScope.isUnitKey(group.key),
+                  !group.items.contains(where: { $0.row.placement?.role == .standalone || $0.row.placement?.role == .film }) else { continue }
+            let ownItems = group.items.filter { $0.sourceKey.isEmpty || $0.sourceKey == group.key }
+            let probeItems = ownItems.isEmpty ? group.items : ownItems
+            let onlineItems = probeItems.filter { $0.canFoldByOnlineEntry && !$0.foldProvider.isEmpty && !$0.foldProviderID.isEmpty }
+            guard !onlineItems.isEmpty else { continue }
+            let distinctIDs = Set(onlineItems.map { "\($0.foldProvider.lowercased())|\($0.foldProviderID)" })
+            guard distinctIDs.count == 1, let lead = onlineItems.first else { continue }
+            // Only a recorded media kind is proof: a series and a film of one id are two works, and a guess from the title
+            // shape is not a record. Unknown, or two kinds in one group, never folds.
+            let kinds = Set(onlineItems.compactMap(\.foldMedia))
+            guard kinds.count == 1, let media = kinds.first else { continue }
+            let foldKey = OnlineFoldKey(provider: lead.foldProvider.lowercased(), media: media, providerID: lead.foldProviderID, isSeries: group.isSeries)
+            byOnline[foldKey, default: []].append(idx)
+        }
+
+        func groupIsLocked(_ group: Group) -> Bool {
+            let own = group.items.filter { $0.sourceKey.isEmpty || $0.sourceKey == group.key }
+            if !own.isEmpty { return own.contains(where: \.foldWinnerLocked) }
+            return group.items.contains(where: \.foldWinnerLocked)
+        }
+
+        func groupMatchedTitle(_ group: Group) -> String? {
+            let own = group.items.filter { $0.sourceKey.isEmpty || $0.sourceKey == group.key }
+            let pool = own.isEmpty ? group.items : own
+            return pool.compactMap { Self.nonEmpty($0.matchedTitle) ?? Self.nonEmpty($0.foldMatchedTitle) }.sorted().first
+        }
+
+        func groupDisplayTitle(_ group: Group) -> String {
+            let own = group.items.filter { $0.sourceKey.isEmpty || $0.sourceKey == group.key }
+            let pool = own.isEmpty ? group.items : own
+            let preferred = group.isSeries ? (pool.filter { $0.row.placement == nil }) : pool
+            let candidates = preferred.isEmpty ? pool : preferred
+            if let locked = candidates.filter(\.userLocked).compactMap({ Self.nonEmpty($0.matchedTitle) }).sorted().first {
+                return locked
+            }
+            return candidates.compactMap { Self.nonEmpty($0.title) }.sorted().first ?? group.items[0].title
+        }
+
+        func splitAnchors(of group: Group) -> Set<String> {
+            var anchors = Set<String>()
+            if let scope = SeriesUnitScope.parse(group.key) { anchors.insert(scope.anchorKey) }
+            for item in group.items {
+                if let a = item.splitAnchorKey, !a.isEmpty { anchors.insert(a) }
+                if item.row.unitRole == "series", let a = Self.nonEmpty(item.row.unitAnchorKey) { anchors.insert(a) }
+            }
+            return anchors
+        }
+
+        func cannotFoldPair(_ a: Group, _ b: Group) -> Bool {
+            let aKeys = Set([a.key] + a.members)
+            let bKeys = Set([b.key] + b.members)
+            return !splitAnchors(of: a).isDisjoint(with: bKeys) || !splitAnchors(of: b).isDisjoint(with: aKeys)
+        }
+
+        for indices in byOnline.values where indices.count > 1 {
+            let lockedIndices = indices.filter { groupIsLocked(result[$0]) }
+            let singleLocked: Int? = lockedIndices.count == 1 ? lockedIndices[0] : nil
+            let bucketFallbackMatchedTitle = indices.compactMap { groupMatchedTitle(result[$0]) }.sorted().first
+
+            func baseMatchesTitle(_ idx: Int) -> Bool {
+                guard let matched = groupMatchedTitle(result[idx]) ?? bucketFallbackMatchedTitle else { return false }
+                let groupBase = SeriesFilmRules.baseKey(of: result[idx].key)
+                let stripped = ArtworkTitleMatcher.stripTrailingYear(matched)
+                let matchedBase = SeriesFilmRules.baseKey(of: MediaTitleParser.titleKey(title: stripped, year: nil))
+                return !groupBase.isEmpty && !matchedBase.isEmpty && groupBase == matchedBase
+            }
+
+            // Total, play-order-free winner order (decision 4):
+            // 1. single user-locked group; 2. dated over undated; 3. base matches matched title; 4. more items; 5. lexical.
+            let ranked = indices.sorted { a, b in
+                if let singleLocked {
+                    if a == singleLocked { return true }
+                    if b == singleLocked { return false }
+                }
+                let aDated = SeriesUnitScope.year(ofKey: result[a].key) != nil
+                let bDated = SeriesUnitScope.year(ofKey: result[b].key) != nil
+                if aDated != bDated { return aDated }
+                let aMatches = baseMatchesTitle(a)
+                let bMatches = baseMatchesTitle(b)
+                if aMatches != bMatches { return aMatches }
+                let aCount = result[a].items.count
+                let bCount = result[b].items.count
+                if aCount != bCount { return aCount > bCount }
+                return result[a].key < result[b].key
+            }
+
+            // Cluster compatibly in winner order so a split unit never folds into its anchor even when other duplicates fold.
+            var leaders: [Int] = []
+            var leaderTitles: [Int: String] = [:]
+            for idx in ranked {
+                if let target = leaders.first(where: { !cannotFoldPair(result[$0], result[idx]) }) {
+                    let targetTitle = leaderTitles[target] ?? groupDisplayTitle(result[target])
+                    let foldedItems = result[idx].items.map { item -> Prepared in
+                        var copy = item
+                        if !targetTitle.isEmpty { copy.title = targetTitle }
+                        return copy
+                    }
+                    result[target].items = (result[target].items + foldedItems).sorted(by: newestFirst)
+                    for memberKey in result[idx].members where !result[target].members.contains(memberKey) {
+                        result[target].members.append(memberKey)
+                    }
+                    for foldedKey in [result[idx].key] + result[idx].onlineFoldedMembers
+                    where foldedKey != result[target].key && !result[target].onlineFoldedMembers.contains(foldedKey) {
+                        result[target].onlineFoldedMembers.append(foldedKey)
+                    }
+                    for aliasMember in result[idx].aliasMembers
+                    where aliasMember != result[target].key && !result[target].aliasMembers.contains(aliasMember) {
+                        result[target].aliasMembers.append(aliasMember)
+                    }
+                    // N3: track EVERY key of the absorbed group (including its own Pass-1 year-less and Pass-2 alias members)
+                    // so `artworkItems` never treats them as the winner's year-less keys and never re-keys their files.
+                    let allAbsorbed = [result[idx].key] + result[idx].members + result[idx].onlineFoldedMembers
+                        + result[idx].aliasMembers + result[idx].absorbedFoldedKeys
+                    for absorbedKey in allAbsorbed
+                    where absorbedKey != result[target].key && !result[target].absorbedFoldedKeys.contains(absorbedKey) {
+                        result[target].absorbedFoldedKeys.append(absorbedKey)
+                    }
+                    absorbed.insert(idx)
+                } else {
+                    leaders.append(idx)
+                    leaderTitles[idx] = groupDisplayTitle(result[idx])
+                }
+            }
         }
         return result.enumerated().filter { !absorbed.contains($0.offset) }.map(\.element)
     }
@@ -563,7 +976,8 @@ public struct HomeModelBuilder: Sendable {
 
     /// Evaluates manual placement precedence and automatic membership rules (folder rule + matched-title rule
     /// with Guards 1-7), folding qualifying films into their parent series' `memberFilms`.
-    private static func foldMemberFilms(from groups: [Group]) -> [HomeTitle] {
+    /// Returns each surviving title paired with its source group so Pass 4 (`foldFilmCollections`) can inspect placements and collection rows.
+    private static func foldMemberFilms(from groups: [Group]) -> [(group: Group, title: HomeTitle)] {
         var built = groups.map(Self.title(from:))
         var seriesProfiles: [SeriesProfile] = []
         seriesProfiles.reserveCapacity(groups.count)
@@ -574,6 +988,7 @@ public struct HomeModelBuilder: Sendable {
         var seriesDirectoryOccupants: [String: Set<Int>] = [:]
 
         for (idx, group) in groups.enumerated() where group.isSeries {
+            let isSplitUnit = SeriesUnitScope.isUnitKey(group.key)
             let memberKeySet = Set(group.members + [group.key])
             let baseKeys = Set(memberKeySet.map(SeriesFilmRules.baseKey(of:)).filter { !$0.isEmpty })
             var rootKeys = Set<String>()
@@ -588,6 +1003,17 @@ public struct HomeModelBuilder: Sendable {
             }
             addTitle(built[idx].displayTitle)
             for item in group.items {
+                if isSplitUnit {
+                    // A split unit (`K#sN`) occupies only its own season folder and never contests its anchor's
+                    // enclosing series root directory (d1.md H9), so the anchor keeps owning its member films.
+                    if let parent = SeriesFilmRules.parentDirectory(of: item.row.url) {
+                        seriesDirectoryOccupants[SeriesFilmRules.directoryKey(for: parent), default: []].insert(idx)
+                    }
+                    addTitle(item.title)
+                    addTitle(item.matchedTitle)
+                    addTitle(item.alternateTitle)
+                    continue
+                }
                 let itemParsed = MediaTitleParser.parse(url: item.row.url)
                 if let root = SeriesFilmRules.seriesRootDirectory(forEpisodeURL: item.row.url, seriesBaseKeys: baseKeys) {
                     let key = SeriesFilmRules.directoryKey(for: root)
@@ -656,7 +1082,9 @@ public struct HomeModelBuilder: Sendable {
                 }
             }
         }
-        guard !seriesProfiles.isEmpty else { return built }
+        guard !seriesProfiles.isEmpty else {
+            return Array(zip(groups, built)).map { (group: $0, title: $1) }
+        }
 
         func resolveSeriesIndex(forSeriesKey targetKey: String) -> Int? {
             if let exact = seriesProfiles.first(where: { $0.key == targetKey }) { return exact.titleIndex }
@@ -789,7 +1217,285 @@ public struct HomeModelBuilder: Sendable {
             built[seriesIdx] = series
         }
 
-        return built.enumerated().filter { !absorbedIndices.contains($0.offset) }.map(\.element)
+        return built.enumerated()
+            .filter { !absorbedIndices.contains($0.offset) }
+            .map { (group: groups[$0.offset], title: $0.element) }
+    }
+
+    /// Pass 4 (F4, 070-decision §5): folds two or more distinct owned films of one TMDB movie collection into one tile.
+    /// Runs after BE2's Pass 3 online-entry fold and after `foldMemberFilms`, before final sort and the 120-tile cap.
+    /// Skips series, `network-` keys, home videos/recordings, and films with `.standalone` / `.film` placements.
+    /// Keeps a real part's key (never synthetic) — user-locked/user-image part first, otherwise earliest by release date.
+    private static func foldFilmCollections(from entries: [(group: Group, title: HomeTitle)]) -> [HomeTitle] {
+        struct EligibleFilm {
+            var index: Int
+            var group: Group
+            var title: HomeTitle
+            var collection: HomeFilmCollection
+            var matchedTitle: String?
+            var matchedYear: Int?
+        }
+
+        var output = entries.map(\.title)
+        var byCollection: [String: [EligibleFilm]] = [:]
+
+        for (idx, entry) in entries.enumerated() {
+            let group = entry.group
+            guard !group.isSeries, output[idx].kind == .film else { continue }
+            guard !isNetworkKey(group.key),
+                  !group.members.contains(where: isNetworkKey),
+                  !group.items.contains(where: { $0.rawKind == .homeVideo || $0.rawKind == .recording }) else {
+                continue
+            }
+
+            let collections = group.items.compactMap(\.row.filmCollection).filter {
+                $0.provider.lowercased() == ArtworkService.tmdb.rawValue && !$0.collectionID.isEmpty && !$0.memberID.isEmpty
+            }
+            let distinctCollectionIDs = Set(collections.map(\.collectionID))
+            let distinctMemberIDs = Set(collections.map(\.memberID))
+            let resolvedCollection: HomeFilmCollection? = (distinctCollectionIDs.count == 1 && distinctMemberIDs.count == 1)
+                ? collections.first : nil
+
+            let placements = group.items.compactMap(\.row.placement).sorted { $0.updatedAt > $1.updatedAt }
+            if let manual = placements.first {
+                switch manual.role {
+                case .standalone:
+                    output[idx].hasStandalonePlacement = true
+                    if let resolvedCollection {
+                        output[idx].collectionID = resolvedCollection.collectionID
+                        output[idx].collectionName = Self.nonEmpty(resolvedCollection.collectionName)
+                    }
+                    continue
+                case .film, .episode, .special:
+                    continue
+                }
+            }
+
+            guard let collection = resolvedCollection else { continue }
+            let matchedTitle = group.items.compactMap { Self.nonEmpty($0.matchedTitle) }.first
+            let matchedYear = group.items.compactMap(\.matchedYear).first
+            byCollection[collection.collectionID, default: []].append(
+                EligibleFilm(index: idx, group: group, title: output[idx], collection: collection,
+                             matchedTitle: matchedTitle, matchedYear: matchedYear)
+            )
+        }
+
+        guard !byCollection.isEmpty else { return output }
+
+        func combineSameMemberCopies(_ copies: [EligibleFilm]) -> (member: HomeMemberFilm, collectionName: String?) {
+            // Rank copies deterministically without play order: user-locked/user-image first, then dated, then more items, then lexical.
+            let ranked = copies.sorted { a, b in
+                if a.title.isUserLocked != b.title.isUserLocked { return a.title.isUserLocked }
+                let aDated = SeriesUnitScope.year(ofKey: a.title.key) != nil
+                let bDated = SeriesUnitScope.year(ofKey: b.title.key) != nil
+                if aDated != bDated { return aDated }
+                if a.title.items.count != b.title.items.count { return a.title.items.count > b.title.items.count }
+                return a.title.key < b.title.key
+            }
+            let lead = ranked[0]
+            let collectionName = ranked.compactMap { Self.nonEmpty($0.collection.collectionName) }.first
+            let releaseDate = ranked.compactMap { Self.nonEmpty($0.collection.releaseDate) }.first
+            let matchedTitle = ranked.compactMap(\.matchedTitle).first
+            let matchedYear = ranked.compactMap(\.matchedYear).first ?? releaseDate.flatMap { date -> Int? in
+                date.count >= 4 ? Int(date.prefix(4)).flatMap { $0 > 0 ? $0 : nil } : nil
+            }
+            if ranked.count == 1 {
+                let member = HomeMemberFilm(
+                    title: lead.title,
+                    isManual: false,
+                    matchedTitle: matchedTitle,
+                    matchedYear: matchedYear,
+                    releaseDate: releaseDate,
+                    tmdbMovieID: lead.collection.memberID
+                )
+                return (member, collectionName)
+            }
+            // Merge multiple surviving groups of the same movie ID (e.g., one with custom user image and one online) into one part.
+            var combinedItems: [HomeItem] = []
+            var seenItemIDs = Set<Int64>()
+            for copy in ranked {
+                for item in copy.title.items where seenItemIDs.insert(item.id).inserted {
+                    combinedItems.append(item)
+                }
+            }
+            combinedItems.sort { $0.lastPlayed != $1.lastPlayed ? $0.lastPlayed > $1.lastPlayed : $0.id > $1.id }
+            var combinedKeys: [String] = []
+            var seenKeys = Set<String>()
+            for copy in ranked {
+                for key in [copy.title.key] + copy.title.memberKeys where !key.isEmpty && seenKeys.insert(key).inserted {
+                    combinedKeys.append(key)
+                }
+            }
+            let resumeIndex = combinedItems.firstIndex(where: \.isResumable)
+            let resume = combinedItems[resumeIndex ?? 0]
+            let unfinished = resumeIndex != nil
+            let finished = !unfinished && combinedItems.contains(where: \.isWatched)
+            var progress = 0.0
+            var remaining: Double? = nil
+            if unfinished, resume.duration > 0 {
+                progress = min(max(resume.resumePosition / resume.duration, 0), 1)
+                remaining = resume.duration - resume.resumePosition
+            } else if finished {
+                progress = 1
+            }
+            var mergedTitle = lead.title
+            mergedTitle.memberKeys = combinedKeys
+            // Grouping by collection-member ID is a presentation fold, not an identity migration.
+            // Never feed another copy's previously independent key into the winning poster run.
+            let foreignKeys = ranked.dropFirst().flatMap { [$0.title.key] + $0.title.memberKeys + $0.title.absorbedFoldedKeys }
+            mergedTitle.absorbedFoldedKeys = Array(Set(lead.title.absorbedFoldedKeys + foreignKeys).subtracting([lead.title.key])).sorted()
+            mergedTitle.items = combinedItems
+            mergedTitle.resumeItem = resume
+            mergedTitle.lastPlayed = combinedItems[0].lastPlayed
+            mergedTitle.progress = progress
+            mergedTitle.isFinished = finished
+            mergedTitle.isUnfinished = unfinished
+            mergedTitle.remainingSeconds = remaining
+            mergedTitle.canReveal = combinedItems.contains { $0.url.isFileURL }
+            mergedTitle.isUserLocked = ranked.contains { $0.title.isUserLocked }
+            let member = HomeMemberFilm(
+                title: mergedTitle,
+                isManual: false,
+                matchedTitle: matchedTitle,
+                matchedYear: matchedYear,
+                releaseDate: releaseDate,
+                tmdbMovieID: lead.collection.memberID
+            )
+            return (member, collectionName)
+        }
+
+        func partSortKey(_ part: HomeMemberFilm) -> (date: String, title: String, key: String) {
+            let date: String
+            if let rd = Self.nonEmpty(part.releaseDate) {
+                date = rd
+            } else if let y = part.matchedYear ?? part.title.year {
+                date = String(format: "%04d-99-99", y)
+            } else {
+                date = "9999-99-99"
+            }
+            let name = (Self.nonEmpty(part.matchedTitle) ?? part.title.displayTitle).lowercased()
+            return (date, name, part.title.key)
+        }
+
+        var absorbedIndices = Set<Int>()
+        var replacements: [Int: HomeTitle] = [:]
+
+        for collectionID in byCollection.keys.sorted() {
+            guard let films = byCollection[collectionID] else { continue }
+            let byMember = Dictionary(grouping: films) { $0.collection.memberID }
+            // Must have at least 2 distinct owned films (one film owned in 2 copies stays a plain film tile, d4-refute #6).
+            guard byMember.count >= 2 else { continue }
+
+            var parts: [(member: HomeMemberFilm, collectionName: String?)] = []
+            parts.reserveCapacity(byMember.count)
+            for memberID in byMember.keys.sorted() {
+                if let copies = byMember[memberID] {
+                    parts.append(combineSameMemberCopies(copies))
+                }
+            }
+            parts.sort { lhs, rhs in
+                let a = partSortKey(lhs.member)
+                let b = partSortKey(rhs.member)
+                if a.date != b.date { return a.date < b.date }
+                if a.title != b.title { return a.title < b.title }
+                return a.key < b.key
+            }
+
+            let orderedParts = parts.map(\.member)
+            // Display part (real key, never synthetic): user-locked/user-image part first (in release-date order),
+            // otherwise the earliest part by release date. Play order never decides the key or poster.
+            let displayPart = orderedParts.first(where: { $0.title.isUserLocked }) ?? orderedParts[0]
+            let resolvedCollectionName = parts.compactMap(\.collectionName).first
+                ?? Self.nonEmpty(displayPart.matchedTitle)
+                ?? displayPart.title.displayTitle
+
+            // Unfinished rule (070-decision §5): any part is resumable, OR an earlier part is watched and a later one is not.
+            let resumableParts = orderedParts.filter { $0.title.isUnfinished }
+            let watchedFlags = orderedParts.map { $0.title.isFinished }
+            let watchedCount = watchedFlags.filter { $0 }.count
+            let hasEarlierWatchedLaterUnwatched: Bool = {
+                guard let firstWatched = watchedFlags.firstIndex(of: true) else { return false }
+                return watchedFlags[(firstWatched + 1)...].contains(false)
+            }()
+            let isUnfinished = !resumableParts.isEmpty || hasEarlierWatchedLaterUnwatched
+            let isFinished = !isUnfinished && watchedCount == orderedParts.count
+
+            // Play target: resumable part (most recent if several), else first unwatched part by release date, else first part.
+            let targetPart: HomeMemberFilm = {
+                if !resumableParts.isEmpty {
+                    return resumableParts.max { lhs, rhs in
+                        if lhs.title.lastPlayed != rhs.title.lastPlayed { return lhs.title.lastPlayed < rhs.title.lastPlayed }
+                        return lhs.title.key > rhs.title.key
+                    } ?? resumableParts[0]
+                }
+                return orderedParts.first(where: { !$0.title.isFinished }) ?? orderedParts[0]
+            }()
+            let targetPartTitle = Self.nonEmpty(targetPart.matchedTitle) ?? targetPart.title.displayTitle
+
+            // Tile progress: resumable part's fraction; else when unfinished, watchedParts / ownedParts; else 1 if finished, else 0.
+            let progress: Double
+            let remainingSeconds: Double?
+            if targetPart.title.isUnfinished {
+                progress = targetPart.title.progress
+                remainingSeconds = targetPart.title.remainingSeconds
+            } else if isUnfinished {
+                progress = Double(watchedCount) / Double(orderedParts.count)
+                remainingSeconds = nil
+            } else if isFinished {
+                progress = 1
+                remainingSeconds = nil
+            } else {
+                progress = 0
+                remainingSeconds = nil
+            }
+
+            let lastPlayed = orderedParts.map(\.title.lastPlayed).max() ?? displayPart.title.lastPlayed
+            let canReveal = orderedParts.contains { $0.title.items.contains { $0.url.isFileURL } }
+            let earliestYear = orderedParts.compactMap { $0.matchedYear ?? $0.title.year }.min()
+
+            let tile = HomeTitle(
+                key: displayPart.title.key,
+                memberKeys: displayPart.title.memberKeys,
+                displayTitle: resolvedCollectionName,
+                kind: .film,
+                guess: displayPart.title.guess,
+                year: earliestYear,
+                items: displayPart.title.items,
+                resumeItem: targetPart.title.resumeItem,
+                lastPlayed: lastPlayed,
+                progress: progress,
+                isFinished: isFinished,
+                isUnfinished: isUnfinished,
+                remainingSeconds: remainingSeconds,
+                caption: .collection(count: orderedParts.count),
+                canReveal: canReveal,
+                memberFilms: orderedParts,
+                resumesMemberFilmKey: targetPart.title.key,
+                isUserLocked: displayPart.title.isUserLocked,
+                onlineFoldedMemberKeys: displayPart.title.onlineFoldedMemberKeys,
+                aliasMemberKeys: displayPart.title.aliasMemberKeys,
+                absorbedFoldedKeys: displayPart.title.absorbedFoldedKeys,
+                isCollection: true,
+                collectionID: collectionID,
+                collectionName: resolvedCollectionName,
+                collectionPartCount: orderedParts.count,
+                collectionTargetPartTitle: targetPartTitle,
+                hasStandalonePlacement: false
+            )
+
+            let anchorIdx = films.map(\.index).min() ?? films[0].index
+            replacements[anchorIdx] = tile
+            for film in films where film.index != anchorIdx {
+                absorbedIndices.insert(film.index)
+            }
+        }
+
+        var finalTitles: [HomeTitle] = []
+        finalTitles.reserveCapacity(output.count - absorbedIndices.count)
+        for idx in output.indices where !absorbedIndices.contains(idx) {
+            finalTitles.append(replacements[idx] ?? output[idx])
+        }
+        return finalTitles
     }
 
     private static func title(from group: Group) -> HomeTitle {
@@ -797,13 +1503,14 @@ public struct HomeModelBuilder: Sendable {
         let isSeries = group.isSeries
         let homeItems = items.map { entry in
             HomeItem(id: entry.row.mediaID, url: entry.row.url, title: entry.row.libraryTitle, season: entry.season, episode: entry.episode,
-                     duration: entry.row.duration, resumePosition: entry.row.resumePosition, watched: entry.row.watched, lastPlayed: entry.row.lastPlayed)
+                     duration: entry.row.duration, resumePosition: entry.row.resumePosition, watched: entry.row.watched, lastPlayed: entry.row.lastPlayed,
+                     sourceKey: entry.sourceKey)
         }
         let resumeIndex = homeItems.firstIndex(where: \.isResumable)
         let resume = homeItems[resumeIndex ?? 0]
         let resumeEntry = items[resumeIndex ?? 0]
         let unfinished = resumeIndex != nil
-        let finished = !unfinished && homeItems.contains(where: \.watched)
+        let finished = !unfinished && homeItems.contains(where: \.isWatched)
         var progress = 0.0
         var remaining: Double?
         if unfinished, resume.duration > 0 {
@@ -812,7 +1519,9 @@ public struct HomeModelBuilder: Sendable {
         } else if finished {
             progress = 1
         }
-        let year = resumeEntry.year ?? items.compactMap(\.year).first
+        let ownItems = items.filter { $0.sourceKey.isEmpty || $0.sourceKey == group.key }
+        let titlePool = ownItems.isEmpty ? items : ownItems
+        let year = (ownItems.isEmpty ? nil : ownItems.compactMap(\.year).first) ?? resumeEntry.year ?? items.compactMap(\.year).first
         let caption: HomeCaption
         if !isSeries {
             caption = year.map(HomeCaption.year) ?? .none
@@ -835,13 +1544,17 @@ public struct HomeModelBuilder: Sendable {
             caption = .episodeCount(homeItems.count)
         }
         // A manually placed film moved into a series as episode/special should not rename the series tile
-        // when it happens to be the most recently played item.
+        // when it happens to be the most recently played item; folded titles prefer the display key's own items.
         let titleSource = isSeries
-            ? (items.first { $0.row.placement == nil } ?? items[0])
-            : items[0]
+            ? (titlePool.first { $0.row.placement == nil } ?? titlePool[0])
+            : titlePool[0]
+        let lockScope = Set([group.key] + group.onlineFoldedMembers)
+        let isUserLocked = items.contains { ($0.sourceKey.isEmpty || lockScope.contains($0.sourceKey)) && $0.userLocked }
         return HomeTitle(key: group.key, memberKeys: group.members, displayTitle: titleSource.title, kind: isSeries ? .series : .film,
                          guess: items.map(\.guess).first { $0 != .unknown } ?? .unknown, year: year, items: homeItems, resumeItem: resume,
                          lastPlayed: homeItems[0].lastPlayed, progress: progress, isFinished: finished, isUnfinished: unfinished,
-                         remainingSeconds: remaining, caption: caption, canReveal: resume.url.isFileURL)
+                         remainingSeconds: remaining, caption: caption, canReveal: resume.url.isFileURL,
+                         isUserLocked: isUserLocked, onlineFoldedMemberKeys: group.onlineFoldedMembers,
+                         aliasMemberKeys: group.aliasMembers, absorbedFoldedKeys: group.absorbedFoldedKeys)
     }
 }

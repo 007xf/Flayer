@@ -24,7 +24,7 @@ import Testing
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: false),
             playlist: PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json"), persistHistory: false),
-            library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: .standard)
+            library: MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite")), commandDefaults: TemporaryDefaults.make())
         let page = URL(string: "https://live.example.com/stream")!
         // The only line has expired, so recovery has nothing to retry and must resolve the room.
         let line = LiveStreamCandidate(id: "fixture.line", variantID: "fixture", label: "720p", url: URL(string: "https://cdn.example.com/a.m3u8")!,
@@ -71,6 +71,27 @@ import Testing
         #expect(error.flayerError.message != Self.retryLimitMessage)
         #expect(rig.resolutions.value == 1)
         #expect(await Self.notices(rig.coordinator) == [BrowserCookieReadFailure.keychainAccess.message], "The cookie notice is shown once")
+    }
+
+    @Test(.enabled(if: libmpv))
+    func closingDuringResolutionCannotPublishItsLateFailureToTheNextGeneration() async throws {
+        let rig = try Self.rig { _ in NativeLiveError(.network, "unused") }
+        defer { rig.coordinator.close(); try? FileManager.default.removeItem(at: rig.folder) }
+        let (entered, report) = AsyncStream<Void>.makeStream()
+        let (release, unblock) = AsyncStream<Void>.makeStream()
+        rig.coordinator.liveRecoveryResolveOverride = { _ in
+            report.yield(); report.finish()
+            for await _ in release { break }
+            throw NativeLiveError(.liveOffline, "late result from the closed room")
+        }
+        let token = rig.coordinator.generation
+        let task = Task { try await rig.coordinator.recoverLive(token: token, refreshOnly: false) }
+        for await _ in entered { break }
+        rig.coordinator.close()
+        unblock.yield(); unblock.finish()
+        do { try await task.value; Issue.record("A closed generation must cancel") } catch is CancellationError { }
+        #expect(rig.coordinator.model.phase == .idle)
+        #expect(rig.coordinator.model.live == nil)
     }
 
     @Test(.enabled(if: libmpv))

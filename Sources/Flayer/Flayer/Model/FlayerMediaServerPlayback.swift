@@ -177,7 +177,9 @@ extension FlayerSession {
                 // the registered source (单曲循环); the subtitle language preference then picks one.
                 var languages: [URL: String] = [:]
                 for url in subtitles { languages[url] = MediaServerClient.subtitleLanguage(of: url) }
-                self.controller.registerVirtualSource(source, subtitles: subtitles, languages: languages)
+                let seriesKey = item.seriesID.map { SeriesTrackKey("media-server-v1",
+                    [client.account.id.uuidString, client.account.baseURL.absoluteString, client.account.userID, $0]) }
+                self.controller.registerVirtualSource(source, subtitles: subtitles, languages: languages, seriesKey:seriesKey)
                 let stream = FlayerMediaServerStream(item: item, client: client, plan: plan, subtitleDirectory: directory)
                 if let directory { self.mediaServer.preparingFolders.remove(directory) }
                 directory = nil

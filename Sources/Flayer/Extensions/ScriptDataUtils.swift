@@ -85,7 +85,8 @@ public enum ScriptDataUtils {
     }
 
     /// Raw deflate decompression.
-    public static func inflateRaw(_ data: Data) -> Data? {
+    public static func inflateRaw(_ data: Data, maximumBytes: Int = 32 * 1024 * 1024) -> Data? {
+        guard maximumBytes >= 0 else { return nil }
         guard !data.isEmpty else { return Data() }
         let placeholderDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 0)
         defer { placeholderDst.deallocate() }
@@ -109,7 +110,13 @@ public enum ScriptDataUtils {
             repeat {
                 stream.dst_ptr = buffer
                 stream.dst_size = bufferSize
+                let before = stream.src_size
                 let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let count = bufferSize - stream.dst_size
+                guard count <= maximumBytes - output.count,
+                      status != COMPRESSION_STATUS_OK || count > 0 || stream.src_size < before else {
+                    failed = true; break
+                }
                 switch status {
                 case COMPRESSION_STATUS_OK:
                     output.append(buffer, count: bufferSize - stream.dst_size)
@@ -119,7 +126,7 @@ public enum ScriptDataUtils {
                 default:
                     failed = true
                 }
-            } while !finished && !failed && stream.src_size > 0
+            } while !finished && !failed
         }
         return finished ? output : nil
     }
@@ -276,12 +283,6 @@ public enum ScriptDataUtils {
     public static func convert(_ string: String, from source: String.Encoding, to target: String.Encoding) -> String {
         guard let data = string.data(using: source.replacingUnsupportedWithUTF8) else { return string }
         return String(data: data, encoding: target.replacingUnsupportedWithUTF8) ?? string
-    }
-
-    public static func cookieString(for host: String) -> String {
-        guard !host.isEmpty, let url = URL(string: "https://" + host) else { return "" }
-        let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
-        return cookies.map { $0.name + "=" + $0.value }.joined(separator: "; ")
     }
 
     public static func mimeType(forExtension ext: String) -> String {

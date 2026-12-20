@@ -1,11 +1,161 @@
 import Foundation
 import AppKit
+import OpenGL
+import OpenGL.GL3
 import os
 import Testing
 @testable import Flayer
 
 @Suite("Flayer GPU renderer and observed state", .serialized)
 struct MPVGPUEventTests {
+    @Test func layerDrawSequencePresentsColouredPixelsWithoutAWindow() async throws {
+        let movie = try await HEVCFixture.url()
+        let backend = try MPVBackend(configuration: .init(audioEnabled: false, renderMode: .openGL))
+        do {
+            try await backend.load(url: movie, autoplay: false)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            var sawPicture = false
+            while !sawPicture && ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                // mpv can signal redraws before the first decoded picture, even when starting paused.
+                if backend.renderer.needsFrame() { sawPicture = try Self.drawLayerFrame(backend.renderer) }
+                if !sawPicture { await Task.yield() }
+            }
+            #expect(sawPicture, "A counted draw alone is not evidence that the layer got a picture")
+            await backend.close()
+        } catch { await backend.close(); throw error }
+    }
+
+
+    @Test func be2PausedDisplayStillNeedsPictureAfterCaptureSkipAndMissingDrawable() async throws {
+        let movie = try await HEVCFixture.url()
+        let backend = try MPVBackend(configuration: .init(audioEnabled: false, renderMode: .openGL))
+        let renderer = backend.renderer
+        do {
+            try await backend.load(url: movie, autoplay: false)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            var captured = false
+            while !captured && ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                if renderer.needsFrame() {
+                    let frame = try renderer.readFrame(width: 160, height: 90)
+                    captured = frame.rgba.contains { $0 > 20 && $0 < 230 }
+                }
+                if !captured { await Task.yield() }
+            }
+            try #require(captured)
+            #expect(renderer.needsDisplayFrame())
+            renderer.skip()
+            #expect(renderer.needsDisplayFrame())
+            #expect(!renderer.render(fbo: 0, width: 160, height: 90, force: true))
+            try #require(renderer.needsDisplayFrame())
+            #expect(renderer.secondsSinceLastDraw.isInfinite)
+            #expect(try Self.drawLayerFrame(renderer, afterReadback: true))
+            await backend.close()
+        } catch { await backend.close(); throw error }
+    }
+
+    @Test func be2LayerReportsSubmittedSwapEvenIfFrameCountIsConservative() async throws {
+        let movie = try await HEVCFixture.url()
+        let backend = try MPVBackend(configuration: .init(audioEnabled: false, renderMode: .openGL))
+        do {
+            try await backend.load(url: movie, autoplay: false)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            var sawPicture = false
+            while !sawPicture && ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                if backend.renderer.needsFrame() { sawPicture = try Self.drawLayerFrame(backend.renderer, checkSwap: true) }
+                if !sawPicture { await Task.yield() }
+            }
+            #expect(sawPicture)
+            await backend.close()
+        } catch { await backend.close(); throw error }
+    }
+
+    // A CGL binding belongs to a thread. Never suspend between making it current and restoring it.
+    private static func drawLayerFrame(_ renderer: MPVRenderer, checkSwap: Bool = false, afterReadback: Bool = false) throws -> Bool {
+        let context = try #require(renderer.context)
+        let caller = CGLGetCurrentContext()
+        CGLSetCurrentContext(context)
+        defer { CGLSetCurrentContext(caller) }
+        try #require(CGLGetCurrentContext() == context)
+
+        let width: GLsizei = 160, height: GLsizei = 90
+        let target = GLenum(GL_FRAMEBUFFER), storage = GLenum(GL_RENDERBUFFER)
+        var fbo: GLuint = 0, colour: GLuint = 0
+        glGenFramebuffers(1, &fbo)
+        glGenRenderbuffers(1, &colour)
+        defer {
+            CGLSetCurrentContext(context)
+            glBindFramebuffer(target, 0)
+            glDeleteRenderbuffers(1, &colour)
+            glDeleteFramebuffers(1, &fbo)
+        }
+        glBindFramebuffer(target, fbo)
+        glBindRenderbuffer(storage, colour)
+        glRenderbufferStorage(storage, GLenum(GL_RGBA8), width, height)
+        glFramebufferRenderbuffer(target, GLenum(GL_COLOR_ATTACHMENT0), storage, colour)
+        try #require(glCheckFramebufferStatus(target) == GLenum(GL_FRAMEBUFFER_COMPLETE))
+        glViewport(0, 0, width, height)
+        glClearColor(0, 0, 0, 1)
+        glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+
+        // Match the layer's canDraw → draw → flush order, not the shim's offscreen readback API.
+        let pending = afterReadback ? renderer.needsDisplayFrame() : renderer.needsFrame()
+        try #require(CGLGetCurrentContext() == context)
+        try #require(pending)
+        var binding: GLint = 0
+        glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &binding)
+        try #require(binding == GLint(bitPattern: fbo) && binding != 0)
+        try #require(glGetError() == GLenum(GL_NO_ERROR))
+        let before = renderer.frameRevision()
+        let drawn = renderer.render(fbo: binding, width: Int(width), height: Int(height), force: false)
+        try #require(CGLGetCurrentContext() == context)
+        glFlush()
+        try #require(drawn && renderer.frameRevision() == before + 1)
+        renderer.reportSwap()
+        try #require(CGLGetCurrentContext() == context)
+        glBindFramebuffer(GLenum(GL_READ_FRAMEBUFFER), fbo)
+        glReadBuffer(GLenum(GL_COLOR_ATTACHMENT0))
+        var pixels = [UInt8](repeating: 0, count: Int(width * height) * 4)
+        pixels.withUnsafeMutableBytes {
+            glReadPixels(0, 0, width, height, GLenum(GL_RGBA), GLenum(GL_UNSIGNED_BYTE), $0.baseAddress)
+        }
+        try #require(glGetError() == GLenum(GL_NO_ERROR))
+        // Never count alpha (an opaque black frame has 255 in every fourth byte).
+        let lit = stride(from: 0, to: pixels.count, by: 4).filter {
+            pixels[$0] > 24 || pixels[$0 + 1] > 24 || pixels[$0 + 2] > 24
+        }
+        guard lit.count > Int(width * height) / 10 else { return false }
+
+        if checkSwap {
+            let layer = MPVVideoLayer(renderer: renderer)
+            renderer.setUpdateHandler(nil) // drive exactly one display pass on this thread, not a second CA request
+            glBindFramebuffer(target, fbo)
+            glEnable(GLenum(GL_NONE))
+            let cleanRevision = renderer.frameRevision()
+            layer.submitDisplayFrame(framebuffer: binding, width: Int(width), height: Int(height))
+            glFlush()
+            #expect(layer.finishDisplayPass())
+            #expect(!layer.finishDisplayPass()) // no double report from the same submission
+            #expect(renderer.frameRevision() == cleanRevision)
+        }
+
+        // A pending GL error invalidates this attribution, not the next clean draw.
+        glBindFramebuffer(target, fbo)
+        glEnable(GLenum(GL_NONE)) // deterministic GL_INVALID_ENUM
+        let revision = renderer.frameRevision()
+        let dirty = renderer.render(fbo: binding, width: Int(width), height: Int(height), force: true)
+        #expect(!dirty)
+        #expect(renderer.metrics().renderedFrames == revision)
+        try #require(CGLGetCurrentContext() == context)
+        glBindFramebuffer(target, fbo)
+        let clean = renderer.render(fbo: binding, width: Int(width), height: Int(height), force: true)
+        #expect(clean)
+        #expect(renderer.metrics().renderedFrames == revision + 1)
+        return true
+    }
+
     @Test(.enabled(if: MPVBackend.defaultLibraryCandidates.contains { FileManager.default.fileExists(atPath: $0) }))
     func gpuCGLRendersHEVCWithHardwareDecodeAndDynamicPixels() async throws {
         let movie = try await HEVCFixture.url()

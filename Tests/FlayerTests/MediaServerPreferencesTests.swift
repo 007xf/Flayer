@@ -23,7 +23,7 @@ import Testing
         return store
     }
 
-    @Test func importSanitizesServersRetainsMatchingBindingsAndKeepsTheLocalProxy() throws {
+    @Test func portableImportKeepsExistingBindingsAndLocalProxy() throws {
         let existing = Self.makeAccount()
         var equivalent = existing
         equivalent.id = UUID()
@@ -45,9 +45,10 @@ import Testing
         let store = try importFile(imported, over: current, tokens: tokens)
 
         #expect(store.value.httpProxy == current.httpProxy)
-        #expect(store.value.mediaServers.map(\.keychainAccount) == [existing.keychainAccount, validNew.keychainAccount])
-        #expect(store.value.mediaServers.map(\.baseURL.absoluteString) == ["https://MEDIA.example:443/jellyfin", "https://new.example"])
-        #expect(tokens.all == [existing.keychainAccount: MockMediaServer.token])
+        #expect(store.value.mediaServers == [existing])
+        #expect(tokens.all == [existing.keychainAccount: MockMediaServer.token, validNew.keychainAccount: MockMediaServer.token])
+        let sanitized = MediaServerAccount.sanitizedForImport(imported.mediaServers)
+        #expect(sanitized.map(\.keychainAccount) == [existing.keychainAccount, validNew.keychainAccount])
     }
 
     @Test func malformedServerEntryDoesNotDiscardValidAccounts() throws {
@@ -81,7 +82,7 @@ import Testing
         #expect(saved.mediaServers.map(\.baseURL.absoluteString) == accounts.map(\.baseURL.absoluteString))
     }
 
-    @Test func importDropsTheLegacyPublicHTTPAccountAndKeepsTheLocalAccount() throws {
+    @Test func portableImportDoesNotReconfigureExistingLocalAccounts() throws {
         let publicHTTP = Self.makeAccount("http://media.example.org:8096/jellyfin/", serverID: "public")
         let local = Self.makeAccount("http://nas:8096", serverID: "nas")
         var preferences = FlayerPreferences()
@@ -91,8 +92,9 @@ import Testing
 
         let store = try importFile(preferences, over: preferences, tokens: tokens)
 
-        #expect(store.value.mediaServers == [local])
-        #expect(tokens.all == [local.keychainAccount: MockMediaServer.token])
+        #expect(store.value.mediaServers == [publicHTTP, local])
+        #expect(tokens.all == [publicHTTP.keychainAccount: MockMediaServer.token, local.keychainAccount: MockMediaServer.token])
+        #expect(MediaServerAccount.sanitizedForImport(preferences.mediaServers) == [local])
     }
 
     @Test(arguments: ["http:///library", "http://user:pw@host", "http://nas?query=value"])
@@ -109,7 +111,7 @@ import Testing
     enum IdentityChange: CaseIterable { case scheme, host, port, userName, keychainAccount }
 
     @Test(arguments: IdentityChange.allCases)
-    func importClearsCredentialsWhenTheBindingChanges(_ change: IdentityChange) throws {
+    func portableImportCannotReplaceBindingAndExplicitReconciliationStillClearsChangedBinding(_ change: IdentityChange) throws {
         let original = Self.makeAccount("https://nas.local")
         var replacement = original
         switch change {
@@ -127,11 +129,13 @@ import Testing
 
         let store = try importFile(imported, over: current, tokens: tokens)
 
-        #expect(store.value.mediaServers == [replacement])
-        #expect(tokens.all.isEmpty)
+        #expect(store.value.mediaServers == [original])
+        #expect(tokens.all == [original.keychainAccount: MockMediaServer.token])
+        let explicit = FlayerPreferencesStore.reconcileMediaServerTokens(old: [original], new: [replacement], tokens: tokens, deviceID: "", endSession: { _, _, _ in })
+        #expect(explicit.servers == [replacement] && tokens.all.isEmpty)
     }
 
-    @Test func importRetainsTheOriginalBindingWhenCredentialDeletionFails() throws {
+    @Test func portableImportDoesNotAttemptToRemoveLocalBindings() throws {
         let original = Self.makeAccount()
         var replacement = original
         replacement.baseURL = URL(string: "https://new.example")!
@@ -143,7 +147,9 @@ import Testing
         let store = try importFile(imported, over: current, tokens: UndeletableMediaServerTokenStore(MockMediaServer.token))
 
         #expect(store.value.mediaServers == [original])
-        #expect(store.lastApplyError == FL("无法从钥匙串删除登录凭据"))
+        #expect(store.lastApplyError == nil)
+        let explicit = FlayerPreferencesStore.reconcileMediaServerTokens(old: [original], new: [replacement], tokens: UndeletableMediaServerTokenStore(MockMediaServer.token), deviceID: "", endSession: { _, _, _ in })
+        #expect(explicit.failures == 1 && explicit.servers == [original])
     }
 
     @Test func mediaServerAddressUsesTheWebDAVTransportPolicy() throws {

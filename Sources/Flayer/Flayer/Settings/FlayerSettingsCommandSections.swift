@@ -68,24 +68,14 @@ struct VideoCommandSettingsSections: View {
                 (FlayerVideoCommandService.Resize.always, FL("始终缩放到目标")),
             ])
             HStack {
-                Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[0] },
-                                       set: { v in video.update { $0.resizeTarget[0] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
-                        in: 160...7680, step: 16) {
-                    LabeledContent {
-                        Text("\(video.preferences.resizeTarget[0])").flayerDisabledLabel()
-                    } label: {
-                        Text(FL("目标宽度")).flayerDisabledLabel()
-                    }
-                }
-                Stepper(value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[1] },
-                                       set: { v in video.update { $0.resizeTarget[1] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
-                        in: 90...4320, step: 16) {
-                    LabeledContent {
-                        Text("\(video.preferences.resizeTarget[1])").flayerDisabledLabel()
-                    } label: {
-                        Text(FL("目标高度")).flayerDisabledLabel()
-                    }
-                }
+                SettingsStepperRow(title: FL("目标宽度"),
+                                   value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[0] },
+                                                  set: { v in video.update { $0.resizeTarget[0] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
+                                   range: 160...7680, step: 16, displayValue: "\(video.preferences.resizeTarget[0])")
+                SettingsStepperRow(title: FL("目标高度"),
+                                   value: Binding(get: { _ = revision.value; return video.preferences.resizeTarget[1] },
+                                                  set: { v in video.update { $0.resizeTarget[1] = v }; revision.value &+= 1; Task { try? await video.applyResize() } }),
+                                   range: 90...4320, step: 16, displayValue: "\(video.preferences.resizeTarget[1])")
             }
             .disabled(video.preferences.resize == .none)
         }
@@ -156,9 +146,8 @@ struct StereoSubtitleSettingsSection: View {
                 (FlayerVideoCommandService.SubtitleStereo.tab, FL("上下排列")),
             ])
             Toggle(FL("按文件名自动识别"), isOn: video.binding(\.subtitleStereoFromFileName, revision: revision) { try await $0.applyStereo() })
-            Stepper(value: video.binding(\.subtitleDepth, revision: revision) { try await $0.applyStereo() }, in: -40...40) {
-                LabeledContent(FL("字幕深度"), value: "\(video.preferences.subtitleDepth) px")
-            }
+            SettingsStepperRow(title: FL("字幕深度"), value: video.binding(\.subtitleDepth, revision: revision) { try await $0.applyStereo() },
+                               range: -40...40, step: 1, displayValue: "\(video.preferences.subtitleDepth) px")
         }
     }
 }
@@ -238,18 +227,161 @@ struct QuickSearchSettingsSection: View {
     }
 }
 
-/// 在线字幕搜索 (字幕 pane): the OpenSubtitles key lives in the keychain, never in preferences.
+/// The pure rules of the OpenSubtitles account rows in 设置 › 字幕.
+enum OnlineSubtitleLoginRules {
+    /// Keep severity with the message instead of inferring it from translated words or the current token.
+    struct Note {
+        let text: String
+        var isWarning = false
+        var warningColor: Color? { isWarning ? FlayerPalette.warning : nil }
+    }
+
+    /// Whether the key and account rows are drawn (and the keychain read). The GUI acceptance mode shows a note instead; a snapshot
+    /// draws the rows from its own state.
+    static func showsAccountRows(isolated: Bool, isSnapshot: Bool) -> Bool { !isolated || isSnapshot }
+
+    /// 登录 is available when both fields have content (the name without its surrounding blanks) and nothing is in progress.
+    static func canSignIn(username: String, password: String, busy: Bool) -> Bool {
+        !busy && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
+
+    /// The note after a failed sign-in; nil for a sign-in that was superseded (`CancellationError`), which is not a wrong password.
+    static func signInFailure(_ error: Error) -> String? {
+        if error is CancellationError { return nil }
+        return FL("登录失败：\(error.localizedDescription)")
+    }
+
+    /// The note after a sign-out. `error` is what `logout()` threw (nil when it returned) and `tokenStillSaved` is what the keychain
+    /// says afterwards: a token that is gone was cleared here whatever the server did; one that is still there, or a keychain that
+    /// cannot be read or written, is a failure and never reads as cleared. nil when there is nothing to say (superseded).
+    static func signOutNote(error: Error?, tokenStillSaved: Bool) -> String? {
+        guard let error else { return tokenStillSaved ? nil : FL("已清除本机的登录令牌") }
+        if error is CancellationError { return nil }
+        let keychainFailed = (error as? OpenSubtitlesRESTError) == .credentialUnavailable
+        if tokenStillSaved || keychainFailed { return FL("退出登录失败：\(error.localizedDescription)") }
+        return FL("已清除本机的登录令牌，但 OpenSubtitles 端的退出没有完成。")
+    }
+}
+
+/// What the account rows call: sign in and out with the client, and ask the keychain whether a token is saved.
+@MainActor struct OnlineSubtitleLoginServices {
+    var signIn: (String, String) async throws -> Void
+    var signOut: () async throws -> Void
+    var hasToken: () -> Bool
+
+    /// The real client and keychain slot; nothing of either is touched until a row is used.
+    static let live = OnlineSubtitleLoginServices(
+        signIn: { try await OpenSubtitlesRESTClient().login(username: $0, password: $1) },
+        signOut: { try await OpenSubtitlesRESTClient().logout() },
+        hasToken: {
+            guard let account = OpenSubtitlesRESTConfiguration().tokenAccount else { return false }
+            return TranslationCredentialStore(service: "org.flayer.subtitles").hasToken(for: account)
+        })
+}
+
+/// What a render fixture shows in the account rows (nothing is read from the keychain).
+struct OnlineSubtitleLoginSnapshot {
+    enum Progress { case idle, signingIn, signingOut }
+    var hasKey = true
+    var hasToken = false
+    var username = ""
+    var progress = Progress.idle
+    var status: String?
+    var statusIsWarning = false
+}
+
+/// The state and the actions of the OpenSubtitles account rows. The password lives in `password` and in the one call that uses it; it is
+/// emptied the moment 登录 is pressed and is never written, logged or shown.
+@MainActor
+final class OnlineSubtitleLoginController: ObservableObject {
+    enum Progress: Equatable { case idle, signingIn, signingOut }
+
+    @Published var username = ""
+    @Published var password = ""
+    @Published private(set) var hasToken = false
+    @Published private(set) var progress = Progress.idle
+    @Published private(set) var note: OnlineSubtitleLoginRules.Note?
+    var status: String? { note?.text }
+    private let services: OnlineSubtitleLoginServices
+    /// The running sign-in or sign-out (read by the tests, which wait for it).
+    private(set) var task: Task<Void, Never>?
+
+    init(services: OnlineSubtitleLoginServices? = nil, snapshot: OnlineSubtitleLoginSnapshot? = nil) {
+        self.services = services ?? .live
+        guard let snapshot else { return }
+        hasToken = snapshot.hasToken; username = snapshot.username
+        note = snapshot.status.map { .init(text: $0, isWarning: snapshot.statusIsWarning) }
+        progress = switch snapshot.progress { case .idle: .idle; case .signingIn: .signingIn; case .signingOut: .signingOut }
+    }
+
+    var busy: Bool { progress != .idle }
+    var canSignIn: Bool { OnlineSubtitleLoginRules.canSignIn(username: username, password: password, busy: busy) }
+
+    /// Reads whether a token is saved (when the row appears and after every action).
+    func refresh() { hasToken = services.hasToken() }
+
+    func signIn() {
+        guard canSignIn else { return }
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines), secret = password
+        password = ""
+        progress = .signingIn; note = nil
+        task = Task { @MainActor in
+            do {
+                try await services.signIn(name, secret)
+                refresh()
+                username = ""
+                note = .init(text: FL("登录令牌已保存到钥匙串"))
+            } catch {
+                refresh()
+                note = OnlineSubtitleLoginRules.signInFailure(error).map { .init(text: $0, isWarning: true) }
+            }
+            progress = .idle
+            task = nil
+        }
+    }
+
+    func signOut() {
+        guard !busy, hasToken else { return }
+        progress = .signingOut; note = nil
+        task = Task { @MainActor in
+            var failure: Error?
+            do { try await services.signOut() } catch { failure = error }
+            refresh()
+            note = OnlineSubtitleLoginRules.signOutNote(error: failure, tokenStillSaved: hasToken)
+                .map { .init(text: $0, isWarning: failure != nil) }
+            progress = .idle
+            task = nil
+        }
+    }
+
+    /// The window closed: the task stops listening (a request already sent is not taken back).
+    func cancel() { task?.cancel(); task = nil }
+}
+
+/// 在线字幕搜索 (字幕 pane): the OpenSubtitles key and login token live in the keychain, never in preferences.
 struct OnlineSubtitleSettingsSection: View {
     @StateObject private var key = FlayerLocal("")
     @StateObject private var status = FlayerLocal<String?>(nil)
-    @StateObject private var hasKey = FlayerLocal(false)
+    @StateObject private var hasKey: FlayerLocal<Bool>
+    @StateObject private var login: OnlineSubtitleLoginController
     private let store = TranslationCredentialStore(service: "org.flayer.subtitles")
     private let account = OpenSubtitlesRESTConfiguration().apiKeyAccount
+    private let isSnapshot: Bool
+    @FocusState private var focus: Field?
+    private enum Field { case username, password }
+
+    /// A snapshot shows the saved-key state and the given account state; no keychain is read.
+    init(snapshot: OnlineSubtitleLoginSnapshot? = nil, services: OnlineSubtitleLoginServices? = nil) {
+        _login = StateObject(wrappedValue: OnlineSubtitleLoginController(services: services, snapshot: snapshot))
+        _hasKey = StateObject(wrappedValue: FlayerLocal(snapshot?.hasKey ?? false))
+        isSnapshot = snapshot != nil
+    }
 
     var body: some View {
         Section(FL("在线字幕搜索（OpenSubtitles）")) {
-            if FlayerUITestEnvironment.requested {
+            if !OnlineSubtitleLoginRules.showsAccountRows(isolated: FlayerUITestEnvironment.requested, isSnapshot: isSnapshot) {
                 SettingsUnsupportedRow(title: "API Key", note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
+                SettingsUnsupportedRow(title: FL("OpenSubtitles 账号（可选）"), note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
             } else {
                 LabeledContent("API Key", value: hasKey.value ? FL("已保存在钥匙串") : FL("未设置"))
                 HStack {
@@ -257,16 +389,81 @@ struct OnlineSubtitleSettingsSection: View {
                     SettingsButton(FL("保存")) { save(key.value) }.disabled(key.value.isEmpty)
                     if hasKey.value { SettingsButton(FL("移除")) { save(nil) } }
                 }
-                if let text = status.value { SettingsNote(text: text) }
+                if login.hasToken {
+                    accountWithSignOut
+                } else {
+                    LabeledContent(FL("OpenSubtitles 账号（可选）"), value: FL("未设置"))
+                    LabeledContent(FL("用户名")) {
+                        TextField(FL("用户名"), text: $login.username, prompt: Text(verbatim: FL("用户名")))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .autocorrectionDisabled()
+                            .disabled(login.busy)
+                            .focused($focus, equals: .username)
+                            .onSubmit { focus = .password }
+                            .accessibilityLabel(FL("用户名"))
+                    }
+                    LabeledContent(FL("密码")) {
+                        HStack(spacing: FlayerSpace.sm) {
+                            SecureField(FL("密码"), text: $login.password, prompt: Text(verbatim: FL("密码")))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .disabled(login.busy)
+                                .focused($focus, equals: .password)
+                                .onSubmit { login.signIn() }
+                                .accessibilityLabel(FL("密码"))
+                            if login.progress == .signingIn {
+                                ProgressView().controlSize(.small).accessibilityHidden(true)
+                                Text(FL("正在登录…")).settingsCaption()
+                            } else {
+                                SettingsButton(FL("登录")) { login.signIn() }.disabled(!login.canSignIn)
+                            }
+                        }
+                    }
+                }
+                if let note = login.note, let color = note.warningColor {
+                    FlayerShortText(text: note.text, style: .cardCaption)
+                        .foregroundStyle(color)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let text = login.status ?? status.value {
+                    SettingsNote(text: text)
+                }
+                SettingsNote(text: FL("登录后，Flayer 只在钥匙串里保存 OpenSubtitles 签发的登录令牌，不保存密码。令牌用于按账号计算下载额度，可以不登录；令牌有效期有限，过期后搜索或下载会提示凭证无效，需要重新登录。"))
             }
-            SettingsNote(text: FL("按文件指纹和文件名搜索，指纹匹配的结果排在前面；在播放器的「字幕 › 在线字幕」面板中选择语言并下载。"))
+            SettingsNote(text: FL("按文件指纹和文件名搜索，指纹匹配的结果排在前面；在播放器的“字幕 › 在线字幕”面板中选择语言并下载。"))
         }
         .onAppear { refresh() }
+        .onDisappear { login.cancel() }
+    }
+
+    private var accountWithSignOut: some View {
+        let label = Text(FL("OpenSubtitles 账号（可选）"))
+        let value = Text(FL("已保存在钥匙串")).foregroundStyle(FlayerPalette.textSecondary)
+        let signOut = SettingsButton(FL("退出登录")) { login.signOut() }.disabled(login.busy)
+        return ViewThatFits(in: .horizontal) {
+            // The grouped Form's value column sizes its content separately from its label.
+            // Measure all three natural widths together instead; the button ends at the row's trailing edge.
+            HStack(spacing: FlayerSpace.sm) {
+                label.fixedSize()
+                Spacer(minLength: 0)
+                value.fixedSize()
+                signOut.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                label.fixedSize(horizontal: false, vertical: true)
+                value.fixedSize(horizontal: false, vertical: true)
+                signOut.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func refresh() {
-        guard !FlayerUITestEnvironment.requested else { return }
+        guard !FlayerUITestEnvironment.requested, !isSnapshot else { return }
         hasKey.value = store.hasToken(for: account)
+        login.refresh()
     }
 
     private func save(_ value: String?) {

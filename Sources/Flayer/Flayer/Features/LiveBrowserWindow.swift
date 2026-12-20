@@ -17,6 +17,8 @@ final class LiveBrowserState {
     /// The web view's estimated load progress, 0...1.
     var loadProgress = 0.0
     var showsStartPage = true
+    var platformFilter = ""
+    var explainSiteSearch = false
     /// 常用: ids of the platforms opened lately, most recent first (at most `FlayerMetrics.liveRecentLimit`, only ones the page shows).
     var recentPlatformIDs: [String] = []
     /// Whether 全部平台 is open. nil follows the default (folded while there are recent platforms); a click sets it for this window only.
@@ -112,6 +114,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
             },
             submit: { [weak self] text in self?.submit(text) },
             openPlatform: { [weak self] id in self?.openPlatform(id) },
+            focusSiteSearch: { [weak self] in self?.focusSiteSearch() },
             playNative: { [weak self] in self?.playNative(self?.state.match) },
             clearLogin: { [weak self] in self?.clearLogin() },
             home: { [weak self] in self?.showStartPage() })).flayerTextScaleRoot().flayerHostedRoot(focus: chromeFocus))
@@ -187,15 +190,36 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     /// Return in the address bar: a live-room address starts native playback at once (as the address sheet did),
     /// any other address loads in the browser.
     private func submit(_ text: String) {
-        switch LiveBrowserAddress.resolve(text, detect: session.liveDetector.detect) {
-        case .ignore: return
+        let cloud = session.cloudModeMatters(for: text) && session.handoff.cloudAvailable
+        switch LiveBrowserAddress.resolve(text, detect: session.liveDetector.detect, cloudAvailable: cloud) {
+        case .ignore:
+            if state.showsStartPage && !state.platformFilter.isEmpty { showStartPage() }
+        case .platformSearch(let query):
+            // No DNS lookup, remote provider, or remembered search for ordinary words.
+            showStartPage()
+            state.platformFilter = query
+            state.address = query
         case .invalid: NSSound.beep()
+        case .handoff: _ = session.takeHandoffText(text)
         case .playNative(let match): playNative(match)
         case .load(let url): load(url)
         }
     }
 
+    private func focusSiteSearch() {
+        guard let web = webView, !state.showsStartPage else { return }
+        let page = web.url
+        Task { @MainActor [weak self, weak web] in
+            guard let self, let web else { return }
+            let found = await LiveBrowserSiteSearch.focus(in: web)
+            guard web === self.webView, !self.state.showsStartPage, web.url == page else { return }
+            if found { _ = web.window?.makeFirstResponder(web) }
+            self.state.explainSiteSearch = !found
+        }
+    }
+
     func load(_ url: URL, platformID: String? = nil) {
+        state.explainSiteSearch = false
         let platform = platformID ?? session.liveDetector.detect(url)?.platform.id ?? state.platformID ?? "web"
         if webView == nil || platform != state.platformID { makeWebView(platformID: platform) }
         state.showsStartPage = false
@@ -262,6 +286,8 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     }
 
     private func showStartPage() {
+        state.platformFilter = ""
+        state.explainSiteSearch = false
         reloadRecents()
         showLoadError(nil)   // the card sits above the start page too
         webView?.stopLoading()
@@ -306,8 +332,46 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     /// target=_blank links open in the same view instead of being dropped.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
+        guard let url = navigationAction.request.url else { return nil }
+        if Self.isMagnetNavigation(url) {
+            // Some new-window actions reach this delegate directly. Use the same originating-frame policy.
+            _ = policy(for: url, action: navigationAction)
+            return nil
+        }
+        webView.load(URLRequest(url: url))
         return nil
+    }
+
+    /// A magnet link the user clicked in the page's main frame goes to the hand-off (WebKit cannot load it), always with a
+    /// confirmation: the page is outside the app. A magnet navigation any other way (a script, a redirect, a frame) is cancelled
+    /// and hands nothing off. Every other navigation proceeds.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url, Self.isMagnetNavigation(url) else { decisionHandler(.allow); return }
+        decisionHandler(policy(for: url, action: navigationAction))
+    }
+
+    // The source frame only exists on actions constructed by WebKit; fixtures supply its Boolean rather than forging a native frame.
+    func policy(for url: URL, action: WKNavigationAction,
+                sourceIsMainFrame: (WKNavigationAction) -> Bool = { $0.sourceFrame.isMainFrame }) -> WKNavigationActionPolicy {
+        let type = action.navigationType
+        return policy(for: url, type: type, sourceIsMainFrame: type == .linkActivated && sourceIsMainFrame(action))
+    }
+
+    /// The decision for a navigation to `url`: a magnet link is never loaded; one the user clicked in the main frame is handed off first.
+    func policy(for url: URL, type: WKNavigationType, sourceIsMainFrame: Bool) -> WKNavigationActionPolicy {
+        guard Self.isMagnetNavigation(url) else { return .allow }
+        if Self.isClickedLinkInMainFrame(type: type, sourceIsMainFrame: sourceIsMainFrame) {
+            _ = session.takeHandoffText(url.absoluteString, origin: .external)
+        }
+        return .cancel
+    }
+
+    nonisolated static func isMagnetNavigation(_ url: URL) -> Bool { url.scheme?.lowercased() == "magnet" }
+
+    /// Whether a navigation is a link the user activated in the page's main frame.
+    nonisolated static func isClickedLinkInMainFrame(type: WKNavigationType, sourceIsMainFrame: Bool) -> Bool {
+        type == .linkActivated && sourceIsMainFrame
     }
 
     /// The main frame committed: a host of a supported platform counts that platform as opened.
@@ -395,19 +459,30 @@ struct LiveBrowserLoadErrorView: View {
 enum LiveBrowserAddress: Equatable {
     case ignore
     case invalid
+    /// Only filters the existing on-device platform directory; never a network query.
+    case platformSearch(String)
     /// A recognised live room: native playback starts directly.
     case playNative(FlayerLivePlatformMatch)
     case load(URL)
+    /// A magnet link (valid or not), or a share link while the cloud mode is available: not an address to load. The tracker
+    /// addresses inside a magnet link are not pages, and the text goes to the hand-off.
+    case handoff
 
-    static func resolve(_ text: String, detect: (URL) -> FlayerLivePlatformMatch?) -> LiveBrowserAddress {
+    static func resolve(_ text: String, detect: (URL) -> FlayerLivePlatformMatch?, cloudAvailable: Bool = false) -> LiveBrowserAddress {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .ignore }
+        if HandoffRecogniser.split(text: trimmed, cloudAvailable: cloudAvailable).tookSomething { return .handoff }
         // A pasted share sentence gives its address; a typed host such as example.com/news gets https.
         let url: URL
         switch LinkExtractor.target(of: trimmed) {
         case .address(let found): url = found
         case .refused: return .invalid
         case .other:
+            // A word is not a host. Only explicit web addresses go to the network.
+            if trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: "./\\:@?#~")) == nil {
+                guard trimmed.utf8.count <= 512, trimmed.rangeOfCharacter(from: .controlCharacters) == nil else { return .invalid }
+                return .platformSearch(trimmed)
+            }
             guard !trimmed.contains(where: \.isWhitespace) else { return .invalid }
             if !trimmed.contains("://") { trimmed = "https://" + trimmed }
             guard let typed = URL(string: trimmed), ["http", "https"].contains(typed.scheme?.lowercased() ?? "") else { return .invalid }
@@ -415,6 +490,29 @@ enum LiveBrowserAddress: Equatable {
         }
         if let match = detect(url), match.roomID != nil { return .playNative(match) }
         return .load(url)
+    }
+}
+
+/// User-initiated focus only. No submitted terms, events, form values, scraped text, site-specific selectors or subframes.
+@MainActor
+enum LiveBrowserSiteSearch {
+    static func focus(in webView: WKWebView) async -> Bool {
+        let script = """
+            const controls = document.querySelectorAll(
+              'input[type=search], input:is(:not([type]),[type=text])[role=searchbox], [role=searchbox][contenteditable=true], ' +
+              ':is(search, [role=search]) input:is(:not([type]), [type=text])'
+            );
+            for (const field of controls) {
+              if (field.matches(':disabled, [readonly], [aria-disabled=true], [autocomplete~=username], [autocomplete~=one-time-code]') ||
+                  field.closest('[inert], [hidden], [aria-hidden=true]') || !field.getClientRects().length) continue;
+              const style = getComputedStyle(field);
+              if (style.visibility !== 'visible' || style.opacity === '0') continue;
+              field.focus();
+              if (document.activeElement === field) return true;
+            }
+            return false;
+            """
+        return (try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .defaultClient)) as? Bool == true
     }
 }
 
@@ -449,6 +547,7 @@ struct LiveBrowserActions {
     var reload: () -> Void
     var submit: (String) -> Void
     var openPlatform: (String) -> Void
+    var focusSiteSearch: () -> Void
     var playNative: () -> Void
     var clearLogin: () -> Void
     var home: () -> Void
@@ -467,9 +566,16 @@ private struct LiveBrowserChrome: View {
             FlayerIconButton(symbol: state.isLoading ? "xmark" : "arrow.clockwise", label: state.isLoading ? FL("停止") : FL("刷新"),
                              size: FlayerMetrics.rowButton, action: actions.reload)
             FlayerIconButton(symbol: "square.grid.2x2", label: FL("平台列表"), size: FlayerMetrics.rowButton, action: actions.home)
-            FlayerField(placeholder: FL("输入直播网站或直播间网址"), text: $state.address, style: .search, symbol: "globe",
+            FlayerField(placeholder: FL("搜索平台或输入直播间网址"), text: $state.address, style: .search, symbol: "globe",
                         minHeight: FlayerMetrics.compactFieldHeight) { actions.submit(state.address) }
                 .padding(.horizontal, FlayerSpace.xs)
+            if !state.showsStartPage {
+                FlayerIconButton(symbol: "magnifyingglass", label: FL("站内搜索"), size: FlayerMetrics.rowButton, action: actions.focusSiteSearch)
+                    .help(FL("站内搜索"))
+                    .popover(isPresented: $state.explainSiteSearch, arrowEdge: .bottom) {
+                        Text(FL("未找到可直接聚焦的搜索框，请点击网页自己的搜索入口。")).padding()
+                    }
+            }
             if let match = state.match {
                 FlayerPillButton(title: FL("在 Flayer 中原生播放 · \(match.platform.displayName)"), symbol: "play.fill", style: .prominent,
                                  action: actions.playNative)
@@ -509,6 +615,14 @@ struct LiveBrowserStartPage: View {
         session.liveDetector.supportedPlatforms.filter { LiveBrowserWindowController.homepages[$0.id] != nil }
     }
 
+    static func matches(_ platforms: [FlayerLivePlatformInfo], query: String) -> [FlayerLivePlatformInfo] {
+        let terms = query.split(whereSeparator: \.isWhitespace)
+        return platforms.filter { item in
+            let label = item.id + " " + item.displayName
+            return terms.allSatisfy { label.range(of: String($0), options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil }
+        }
+    }
+
     private var recents: [FlayerLivePlatformInfo] {
         let byID = Dictionary(platforms.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return state.recentPlatformIDs.compactMap { byID[$0] }.prefix(FlayerMetrics.liveRecentLimit).map { $0 }
@@ -531,7 +645,9 @@ struct LiveBrowserStartPage: View {
     var body: some View {
         let recents = recents
         let layout = Self.layout(recentCount: recents.count, expandedOverride: state.allPlatformsExpanded)
-        let expanded = layout.showsAllPlatforms
+        let filtering = !state.platformFilter.isEmpty
+        let listed = filtering ? Self.matches(platforms, query: state.platformFilter) : platforms
+        let expanded = filtering || layout.showsAllPlatforms
         let twoLines = LiveBrowserTileText.needsTwoLines(recents)
         FlayerCenteredColumn(maxWidth: FlayerMetrics.liveStartColumnWidth, padding: FlayerSpace.xxl) {
             VStack(spacing: FlayerSpace.xl) {
@@ -543,7 +659,15 @@ struct LiveBrowserStartPage: View {
                         .frame(maxWidth: FlayerMetrics.liveStartTextWidth)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if layout.showsRecents {
+                Text(FL("找主播或房间：先选平台，再用站内搜索。"))
+                    .flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
+                if filtering {
+                    HStack {
+                        if listed.isEmpty { Text(FL("没有匹配的平台")).foregroundStyle(FlayerPalette.textSecondary) }
+                        Button(FL("清除筛选")) { state.platformFilter = ""; state.address = "" }
+                    }
+                }
+                if !filtering && layout.showsRecents {
                     VStack(alignment: .leading, spacing: FlayerSpace.sm) {
                         Text(FL("常用")).flayerFont(.groupLabel).foregroundStyle(FlayerPalette.textSecondary)
                             .accessibilityAddTraits(.isHeader)
@@ -563,7 +687,7 @@ struct LiveBrowserStartPage: View {
                 if expanded {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: FlayerMetrics.livePlatformCardMinimum), spacing: FlayerMetrics.livePlatformCardGap)],
                               spacing: FlayerMetrics.livePlatformCardGap) {
-                        ForEach(platforms, id: \.id) { platform in
+                        ForEach(listed, id: \.id) { platform in
                             PlatformTile(platform: platform) { open(platform.id) }
                         }
                     }

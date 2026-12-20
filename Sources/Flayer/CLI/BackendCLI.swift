@@ -26,12 +26,17 @@ public enum BackendCLI {
                 try emit(try await PosterCommand.run(try PosterCommand.parse(Array(args.dropFirst(2)))))
                 return 0
             }
+            if command == "cinema" {
+                try emit(try await CinemaCommand.run(Array(args.dropFirst(2))))
+                return 0
+            }
             let options = try parse(Array(args.dropFirst(2)))
             switch command {
             case "help", "--help", "-h": print(help)
             case "capabilities": try await capabilities()
             case "resolve":
                 var input = try required("input", options)
+                try refuseHandoffInput(input)
                 // A shared sentence gives its web address.
                 switch LinkExtractor.target(of: input) {
                 case .address(let url): input = url.absoluteString
@@ -55,6 +60,7 @@ public enum BackendCLI {
                     "title": result.title, "isLive": result.isLive as Any? ?? NSNull(), "warnings": result.warnings,
                     "selected": variantJSON(result.selected), "variants": result.variants.map(variantJSON)
                 ])
+            case "subtitle-sync", "episode-patterns": try emit(try await LocalSignalCommand.run(command, options))
             case "inspect": try await inspect(options)
             case "play": try await playWindow(options)
             case "translate": try await translate(options)
@@ -203,6 +209,13 @@ public enum BackendCLI {
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data("\n".utf8))
     }
+    /// Magnet links and .torrent files are handed to another application by the app; this tool plays media only.
+    private static func refuseHandoffInput(_ input: String) throws {
+        let request = FlayerOpenRequest(source: .text(input))
+        guard HandoffRecogniser.split(request: request, cloudAvailable: { false }).remaining != nil else {
+            throw CLIError.message("Magnet links and .torrent files are not media; this tool does not open them.")
+        }
+    }
     private static func required(_ key: String, _ options: [String: String]) throws -> String {
         guard let value = options[key], !value.isEmpty else { throw CLIError.message("Missing --\(key).") }; return value
     }
@@ -223,6 +236,8 @@ public enum BackendCLI {
     public static let help = """
     Flayer backend tools (no player UI or history is opened):
       Flayer backend capabilities
+      Flayer backend subtitle-sync --input /path/episode.mkv --subtitle /path/source.srt [--audio-ordinal 0] [--confirm PREVIEW_ID --out /path/new.srt]
+      Flayer backend episode-patterns --series SERIES --edition CUT --episode-1 /path/1.mkv --episode-2 /path/2.mkv --episode-3 /path/3.mkv [--episode-4 /path/4.mkv ...] [--audio-ordinal 0]
       Flayer backend play --input /path/movie.mkv --seconds 30 --engine mpv --stats-output /path/stats.json
       Flayer backend resolve --input https://live.bilibili.com/ROOM
       Flayer backend inspect --input /path/movie.mkv --subtitle /path/movie.ass --at 1 --frame /path/new-frame.png
@@ -231,6 +246,7 @@ public enum BackendCLI {
       Flayer backend translate --input /path/movie.ass --output /path/new-bilingual.ass --source en --target zh-Hans --engine apple
       Flayer backend translate --input /path/movie.srt --output /path/new.srt --target ja --engine deeplx --endpoint http://127.0.0.1:1188/translate --mode bilingual
       Flayer backend poster --input /path/movie.mkv [--offline] --out /path/new-poster.png
+      Flayer backend cinema <sources|add-folder|remove-source|scan|shelves|exclude|restore|summary> --db /path/cinema.sqlite [...]
     backend poster: names the source that made the poster (side-car, embedded, generated), the parsed title, year, season, episode, kind and series key, and timings, as JSON. It opens no library. Without --offline it asks Bangumi, TVmaze and (when a key exists) TMDB for a poster and reports which service answered and how many requests went out; with --offline it makes no request.
     backend shade: repeatable --shader (bundled id or absolute .glsl) and --option (allowlisted mpv scaler/deband/dither options),
     --seek, --hwdec no|auto, --frames N timed frames after the compile frame; JSON on stdout, non-zero exit if a shader fails. See ShadeCommand.help.
@@ -266,6 +282,7 @@ extension BackendCLI {
         do {
             let previousRenderedFrames = controller.mpv?.renderer.metrics().renderedFrames ?? 0
             let openStarted = ProcessInfo.processInfo.systemUptime
+            try refuseHandoffInput(input)
             try await controller.open(.init(source: .text(input), enginePreference: preference))
             let openElapsed = ProcessInfo.processInfo.systemUptime - openStarted
             let readyRenderedFrames = max(previousRenderedFrames, controller.mpv?.renderer.metrics().renderedFrames ?? 0)

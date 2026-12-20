@@ -303,15 +303,20 @@ public final class PlaybackAdvancedMedia {
     }
 
     public func composedAudioFilters(base given: FlayerAudioSettings) throws -> String {
+        try composedAudioFilters(base: given, chain: controller?.audioChain ?? AudioFilterChain(), auxiliary: controller?.auxiliaryAudioFilters ?? [:])
+    }
+
+    func composedAudioFilters(base given: FlayerAudioSettings, chain proposed: AudioFilterChain,
+                              auxiliary: [String: String]) throws -> String {
         let base = loudnessOwned(given)
         // The audio-effect controller's instances never stand in the way of passthrough: they are not DSP the user switched on, and the
         // controller drops them when it learns of the setting. With passthrough the value written is the base graph alone.
-        let chain = base.passthrough ? AudioFilterChain() : (controller?.audioChain ?? AudioFilterChain())
+        let chain = base.passthrough ? AudioFilterChain() : proposed
         guard !base.passthrough || (audio == AdvancedAudioProcessingSettings() && !interpolation.enabled && !base.equalizerEnabled && !base.normalize) else {
             throw unsupported(FL("请先关闭DSP、重采样和插帧，再启用压缩音频直通"))
         }
         // The base graph of the existing producers, unchanged, then the labelled instances in chain order.
-        return chain.render(base: PlaybackCoordinator.composeFilters(try Self.audioFilters(audio, base: base), extra: controller?.auxiliaryAudioFilters ?? [:]))
+        return chain.render(base: PlaybackCoordinator.composeFilters(try Self.audioFilters(audio, base: base), extra: auxiliary))
     }
 
     public func applyAudio(_ settings: AdvancedAudioProcessingSettings) async throws {
@@ -349,7 +354,7 @@ public final class PlaybackAdvancedMedia {
         c.configuration.defaultEngine = preference.engine
         guard reopenCurrent, let source = c.originalSource else { return }
         let playing = c.wantsPauseControl
-        let position = c.model.live == nil ? c.model.position : nil
+        let position = c.model.live == nil ? c.vodSourceSeconds(atPlayerTime: c.model.position) : nil
         let rate = c.model.rate, volume = c.model.volume, muted = c.model.isMuted
         let openedGeneration = c.generation &+ 1
         try await c.open(.init(source: .url(source.url), autoplay: playing, startTime: position, enginePreference: preference.engine))

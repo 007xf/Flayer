@@ -444,6 +444,18 @@ class SmokeHarnessTests(unittest.TestCase):
         binary.write_text(binary.read_text(encoding="utf-8").replace('"nativeRenderedFrames": 9, ', ""), encoding="utf-8")
         self.assert_window_fails(binary, "no frame reached the window")
 
+    def test_opengl_errors_of_mpv_fail_although_frames_are_counted(self) -> None:
+        line = "[   0.379][e][libmpv_render] after creating texture: OpenGL error INVALID_FRAMEBUFFER_OPERATION."
+        binary = self.window_app(before=f"echo '{line}' > \"$FLAYER_MPV_LOG_FILE\"\n")
+        self.assert_window_fails(binary, "INVALID_FRAMEBUFFER_OPERATION")
+
+    def test_other_lines_of_the_mpv_log_do_not_fail(self) -> None:
+        line = "[   0.378][v][libmpv_render] Testing FBO format rgba16f"
+        binary = self.window_app(before=f"echo '{line}' > \"$FLAYER_MPV_LOG_FILE\"\n")
+        result, summary = self.smoke(binary, "--gui", "--window-timeout", "6")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.statuses(summary)["window"], "ok")
+
     def test_a_playlist_that_does_not_hold_one_item_fails(self) -> None:
         self.assert_window_fails(self.window_app(playlistCount=2), "the queue holds 2 items")
 

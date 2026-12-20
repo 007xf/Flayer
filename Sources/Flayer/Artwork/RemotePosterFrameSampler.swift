@@ -172,7 +172,15 @@ extension PosterFrameSampler {
                         return .finished(.none(reason: "network unavailable or metered", candidates: []), .metered)
                     }
                 }
-                guard let playable = try? await drives.resolve(source), !Task.isCancelled,
+                let resolved: MediaSource?
+                do { resolved = try await drives.resolveForPreviewIfReady(source) }
+                catch {
+                    if DriveFileBodyFailure.isBodyFailure(error) {
+                        return .finished(.none(reason: "drive sent no data", candidates: []), .noData)
+                    }
+                    return .finished(.none(reason: "drive source unavailable", candidates: []), .unavailable)
+                }
+                guard let playable = resolved, !Task.isCancelled,
                       let bytes = RemotePosterByteSource(source: playable,
                                                          byteLimit: budget.byteLimit,
                                                          requestLimit: budget.requestLimit,

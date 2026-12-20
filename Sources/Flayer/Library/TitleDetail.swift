@@ -31,15 +31,25 @@ public struct TitleDetailTechnicalFacts: Equatable, Sendable {
     public let resolution: Resolution?
     public let audioTrackCount: Int?
     public let subtitleTrackCount: Int?
+    /// nil = unavailable/unprobed, 0 = confirmed no chapters, positive = known count.
+    public let chapterCount: Int?
 
     public init(container: String? = nil, videoCodec: String? = nil, audioCodec: String? = nil,
                 resolution: Resolution? = nil, audioTrackCount: Int? = nil, subtitleTrackCount: Int? = nil) {
+        self.init(container: container, videoCodec: videoCodec, audioCodec: audioCodec, resolution: resolution,
+                  audioTrackCount: audioTrackCount, subtitleTrackCount: subtitleTrackCount, chapterCount: nil)
+    }
+
+    public init(container: String? = nil, videoCodec: String? = nil, audioCodec: String? = nil,
+                resolution: Resolution? = nil, audioTrackCount: Int? = nil, subtitleTrackCount: Int? = nil,
+                chapterCount: Int?) {
         self.container = container
         self.videoCodec = videoCodec
         self.audioCodec = audioCodec
         self.resolution = resolution
         self.audioTrackCount = audioTrackCount
         self.subtitleTrackCount = subtitleTrackCount
+        self.chapterCount = chapterCount.flatMap { $0 >= 0 ? $0 : nil }
     }
 }
 
@@ -75,6 +85,7 @@ public struct TitleDetailFile: Equatable, Sendable, Identifiable {
         }
 
     public var isResumable: Bool { HomeRules.isResumable(position: resumePosition, duration: duration) }
+    public var isWatched: Bool { HomeRules.isWatched(watched: watched, position: resumePosition, duration: duration) }
     public var continueRequest: FlayerOpenRequest { .init(source: .url(url), startTime: isResumable ? resumePosition : 0) }
     public var playFromStartRequest: FlayerOpenRequest { .init(source: .url(url), startTime: 0) }
     }
@@ -188,8 +199,8 @@ public struct TitleDetailFile: Equatable, Sendable, Identifiable {
     public func contains(fileID: Int64) -> Bool { id == fileID || alternateSources.contains { $0.id == fileID } }
 
     public var progressFraction: Double {
-        if watched && !isResumable { return 1 }
-        guard duration > 0 else { return watched ? 1 : 0 }
+        if isWatched { return 1 }
+        guard duration > 0 else { return 0 }
         return min(1, resumePosition / duration)
     }
 
@@ -209,6 +220,7 @@ public struct TitleDetailFile: Equatable, Sendable, Identifiable {
         return (whole, value, "\(whole)\(suffix)")
     }
     public var isResumable: Bool { HomeRules.isResumable(position: resumePosition, duration: duration) }
+    public var isWatched: Bool { HomeRules.isWatched(watched: watched, position: resumePosition, duration: duration) }
     public var continueRequest: FlayerOpenRequest {
         guard !alternateSources.isEmpty else {
             return .init(source: .url(url), startTime: isResumable ? resumePosition : nil)
@@ -362,6 +374,11 @@ public struct TitleDetailRelatedSeries: Equatable, Sendable, Identifiable {
     public let episodes: [TitleDetailFile]
     /// Ambiguous Bangumi related candidates (A3: >= 2 matches) listed first when the user opens `匹配…`.
     public let suggestedCandidates: [ArtworkSearchCandidate]
+    /// Non-nil when this related group represents a split-off season unit `(K, N)` (`K#sN`, 0.7.0 decision §1).
+    public let splitUnitScope: SeriesUnitScope?
+
+    /// True when this group represents a split-off season unit `(K, N)`.
+    public var isSplitUnit: Bool { splitUnitScope != nil }
 
     /// True when this group has any matched online identity (TMDB TV or non-TMDB such as Bangumi).
     public var isMatched: Bool {
@@ -395,7 +412,8 @@ public struct TitleDetailRelatedSeries: Equatable, Sendable, Identifiable {
         posterURL: URL? = nil,
         folderURL: URL? = nil,
         episodes: [TitleDetailFile],
-        suggestedCandidates: [ArtworkSearchCandidate] = []
+        suggestedCandidates: [ArtworkSearchCandidate] = [],
+        splitUnitScope: SeriesUnitScope? = nil
     ) {
         self.key = key
         self.folderName = folderName
@@ -419,6 +437,7 @@ public struct TitleDetailRelatedSeries: Equatable, Sendable, Identifiable {
         self.folderURL = folderURL
         self.episodes = episodes
         self.suggestedCandidates = suggestedCandidates
+        self.splitUnitScope = splitUnitScope
     }
 
     /// Display name for a `.related` segment/header when TMDB details are not loaded yet (UI spec §0).
@@ -435,6 +454,33 @@ public struct TitleDetailRelatedSeries: Equatable, Sendable, Identifiable {
             return trimmedFolder
         }
         return "\(trimmedParent) \(trimmedFolder)"
+    }
+}
+
+/// What the season-scoped match dialog (`匹配本季…`, or the match dialog of a split unit's own page) needs (0.7.0 decision 3, UI spec 4).
+public struct UnitMatchContext: Equatable, Sendable {
+    /// `(anchor key K, folder season N)`: the unit the dialog acts on.
+    public let scope: SeriesUnitScope
+    /// Name of the unit's folder as the dialog's scope line shows it ("只改「第二季」文件夹里的 13 集").
+    public let folderName: String
+    public let fileCount: Int
+    public let season: Int
+    /// The text the search box starts with: the unit's stored matched title when split, else the unit's own alternate title when
+    /// it differs from unit 1's, else `<anchor title> <N>`.
+    public let initialQuery: String
+    /// The anchor's own entry, always offered in the list (choosing it writes a locked `merge`). Its `providerID` is empty when no
+    /// answer for the anchor is known yet (for example right after the 0.7.0 scope migration); the screen then passes
+    /// `isAnchorCandidate: true` to `FlayerHomeService.choose(_:forUnit:isAnchorCandidate:)` for that row.
+    public let anchorCandidate: ArtworkSearchCandidate?
+
+    public init(scope: SeriesUnitScope, folderName: String, fileCount: Int, season: Int, initialQuery: String,
+                anchorCandidate: ArtworkSearchCandidate?) {
+        self.scope = scope
+        self.folderName = folderName
+        self.fileCount = fileCount
+        self.season = season
+        self.initialQuery = initialQuery
+        self.anchorCandidate = anchorCandidate
     }
 }
 
@@ -469,6 +515,8 @@ public struct TitleDetailMemberFilm: Equatable, Sendable, Identifiable {
     public let posterURL: URL?
     /// Ambiguous Bangumi related candidates (A3: >= 2 matches) listed first in `匹配…`.
     public let suggestedCandidates: [ArtworkSearchCandidate]
+    /// Release date from `film_collection_member` (YYYY-MM-DD) for film collection part ordering (070-decision §5).
+    public let releaseDate: String?
 
     public init(
         id: String,
@@ -490,7 +538,8 @@ public struct TitleDetailMemberFilm: Equatable, Sendable, Identifiable {
         descriptor: SeriesFilmRules.ParsedFilmDescriptor = .init(partNumber: nil, subtitle: nil),
         unitFolderName: String? = nil,
         unitCompositeKey: String? = nil,
-        suggestedCandidates: [ArtworkSearchCandidate] = []
+        suggestedCandidates: [ArtworkSearchCandidate] = [],
+        releaseDate: String? = nil
     ) {
         self.id = id
         self.homeKey = homeKey
@@ -513,12 +562,13 @@ public struct TitleDetailMemberFilm: Equatable, Sendable, Identifiable {
         self.unitFolderName = unitFolderName
         self.unitCompositeKey = unitCompositeKey
         self.suggestedCandidates = suggestedCandidates
+        self.releaseDate = releaseDate
     }
 
     public var allURLs: [URL] { files.flatMap(\.allURLs) }
     public var allMediaIDs: [Int64] { files.flatMap(\.allMediaIDs) }
     public var isResumable: Bool { file.isResumable }
-    public var isWatched: Bool { file.watched && !file.isResumable }
+    public var isWatched: Bool { file.isWatched }
     public var lastPlayed: Date? { files.compactMap(\.lastPlayed).max() ?? file.lastPlayed }
 
     public func contains(fileID: Int64) -> Bool {
@@ -550,7 +600,8 @@ public struct TitleDetailMemberFilm: Equatable, Sendable, Identifiable {
             placementNote: placementNote,
             descriptor: descriptor,
             unitFolderName: unitFolderName,
-            unitCompositeKey: unitCompositeKey
+            unitCompositeKey: unitCompositeKey,
+            releaseDate: releaseDate
         )
     }
 }
@@ -581,12 +632,79 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
     public let relatedSeries: [TitleDetailRelatedSeries]
     /// Raw subfolder units discovered under verified series roots, carried for 5-tier unit resolution in `TitleDetailModel`.
     public let discoveredUnits: [TitleDetailDiscoveredUnit]
+    /// True when the title's active artwork row (or split unit decision) is user-locked (user image or hand match).
+    public let isUserLocked: Bool
+    /// Non-nil when this page is a split unit's own page (`K#sN`).
+    public let splitUnitScope: SeriesUnitScope?
+    /// Unit decisions (`split` or `merge`) known for this series' anchor key, keyed by folder season number.
+    public let unitDecisionsBySeason: [Int: SeriesUnitDecision]
+    /// True when this page represents a folded TMDB film collection (`kind` stays `.film`, parts live in `films`, 070-decision §5).
+    public let isCollection: Bool
+    /// TMDB collection ID when `isCollection == true`.
+    public let collectionID: String?
+    /// Localized collection name when `isCollection == true`.
+    public let collectionName: String?
+    /// The distinct unit (folder-season) numbers >= 1 of this key, ascending (0.7.0 decision 1, "two or more units").
+    /// Precomputed once during initialization (off-main when built by reader/service/discoverer) so repeated view/menu
+    /// accesses perform zero `MediaTitleParser.parse` calls.
+    public let unitSeasons: [Int]
+
+    private enum CachedFolderSeason: Equatable, Sendable {
+        case none
+        case season(Int)
+
+        var seasonNumber: Int? {
+            if case .season(let number) = self { return number }
+            return nil
+        }
+    }
+
+    /// Precomputed folder-season unit files by season number (N >= 2) for O(1) lookups without re-parsing on the main actor.
+    private let folderSeasonFilesBySeason: [Int: [TitleDetailFile]]
+    /// Per-URL folder-season parse cache carried across `replacing(...)` so main-actor rebuilds never re-parse unchanged URLs.
+    private let folderSeasonByURL: [URL: CachedFolderSeason]
+
+    #if DEBUG
+    private final class ParseObserverRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observers: [UUID: @Sendable (URL) -> Void] = [:]
+
+        func add(_ observer: @escaping @Sendable (URL) -> Void) -> UUID {
+            let id = UUID()
+            lock.withLock { observers[id] = observer }
+            return id
+        }
+
+        func remove(_ id: UUID) {
+            _ = lock.withLock { observers.removeValue(forKey: id) }
+        }
+
+        func notify(_ url: URL) {
+            let snapshot = lock.withLock { Array(observers.values) }
+            for observer in snapshot { observer(url) }
+        }
+    }
+
+    private static let parseObserverRegistry = ParseObserverRegistry()
+
+    /// Test-only hook observing every `MediaTitleParser.parse(url:)` invocation made by `TitleDetailLocal`'s unit-season cache.
+    static func withUnitParseObserverForTesting<T>(
+        _ observer: @escaping @Sendable (URL) -> Void,
+        body: () throws -> T
+    ) rethrows -> T {
+        let id = parseObserverRegistry.add(observer)
+        defer { parseObserverRegistry.remove(id) }
+        return try body()
+    }
+    #endif
 
     public var backdropFile: URL? { playbackFile?.frameThumbnailFile ?? files.lazy.compactMap(\.frameThumbnailFile).first }
     public var backdropSource: URL? {
         if let url = playbackFile?.url, url.isFileURL { return url }
         return files.first { $0.url.isFileURL }?.url
     }
+    /// True when this detail page represents a resumed web video (`network-<mediaID>` key).
+    public var isWebVideo: Bool { HomeModelBuilder.isNetworkKey(titleKey) }
     public var continueRequest: FlayerOpenRequest? { playbackFile?.continueRequest }
     public var playFromStartRequest: FlayerOpenRequest? { playbackFile?.playFromStartRequest }
 
@@ -601,6 +719,35 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
     public func relatedGroup(for key: String) -> TitleDetailRelatedSeries? {
         relatedSeries.first { $0.key == key }
     }
+
+    public func relatedGroup(forSplitSeason season: Int) -> TitleDetailRelatedSeries? {
+        relatedSeries.first { $0.splitUnitScope?.season == season }
+    }
+
+    private static func folderSeasonNumber(for url: URL) -> Int? {
+        #if DEBUG
+        parseObserverRegistry.notify(url)
+        #endif
+        let parsed = MediaTitleParser.parse(url: url)
+        guard parsed.seasonFromFolder, let season = parsed.season, season >= 2 else { return nil }
+        return season
+    }
+
+    /// The files of a numbered season `season` (>= 2) of this page that come from a folder label (a candidate or merged unit).
+    /// O(1) lookup against the map precomputed during initialization.
+    func folderSeasonFiles(season: Int) -> [TitleDetailFile] {
+        guard season >= 2 else { return [] }
+        return folderSeasonFilesBySeason[season] ?? []
+    }
+
+    /// True when numbered season `season` (>= 2) has at least one folder-season unit file (O(1), precomputed).
+    func hasFolderSeasonFiles(season: Int) -> Bool {
+        guard season >= 2 else { return false }
+        return !(folderSeasonFilesBySeason[season]?.isEmpty ?? true)
+    }
+
+    /// The key has two or more units, so the screen may offer `匹配本季…` (O(1), precomputed).
+    public var hasMultipleUnits: Bool { unitSeasons.count >= 2 }
 
     public func relatedGroup(containing url: URL) -> TitleDetailRelatedSeries? {
         relatedSeries.first { group in
@@ -626,7 +773,45 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
                 files: [TitleDetailFile], preferredFileID: Int64? = nil, pinnedFileID: Int64? = nil, isDrive: Bool = false,
                 matchedTitle: String? = nil, films: [TitleDetailMemberFilm] = [], initialFilmKey: String? = nil,
                 relatedSeries: [TitleDetailRelatedSeries] = [], discoveredUnits: [TitleDetailDiscoveredUnit] = [],
+                isUserLocked: Bool = false, splitUnitScope: SeriesUnitScope? = nil,
+                unitDecisionsBySeason: [Int: SeriesUnitDecision] = [:],
+                isCollection: Bool = false, collectionID: String? = nil, collectionName: String? = nil,
                 fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) {
+        self.init(
+            titleKey: titleKey,
+            displayTitle: displayTitle,
+            year: year,
+            kind: kind,
+            posterFile: posterFile,
+            files: files,
+            preferredFileID: preferredFileID,
+            pinnedFileID: pinnedFileID,
+            isDrive: isDrive,
+            matchedTitle: matchedTitle,
+            films: films,
+            initialFilmKey: initialFilmKey,
+            relatedSeries: relatedSeries,
+            discoveredUnits: discoveredUnits,
+            isUserLocked: isUserLocked,
+            splitUnitScope: splitUnitScope,
+            unitDecisionsBySeason: unitDecisionsBySeason,
+            isCollection: isCollection,
+            collectionID: collectionID,
+            collectionName: collectionName,
+            cachedFolderSeasons: [:],
+            fileExists: fileExists
+        )
+    }
+
+    private init(titleKey: String, displayTitle: String, year: Int?, kind: TitleDetailKind, posterFile: URL?,
+                 files: [TitleDetailFile], preferredFileID: Int64?, pinnedFileID: Int64?, isDrive: Bool,
+                 matchedTitle: String?, films: [TitleDetailMemberFilm], initialFilmKey: String?,
+                 relatedSeries: [TitleDetailRelatedSeries], discoveredUnits: [TitleDetailDiscoveredUnit],
+                 isUserLocked: Bool, splitUnitScope: SeriesUnitScope?,
+                 unitDecisionsBySeason: [Int: SeriesUnitDecision],
+                 isCollection: Bool, collectionID: String?, collectionName: String?,
+                 cachedFolderSeasons: [URL: CachedFolderSeason],
+                 fileExists: (URL) -> Bool) {
         self.titleKey = titleKey
         self.isDrive = isDrive
         self.matchedTitle = matchedTitle
@@ -634,7 +819,16 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
         self.year = year
         self.kind = kind
         self.posterFile = posterFile
+        self.isUserLocked = isUserLocked
+        let resolvedSplitScope = splitUnitScope ?? SeriesUnitScope.parse(titleKey)
+        self.splitUnitScope = resolvedSplitScope
+        self.unitDecisionsBySeason = unitDecisionsBySeason
+        let resolvedCollection = isCollection && !isDrive && kind != .series
+        self.isCollection = resolvedCollection
+        self.collectionID = resolvedCollection ? collectionID : nil
+        self.collectionName = resolvedCollection ? collectionName : nil
         let resolvedFilms: [TitleDetailMemberFilm] = {
+            if resolvedCollection { return films }
             guard kind == .series else { return [] }
             // Decision 14: Home library member films never appear on drive detail pages,
             // while 0.6.2 S3 unit-discovered films (`unitFolderName != nil`) do.
@@ -654,7 +848,7 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
         if kind == .series && !relatedSeries.isEmpty {
             let nonEmpty = relatedSeries.filter { !$0.episodes.isEmpty }
             let matchedRelated = nonEmpty
-                .filter { $0.tmdbSeriesID != nil }
+                .filter(\.isMatched)
                 .sorted { lhs, rhs in
                     switch (lhs.matchedYear, rhs.matchedYear) {
                     case let (a?, b?) where a != b: return a < b
@@ -669,7 +863,7 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
                     return lhs.key < rhs.key
                 }
             let unmatchedRelated = nonEmpty
-                .filter { $0.tmdbSeriesID == nil }
+                .filter { !$0.isMatched }
                 .sorted { lhs, rhs in
                     let cmp = lhs.folderName.localizedStandardCompare(rhs.folderName)
                     if cmp != .orderedSame { return cmp == .orderedAscending }
@@ -695,6 +889,65 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
 
         let resolvedFiles = kind == .series ? baseSeasons.flatMap(\.episodes) : files
         self.files = resolvedFiles
+
+        // Precompute folder-season unit facts once here (off-main when built by reader/service/discoverer) so repeated
+        // main-actor reads (`unitSeasons`, `hasMultipleUnits`, `folderSeasonFiles(season:)`) perform zero parsing.
+        if kind == .series {
+            var parsedByURL: [URL: CachedFolderSeason] = [:]
+            var folderBySeason: [Int: [TitleDetailFile]] = [:]
+            var foundSeasons = Set<Int>()
+            if let scope = resolvedSplitScope {
+                foundSeasons.insert(1)
+                foundSeasons.insert(scope.season)
+            }
+            for group in resolvedRelated {
+                if let scope = group.splitUnitScope { foundSeasons.insert(scope.season) }
+            }
+            for (season, decision) in unitDecisionsBySeason where decision.isSplit && season >= 2 {
+                foundSeasons.insert(season)
+            }
+            for seasonGroup in baseSeasons {
+                switch seasonGroup.id {
+                case .numbered(1):
+                    if resolvedSplitScope == nil, !seasonGroup.episodes.isEmpty {
+                        foundSeasons.insert(1)
+                    }
+                case .numbered(let season) where season >= 2:
+                    var matched: [TitleDetailFile] = []
+                    for file in seasonGroup.episodes where !file.isSpecialGroupMember {
+                        let cached: CachedFolderSeason
+                        if let existing = cachedFolderSeasons[file.url] {
+                            cached = existing
+                        } else if let already = parsedByURL[file.url] {
+                            cached = already
+                        } else {
+                            let parsed = Self.folderSeasonNumber(for: file.url)
+                            cached = parsed.map(CachedFolderSeason.season) ?? .none
+                        }
+                        parsedByURL[file.url] = cached
+                        if cached.seasonNumber == season {
+                            matched.append(file)
+                        }
+                    }
+                    if !matched.isEmpty {
+                        folderBySeason[season] = matched
+                        if resolvedSplitScope == nil {
+                            foundSeasons.insert(season)
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+            self.folderSeasonByURL = parsedByURL
+            self.folderSeasonFilesBySeason = folderBySeason
+            self.unitSeasons = foundSeasons.sorted()
+        } else {
+            self.folderSeasonByURL = [:]
+            self.folderSeasonFilesBySeason = [:]
+            self.unitSeasons = []
+        }
+
         // Specials sort first in the picker but only count as next up when nothing else is unwatched.
         // Rows moved out of their season (manually or by length) and related-series episodes never count as parent next-up (D2.5).
         let ordered = baseSeasons.flatMap(\.episodes)
@@ -712,6 +965,44 @@ public struct TitleDetailLocal: Equatable, Sendable, Identifiable {
         } else {
             self.playbackFile = next ?? preferred ?? resolvedFiles.first
         }
+    }
+
+    /// A copy with other files and optionally other related groups, films, discovered units or pinned file, carrying every
+    /// other field of this page (title, year, kind, poster, drive flag, matched title, initial film, the unit lock and the unit
+    /// scope data). Every rebuild of a page that starts from an existing `TitleDetailLocal` goes through this helper so that
+    /// `isUserLocked`, `splitUnitScope` and `unitDecisionsBySeason` are never dropped (070 decision 1).
+    /// `nil` keeps this page's own value; `preferredFileID` is the file the next-up logic prefers.
+    func replacing(files: [TitleDetailFile],
+                   preferredFileID: Int64? = nil,
+                   films: [TitleDetailMemberFilm]? = nil,
+                   relatedSeries: [TitleDetailRelatedSeries]? = nil,
+                   discoveredUnits: [TitleDetailDiscoveredUnit]? = nil,
+                   pinnedFileID: Int64?? = nil,
+                   fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> TitleDetailLocal {
+        TitleDetailLocal(
+            titleKey: titleKey,
+            displayTitle: displayTitle,
+            year: year,
+            kind: kind,
+            posterFile: posterFile,
+            files: files,
+            preferredFileID: preferredFileID,
+            pinnedFileID: pinnedFileID ?? self.pinnedFileID,
+            isDrive: isDrive,
+            matchedTitle: matchedTitle,
+            films: films ?? self.films,
+            initialFilmKey: initialFilmKey,
+            relatedSeries: relatedSeries ?? self.relatedSeries,
+            discoveredUnits: discoveredUnits ?? self.discoveredUnits,
+            isUserLocked: isUserLocked,
+            splitUnitScope: splitUnitScope,
+            unitDecisionsBySeason: unitDecisionsBySeason,
+            isCollection: isCollection,
+            collectionID: collectionID,
+            collectionName: collectionName,
+            cachedFolderSeasons: folderSeasonByURL,
+            fileExists: fileExists
+        )
     }
 
     private enum EpisodeMergeKey: Hashable {
@@ -982,9 +1273,9 @@ public enum TitleDetailQueueBuilder {
         fileExists: ((URL) -> Bool)? = nil,
         drives: any RemoteDriveResolving = RemoteDriveRegistry.live
     ) -> [MediaSource] {
-        // A series' theatrical film plays its own parts in order — never mixed with episodes or other films (Decision 12, D2.5, UI spec §3).
+        // A series' theatrical film plays its own parts in order; a collection part's multiple files are copies of one film so only the chosen copy plays.
         if let targetURL, let film = local.film(forURL: targetURL) {
-            if film.files.count > 1 {
+            if film.files.count > 1 && !local.isCollection {
                 var queue: [MediaSource] = []
                 queue.reserveCapacity(film.files.count)
                 for part in film.files {

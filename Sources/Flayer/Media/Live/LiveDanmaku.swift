@@ -23,9 +23,16 @@ public protocol LiveDanmakuConnector: Sendable {
 }
 
 public enum LiveDanmakuSources {
+    static func subscriptionKey(platformID: String, roomID: String, generation: UInt64) -> String {
+        "live:\(generation):\(platformID.utf8.count):\(platformID):\(roomID)"
+    }
+    static func isAvailable(platformID: String, hasDouyinPresentationHost: Bool) -> Bool {
+        ["bilibili", "douyu", "twitch", "huya"].contains(platformID) || (platformID == "douyin" && hasDouyinPresentationHost)
+    }
     public static func connector(for room: LiveRoomInfo, session: LiveHTTPSession = .init(),
-                                 douyinPresentationHost: (any DouyinWebDanmakuPresentationHost)? = nil) -> (any LiveDanmakuConnector)? {
-        if room.platform.id == "huya" { return HuyaDanmakuConnector(room: room, session: session) }
+                                 douyinPresentationHost: (any DouyinWebDanmakuPresentationHost)? = nil,
+                                 onHuyaProxyRequired: (@Sendable () async -> Void)? = nil) -> (any LiveDanmakuConnector)? {
+        if room.platform.id == "huya" { return HuyaDanmakuConnector(room: room, session: session, onProxyRequired: onHuyaProxyRequired) }
         if room.platform.id == "douyin" { return DouyinWebDanmakuConnector(room: room, session: session, presentationHost: douyinPresentationHost) }
         if room.platform.id == "bilibili" { return BilibiliDanmakuConnector(room: room, session: session) }
         if room.platform.id == "douyu" || room.platform.id == "twitch" { return TextLiveDanmakuConnector(room: room) }

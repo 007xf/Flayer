@@ -40,70 +40,10 @@ public enum BackendProcess {
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do {
-                        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-" + UUID().uuidString)
-                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                               attributes: [.posixPermissions: 0o700])
-                        defer { try? FileManager.default.removeItem(at: directory) }
-                        let outURL = directory.appendingPathComponent("stdout")
-                        let errURL = directory.appendingPathComponent("stderr")
-                        FileManager.default.createFile(atPath: outURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                        FileManager.default.createFile(atPath: errURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                        let out = try FileHandle(forWritingTo: outURL)
-                        let err = try FileHandle(forWritingTo: errURL)
-                        defer { try? out.close(); try? err.close() }
-                        let process = Process()
-                        process.executableURL = executable
-                        process.arguments = arguments
-                        process.environment = environment
-                        process.standardInput = FileHandle.nullDevice
-                        process.standardOutput = discardStdout ? FileHandle.nullDevice : out
-                        process.standardError = err
-                        let progress = try (discardStdout ? nil : stdoutUpdates).map {
-                            try OutputUpdates(url: outURL, limit: limit, receive: $0)
-                        }
-                        let groupPID: pid_t?
-                        if killProcessGroup {
-                            groupPID = try execution.startGroup(executable: executable, arguments: arguments,
-                                                                 environment: environment, out: discardStdout ? nil : out, err: err)
-                        } else {
-                            try execution.start(process)
-                            groupPID = nil
-                        }
-                        let deadline = DispatchWorkItem { execution.stop(.deadline) }
-                        controlQueue.asyncAfter(deadline: .now() + duration, execute: deadline)
-                        defer { deadline.cancel() }
-                        let monitor = DispatchSource.makeTimerSource(queue: controlQueue)
-                        monitor.schedule(deadline: .now() + 0.02, repeating: 0.02)
-                        monitor.setEventHandler {
-                            if fileSize(outURL) > limit || fileSize(errURL) > limit { execution.stop(.outputMonitor) }
-                            progress?.readAvailable()
-                            // A stalled child ends like an expired deadline: the caller sees Failure.timedOut.
-                            if stalled?() == true { execution.stop(.deadline) }
-                        }
-                        monitor.resume()
-                        defer { monitor.cancel() }
-                        let status: Int32
-                        if let groupPID {
-                            status = try execution.waitForGroupLeader(groupPID)
-                        } else {
-                            process.waitUntilExit()
-                            status = process.terminationStatus
-                        }
-                        deadline.cancel()
-                        // The verdict is taken from the captured sizes, not from which handler ran first.
-                        try execution.finish(outputExceedsLimit: fileSize(outURL) > limit || fileSize(errURL) > limit)
-                        controlQueue.sync { progress?.readAvailable() }
-                        let outHandle = try FileHandle(forReadingFrom: outURL)
-                        let errHandle = try FileHandle(forReadingFrom: errURL)
-                        defer { try? outHandle.close(); try? errHandle.close() }
-                        let stdout = try outHandle.read(upToCount: limit + 1) ?? Data()
-                        let stderr = try errHandle.read(upToCount: limit + 1) ?? Data()
-                        guard stdout.count <= limit, stderr.count <= limit else { throw Failure.outputLimit }
-                        continuation.resume(returning: Result(status: status, stdout: stdout, stderr: stderr))
-                    } catch { continuation.resume(throwing: error) }
-                }
+                let run = ChildRun(execution: execution, executable: executable, arguments: arguments,
+                                   duration: duration, limit: limit, discard: discardStdout, grouped: killProcessGroup,
+                                   environment: environment, updates: stdoutUpdates, stalled: stalled, continuation: continuation)
+                controlQueue.async { run.start() }
             }
         }, onCancel: { execution.stop(.cancellation) })
     }
@@ -111,6 +51,106 @@ public enum BackendProcess {
     /// Deadline and output monitor run on this queue, never on the shared global pool, so
     /// work that parks global-pool threads cannot delay them. Handlers are short and non-blocking.
     private static let controlQueue = DispatchQueue(label: "Flayer.BackendProcess.control", qos: .userInitiated)
+
+    /// The control queue serializes launch, monitoring and the exit callback. No thread is
+    /// parked for the child's lifetime; grouped children are reaped only once exit was observed.
+    private final class ChildRun: @unchecked Sendable {
+        let execution: Execution
+        let executable: URL, arguments: [String], duration: TimeInterval, limit: Int, discard: Bool, grouped: Bool
+        let environment: [String: String]?, updates: (@Sendable (Data) -> Void)?, stalled: (@Sendable () -> Bool)?
+        let continuation: CheckedContinuation<Result, Error>
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Flayer-" + UUID().uuidString)
+        var outURL: URL { directory.appendingPathComponent("stdout") }
+        var errURL: URL { directory.appendingPathComponent("stderr") }
+        var out: FileHandle?, err: FileHandle?, progress: OutputUpdates?
+        var deadline: DispatchWorkItem?, monitor: DispatchSourceTimer?, exitSource: DispatchSourceProcess?
+        var finished = false
+        init(execution: Execution, executable: URL, arguments: [String], duration: TimeInterval,
+             limit: Int, discard: Bool, grouped: Bool, environment: [String: String]?,
+             updates: (@Sendable (Data) -> Void)?, stalled: (@Sendable () -> Bool)?,
+             continuation: CheckedContinuation<Result, Error>) {
+            self.execution = execution; self.executable = executable; self.arguments = arguments
+            self.duration = duration; self.limit = limit; self.discard = discard; self.grouped = grouped
+            self.environment = environment; self.updates = updates; self.stalled = stalled; self.continuation = continuation
+        }
+        func start() {
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                for url in [outURL, errURL] {
+                    guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                    else { throw POSIXError(.EIO) }
+                }
+                let out = try FileHandle(forWritingTo: outURL); self.out = out
+                let err = try FileHandle(forWritingTo: errURL); self.err = err
+                progress = try (discard ? nil : updates).map { try OutputUpdates(url: outURL, limit: limit, receive: $0) }
+                if grouped {
+                    let leader = try execution.startGroup(executable: executable, arguments: arguments,
+                                                          environment: environment, out: discard ? nil : out, err: err)
+                    let source = DispatchSource.makeProcessSource(identifier: leader, eventMask: .exit, queue: controlQueue)
+                    exitSource = source
+                    source.setEventHandler { self.groupExited(leader) }
+                    source.resume()
+                    // Also handle the child that exits before the EVFILT_PROC subscription is installed.
+                    var info = siginfo_t()
+                    if waitid(P_PID, id_t(leader), &info, WEXITED | WNOWAIT | WNOHANG) == 0 && info.si_pid != 0 {
+                        groupExited(leader); return
+                    }
+                } else {
+                    let process = Process()
+                    process.executableURL = executable; process.arguments = arguments; process.environment = environment
+                    process.standardInput = FileHandle.nullDevice; process.standardOutput = discard ? FileHandle.nullDevice : out
+                    process.standardError = err
+                    process.terminationHandler = { child in
+                        let status = child.terminationStatus
+                        controlQueue.async { self.complete(.success(status)) }
+                    }
+                    try execution.start(process)
+                }
+                let stop = DispatchWorkItem { [weak self] in self?.execution.stop(.deadline) }
+                deadline = stop; controlQueue.asyncAfter(deadline: .now() + duration, execute: stop)
+                let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+                let interval: DispatchTimeInterval = progress == nil && stalled == nil ? .milliseconds(250) : .milliseconds(20)
+                timer.schedule(deadline: .now() + interval, repeating: interval); monitor = timer
+                timer.setEventHandler { [weak self] in
+                    guard let self, !self.finished else { return }
+                    if fileSize(self.outURL) > self.limit || fileSize(self.errURL) > self.limit { self.execution.stop(.outputMonitor) }
+                    self.progress?.readAvailable()
+                    if self.stalled?() == true { self.execution.stop(.deadline) }
+                }
+                timer.resume()
+            } catch { complete(.failure(error)) }
+        }
+        func groupExited(_ leader: pid_t) {
+            guard !finished else { return }
+            complete(Swift.Result { try execution.waitForGroupLeader(leader) })
+        }
+        func complete(_ result: Swift.Result<Int32, Error>) {
+            guard !finished else { return }; finished = true
+            monitor?.cancel(); monitor = nil; deadline?.cancel(); deadline = nil; exitSource?.cancel(); exitSource = nil
+            progress?.readAvailable(); progress = nil
+            let outcome = Swift.Result { () throws -> Int32 in
+                let status = try result.get()
+                try execution.finish(outputExceedsLimit: fileSize(outURL) > limit || fileSize(errURL) > limit)
+                return status
+            }
+            try? out?.close(); try? err?.close(); out = nil; err = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                let answer = Swift.Result { () throws -> Result in
+                    let status = try outcome.get()
+                    func read(_ url: URL) throws -> Data {
+                        let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
+                        let bytes = try h.read(upToCount: self.limit + 1) ?? Data()
+                        guard bytes.count <= self.limit else { throw Failure.outputLimit }
+                        return bytes
+                    }
+                    return try Result(status: status, stdout: read(self.outURL), stderr: read(self.errURL))
+                }
+                try? FileManager.default.removeItem(at: self.directory)
+                self.continuation.resume(with: answer)
+            }
+        }
+    }
 
     private static func fileSize(_ url: URL) -> Int64 {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
@@ -172,23 +212,28 @@ public enum BackendProcess {
             self.process = process
         }
         func startGroup(executable: URL, arguments: [String], environment: [String: String]?,
-                        out: FileHandle?, err: FileHandle) throws -> pid_t {
+                        out: FileHandle?, err: FileHandle, directory: URL? = nil) throws -> pid_t {
             lock.lock(); defer { lock.unlock() }
             guard stopReason != .cancellation else { throw CancellationError() }
             let leader = try Self.spawnGroup(executable: executable, arguments: arguments, environment: environment,
-                                             out: out, err: err)
+                                             out: out, err: err, directory: directory)
             groupLeader = leader
             return leader
         }
 
         private static func spawnGroup(executable: URL, arguments: [String], environment: [String: String]?,
-                                       out: FileHandle?, err: FileHandle) throws -> pid_t {
+                                       out: FileHandle?, err: FileHandle, directory: URL?) throws -> pid_t {
             func check(_ code: Int32) throws {
                 guard code == 0 else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
             }
             var actions: posix_spawn_file_actions_t?
             try check(posix_spawn_file_actions_init(&actions))
             defer { posix_spawn_file_actions_destroy(&actions) }
+            if let directory {
+                guard directory.isFileURL, !directory.path.utf8.contains(0) else { throw POSIXError(.EINVAL) }
+                // Child-only cwd, supported from macOS 10.15. Do not change the parent's cwd.
+                try check(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
+            }
             try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
             if let out { try check(posix_spawn_file_actions_adddup2(&actions, out.fileDescriptor, STDOUT_FILENO)) }
             else { try check(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)) }
@@ -219,17 +264,60 @@ public enum BackendProcess {
             return pid
         }
 
+        // Only the group we atomically created with POSIX_SPAWN_SETPGROUP may be signalled.
+        // WNOWAIT keeps the leader's PID reserved after exit, until the single owner reaps it.
+        private enum GroupState { case running, exited }
+        private static func groupState(_ leader: pid_t) -> GroupState? {
+            guard leader > 1 else { return nil }
+            var info = siginfo_t()
+            var result: Int32
+            repeat { result = waitid(P_PID, id_t(leader), &info, WEXITED | WNOWAIT | WNOHANG) } while result == -1 && errno == EINTR
+            guard result == 0 else { return nil }
+            if info.si_pid == 0 { return .running }
+            return info.si_pid == leader ? .exited : nil
+        }
+
+        var groupIsRunning: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return groupLeader.flatMap(Self.groupState) == .running
+        }
+
+        // Never signal a new or observed group. If delivering to our original group fails,
+        // or the direct child is no longer in it, the still-waitable positive PID is our
+        // one safe fallback. This preserves direct-child cancellation without chasing descendants.
+        // Called with the ownership lock; the kernel cannot recycle our unreaped child's PID.
+        private func signalOwned(_ leader: pid_t, _ signal: Int32, state: GroupState,
+                                 groupDelivery: (pid_t, Int32) -> Int32 = Darwin.kill) {
+            let delivered = groupDelivery(-leader, signal) == 0
+            if state == .running, !delivered || getpgid(leader) != leader,
+               Self.groupState(leader) == .running {
+                kill(leader, signal)
+            }
+        }
+
+        func signalRunningGroup(_ signal: Int32, groupDelivery: (pid_t, Int32) -> Int32 = Darwin.kill) {
+            lock.lock(); defer { lock.unlock() }
+            guard let leader = groupLeader, Self.groupState(leader) == .running else { return }
+            signalOwned(leader, signal, state: .running, groupDelivery: groupDelivery)
+        }
+
         func waitForGroupLeader(_ leader: pid_t) throws -> Int32 {
+            lock.lock()
+            let owned = leader > 1 && groupLeader == leader
+            lock.unlock()
+            guard owned else { throw POSIXError(.ECHILD) }
             // Keep the exited leader waitable while releasing the group, so its PID cannot be recycled
             // between the exit and a concurrent group signal.
             var info = siginfo_t()
             var result: Int32
             repeat { result = waitid(P_PID, id_t(leader), &info, WEXITED | WNOWAIT) } while result == -1 && errno == EINTR
             lock.lock()
-            if result == 0 { kill(-leader, SIGKILL) }
+            guard groupLeader == leader else { lock.unlock(); throw POSIXError(.ECHILD) }
+            let waitable = result == 0 && info.si_pid == leader
+            if waitable { kill(-leader, SIGKILL) } // Clean up same-group descendants even after a normal leader exit.
             groupLeader = nil
             lock.unlock()
-            guard result == 0 else { throw POSIXError(.ECHILD) }
+            guard waitable else { throw POSIXError(.ECHILD) }
             var status: Int32 = 0
             repeat { result = waitpid(leader, &status, 0) } while result == -1 && errno == EINTR
             guard result == leader else { throw POSIXError(.ECHILD) }
@@ -244,13 +332,11 @@ public enum BackendProcess {
             lock.lock()
             guard stopReason == nil, !finished else { lock.unlock(); return }
             if let leader = groupLeader {
-                var info = siginfo_t()
-                if reason != .cancellation,
-                   waitid(P_PID, id_t(leader), &info, WEXITED | WNOWAIT | WNOHANG) == 0,
-                   info.si_pid != 0 { lock.unlock(); return }
+                let state = Self.groupState(leader)
+                if reason != .cancellation, state != .running { lock.unlock(); return }
                 stopReason = reason
                 // These outputs are private scratch files, so there is no partial output to salvage.
-                kill(-leader, SIGKILL)
+                if let state { signalOwned(leader, SIGKILL, state: state) }
                 lock.unlock()
                 return
             }

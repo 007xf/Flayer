@@ -18,19 +18,27 @@ public struct WebDAVRetryPolicy: Sendable {
         private let policy: WebDAVRetryPolicy
         /// The retry window opens at the first failure, so a slow first byte never uses it up.
         private var deadline: ContinuousClock.Instant?
+        private let passive: Bool
         private var retries = 0
         private var canRetryMissingFile: Bool
         private var canRetryEmptyBody = true
 
-        init(policy: WebDAVRetryPolicy, knownFile: Bool) {
+        init(policy: WebDAVRetryPolicy, knownFile: Bool, passive: Bool = false) {
             self.policy = policy
+            self.passive = passive
+            if passive { deadline = policy.now() + .seconds(2) }
             canRetryMissingFile = knownFile
         }
 
         /// Every attempt keeps the client's normal timeout; the budget only bounds how long retrying may go on.
-        func attemptTimeout(maximum: TimeInterval) -> TimeInterval { maximum }
+        func attemptTimeout(maximum: TimeInterval) -> TimeInterval {
+            guard passive, let deadline else { return maximum }
+            let remaining = policy.now().duration(to: deadline).components
+            return min(maximum, max(0.05, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
+        }
 
         mutating func delay(for error: Error) -> Duration? {
+            if passive { return nil } // Retry only explicit transient status; no helper startup or blind network retries.
             if error is DriveFileBodyFailure {
                 guard canRetryEmptyBody else { return nil }
                 canRetryEmptyBody = false
@@ -45,6 +53,7 @@ public struct WebDAVRetryPolicy: Sendable {
         }
 
         mutating func delay(forStatus status: Int, retryAfter: String?) -> Duration? {
+            if passive && status != 429 && status != 503 { return nil }
             if status == 404, canRetryMissingFile {
                 canRetryMissingFile = false
                 return reserveRetry(after: .milliseconds(400))
@@ -59,7 +68,7 @@ public struct WebDAVRetryPolicy: Sendable {
             let now = policy.now()
             let deadline = self.deadline ?? now + .seconds(4)
             self.deadline = deadline
-            guard retries < 2, delay < now.duration(to: deadline) else { return nil }
+            guard retries < (passive ? 1 : 2), delay < now.duration(to: deadline) else { return nil }
             retries += 1
             return delay
         }

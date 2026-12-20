@@ -17,7 +17,7 @@ extension CommandCatalogRuntime {
                       ["ftp", "ftps", "sftp", "dav", "davs", "http", "https"].contains(url.scheme?.lowercased() ?? "") else {
                     throw FlayerError(category: .unsupportedFormat, message: FL("请输入 ftp://、sftp://、dav://、davs:// 或 http(s):// 开头的地址"))
                 }
-                try await c.open(.init(source: .url(url)))
+                try await self.openAfterHandOff(.init(source: .url(url)), on: c)
             }
         case "system.openDevice":
             guard let inputHandler else { throw systemInputMissing() }
@@ -57,7 +57,7 @@ extension CommandCatalogRuntime {
             launch { [weak self] _ in try await self?.mpvServices?.command(["sub-reload"]) }
         case "system.favoriteFolder":
             guard let folder = c.model.media?.sourceURL?.deletingLastPathComponent(), let library = playlistServices?.library else { return true }
-            if !library.isFavorite(url: folder) { _ = library.toggleFavorite(url: folder) }
+            if !library.isFavorite(url: folder) { _ = try library.toggleFavoritePersisted(url: folder) }
             notify(FL("已把“\(folder.lastPathComponent)”加入收藏夹"))
         // 播放
         case "system.keyframeSeek":
@@ -345,19 +345,17 @@ extension CommandCatalogRuntime {
             NSPasteboard.general.setString(urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n"), forType: .string)
             notify(FL("已复制 \(urls.count) 项"))
         case "paste":
-            let fileURLs = (NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []
-            let textURLs = (NSPasteboard.general.string(forType: .string) ?? "").split(whereSeparator: \.isNewline)
-                .compactMap { line -> URL? in
-                    let text = line.trimmingCharacters(in: .whitespaces)
-                    if text.hasPrefix("/") { return URL(fileURLWithPath: text) }
-                    // A pasted sentence gives the web address it carries.
-                    if let address = LinkExtractor.target(of: text).addressURL { return address }
-                    return URL(string: text).flatMap { $0.scheme == nil ? nil : $0 }
-                }
-            let urls = (fileURLs.isEmpty ? textURLs : fileURLs).filter { !$0.isFileURL || PlaylistStore.isMediaFile($0) }
-            guard !urls.isEmpty else { notify(FL("剪贴板中没有可添加的媒体")); return }
-            playlist.add(contentsOf: urls.map { MediaSource(url: $0, kind: $0.isFileURL ? .file : .url) })
-            notify(FL("已粘贴 \(urls.count) 项"))
+            let objectURLs = (NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []
+            let pasted = NSPasteboard.general.string(forType: .string) ?? ""
+            let sources = Self.pasteSources(objectURLs: objectURLs, text: pasted, cloudAvailable: handoffCloudAvailable?(pasted) ?? false)
+            if !sources.handoffItems.isEmpty { handoffHandler?(sources.handoffItems) }
+            else if sources.invalidMagnets > 0, sources.urls.isEmpty { notify(FL("这不是有效的磁力链接")) }
+            guard !sources.urls.isEmpty else {
+                if !sources.tookSomething { notify(FL("剪贴板中没有可添加的媒体")) }
+                return
+            }
+            playlist.add(contentsOf: sources.urls.map { MediaSource(url: $0, kind: $0.isFileURL ? .file : .url) })
+            notify(FL("已粘贴 \(sources.urls.count) 项"))
         case "delete", "deleteWithSubtitles":
             let items = selectedSources().filter(\.url.isFileURL)
             guard !items.isEmpty, let inputHandler else { notify(FL("请先选择本地文件")); return }
@@ -463,4 +461,26 @@ extension CommandCatalogRuntime {
     }
 
     private func systemInputMissing() -> FlayerError { .init(category: .internalError, message: FL("参数输入界面尚未连接")) }
+}
+
+extension CommandCatalogRuntime {
+    /// What the playlist's paste command takes from the pasteboard: the items to hand off, and the addresses and files to queue.
+    /// Magnet links, share links (cloud mode) and `.torrent` files go to another application, as everywhere else
+    /// (`HandoffRecogniser.split`); they are not queued, nor is the extraction code line that follows a share link. The same link
+    /// often sits on the pasteboard as text and as a URL object: it is handed off once.
+    static func pasteSources(objectURLs: [URL], text: String, cloudAvailable: Bool)
+        -> (handoffItems: [HandoffItem], urls: [URL], invalidMagnets: Int, tookSomething: Bool) {
+        let textSplit = HandoffRecogniser.split(text: text, cloudAvailable: cloudAvailable)
+        let objectSplit = HandoffRecogniser.split(files: objectURLs, cloudAvailable: cloudAvailable)
+        let textURLs = textSplit.rest.split(whereSeparator: \.isNewline).compactMap { line -> URL? in
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("/") { return URL(fileURLWithPath: text) }
+            // A pasted sentence gives the web address it carries.
+            if let address = LinkExtractor.target(of: text).addressURL { return address }
+            return URL(string: text).flatMap { $0.scheme == nil ? nil : $0 }
+        }
+        let urls = (objectSplit.rest.isEmpty ? textURLs : objectSplit.rest).filter { !$0.isFileURL || PlaylistStore.isMediaFile($0) }
+        return (HandoffRecogniser.uniqued(textSplit.items + objectSplit.items), urls,
+                textSplit.invalidMagnetLines + objectSplit.invalidMagnets, textSplit.tookSomething || objectSplit.tookSomething)
+    }
 }

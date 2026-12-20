@@ -171,7 +171,7 @@ struct HomeSeriesPickerDialog: View {
         VStack(alignment: .leading, spacing: FlayerSpace.lg) {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
                 Text(FL("加入剧集")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-                Text(FL("选择要将「\(verbatim: film.displayTitle)」归入的剧集。")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
+                Text(FL("选择要将“\(verbatim: film.displayTitle)”归入的剧集。")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(2)
             }
             FlayerField(

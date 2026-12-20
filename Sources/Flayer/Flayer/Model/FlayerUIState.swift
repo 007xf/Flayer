@@ -42,6 +42,8 @@ enum FlayerOverlay: Equatable {
     case favorites
     case properties(URL)
     case nasBrowser
+    /// The lines and episodes of the 影视 item that plays, in a panel over the video (the player's 在详情页里选…).
+    case vodDetail
 }
 
 struct FlayerOSDItem: Equatable, Identifiable {
@@ -65,6 +67,57 @@ struct FlayerHoldIndicator: Equatable {
     var accessibilityLabel: String {
         direction == .forward ? FL("正在以 \(FlayerFormat.rate(rate)) 快进") : FL("正在以 \(FlayerFormat.rate(rate)) 倒放")
     }
+}
+
+/// What the interface layer itself noted while a 影视 item plays. The backend objects are not observable, so the views read this.
+struct FlayerVodPlaybackUIState: Equatable {
+    var itemIdentity: UInt64?
+    var titleKey: String?
+    /// 0 = a film.
+    var episodeNumber = 0
+    /// nil = not loaded, not a 影视 item, or the skip switch is off.
+    var markers: VodSkipPoints?
+    /// `markers(for:)` threw.
+    var markersUnreadable = false
+    /// Whether the history is written: `vodPlayback.profiles.isPersistent` (B3). The default holds until the player task reads it.
+    var isPersistent = true
+    /// Where a mid-roll segment starts, in source seconds, while its end is awaited.
+    var midrollDraftStart: Double?
+    /// What the ad rules did to this episode.
+    var adStatus: VodAdStatus?
+    var profileError: VodPlayerError?
+    /// The episode the end card offers next.
+    var nextEpisodeNumber: Int?
+    /// Opening the line panel unfolds the reasons for the choice.
+    var linePanelShowsReasons = false
+    var didAnnounceRate = false
+    /// The line promotion (`VodPlaybackBackend.currentLinePromotion`, R5) already announced for this item: the backend's signal can be read
+    /// many times in one playback and the notice is shown once. It belongs to the per-item facts that a new item clears.
+    var announcedPromotion: VodLinePromotion?
+    /// Something the backend cannot observe (the Anime4K choice, the series' speed) may have changed.
+    var revision = 0
+}
+
+enum VodAdStatus: Equatable { case skipped(Int), notApplied(VodHLSDisposition) }
+
+/// The one actionable notice over the video (a button next to the text), such as 撤销 after a skip.
+struct FlayerActionNoticeItem: Equatable, Identifiable {
+    enum Action: Equatable {
+        /// `VodSkipUndo.id`.
+        case undoSkip(UUID)
+        /// Puts the markers back after a clear or a removal.
+        case restoreMarkers(titleKey: String, VodSkipPoints)
+        case openLinePanel
+    }
+    var id = UUID()
+    var symbol: String
+    var text: String
+    var actionTitle: String
+    var action: Action
+    /// When the notice goes away.
+    var deadline: Date
+    /// Hovering the notice holds the timer. False for 撤销跳过: the backend's window does not stretch with the pointer.
+    var pausesOnHover: Bool
 }
 
 /// Frontend-only state. Playback state lives in FlayerPlayerModel (backend-owned).
@@ -101,7 +154,29 @@ final class FlayerUIState {
     var retryingError: FlayerError?
     /// Which page the home column shows (home, 最近播放 or a title's page) and where playback that a title page started came from.
     /// Kept here, not in the home view, because the home view is torn down while media plays.
-    var navigation = HomeNavigation()
+    var navigation = HomeNavigation() {
+        didSet {
+            if oldValue.route.page == .vod, navigation.route.page != .vod { vodDepartureGeneration &+= 1 }
+        }
+    }
+    @ObservationIgnored private(set) var vodDepartureGeneration: UInt64 = 0
+    /// What the interface noted about the 影视 item that plays.
+    var vodPlayback = FlayerVodPlaybackUIState()
+    /// The one actionable notice over the video; at most one at a time (a new one replaces the old).
+    var actionNotice: FlayerActionNoticeItem?
+    @ObservationIgnored private var actionNoticeTask: Task<Void, Never>?
+    /// What is left of the notice's time while the pointer holds it.
+    @ObservationIgnored private var actionNoticeHeldRemaining: TimeInterval?
+    /// The mode of the 影视 page (搜索, 分类, 追更, 关注); a mode whose switch is off falls back to 搜索 where it is read.
+    var vodPageMode: VodPageMode = .search {
+        didSet { if oldValue != vodPageMode { vodDepartureGeneration &+= 1 } }
+    }
+    /// The choices of the 分类 mode, kept across leaving the page.
+    var vodBrowseSelection = VodBrowseSelection()
+    /// A one-time request for the inspector's chapter page to scroll to a section; the page takes it.
+    var inspectorScrollTarget: FlayerInspectorAnchor?
+    /// Bumped by ⌘F while the 影视 page is on screen: the page puts the focus in its search field (`FlayerSession.presentQuickSearch`).
+    var vodSearchFocus = 0
     /// The drive browser is on screen: its page is the home column's page (nothing plays) or its panel is the open overlay.
     func driveBrowserOnScreen(hasMedia: Bool) -> Bool {
         overlay == .nasBrowser || (overlay == .none && !hasMedia && navigation.route == .drives)
@@ -173,8 +248,10 @@ final class FlayerUIState {
         autoHide && playing && !pointerInside && overlay == .none && !keyboardFocused
     }
 
-    func showOSD(_ text: String, symbol: String? = nil, level: Double? = nil, symbolValue: Double? = nil) {
-        guard options.osdMessages else { return }
+    /// `ignoringSetting`: the message is shown even with 显示操作提示（OSD） off. Only for a notice the user must not miss
+    /// (a state that silently disables keys), never for the feedback of an ordinary action.
+    func showOSD(_ text: String, symbol: String? = nil, level: Double? = nil, symbolValue: Double? = nil, ignoringSetting: Bool = false) {
+        guard options.osdMessages || ignoringSetting else { return }
         var item = FlayerOSDItem(symbol: symbol, text: FlayerL10n.display(text), level: level, symbolValue: symbolValue)
         // Repeated steps of one HUD (volume, seek, speed…) refresh in place instead of re-animating.
         if let current = osd, let symbol, current.symbol == symbol { item.id = current.id }
@@ -196,6 +273,58 @@ final class FlayerUIState {
         return true
     }
 
+    // MARK: Action notice
+
+    /// Shows `item` in place of the one on screen (a notice is never queued) and starts its timer. Shown whatever 显示操作提示 says.
+    func showActionNotice(_ item: FlayerActionNoticeItem, now: Date = Date()) {
+        actionNoticeHeldRemaining = nil
+        actionNotice = item
+        startActionNoticeTimer(for: item, now: now)
+    }
+
+    func dismissActionNotice() {
+        actionNoticeTask?.cancel()
+        actionNoticeTask = nil
+        actionNoticeHeldRemaining = nil
+        actionNotice = nil
+    }
+
+    /// The pointer entered (`held`) or left the notice. Entering stops the timer of a notice that `pausesOnHover`; leaving starts it
+    /// again with what was left, but at least `FlayerMotion.actionNoticeResume` seconds.
+    func holdActionNotice(_ held: Bool, now: Date = Date()) {
+        guard var item = actionNotice, item.pausesOnHover else { return }
+        if held {
+            guard actionNoticeHeldRemaining == nil else { return }
+            actionNoticeHeldRemaining = max(item.deadline.timeIntervalSince(now), 0)
+            actionNoticeTask?.cancel()
+            actionNoticeTask = nil
+        } else if let remaining = actionNoticeHeldRemaining {
+            actionNoticeHeldRemaining = nil
+            item.deadline = now.addingTimeInterval(max(remaining, FlayerMotion.actionNoticeResume))
+            actionNotice = item
+            startActionNoticeTimer(for: item, now: now)
+        }
+    }
+
+    /// Removes the notice when its time has come at `now` and nothing holds it. The timer calls this when it wakes; it is also the one
+    /// place the expiry is decided, so it can be exercised without waiting.
+    @discardableResult
+    func expireActionNotice(at now: Date = Date(), id: UUID? = nil) -> Bool {
+        guard let item = actionNotice, id == nil || item.id == id, actionNoticeHeldRemaining == nil, item.deadline <= now else { return false }
+        dismissActionNotice()
+        return true
+    }
+
+    private func startActionNoticeTimer(for item: FlayerActionNoticeItem, now: Date) {
+        actionNoticeTask?.cancel()
+        let delay = max(item.deadline.timeIntervalSince(now), 0)
+        actionNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.expireActionNotice(id: item.id)
+        }
+    }
+
     func toggleInspector(_ tab: FlayerInspectorTab? = nil) {
         if let tab, inspectorVisible, inspectorTab != tab {
             inspectorTab = tab
@@ -214,4 +343,18 @@ struct AppleTranslationRequest: Equatable {
     let trackRaw: String?
     let fileURL: URL?
     let mode: FlayerTranslationMode
+}
+
+
+/// The places of the inspector that another window can ask to scroll to.
+enum FlayerInspectorAnchor: Hashable {
+    /// 本剧跳过点 on the chapters page.
+    case vodSkipPoints
+}
+
+extension FlayerMotion {
+    /// How long an actionable notice stays, and how long a 线路改用 notice does; what is left of a held notice is at least `actionNoticeResume`.
+    static let actionNoticeDuration: TimeInterval = 5
+    static let actionNoticeUpgradeDuration: TimeInterval = 6
+    static let actionNoticeResume: TimeInterval = 2
 }

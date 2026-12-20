@@ -23,6 +23,7 @@ struct DriveDetailScreen: View {
 
     @StateObject private var model: TitleDetailModel
     @StateObject private var sticky = FlayerLocal(false)
+    @StateObject private var barWidth = FlayerLocal<CGFloat>(0)
     @StateObject private var expanded: FlayerLocal<Bool>
     @Environment(\.flayerReduceMotion) private var reduceMotion
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
@@ -119,6 +120,10 @@ struct DriveDetailScreen: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: loadKey) { await model.run() }
+        .onReceive(model.$local) { page in
+            guard snapshot == nil, !model.isFixture else { return }
+            session.rememberOfflineSeries(page)
+        }
         .onChange(of: state.clearedNoDataRevision) { _, _ in
             if state.clearedNoDataEntryID == level.entry.id, model.driveNoData {
                 model.readDriveFrameAgain()
@@ -196,8 +201,8 @@ struct DriveDetailScreen: View {
             TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
                                 toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
                                 primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
-                                play: { model.play($0, session: session) }, matchPoster: {},
-                                presentation: cardPresentation)
+                                play: { TitleDetailOfflinePlay.play($0, model: model, session: session) }, matchPoster: {},
+                                presentation: cardPresentation, toolsSession: session)
             LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
                 TitleDetailSections(model: model, session: session, innerWidth: innerWidth, compact: compact, isOverlay: host == .overlay)
             }
@@ -224,7 +229,7 @@ struct DriveDetailScreen: View {
         FlayerInlineNotice(text: DriveDetailText.noDataNotice(driveName: level.binding.driveName),
                            actions: [FlayerNoticeAction(title: FL("重新读取")) { model.readDriveFrameAgain() },
                                      FlayerNoticeAction(title: FL("仍然播放")) {
-                                         if let request = model.local.continueRequest { model.play(request, session: session) }
+                                         if let request = model.local.continueRequest { TitleDetailOfflinePlay.play(request, model: model, session: session) }
                                      }])
     }
 
@@ -249,8 +254,13 @@ struct DriveDetailScreen: View {
             }
         case .overlay:
             HStack(spacing: FlayerSpace.md) {
-                FlayerPillButton(title: folderTitle, symbol: "chevron.left", style: .secondary, size: .compact) { state.closeDetail() }
-                    .accessibilityLabel(FL("返回 \(verbatim: folderTitle)"))
+                // At most 40 % of the bar: the sticky title and the play button keep the rest. A long folder name is cut in the middle.
+                let backPill = FlayerPillButton(title: folderTitle, symbol: "chevron.left", style: .secondary, size: .compact, truncationMode: .middle) { state.closeDetail() }
+                Group {
+                    if barWidth.value > 0 { FlayerWidthCap(cap: barWidth.value * HomeBackBarGeometry.stickyShare) { backPill } } else { backPill }
+                }
+                .help(folderTitle)
+                .accessibilityLabel(FL("返回 \(verbatim: folderTitle)"))
                 if showsSticky {
                     Text(stickyTitle).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
                 }
@@ -263,12 +273,13 @@ struct DriveDetailScreen: View {
             .padding(.horizontal, margin)
             .frame(height: FlayerMetrics.topBarHeight)
             .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self, of: { max($0.size.width - 2 * margin, 0) }, action: { barWidth.value = $0 })
             .background(alignment: .bottom) { if showsSticky { Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.outlineWidth) } }
         }
     }
 
     private func playPinned() {
-        if let request = Self.headerState(for: model).continueRequest { model.play(request, session: session) }
+        if let request = Self.headerState(for: model).continueRequest { TitleDetailOfflinePlay.play(request, model: model, session: session) }
     }
 
     /// ⌘[ and ⌘↑ go up one level, to the folder (spec 1.2). Backspace is handled on the focusable detail content so it never steals from a text field.

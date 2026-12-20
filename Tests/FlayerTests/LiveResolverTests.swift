@@ -286,7 +286,7 @@ private actor FixtureLiveRunner: LiveToolRunning {
     var calls: [[String]] = []
     var requestURLs: [String] = []
     init(outputs: [LiveToolOutput]) { self.outputs = outputs }
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+    func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
         calls.append(arguments)
         if let last = arguments.last {
             let file = last.hasPrefix("@") ? String(last.dropFirst()) : last

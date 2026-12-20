@@ -32,11 +32,11 @@ enum RemoteCacheProbe {
         case 200:
             result.totalLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(integer)
         case 206 where ranged:
-            // "bytes 0-0/<total>"; an unknown total ("*") leaves the length unknown.
-            if let value = http.value(forHTTPHeaderField: "Content-Range"), value.lowercased().hasPrefix("bytes "),
-               let total = value.split(separator: "/").last.map(String.init) {
-                result.totalLength = integer(total)
-            }
+            // Only the requested first byte can establish the resource length. Reject malformed
+            // ranges altogether so their validators cannot become a persistent cache identity.
+            guard let segment = RemoteRangeFetcher.parseContentRange(http), segment.range == 0..<1 else { return nil }
+            if let length = http.value(forHTTPHeaderField: "Content-Length"), integer(length) != 1 { return nil }
+            result.totalLength = segment.total
         default:
             return nil
         }
@@ -101,21 +101,38 @@ enum RemoteCacheRouting {
     /// Drive file: the drive id, the stable (persistable, secret-free) address, the size and the drive's
     /// own version marker. The marker is a declared version (RemoteCacheIdentity.Validator.declared)
     /// because the bytes often come from a CDN the drive redirects to, whose ETag differs from the drive's.
-    static func driveIdentity(driveID: String, stable: URL, version: RemoteDriveVersion?) -> RemoteCacheIdentity? {
+    static func versionMarker(etag: String?, modified: Date?) -> String? {
+        if let tag = etag?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty, !tag.lowercased().hasPrefix("w/") {
+            return "etag:" + tag
+        }
+        if let time = modified?.timeIntervalSince1970, time.isFinite { return "modified:" + String(time.bitPattern) }
+        return nil
+    }
+
+    static func driveIdentity(driveID: String, stable: URL, version: RemoteDriveVersion?,
+                              comparingWithOpenGeneration: RemoteDriveVersion.HelperGeneration? = nil) -> RemoteCacheIdentity? {
         guard let version, let size = version.size, size > 0, !driveID.isEmpty else { return nil }
-        let marker: String
-        if let etag = version.etag?.trimmingCharacters(in: .whitespacesAndNewlines), !etag.isEmpty, !etag.lowercased().hasPrefix("w/") {
-            marker = "etag:" + etag
-        } else if let modified = version.modified, modified.timeIntervalSince1970.isFinite {
-            marker = "modified:" + String(modified.timeIntervalSince1970.bitPattern)
-        } else {
+        guard var marker = versionMarker(etag: version.etag, modified: version.modified) else { return nil }
+        if let generation = version.helperGeneration {
+            guard generation.isCurrent else { return nil }
+            // Partition only the version digest, not the stable path or the raw DAV ETag.
+            // A fresh open always adopts the current generation. A 401 recovery on an existing
+            // stream compares the new file metadata against its original version, not the old PID:
+            // valid credential rotation can restart the helper without replacing the file.
+            marker += "\u{0}local-helper:" + (comparingWithOpenGeneration ?? generation).id
+        } else if comparingWithOpenGeneration != nil {
             return nil
         }
         var components = URLComponents(url: stable, resolvingAgainstBaseURL: true)
         components?.user = nil
         components?.password = nil
         components?.fragment = nil
-        guard let path = components?.string else { return nil }
+        guard let route = components?.string else { return nil }
+        let path: String
+        if stable.scheme == CloudService.googleDrive.urlScheme || stable.scheme == CloudService.oneDrive.urlScheme {
+            guard let root = CloudDriveAddress.resourceRoot(for: stable.absoluteString, driveID: driveID) else { return nil }
+            path = root
+        } else { path = route }
         let identity = RemoteCacheIdentity.drive(id: driveID, path: path, totalLength: size, validator: .declared(marker))
         return identity.isCacheable ? identity : nil
     }

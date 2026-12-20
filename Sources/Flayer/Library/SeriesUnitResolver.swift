@@ -249,6 +249,7 @@ public enum SeriesUnitResolution: Equatable, Sendable {
 /// Contains zero concrete HTTP clients and zero raw JSON dictionary parsing.
 public enum SeriesUnitResolver {
     public static let maxRequestsPerUnit = 2
+    public static let maxRequestsPerFolderSeasonUnit = 3
     public static let maxRequestsPerRoleUnit = 4
     public static let maxUnitsPerPageOpen = 4
     public static let maxRequestsPerPageOpen = 8
@@ -326,6 +327,20 @@ public enum SeriesUnitResolver {
         }
     }
 
+    /// One file that carried a per-file `media_placement` inside a partially-placed or mixed-placement unit
+    /// and therefore left the unit to be handled according to its own placement (0.7.0 BE3 part 4).
+    public struct ExtractedPlacedFile: Equatable, Sendable {
+        public var unitKey: String
+        public var file: TitleDetailFile
+        public var placement: MediaPlacementRecord
+
+        public init(unitKey: String, file: TitleDetailFile, placement: MediaPlacementRecord) {
+            self.unitKey = unitKey
+            self.file = file
+            self.placement = placement
+        }
+    }
+
     public struct OfflineResolutionOutput: Equatable, Sendable {
         public var resolved: [String: SeriesUnitResolution] = [:]
         /// Units not answered by Tiers 1–3 and not suppressed by a cached negative miss; eligible for online resolution.
@@ -336,19 +351,28 @@ public enum SeriesUnitResolver {
         public var claimedTVIDs: Set<String> = []
         /// Bangumi subject IDs claimed by Tiers 1–3 (S2).
         public var claimedBangumiIDs: Set<String> = []
+        /// Units whose file list changed because per-file placements were extracted from the unit (keyed by `unit.key`).
+        /// When every file was extracted individually, `effectiveUnits[unit.key]` has an empty `files` array.
+        public var effectiveUnits: [String: TitleDetailDiscoveredUnit] = [:]
+        /// Files that left their unit because not every file of the unit shared one whole-unit placement.
+        public var extractedPlacedFiles: [ExtractedPlacedFile] = []
 
         public init(
             resolved: [String: SeriesUnitResolution] = [:],
             needsCompositeSearch: [TitleDetailDiscoveredUnit] = [],
             claimedMovieIDs: Set<String> = [],
             claimedTVIDs: Set<String> = [],
-            claimedBangumiIDs: Set<String> = []
+            claimedBangumiIDs: Set<String> = [],
+            effectiveUnits: [String: TitleDetailDiscoveredUnit] = [:],
+            extractedPlacedFiles: [ExtractedPlacedFile] = []
         ) {
             self.resolved = resolved
             self.needsCompositeSearch = needsCompositeSearch
             self.claimedMovieIDs = claimedMovieIDs
             self.claimedTVIDs = claimedTVIDs
             self.claimedBangumiIDs = claimedBangumiIDs
+            self.effectiveUnits = effectiveUnits
+            self.extractedPlacedFiles = extractedPlacedFiles
         }
     }
 
@@ -360,6 +384,143 @@ public enum SeriesUnitResolver {
         public var requestsByUnit: [String: Int] = [:]
         /// Bangumi relations loaded for the anchor during this pass (reusable by A4).
         public var loadedBangumiRelations: [BangumiRelatedSubject] = []
+    }
+
+    // MARK: Automatic Folder-Season Split Types (0.7.0 §2, F1)
+
+    /// One file belonging to a candidate `(anchorKey, season)` folder-season unit (from Home's full row set
+    /// or detail folder discovery, never truncated to 16 files).
+    public struct FolderSeasonUnitFile: Equatable, Sendable {
+        public var episode: Int?
+        public var episodeEnd: Int?
+        public var seasonFromFolder: Bool
+        public var isExtra: Bool
+        public var isSpecial: Bool
+        public var alternateTitle: String?
+
+        public init(
+            episode: Int? = nil,
+            episodeEnd: Int? = nil,
+            seasonFromFolder: Bool = false,
+            isExtra: Bool = false,
+            isSpecial: Bool = false,
+            alternateTitle: String? = nil
+        ) {
+            self.episode = episode
+            self.episodeEnd = episodeEnd
+            self.seasonFromFolder = seasonFromFolder
+            self.isExtra = isExtra
+            self.isSpecial = isSpecial
+            self.alternateTitle = alternateTitle
+        }
+
+        public init(parsed: ParsedMediaTitle) {
+            self.episode = parsed.episode
+            self.episodeEnd = parsed.episodeEnd
+            self.seasonFromFolder = parsed.seasonFromFolder
+            self.isExtra = parsed.kind == .extra
+            self.isSpecial = parsed.kind == .special || parsed.season == 0
+            self.alternateTitle = parsed.alternateTitle
+        }
+    }
+
+    /// Candidate folder-label season unit `(anchorKey, season >= 2)` evaluated by `resolveFolderSeasonUnits`.
+    public struct FolderSeasonUnitCandidate: Equatable, Sendable {
+        public var anchorKey: String
+        public var season: Int
+        public var files: [FolderSeasonUnitFile]
+        /// Cleaned alternate titles observed in unit 1 (`season == 1`) of the same anchor, used in Step 3.
+        public var unit1AlternateTitles: [String]
+        /// Persisted `series_unit_decision` row for `(anchorKey, season)`, if any.
+        public var existingDecision: SeriesUnitDecision?
+
+        public init(
+            anchorKey: String,
+            season: Int,
+            files: [FolderSeasonUnitFile],
+            unit1AlternateTitles: [String] = [],
+            existingDecision: SeriesUnitDecision? = nil
+        ) {
+            self.anchorKey = anchorKey
+            self.season = season
+            self.files = files
+            self.unit1AlternateTitles = unit1AlternateTitles
+            self.existingDecision = existingDecision
+        }
+    }
+
+    /// Stand-alone TMDB TV entry accepted for a folder-season unit split.
+    public struct FolderSeasonSplitMatch: Equatable, Sendable {
+        public var provider: String
+        public var providerID: String
+        public var media: TMDBMediaType
+        public var matchedTitle: String
+        public var matchedYear: Int?
+        public var originalTitle: String?
+        public var posterPath: String?
+        public var backdropPath: String?
+        public var overview: String?
+        public var originalLanguage: String?
+        public var genreIDs: [Int]
+
+        public init(
+            provider: String = ArtworkService.tmdb.rawValue,
+            providerID: String,
+            media: TMDBMediaType = .tv,
+            matchedTitle: String,
+            matchedYear: Int? = nil,
+            originalTitle: String? = nil,
+            posterPath: String? = nil,
+            backdropPath: String? = nil,
+            overview: String? = nil,
+            originalLanguage: String? = nil,
+            genreIDs: [Int] = []
+        ) {
+            self.provider = provider
+            self.providerID = providerID
+            self.media = media
+            self.matchedTitle = matchedTitle
+            self.matchedYear = matchedYear
+            self.originalTitle = originalTitle
+            self.posterPath = posterPath
+            self.backdropPath = backdropPath
+            self.overview = overview
+            self.originalLanguage = originalLanguage
+            self.genreIDs = genreIDs
+        }
+    }
+
+    public enum FolderSeasonUnitOutcome: Equatable, Sendable {
+        /// A decision row already exists (locked, or unlocked sticky row with no fresh positive contrary evidence).
+        case keepExisting
+        /// No split accepted (or unknown / offline / ineligible); write nothing and keep season N.
+        case unchanged
+        /// Accepted stand-alone TV entry for `(anchorKey, season)` -> write unlocked `split` decision.
+        case split(FolderSeasonSplitMatch)
+        /// Unlocked `split` row contradicted by a fresh positive TMDB anchor season list that now contains season N.
+        case revertUnlockedSplit
+    }
+
+    public struct FolderSeasonResolutionOutput: Equatable, Sendable {
+        public var outcomes: [Int: FolderSeasonUnitOutcome] = [:]
+        public var requestsSent: Int = 0
+        public var requestsByUnit: [String: Int] = [:]
+        /// True when a needed online fetch failed, was disallowed, or the provider was unavailable (N9/C1):
+        /// callers cool down retries rather than marking the file set permanently checked. Running out of the
+        /// request budget is not a failure and does not set `incomplete`.
+        public var incomplete: Bool = false
+
+        public init(
+            outcomes: [Int: FolderSeasonUnitOutcome] = [:],
+            requestsSent: Int = 0,
+            requestsByUnit: [String: Int] = [:],
+            incomplete: Bool = false
+        ) {
+            self.outcomes = outcomes
+            self.requestsSent = requestsSent
+            self.requestsByUnit = requestsByUnit
+            self.incomplete = incomplete
+        }
     }
 
     // MARK: Offline Tiers 1–3 (zero network requests)
@@ -413,30 +574,90 @@ public enum SeriesUnitResolver {
                 if hasSeason0Match { continue }
             }
 
-            if let hand = resolveTier1HandChoice(
+            var workingUnit = unit
+            switch evaluateTier1Placements(
                 unit: unit,
                 placementsByPath: placementsByPath,
                 artworkRecords: artworkRecords,
                 drives: drives
             ) {
+            case .wholeUnit(let hand):
                 output.resolved[unit.key] = hand
                 recordClaim(hand)
+                continue
+            case .split(let remainingFiles, let extracted):
+                for entry in extracted {
+                    output.extractedPlacedFiles.append(
+                        ExtractedPlacedFile(unitKey: unit.key, file: entry.file, placement: entry.placement)
+                    )
+                    if entry.placement.role == .film,
+                       let ref = entry.placement.tmdbRef,
+                       TMDBClient.validDetailProviderID(ref) {
+                        output.claimedMovieIDs.insert(ref)
+                    }
+                }
+                if remainingFiles.isEmpty {
+                    output.effectiveUnits[unit.key] = TitleDetailDiscoveredUnit(
+                        key: unit.key,
+                        folderName: unit.folderName,
+                        folderURL: unit.folderURL,
+                        isWeakUnit: unit.isWeakUnit,
+                        compositeTitle: unit.compositeTitle,
+                        compositeKey: unit.compositeKey,
+                        anchorTitle: unit.anchorTitle,
+                        anchorYear: unit.anchorYear,
+                        roleWord: unit.roleWord,
+                        files: [],
+                        classification: unit.classification
+                    )
+                    continue
+                }
+                let reducedClassification = TitleDetailFolderDiscoverer.classifyUnit(
+                    files: remainingFiles,
+                    isWeakUnit: unit.isWeakUnit,
+                    seriesMedianEpisodeSeconds: seriesMedianEpisodeSeconds
+                ) ?? unit.classification
+                let reducedUnit = TitleDetailDiscoveredUnit(
+                    key: unit.key,
+                    folderName: unit.folderName,
+                    folderURL: unit.folderURL,
+                    isWeakUnit: unit.isWeakUnit,
+                    compositeTitle: unit.compositeTitle,
+                    compositeKey: unit.compositeKey,
+                    anchorTitle: unit.anchorTitle,
+                    anchorYear: unit.anchorYear,
+                    roleWord: unit.roleWord,
+                    files: remainingFiles,
+                    classification: reducedClassification
+                )
+                output.effectiveUnits[unit.key] = reducedUnit
+                workingUnit = reducedUnit
+            case .none:
+                break
+            }
+
+            if let lockedArt = resolveTier1LockedArtwork(
+                unit: workingUnit,
+                artworkRecords: artworkRecords
+            ) {
+                output.resolved[workingUnit.key] = lockedArt
+                recordClaim(lockedArt)
                 continue
             }
 
             if let stored = resolveTier2Stored(
-                unit: unit,
+                unit: workingUnit,
                 anchor: anchor,
                 artworkRecords: artworkRecords,
                 onlineMatchCache: onlineMatchCache,
                 now: now
             ) {
-                output.resolved[unit.key] = stored
+                output.resolved[workingUnit.key] = stored
                 recordClaim(stored)
                 continue
             }
 
-            unresolved.append(unit)
+            unresolved.append(workingUnit)
         }
 
         guard !unresolved.isEmpty else { return output }
@@ -1347,6 +1568,404 @@ public enum SeriesUnitResolver {
         )
     }
 
+    // MARK: Automatic Folder-Season Split Pass (0.7.0 §2, F1)
+
+    /// Evaluates candidate folder-label season units (`season >= 2`, `seasonFromFolder == true`) for one anchor series
+    /// using the 5-step rule from 0.7.0 §2. Reuses `UnitResolverFetchers` and `UnitResolutionBudget` with zero direct
+    /// SQLite or HTTP access; callers persist returned `.split` decisions only when history recording is on.
+    public static func resolveFolderSeasonUnits(
+        anchor: AnchorContext,
+        anchorIsUserLocked: Bool = false,
+        candidates: [FolderSeasonUnitCandidate],
+        claimedTVIDs: Set<String> = [],
+        fetchers: UnitResolverFetchers,
+        budget: UnitResolutionBudget = UnitResolutionBudget()
+    ) async -> FolderSeasonResolutionOutput {
+        var outcomes: [Int: FolderSeasonUnitOutcome] = [:]
+        guard !candidates.isEmpty else {
+            return FolderSeasonResolutionOutput(
+                outcomes: outcomes,
+                requestsSent: budget.requestsSent,
+                requestsByUnit: budget.requestsByUnit
+            )
+        }
+
+        // Deduplicate by season in deterministic ascending order.
+        var bySeason: [Int: FolderSeasonUnitCandidate] = [:]
+        for candidate in candidates where bySeason[candidate.season] == nil {
+            bySeason[candidate.season] = candidate
+        }
+        let sortedCandidates = bySeason.values.sorted { $0.season < $1.season }
+
+        var claimed = claimedTVIDs
+        var anchorSeasons = anchor.tmdbSeasons
+        var fetchedAnchorSeasonsOnce = false
+        var anchorSeasonsUnavailable = false
+        var incomplete = false
+
+        let anchorNorms = Set(anchor.allAnchorTitles.map(ArtworkTitleMatcher.normalize).filter { !$0.isEmpty })
+        let primaryAnchor = anchor.tmdbTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? anchor.folderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalAnchor = anchor.tmdbOriginalTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        for candidate in sortedCandidates {
+            let season = candidate.season
+
+            // Step 1: A locked decision row wins; an unlocked existing row is sticky (never re-asked while it exists),
+            // and only a fresh positive contrary TMDB season list containing N reverts an unlocked split.
+            if let existing = candidate.existingDecision {
+                if existing.userLocked {
+                    outcomes[season] = .keepExisting
+                    continue
+                }
+                if existing.isSplit {
+                    if anchor.provider == ArtworkService.tmdb.rawValue,
+                       anchor.anchorMedia == .tv,
+                       !anchor.tmdbSeasons.isEmpty,
+                       anchor.tmdbSeasons.contains(where: { $0.seasonNumber == season }) {
+                        outcomes[season] = .revertUnlockedSplit
+                    } else {
+                        outcomes[season] = .keepExisting
+                    }
+                    continue
+                }
+                outcomes[season] = .keepExisting
+                continue
+            }
+
+            // Candidate gate: folder-label season N >= 2; explicit SxxEyy/S2/第2季, season 0, and specials never qualify.
+            guard season >= 2 else {
+                outcomes[season] = .unchanged
+                continue
+            }
+            let regularFiles = candidate.files.filter { !$0.isExtra && !$0.isSpecial }
+            guard !regularFiles.isEmpty, regularFiles.allSatisfy(\.seasonFromFolder) else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            // Step 3 (pure-local restart & alternate-title signals checked before any network call):
+            // at least two numbered regular files with >= 2 distinct episode numbers and lowest <= 2.
+            var distinctEpisodes = Set<Int>()
+            var numberedFileCount = 0
+            for file in regularFiles {
+                guard let ep = file.episode, ep >= 1 else { continue }
+                numberedFileCount += 1
+                if let end = file.episodeEnd, end > ep, end - ep <= 20 {
+                    for n in ep...end { distinctEpisodes.insert(n) }
+                } else {
+                    distinctEpisodes.insert(ep)
+                }
+            }
+            guard numberedFileCount >= 2, distinctEpisodes.count >= 2,
+                  let minEpisode = distinctEpisodes.min(), minEpisode <= 2,
+                  let highestEpisode = distinctEpisodes.max() else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            let unit1AltNorms = Set(candidate.unit1AlternateTitles.map(ArtworkTitleMatcher.normalize).filter { !$0.isEmpty })
+            var matchingAltCount = 0
+            var altFrequencies: [String: (raw: String, count: Int, order: Int)] = [:]
+            for (idx, file) in regularFiles.enumerated() {
+                guard let rawAlt = file.alternateTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawAlt.isEmpty else { continue }
+                let form = ArtworkTitleMatcher.form(of: rawAlt)
+                guard form.season == nil, form.number == season, !form.core.isEmpty else { continue }
+                let norm = ArtworkTitleMatcher.normalize(rawAlt)
+                guard !norm.isEmpty, !unit1AltNorms.contains(norm), !anchorNorms.contains(norm) else { continue }
+                matchingAltCount += 1
+                if var entry = altFrequencies[norm] {
+                    entry.count += 1
+                    altFrequencies[norm] = entry
+                } else {
+                    altFrequencies[norm] = (rawAlt, 1, idx)
+                }
+            }
+            let hasMatchingAltTitle = matchingAltCount * 2 >= regularFiles.count
+            let dominantAltTitle: String? = hasMatchingAltTitle
+                ? altFrequencies.values.max(by: { lhs, rhs in
+                    lhs.count != rhs.count ? lhs.count < rhs.count : lhs.order > rhs.order
+                })?.raw
+                : nil
+
+            // Step 2: Positive TMDB anchor evidence required; Bangumi/TVmaze/no-key/locked/offline/fetch-fail = unknown.
+            guard !anchorIsUserLocked,
+                  anchor.provider == ArtworkService.tmdb.rawValue,
+                  anchor.anchorMedia == .tv,
+                  let anchorTMDBID = anchor.tmdbID,
+                  TMDBClient.validDetailProviderID(anchorTMDBID) else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            if anchorSeasons.isEmpty {
+                if !fetchedAnchorSeasonsOnce && !anchorSeasonsUnavailable {
+                    let anchorBudgetKey = "__anchor_seasons__:\(anchorTMDBID)"
+                    let allowed = Task.isCancelled ? false : await fetchers.isAllowed()
+                    if !allowed {
+                        anchorSeasonsUnavailable = true
+                    } else if budget.canSend(unitKey: anchorBudgetKey, unitLimit: 1) {
+                        do {
+                            let fetched = try await runBudgetedFetcher(unitKey: anchorBudgetKey, budget: budget) {
+                                try await fetchers.fetchAnchorSeasons(anchorTMDBID)
+                            }
+                            if fetched.providerUnavailable {
+                                anchorSeasonsUnavailable = true
+                            } else {
+                                fetchedAnchorSeasonsOnce = true
+                                anchorSeasons = fetched.value
+                            }
+                        } catch {
+                            anchorSeasonsUnavailable = true
+                        }
+                    }
+                }
+                if anchorSeasonsUnavailable {
+                    incomplete = true
+                }
+                guard !anchorSeasons.isEmpty else {
+                    outcomes[season] = .unchanged
+                    continue
+                }
+            }
+
+            // If the anchor's fetched TMDB season list contains season N: keep season N, even if a separate "Title N" exists.
+            if anchorSeasons.contains(where: { $0.seasonNumber == season }) {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            // Step 4: Bounded online check sending ONLY "<anchor title> <N>" and the unit's cleaned alternate title.
+            var searchQueries: [String] = []
+            var seenQueryNorms = Set<String>()
+            func appendQuery(_ raw: String) {
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty, PreparedTitle.looksLikeATitle(cleaned) else { return }
+                let norm = ArtworkTitleMatcher.normalize(cleaned)
+                guard !norm.isEmpty, seenQueryNorms.insert(norm).inserted else { return }
+                searchQueries.append(cleaned)
+            }
+            if !primaryAnchor.isEmpty {
+                appendQuery("\(primaryAnchor) \(season)")
+            }
+            if let dominantAltTitle {
+                appendQuery(dominantAltTitle)
+            }
+            guard let primaryQuery = searchQueries.first else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            let primaryNorm = ArtworkTitleMatcher.normalize(primaryQuery)
+            let matcherAlternate: String? = {
+                if let dominantAltTitle, ArtworkTitleMatcher.normalize(dominantAltTitle) != primaryNorm {
+                    return dominantAltTitle
+                }
+                if let originalAnchor {
+                    let origComposite = "\(originalAnchor) \(season)"
+                    if ArtworkTitleMatcher.normalize(origComposite) != primaryNorm {
+                        return origComposite
+                    }
+                }
+                return nil
+            }()
+            // Query year MUST be nil (composite floor `candidateYear >= anchorYear - 1` is enforced below, not `yearAgrees`).
+            let matchQuery = ArtworkQuery(title: primaryQuery, alternateTitle: matcherAlternate, year: nil, kind: .series)
+            let unitBudgetKey = SeriesUnitScope.unitKey(anchorKey: candidate.anchorKey, season: season)
+
+            var matchedCandidate: UnitSearchCandidate?
+            for queryText in searchQueries {
+                let allowed = Task.isCancelled ? false : await fetchers.isAllowed()
+                guard allowed else {
+                    incomplete = true
+                    break
+                }
+                guard budget.canSend(unitKey: unitBudgetKey, unitLimit: maxRequestsPerFolderSeasonUnit) else {
+                    break
+                }
+                do {
+                    let fetched = try await runBudgetedFetcher(unitKey: unitBudgetKey, budget: budget) {
+                        try await fetchers.searchTMDB(.tv, queryText)
+                    }
+                    if fetched.providerUnavailable {
+                        incomplete = true
+                        break
+                    }
+                    let eligible = fetched.value.filter { cand in
+                        guard cand.media == .tv,
+                              cand.id != anchorTMDBID,
+                              !claimed.contains(cand.id),
+                              TMDBClient.validDetailProviderID(cand.id),
+                              let candYear = cand.year else { return false }
+                        if let anchorYear = anchor.effectiveYear, candYear < anchorYear - 1 {
+                            return false
+                        }
+                        return true
+                    }
+                    guard !eligible.isEmpty else { continue }
+                    let matcherCandidates = eligible.map { cand in
+                        ArtworkCandidate(
+                            providerID: cand.id,
+                            names: cand.allNames,
+                            year: cand.year,
+                            imageText: cand.posterPath,
+                            kindMatches: true,
+                            isSeries: true
+                        )
+                    }
+                    func isExactCoreAndNumber(_ comparison: ArtworkTitleMatcher.Comparison) -> Bool {
+                        comparison.exactNumber && comparison.similarity >= 1 - 1e-9
+                    }
+                    let exactWinner: ArtworkCandidate? = {
+                        if let best = ArtworkTitleMatcher.bestMatch(for: matchQuery, among: matcherCandidates, preferExactNumber: true),
+                           isExactCoreAndNumber(best.comparison) {
+                            return best.candidate
+                        }
+                        let exactOnly = matcherCandidates.filter { cand in
+                            guard let match = ArtworkTitleMatcher.bestMatch(for: matchQuery, among: [cand], preferExactNumber: true) else {
+                                return false
+                            }
+                            return isExactCoreAndNumber(match.comparison)
+                        }
+                        guard let exactBest = ArtworkTitleMatcher.bestMatch(for: matchQuery, among: exactOnly, preferExactNumber: true),
+                              isExactCoreAndNumber(exactBest.comparison) else { return nil }
+                        return exactBest.candidate
+                    }()
+                    if let winner = exactWinner,
+                       let found = eligible.first(where: { $0.id == winner.providerID }) {
+                        matchedCandidate = found
+                        break
+                    }
+                } catch {
+                    incomplete = true
+                    break
+                }
+            }
+
+            guard let chosen = matchedCandidate else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            // Fetch candidate TV entry's seasons by returned TMDB ID to check distinct episode count.
+            let allowedDetails = Task.isCancelled ? false : await fetchers.isAllowed()
+            guard allowedDetails else {
+                incomplete = true
+                outcomes[season] = .unchanged
+                continue
+            }
+            guard budget.canSend(unitKey: unitBudgetKey, unitLimit: maxRequestsPerFolderSeasonUnit) else {
+                outcomes[season] = .unchanged
+                continue
+            }
+            let candidateSeasons: [TMDBSeasonSummary]
+            do {
+                let fetched = try await runBudgetedFetcher(unitKey: unitBudgetKey, budget: budget) {
+                    try await fetchers.fetchAnchorSeasons(chosen.id)
+                }
+                guard !fetched.providerUnavailable else {
+                    incomplete = true
+                    outcomes[season] = .unchanged
+                    continue
+                }
+                candidateSeasons = fetched.value
+            } catch {
+                incomplete = true
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            let season1Count = candidateSeasons.first(where: { $0.seasonNumber == 1 })?.episodeCount
+            let regularSum = candidateSeasons
+                .filter { $0.seasonNumber > 0 }
+                .compactMap(\.episodeCount)
+                .filter { $0 > 0 }
+                .reduce(0, +)
+            let candidateEpisodeCount = (season1Count ?? 0) > 0 ? season1Count! : regularSum
+            guard candidateEpisodeCount > 0 else {
+                outcomes[season] = .unchanged
+                continue
+            }
+
+            let upperTolerance = min(3, max(1, candidateEpisodeCount / 4))
+            guard distinctEpisodes.count <= candidateEpisodeCount + upperTolerance,
+                  highestEpisode <= candidateEpisodeCount + upperTolerance else {
+                outcomes[season] = .unchanged
+                continue
+            }
+            if !hasMatchingAltTitle {
+                let lowerTolerance = candidateEpisodeCount >= 6 ? 2 : (candidateEpisodeCount >= 4 ? 1 : 0)
+                guard distinctEpisodes.count >= candidateEpisodeCount - lowerTolerance else {
+                    outcomes[season] = .unchanged
+                    continue
+                }
+            }
+
+            // Step 5: Accepted -> split.
+            claimed.insert(chosen.id)
+            outcomes[season] = .split(FolderSeasonSplitMatch(
+                provider: ArtworkService.tmdb.rawValue,
+                providerID: chosen.id,
+                media: .tv,
+                matchedTitle: chosen.title,
+                matchedYear: chosen.year,
+                originalTitle: chosen.originalTitle,
+                posterPath: chosen.posterPath,
+                backdropPath: chosen.backdropPath,
+                overview: chosen.overview,
+                originalLanguage: chosen.originalLanguage,
+                genreIDs: chosen.genreIDs
+            ))
+        }
+
+        return FolderSeasonResolutionOutput(
+            outcomes: outcomes,
+            requestsSent: budget.requestsSent,
+            requestsByUnit: budget.requestsByUnit,
+            incomplete: incomplete
+        )
+    }
+
+    private static func runBudgetedFetcher<T>(
+        unitKey: String,
+        budget: UnitResolutionBudget,
+        _ call: () async throws -> UnitFetchResult<T>
+    ) async throws -> UnitFetchResult<T> {
+        let outer = ArtworkRequestTally.current
+        let local = ArtworkRequestTally()
+        defer {
+            if let outer {
+                for (service, count) in local.byService {
+                    for _ in 0..<count { outer.add(service) }
+                }
+            }
+        }
+        do {
+            let res = try await ArtworkRequestTally.$current.withValue(local) {
+                try await call()
+            }
+            let sentCount = max(local.total, res.didSendRequest ? 1 : 0)
+            for _ in 0..<sentCount {
+                budget.record(unitKey: unitKey, didSendRequest: true)
+            }
+            return res
+        } catch let wrapped as UnitFetchError {
+            let sentCount = max(local.total, wrapped.didSendRequest ? 1 : 0)
+            for _ in 0..<sentCount {
+                budget.record(unitKey: unitKey, didSendRequest: true)
+            }
+            throw wrapped.underlying
+        } catch {
+            if local.total > 0 {
+                for _ in 0..<local.total {
+                    budget.record(unitKey: unitKey, didSendRequest: true)
+                }
+            }
+            throw error
+        }
+    }
+
     // MARK: Tier & Matching Helpers
 
     private static func matchFilmUnitsToMovieCandidates(
@@ -1566,56 +2185,93 @@ public enum SeriesUnitResolver {
         SeriesFilmRules.foldForComparison(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private static func resolveTier1HandChoice(
+    private enum Tier1PlacementDecision {
+        case wholeUnit(SeriesUnitResolution)
+        case split(remainingFiles: [TitleDetailFile], extracted: [(file: TitleDetailFile, placement: MediaPlacementRecord)])
+        case none
+    }
+
+    private static func evaluateTier1Placements(
         unit: TitleDetailDiscoveredUnit,
         placementsByPath: [String: MediaPlacementRecord],
         artworkRecords: [String: ArtworkRecord],
         drives: any RemoteDriveResolving
-    ) -> SeriesUnitResolution? {
+    ) -> Tier1PlacementDecision {
+        guard !unit.files.isEmpty else { return .none }
         // 1a. Per-file `media_placement` overrides on unit files.
-        let unitPlacements: [MediaPlacementRecord] = unit.files.compactMap { file in
-            file.allURLs.lazy.compactMap { url in
+        // A placement decides for the whole unit ONLY when EVERY file of the unit carries that same whole-unit placement;
+        // otherwise placed files leave the unit to be handled individually and the unplaced files resolve on their own.
+        var placed: [(file: TitleDetailFile, placement: MediaPlacementRecord)] = []
+        var unplaced: [TitleDetailFile] = []
+        for file in unit.files {
+            if let record = file.allURLs.lazy.compactMap({ url in
                 MediaLibrary.placementPath(for: url, drives: drives).flatMap { placementsByPath[$0] }
-            }.first
-        }
-        if !unitPlacements.isEmpty {
-            if unitPlacements.allSatisfy({ $0.role == .standalone }) {
-                return .excludedStandalone
+            }).first {
+                placed.append((file, record))
+            } else {
+                unplaced.append(file)
             }
-            if let filmRef = unitPlacements.first(where: { $0.role == .film && !($0.tmdbRef?.isEmpty ?? true) })?.tmdbRef {
-                if let art = artworkRecords[unit.compositeKey], art.userLocked,
-                   art.provider == ArtworkService.tmdb.rawValue, art.providerID == filmRef,
-                   art.contentFacts?.media == .tv {
-                    return .filmTV(
-                        provider: art.provider,
+        }
+        guard !placed.isEmpty else { return .none }
+
+        if unplaced.isEmpty {
+            let records = placed.map(\.placement)
+            if records.allSatisfy({ $0.role == .standalone }) {
+                return .wholeUnit(.excludedStandalone)
+            }
+            if records.allSatisfy({ $0.role == .film }) {
+                let refs = records.compactMap { ref -> String? in
+                    guard let value = ref.tmdbRef, !value.isEmpty else { return nil }
+                    return value
+                }
+                if refs.count == records.count, Set(refs).count == 1, let filmRef = refs.first {
+                    if let art = artworkRecords[unit.compositeKey], art.userLocked,
+                       art.provider == ArtworkService.tmdb.rawValue, art.providerID == filmRef,
+                       art.contentFacts?.media == .tv {
+                        return .wholeUnit(.filmTV(
+                            provider: art.provider,
+                            providerID: filmRef,
+                            title: art.matchedTitle ?? unit.folderName,
+                            year: art.matchedYear,
+                            posterPath: nil,
+                            backdropPath: nil,
+                            overview: nil,
+                            isUserLocked: true
+                        ))
+                    }
+                    let matchedTitle = artworkRecords[unit.compositeKey]?.matchedTitle ?? unit.folderName
+                    let matchedYear = artworkRecords[unit.compositeKey]?.matchedYear
+                    return .wholeUnit(.filmMovie(
+                        provider: ArtworkService.tmdb.rawValue,
                         providerID: filmRef,
-                        title: art.matchedTitle ?? unit.folderName,
-                        year: art.matchedYear,
+                        title: matchedTitle,
+                        year: matchedYear,
                         posterPath: nil,
                         backdropPath: nil,
                         overview: nil,
                         isUserLocked: true
-                    )
+                    ))
                 }
-                let matchedTitle = artworkRecords[unit.compositeKey]?.matchedTitle ?? unit.folderName
-                let matchedYear = artworkRecords[unit.compositeKey]?.matchedYear
-                return .filmMovie(
-                    provider: ArtworkService.tmdb.rawValue,
-                    providerID: filmRef,
-                    title: matchedTitle,
-                    year: matchedYear,
-                    posterPath: nil,
-                    backdropPath: nil,
-                    overview: nil,
-                    isUserLocked: true
-                )
             }
-            if let specRef = unitPlacements.first(where: { $0.role == .special })?.tmdbRef,
-               let epNum = Int(specRef), epNum >= 0 {
-                return .anchorSpecial(episodeNumber: epNum)
+            if records.allSatisfy({ $0.role == .special }) {
+                let episodeNumbers = records.compactMap { record -> Int? in
+                    guard let specRef = record.tmdbRef, let epNum = Int(specRef), epNum >= 0 else { return nil }
+                    return epNum
+                }
+                if episodeNumbers.count == records.count, Set(episodeNumbers).count == 1, let epNum = episodeNumbers.first {
+                    return .wholeUnit(.anchorSpecial(episodeNumber: epNum))
+                }
             }
+            return .split(remainingFiles: [], extracted: placed)
         }
 
+        return .split(remainingFiles: unplaced, extracted: placed)
+    }
+
+    private static func resolveTier1LockedArtwork(
+        unit: TitleDetailDiscoveredUnit,
+        artworkRecords: [String: ArtworkRecord]
+    ) -> SeriesUnitResolution? {
         // 1b. User-locked `artwork` row for the unit's composite key.
         if !unit.compositeKey.isEmpty,
            let locked = artworkRecords[unit.compositeKey],

@@ -58,9 +58,9 @@ import Testing
         r = rows(source)
         #expect(r.surroundReason == "只在耳机上可用。现在的输出是 MacBook Pro 扬声器。")
         source.device = Fixture.airPods; source.provider = .unavailable
-        #expect(rows(source).surroundReason == "缺少环绕数据文件，详见「设置 › 音频」。")
+        #expect(rows(source).surroundReason == "缺少环绕数据文件，详见“设置 › 音频”。")
         source.provider = .sofalizer(sofaPath: "/x.sofa"); source.systemSpatial = true
-        #expect(rows(source).surroundReason == "已在设置里打开「允许系统空间音频」，耳机环绕随之关闭。")
+        #expect(rows(source).surroundReason == "已在设置里打开“允许系统空间音频”，耳机环绕随之关闭。")
         // Seven channels: the data covers 5.1 and 7.1 only; a layout of the user's own is the other block without a design line.
         source.systemSpatial = false; source.content = AudioContentFacts(channelCount: 7, layoutName: "6.1")
         #expect(rows(source).surroundReason == "这个声道布局用不了环绕。")
@@ -70,7 +70,7 @@ import Testing
         let source = Fixture(device: Fixture.speakers, content: AudioContentFacts(channelCount: 2, layoutName: "stereo", isLive: true, isOnlineVideo: true))
         source.settings.mode = .custom
         let r = rows(source)
-        #expect(r.preciseDisabled && r.liveCaption == "直播用不了「精确」。你的选择留着，看普通视频时恢复。")
+        #expect(r.preciseDisabled && r.liveCaption == "直播用不了“精确”。你的选择留着，看普通视频时恢复。")
         source.content = .stereo
         #expect(!rows(source).preciseDisabled && rows(source).liveCaption == nil)
     }

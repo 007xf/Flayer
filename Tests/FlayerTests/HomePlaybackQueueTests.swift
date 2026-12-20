@@ -103,7 +103,7 @@ private final class QueueTestDrive: RemoteDriveProvider, @unchecked Sendable {
 @Suite("Home playback queue and Next")
 struct HomePlaybackQueueTests {
     private func makeSession(rig: HomeLibraryRig) -> (FlayerSession, PlaybackCoordinator) {
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults, persistHistory: false)
         let config = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                       persistHistory: false, playbackRangeStorageURL: nil)
@@ -257,7 +257,7 @@ struct HomePlaybackQueueTests {
         registry.setProviders([drive], for: RemoteDriveGroup("tile-test"))
         let discoverer = TitleDetailFolderDiscoverer(drives: registry, acceptsRemote: { registry.owns($0) }, cacheLifetime: 0)
 
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults, persistHistory: false)
         var playCallbacks = 0
         playlist.onRequestPlay = { _ in playCallbacks += 1 }

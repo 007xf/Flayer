@@ -45,17 +45,14 @@ extension PlaybackCoordinator {
         await remoteCacheControlTask?.value
         guard generation == token, !Task.isCancelled else { return nil }
         guard await cache.isEnabled, generation == token, !Task.isCancelled else { return nil }
-        let persistent = configuration.persistHistory
+        let persistent = configuration.persistHistory && remoteCacheHistoryRecording
         let proxy = configuredRemoteCacheProxy
         let options = RemoteCacheOptions(cacheOnly: false, priority: .player, persistent: persistent)
         let initialHeaders = RemoteCacheRouting.requestHeaders(resolved)
         let hadInitialAuth = initialHeaders.keys.contains { $0.lowercased() == "authorization" }
-        let authorize: RemoteCacheUpstream.Authorizer? = needsRequestAuth ? .init { hopURL in
-            let candidate = MediaSource(url: hopURL, kind: .url)
-            let updated = try resolver.reauthorize(candidate, for: stable, driveID: resolvedDriveID,
-                                                   required: true, hadAuthorization: hadInitialAuth)
-            return updated.headers.first { $0.key.lowercased() == "authorization" }?.value
-        } : nil
+        let authorize = needsRequestAuth
+            ? resolver.byteCacheAuthorizer(for: stable, driveID: resolvedDriveID, hadAuthorization: hadInitialAuth)
+            : nil
         let upstream = RemoteCacheUpstream(url: resolved.url, headers: initialHeaders, proxy: proxy, authorize: authorize)
         let transport = remoteCacheProbeTransport
         let fileExtension = [resolved.url.pathExtension, stable.url.pathExtension].first { !$0.isEmpty }
@@ -94,8 +91,32 @@ extension PlaybackCoordinator {
                 version = await RemoteCacheRouting.withDeadline(deadline) { try? await resolver.version(of: stable) }
             }
             if let identity = RemoteCacheRouting.driveIdentity(driveID: resolvedDriveID, stable: stable.url, version: version) {
+                let deadline = driveVersionDeadline
+                // Registered credential recovery on an opaque cloud file ID (Google Drive)
+                // replays the rejected Range on the same media endpoint. Do not send an extra
+                // metadata request for that token-only retry. Path-based DAV never qualifies.
+                let credentialEndpoint = authorize?.onUnauthorized != nil &&
+                    CloudDriveAddress.resourceRoot(for: stable.url.absoluteString, driveID: resolvedDriveID) != nil
+                    ? upstream.url : nil
                 let refresh: RemoteRangeFetcher.Refresh = {
                     let fresh = try await resolver.resolve(stable)
+                    if fresh.url != credentialEndpoint {
+                        // The signed URL expired, but the stable path may now identify another
+                        // file. Ask the provider again (not the five-minute listing), never the
+                        // CDN: its ETag may not be the file's. Only a new open can change identity.
+                        let renewedVersion = await RemoteCacheRouting.withDeadline(deadline) {
+                            try? await resolver.version(of: stable)
+                        }
+                        // Let a healthy local helper rotate credentials during playback. The request
+                        // authorizer still verifies each hop. Subsequent opens use a fresh partition.
+                        guard RemoteCacheRouting.driveIdentity(driveID: resolvedDriveID, stable: stable.url,
+                                                               version: renewedVersion,
+                                                               comparingWithOpenGeneration: version?.helperGeneration) == identity else {
+                            throw RemoteCacheFetchError.changed
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard resolver.driveID(of: stable.url) == resolvedDriveID else { throw RemoteCacheFetchError.changed }
                     let freshProxy = await owner.configuredRemoteCacheProxy()
                     return RemoteCacheUpstream(url: fresh.url, headers: RemoteCacheRouting.requestHeaders(fresh),
                                                proxy: freshProxy, authorize: authorize)
@@ -111,12 +132,25 @@ extension PlaybackCoordinator {
                                              contentType: probe?.contentType, fileExtension: fileExtension)
             }
         }
-        guard let main, generation == token, !Task.isCancelled,
-              let local = await cache.localURL(for: main) else { return nil }
+        guard let main, generation == token, !Task.isCancelled else { return nil }
+        guard let local = await cache.localURL(for: main) else { return nil }
+        let mainFetcher = await cache.fetcher(for: local)
         var localURLs = [local]
         guard generation == token, !Task.isCancelled else {
             releaseRemoteCacheURLs(localURLs, from: cache)
             return nil
+        }
+        if let mainFetcher {
+            remoteCacheFetcher = mainFetcher
+            remoteCacheFetcherGeneration = token
+            if persistent, remoteCacheHistoryRecording,
+               let bitrate = knownBitrateEstimate(for: stable, fileBytes: main.identity.totalLength),
+               let initialReadAhead = RemotePlaybackReadAhead(bitrateBitsPerSecond: bitrate) {
+                lastAppliedReadAhead = initialReadAhead
+                await enqueueReadAhead(initialReadAhead, for: mainFetcher).value
+            } else {
+                lastAppliedReadAhead = nil
+            }
         }
         var audioLocal: URL?
         if let audio, let url = await cache.localURL(for: audio) {
@@ -190,6 +224,8 @@ extension PlaybackCoordinator {
         if remoteCacheThumbnailsAvailable, !model.capabilities.supportsThumbnails {
             model.capabilities.supportsThumbnails = true
         }
+        bufferStatus.setPersistentCache(canExtendBufferAheadOnDisk)
+        syncRemoteCacheReadAheadForCurrentItem()
         observeRemoteCacheProgress(route)
     }
 
@@ -198,6 +234,10 @@ extension PlaybackCoordinator {
         remoteCacheProgressTask?.cancel(); remoteCacheProgressTask = nil
         releaseRemoteCacheRoute(remoteCacheRoute)
         remoteCacheRoute = nil
+        remoteCacheFetcher = nil
+        remoteCacheFetcherGeneration = nil
+        lastAppliedReadAhead = nil
+        bufferStatus.setPersistentCache(false)
         if originalSource?.isLocalFile != true, model.capabilities.supportsThumbnails {
             model.capabilities.supportsThumbnails = false
         }
@@ -208,18 +248,21 @@ extension PlaybackCoordinator {
         remoteCacheProgressTask?.cancel()
         remoteCacheStatus.begin(generation: route.generation, totalLength: route.identity.totalLength, persistent: route.persistent)
         let cache = route.cache, identity = route.identity, item = route.generation, thumbnails = self.thumbnails
+        let fetcher = remoteCacheFetcherGeneration == item ? remoteCacheFetcher : nil
         remoteCacheProgressTask = Task { [weak self] in
             let updates = await cache.progress(for: identity)
             var hadCachedBytes = false
             for await progress in updates {
                 guard !Task.isCancelled else { break }
-                let ranges = await cache.coveredRanges(for: identity)
+                let ranges = await cache.displayCoveredRanges(for: identity)
+                let lead = await fetcher?.sequentialLeadBytes()
                 if hadCachedBytes, ranges.isEmpty {
                     await thumbnails.clearRemote(identity: identity.key)
                 }
                 hadCachedBytes = !ranges.isEmpty
                 guard let self, !Task.isCancelled else { break }
                 self.remoteCacheStatus.update(generation: item, coveredRanges: ranges, progress: progress)
+                self.bufferStatus.updateRemoteCache(generation: item, upstreamBytesPerSecond: progress.bytesPerSecond, leadBytes: lead)
             }
         }
     }
@@ -255,7 +298,20 @@ extension PlaybackCoordinator {
     /// History recording switched: with history off nothing new is written (also for the item playing now).
     @discardableResult
     func remoteCacheHistoryDidChange(_ recording: Bool) -> Task<Void, Never>? {
-        enqueueRemoteCacheControl { await $0.setPersistence(allowed: recording) }
+        remoteCacheHistoryRecording = recording
+        if !recording, let fetcher = remoteCacheFetcher {
+            lastAppliedReadAhead = nil
+            enqueueReadAhead(nil, for: fetcher)
+        }
+        bufferStatus.setPersistentCache(canExtendBufferAheadOnDisk)
+        if recording { syncRemoteCacheReadAheadForCurrentItem() }
+        let horizon = remoteReadAheadControlTask
+        let persistence = enqueueRemoteCacheControl { await $0.setPersistence(allowed: recording) }
+        guard horizon != nil || persistence != nil else { return nil }
+        return Task {
+            await persistence?.value
+            await horizon?.value
+        }
     }
 
     /// Clearing the history clears the cached bytes too (they reveal what was watched).
@@ -273,7 +329,7 @@ extension PlaybackCoordinator {
     func remoteCacheThumbnail(at seconds: Double, maxPixelWidth: Int) async -> CGImage? {
         guard let route = remoteCacheRoute, route.generation == generation, route.persistent else { return nil }
         let token = generation
-        let coveredRanges = await route.cache.coveredRanges(for: route.identity)
+        let coveredRanges = await route.cache.displayCoveredRanges(for: route.identity)
         guard token == generation, !Task.isCancelled, remoteCacheRoute?.identity == route.identity else { return nil }
         guard RemoteCacheItemStatus.allowsThumbnail(at: seconds, duration: model.duration,
                                                     coveredRanges: coveredRanges,

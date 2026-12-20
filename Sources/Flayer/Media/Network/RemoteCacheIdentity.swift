@@ -64,11 +64,16 @@ struct RemoteCacheIdentity: Hashable, Sendable {
     let isCacheable: Bool
     let sourceKey: String
     let validatorDigest: String?
+    /// Delivery services with an explicit range contract must not emulate remote seeks by
+    /// reading an unbounded prefix of a complete 200 response. Not persisted in cache metadata.
+    private(set) var requiresRealSeek = false
 
     static func drive(id: String, path: String, totalLength: Int64?, validator: Validator?,
                       label: String? = nil) -> Self {
-        Self(kind: .drive, components: [id, path], stable: !id.isEmpty && !path.isEmpty,
+        var result = Self(kind: .drive, components: [id, path], stable: !id.isEmpty && !path.isEmpty,
              totalLength: totalLength, validator: validator, label: label)
+        result.requiresRealSeek = path.hasPrefix("flayer-onedrive://")
+        return result
     }
 
     /// Reconstructs an already-indexed cache identity from its stored digests (for cache-only reads

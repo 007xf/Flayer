@@ -7,11 +7,22 @@ import UniformTypeIdentifiers
 enum FlayerInputPrompts {
     /// A typed or pasted address is acceptable when it carries a web address (a shared sentence included) or has a scheme.
     static func hasAddress(_ text: String) -> Bool {
+        // A magnet link is not an address to play (its tracker addresses must not pass for one).
+        guard !HandoffRecogniser.mentionsMagnet(in: text) else { return false }
         switch LinkExtractor.target(of: text) {
         case .address: return true
         case .refused: return false
         case .other: return URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines))?.scheme != nil
         }
+    }
+
+    /// What the open-address field says about `text`, nil when it can be submitted. A valid magnet link can: it is handed off.
+    static func addressProblem(_ text: String, remote: Bool) -> String? {
+        if hasAddress(text) { return nil }
+        if !remote, !HandoffRecogniser.recognise(in: text, cloudAvailable: false).isEmpty { return nil }
+        // The remote-connection field takes addresses only; a magnet link (valid or not) there is not one, and is not called invalid.
+        if HandoffRecogniser.mentionsMagnet(in: text) { return remote ? FL("请输入完整的网址（包含 https://）") : FL("这不是有效的磁力链接") }
+        return FL("请输入完整的网址（包含 https://）")
     }
 
     static func value(for request: CommandInputRequest, window: NSWindow?, session: FlayerSession? = nil) async throws -> CommandInputValue? {
@@ -29,7 +40,7 @@ enum FlayerInputPrompts {
             let remote = request.currentText == "ftp://"
             return await text(window, title: remote ? FL("打开远程连接") : (request.purpose == .openURL ? FL("打开网址") : FL("添加网址到播放列表")),
                               message: remote ? FL("FTP、SFTP、WebDAV（dav:// / davs://）或 HTTP 地址，可包含用户名，例如 ftp://user@nas.local/影片/a.mkv") : FL("媒体地址、播放列表或视频 / 直播网页"),
-                              symbol: remote ? "server.rack" : "link", placeholder: remote ? "ftp://" : "https://…", initial: "", validate: { Self.hasAddress($0) ? nil : FL("请输入完整的网址（包含 https://）") })
+                              symbol: remote ? "server.rack" : "link", placeholder: remote ? "ftp://" : "https://…", initial: "", validate: { Self.addressProblem($0, remote: remote) })
                 .map { .text($0) }
         case .appendText:
             return await text(window, title: FL("添加到播放列表"), message: FL("每行一个路径或网址"), symbol: "text.badge.plus", initial: "").map { .text($0) }

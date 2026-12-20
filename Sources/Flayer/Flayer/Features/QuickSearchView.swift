@@ -3,6 +3,10 @@ import SwiftUI
 /// 简索: one navigator over files, subtitles, albums, addresses, remote
 /// locations, bookmarks, menus, live rooms and the current playlist.
 struct QuickSearchView: View {
+    static func showsURL(_ url: URL, vodEnabled: Bool) -> Bool {
+        vodEnabled || (url.scheme?.lowercased() != VodURLCodec.scheme && !VodURLCodec.isVodURL(url))
+    }
+
     @MainActor
     static func seekBookmark(_ mark: FlayerBookmark, on session: FlayerSession) {
         session.controller.seek(.absolute(mark.time))
@@ -50,9 +54,15 @@ struct QuickSearchView: View {
                         .flayerFont(size: FlayerMetrics.overlaySearchText, weight: .regular)
                         .foregroundStyle(FlayerPalette.textPrimary)
                         .focused($focused)
-                        .onSubmit { activate(results) }
-                        .onKeyPress(.downArrow) { state.selection = min(state.selection + 1, max(results.count - 1, 0)); return .handled }
-                        .onKeyPress(.upArrow) { state.selection = max(state.selection - 1, 0); return .handled }
+                        .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { activate(results) } }
+                        .onKeyPress(.downArrow) {
+                            guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                            state.selection = min(state.selection + 1, max(results.count - 1, 0)); return .handled
+                        }
+                        .onKeyPress(.upArrow) {
+                            guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                            state.selection = max(state.selection - 1, 0); return .handled
+                        }
                     Text(FL("\(results.count) 项")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
                 }
                 .padding(.horizontal, FlayerSpace.pill)
@@ -257,7 +267,7 @@ private struct QuickSearchPreview: View {
 }
 
 @MainActor
-private final class QuickSearchState: ObservableObject {
+final class QuickSearchState: ObservableObject {
     @Published var scope: FlayerQuickSearchScope = .files
     @Published var query = ""
     @Published var selection = 0
@@ -319,9 +329,11 @@ private final class QuickSearchState: ObservableObject {
                 }
             }
         case .addresses, .remote, .live:
+            let vodEnabled = (session.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
             let remoteSchemes: Set<String> = ["ftp", "dav", "davs", "webdav", "webdavs", "smb", "sftp", "nfs"]
             let entries = history.filter { entry in
-                guard !entry.url.isFileURL, matches(entry.url.absoluteString + entry.title) else { return false }
+                guard !entry.url.isFileURL, QuickSearchView.showsURL(entry.url, vodEnabled: vodEnabled),
+                      matches(entry.url.absoluteString + entry.title) else { return false }
                 let scheme = entry.url.scheme?.lowercased() ?? ""
                 switch scope {
                 case .remote: return remoteSchemes.contains(scheme)
@@ -363,7 +375,8 @@ private final class QuickSearchState: ObservableObject {
                     QuickSearchView.seekBookmark(mark, on: s)
                 }
             }
-            let stored = libraryBookmarks.filter { matches($0.title + $0.url.lastPathComponent) }.map { mark in
+            let vodEnabled = (session.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
+            let stored = libraryBookmarks.filter { QuickSearchView.showsURL($0.url, vodEnabled: vodEnabled) && matches($0.title + $0.url.lastPathComponent) }.map { mark in
                 QuickSearchItem(id: "lb\(mark.id)", title: mark.title.isEmpty ? FlayerFormat.time(mark.time) : mark.title,
                                 subtitle: "\(mark.url.lastPathComponent) · \(FlayerFormat.time(mark.time))", subtitleIsPath: true, symbol: "bookmark", previewURL: mark.url) { s in
                     s.open(.init(source: .url(mark.url), startTime: mark.time))
@@ -380,12 +393,18 @@ private final class QuickSearchState: ObservableObject {
                 }
             }
         case .playing:
-            return session.controller.playlist.items.enumerated().filter { matches($0.element.displayTitle) }.map { index, source in
+            let vodEnabled = (session.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
+            return session.controller.playlist.items.enumerated().filter {
+                QuickSearchView.showsURL($0.element.url, vodEnabled: vodEnabled) && matches($0.element.displayTitle)
+            }.map { index, source in
                 QuickSearchItem(id: "q" + source.id.uuidString, title: source.displayTitle,
                                 subtitle: source.url.isFileURL ? (source.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath : RemoteDriveRegistry.live.sourceLabel(for: source.url),
                                 subtitleIsPath: source.url.isFileURL,
                                 symbol: index == session.controller.playlist.currentIndex ? "play.fill" : "film",
                                 previewURL: source.url.isFileURL ? source.url : nil) { s in
+                    let enabled = (s.attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
+                    guard QuickSearchView.showsURL(source.url, vodEnabled: enabled),
+                          s.controller.playlist.item(at: index)?.id == source.id else { return }
                     s.controller.playlist.play(at: index)
                 }
             }

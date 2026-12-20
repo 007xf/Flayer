@@ -418,7 +418,7 @@ struct NativeLivePrivacyTests {
 private struct NativeHelperFixtureRunner: LiveToolRunning {
     let value: LiveToolOutput
     init(_ value: LiveToolOutput) { self.value = value }
-    func run(executable:URL,arguments:[String],timeout:TimeInterval) async throws -> LiveToolOutput { value }
+    func run(executable:URL,arguments:[String],timeout:TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput { value }
 }
 
 final class LockedFlag: @unchecked Sendable {

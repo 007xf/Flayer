@@ -3,6 +3,29 @@ import Testing
 @testable import Flayer
 
 struct SubtitleLocatorReviewTests {
+    @Test func localAutoDiscoveryStaysInRealMediaAndCompanionFolders() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("flayer-locator-" + UUID().uuidString, isDirectory: true)
+        let mediaDir = root.appendingPathComponent("media", isDirectory: true)
+        let otherDir = root.appendingPathComponent("other", isDirectory: true)
+        let realSubs = mediaDir.appendingPathComponent("Subtitles", isDirectory: true)
+        try fm.createDirectory(at: realSubs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        let video = mediaDir.appendingPathComponent("Series.S01E01.mkv")
+        let exact = mediaDir.appendingPathComponent("Series.S01E01.srt")
+        let traditional = realSubs.appendingPathComponent("Series.S01E01.zh-Hant.srt")
+        let unrelatedEpisode = realSubs.appendingPathComponent("Series.S01E02.zh-Hant.srt")
+        let otherSubtitle = otherDir.appendingPathComponent("Series.S01E01.zh-CN.srt")
+        for file in [video, exact, traditional, unrelatedEpisode, otherSubtitle] { try Data().write(to: file) }
+        try fm.createSymbolicLink(at: mediaDir.appendingPathComponent("Subs"), withDestinationURL: otherDir)
+        try fm.createSymbolicLink(at: mediaDir.appendingPathComponent("Series.S01E01.en.srt"), withDestinationURL: otherSubtitle)
+        try fm.createDirectory(at: mediaDir.appendingPathComponent("Series.S01E01.ja.srt"), withIntermediateDirectories: false)
+        let found = SubtitleLocator.candidatesWithInfo(for: video, preferredLanguages: ["zh"], interfaceLanguage: "zh-Hant")
+        #expect(found.map(\.url.lastPathComponent) == [traditional.lastPathComponent, exact.lastPathComponent])
+        #expect(found.first?.script == .traditional)
+    }
+
     @Test(arguments: SubtitleLocatorReviewTests.reviewPairs)
     func reviewedPairsRequireTheSameStemBeforeTags(_ fixture: SidecarNameFixture) async throws {
         for (videoStem, subtitleStem, matches) in fixture.directions {

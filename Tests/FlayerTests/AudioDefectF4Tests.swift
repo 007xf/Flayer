@@ -30,14 +30,18 @@ struct AudioDefectF4Tests {
                 let apply = Task { @MainActor in try await c.advancedMedia.applyAudio(settings) }
                 await Task.yield()
                 // What CommandMPVServices.setAudioFilter does, while applyAudio awaits the native snapshot.
-                c.auxiliaryAudioFilters["99-test-slot"] = "volume=0.5"
-                try await c.applyComposedAudioFilters()
+                try await c.mutateAudioFilters { _, slots in
+                    slots["99-test-slot"] = "volume=0.5"
+                    return ((), true)
+                }
                 try await apply.value
                 let graph = (try await core.propertyJSON("af")).items.compactMap { $0["params"]["graph"].text }.joined(separator: ",")
                 #expect(graph.contains("volume=0.5"), "round \(round): the slot was lost; af graph = \(graph)")
                 #expect(graph.contains("bass=g=\(Int(settings.bassDB))"), "round \(round): the bass edit was lost; af graph = \(graph)")
-                c.auxiliaryAudioFilters["99-test-slot"] = nil
-                try await c.applyComposedAudioFilters()
+                try await c.mutateAudioFilters { _, slots in
+                    slots["99-test-slot"] = nil
+                    return ((), true)
+                }
             }
             await c.shutdown()
         } catch { await c.shutdown(); throw error }

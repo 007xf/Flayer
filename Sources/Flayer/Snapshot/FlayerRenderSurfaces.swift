@@ -5,7 +5,11 @@ import SwiftUI
 /// extensions (`FlayerRenderSurfaces+Main`, `+Inspector`, `+Dialogs`, `+Windows`).
 @MainActor
 enum FlayerRenderSurfaces {
-    static let all: [FlayerRenderSurface] = main + home + detail + inspector + dialogs + windows + online + design + overWhite + aiModels + aiTranslator + transcription + audioEffects + linkUpdate + drives + menuBar
+    static let all: [FlayerRenderSurface] = [
+        main, home, detail, detailUnits, inspector, dialogs, windows, online, design, overWhite, aiModels, aiTranslator, transcription,
+        audioEffects, linkUpdate, handoff, drives, menuBar, vod, vodSources,
+        shell, shellHome, vodSettings, vodFollow, vodDetail070, vodPlayer, vodInspector, cinema, libraryTools, localTools,
+    ].flatMap { $0 }
 
     /// The main window: the video (or the fixture frame) at the bottom, the real chrome view on top.
     static func mainStage(_ env: FlayerRenderEnv, _ state: FlayerRenderFixture.State, recents: Bool = false, expandedControls: Bool = false, launchProgress: Double? = nil, countdownNow: Date? = nil, scrubPreview: FlayerScrubberPreviewOverride? = nil,

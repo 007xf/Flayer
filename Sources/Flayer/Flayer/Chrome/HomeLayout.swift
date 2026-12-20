@@ -30,9 +30,10 @@ enum HomeLayout {
     /// The layout for a window `windowWidth` wide. The sidebar hides when the content that would sit beside a sidebar of today's
     /// width is under 760 pt (so the window width at which it hides does not depend on the language); the 接着看 strip needs a
     /// content width of 860, and the hero stacks under 560. A language whose entries need a wider sidebar (`sidebarWidth`, up to
-    /// 264 pt, G6) gives the content the width that is left.
-    static func frame(windowWidth: CGFloat, sidebarWidth: CGFloat = FlayerMetrics.homeSidebarWidth) -> Frame {
-        let sidebar = windowWidth - FlayerMetrics.homeSidebarWidth >= FlayerMetrics.homeContentBreakpoint
+    /// 264 pt, G6) gives the content the width that is left. A sidebar the user hid (`sidebarHidden`) takes no width, whatever the
+    /// window width: the top row then takes the narrow form and the content is as wide as the window.
+    static func frame(windowWidth: CGFloat, sidebarWidth: CGFloat = FlayerMetrics.homeSidebarWidth, sidebarHidden: Bool = false) -> Frame {
+        let sidebar = !sidebarHidden && windowWidth - FlayerMetrics.homeSidebarWidth >= FlayerMetrics.homeContentBreakpoint
         let content = sidebar ? windowWidth - max(sidebarWidth, FlayerMetrics.homeSidebarWidth) : windowWidth
         let inner = max(content - FlayerMetrics.homeMargin * 2, 1)
         let columns = columnCount(innerWidth: inner)
@@ -42,6 +43,13 @@ enum HomeLayout {
                      tileWidth: tileWidth(innerWidth: inner, columns: columns),
                      showsContinueStrip: content >= FlayerMetrics.homeContinueStripBreakpoint,
                      heroStacked: content < FlayerMetrics.homeHeroStackBreakpoint)
+    }
+
+    /// The compact top row carries the button that shows the sidebar again: the user hid it, the window is wide enough for it, and
+    /// nothing is playing. It is the menu item's condition (`FlayerMenuGate`: idle and the window fits the sidebar), seen from the
+    /// row. A window too narrow for the sidebar has none to show, so the button is absent there.
+    static func showsSidebarButton(windowWidth: CGFloat, sidebarWidth: CGFloat = FlayerMetrics.homeSidebarWidth, sidebarHidden: Bool, playing: Bool) -> Bool {
+        sidebarHidden && !playing && frame(windowWidth: windowWidth, sidebarWidth: sidebarWidth, sidebarHidden: false).sidebarVisible
     }
 
     /// The posters of the 接着看 strip that fit a content column `contentWidth` wide.

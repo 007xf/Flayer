@@ -47,26 +47,49 @@ actor RemoteByteStore {
         }
 
         func coveredRanges() -> [Range<Int64>]? {
-            guard totalLength > 0, blockSize > 0 else { return nil }
-            let finalBlock = (totalLength - 1) / blockSize
-            var ranges: [Range<Int64>] = []
-            for word in blocks.keys.sorted() {
-                guard word >= 0, word <= finalBlock / 64, var bits = blocks[word], bits != 0 else { return nil }
+            RemoteByteStore.coveredRanges(blocks: blocks, totalLength: totalLength, blockSize: blockSize)
+        }
+    }
+
+    private nonisolated static func coveredRanges(blocks: [Int64: UInt64], totalLength: Int64, blockSize: Int64) -> [Range<Int64>]? {
+        guard totalLength > 0, blockSize > 0 else { return nil }
+        let finalBlock = (totalLength - 1) / blockSize
+        var ranges: [Range<Int64>] = []
+        for word in blocks.keys.sorted() {
+            guard word >= 0, word <= finalBlock / 64, var bits = blocks[word], bits != 0 else { return nil }
+            let base = word * 64
+            // Validate the highest bit once; all other block/byte arithmetic now fits.
+            guard base + Int64(63 - bits.leadingZeroBitCount) <= finalBlock else { return nil }
+            @inline(__always) func upperBound(_ last: Int64) -> Int64 {
+                last == finalBlock ? totalLength : (last + 1) * blockSize
+            }
+
+            // Only a run starting at bit zero can ever join the previous word.
+            if bits & 1 != 0, let previous = ranges.last, previous.upperBound == base * blockSize {
+                let width = (~bits).trailingZeroBitCount
+                ranges[ranges.count - 1] = previous.lowerBound..<upperBound(base + Int64(width - 1))
+                bits &= UInt64.max << width // Swift's nonmasking shift by 64 yields zero.
+            }
+
+            var starts = bits & ~(bits << 1)
+            if starts == bits { // Isolated blocks: avoid pairing identical start and end bits.
                 while bits != 0 {
-                    let block = word * 64 + Int64(bits.trailingZeroBitCount)
-                    guard block <= finalBlock else { return nil }
-                    let start = block * blockSize
-                    let end = start + min(blockSize, totalLength - start)
-                    if let previous = ranges.last, previous.upperBound == start {
-                        ranges[ranges.count - 1] = previous.lowerBound..<end
-                    } else {
-                        ranges.append(start..<end)
-                    }
+                    let block = base + Int64(bits.trailingZeroBitCount)
+                    ranges.append(block * blockSize..<upperBound(block))
                     bits &= bits - 1
                 }
+            } else {
+                var ends = bits & ~(bits >> 1)
+                while starts != 0 {
+                    let first = base + Int64(starts.trailingZeroBitCount)
+                    let last = base + Int64(ends.trailingZeroBitCount)
+                    ranges.append(first * blockSize..<upperBound(last))
+                    starts &= starts - 1
+                    ends &= ends - 1
+                }
             }
-            return ranges
         }
+        return ranges
     }
 
     // Stable IDs on disk. Never serialize an arbitrary upstream header value.
@@ -91,6 +114,7 @@ actor RemoteByteStore {
         let blocks: [Int64: UInt64]
         let contentType: String?
         let staged: Bool
+        let bytesPresent: Int64
     }
 
     private struct ReadableSnapshot: Sendable {
@@ -108,6 +132,7 @@ actor RemoteByteStore {
     private let minimumFreeSpace: Int64
     private let now: @Sendable () -> Date
     private let freeSpace: @Sendable (URL) -> Int64?
+    private let diskRead: DiskReader?
     private let onWriteSync: (@Sendable (Int64) async -> Void)?
     /// Test hook: called synchronously on the store actor by each actor-isolated query (`contentType`, `hasBlock`,
     /// `presentStretch`), which the delivery path must not use once the snapshot is loaded (core:S2).
@@ -117,6 +142,12 @@ actor RemoteByteStore {
     private var enabled: Bool
     /// False while history recording is off: nothing new is written, existing entries stay readable.
     private var writable = true
+    var acceptingWritesForTesting: Bool { writable }
+    private var permissionGeneration: UInt64 = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var drainingWrites = false
+    // Counts published and staged bytes. Sparse holes are never charged.
+    private var storedBytes: Int64 = 0
     private var capacity: Int64
     private var loaded = false
     private var entries: [String: Index] = [:]
@@ -133,7 +164,8 @@ actor RemoteByteStore {
          now: @escaping @Sendable () -> Date = { Date() },
          freeSpace: @escaping @Sendable (URL) -> Int64? = { RemoteByteStore.volumeFreeSpace(at: $0) },
          onWriteSync: (@Sendable (Int64) async -> Void)? = nil,
-         onActorQuery: (@Sendable (String) -> Void)? = nil) {
+         onActorQuery: (@Sendable (String) -> Void)? = nil,
+         diskRead: DiskReader? = nil) {
         let normalizedCapacity = max(0, capacity)
         self.root = root
         self.capacity = normalizedCapacity
@@ -144,6 +176,7 @@ actor RemoteByteStore {
         self.freeSpace = freeSpace
         self.onWriteSync = onWriteSync
         self.onActorQuery = onActorQuery
+        self.diskRead = diskRead
         self.snapshot = OSAllocatedUnfairLock(initialState: ReadableSnapshot(enabled: enabled, capacity: normalizedCapacity))
     }
 
@@ -154,9 +187,24 @@ actor RemoteByteStore {
         publishSnapshot()
     }
 
-    func setWritable(_ allowed: Bool) {
-        writable = allowed
-        if !allowed { pendingTouches.removeAll() }
+    /// A disable is an asynchronous barrier: stop admission immediately and wait for writes whose
+    /// data I/O was already authorized to publish (or fail) before confirming to the caller.
+    /// A waiting caller or an unvalidated staged download must not be carried across this boundary.
+    func setWritable(_ allowed: Bool) async {
+        if !drainingWrites, writable == allowed { return }
+        permissionGeneration &+= 1
+        let request = permissionGeneration
+        if !allowed {
+            writable = false; drainingWrites = true; pendingTouches.removeAll()
+        }
+        if drainingWrites, !writingKeys.isEmpty {
+            await withCheckedContinuation { drainWaiters.append($0) }
+        }
+        if drainingWrites {
+            for key in Array(stagingOwners.keys) { discard(key) }
+            drainingWrites = false
+        }
+        if request == permissionGeneration { writable = allowed }
     }
 
     @discardableResult
@@ -182,35 +230,60 @@ actor RemoteByteStore {
 
     /// Reads the contiguous cached prefix of a bounded byte range. An empty result
     /// means the first byte is missing or the entry could not safely be read.
-    func read(_ range: Range<Int64>, for identity: RemoteCacheIdentity, lease: Lease? = nil) -> Data {
-        guard range.lowerBound >= 0, !range.isEmpty, permits(lease, for: identity), var index = readable(identity),
+    func read(_ range: Range<Int64>, for identity: RemoteCacheIdentity, lease: Lease? = nil) async -> Data {
+        guard range.lowerBound >= 0, !range.isEmpty, permits(lease, for: identity), let index = readable(identity),
               range.lowerBound < index.totalLength else { return Data() }
-        let start = range.lowerBound
-        let limit = min(range.upperBound, index.totalLength)
+        let start = range.lowerBound, limit = min(range.upperBound, index.totalLength)
         var end = start
-        while end < limit, index.hasBlock(end / blockSize) {
-            end += min(blockSize - end % blockSize, limit - end)
-        }
-        guard end > start else { return Data() }
-        do {
-            let file = try openFile(dataURL(identity.key), flags: O_RDONLY)
-            defer { try? file.close() }
-            guard try file.seekToEnd() == UInt64(index.totalLength) else { throw DiskFault.unavailable }
-            try file.seek(toOffset: UInt64(start))
-            guard let data = try file.read(upToCount: Int(end - start)), data.count == Int(end - start) else {
-                throw DiskFault.unavailable
-            }
+        while end < limit, index.hasBlock(end / blockSize) { end += min(blockSize - end % blockSize, limit - end) }
+        guard end > start, let count = Int(exactly: end - start) else { return Data() }
+        let generation = keyGenerations[identity.key, default: 0], expected = index.totalLength
+        let file = dataURL(identity.key), read = diskRead
+        let result = await Task.detached(priority: .userInitiated) {
+            if let read { return await read(file, expected, start, count) }
+            return Self.readDisk(file, expected, start, count)
+        }.value
+        // A purge/version change/unpin during disk I/O must not publish or resurrect retired bytes.
+        guard !Task.isCancelled, keyGenerations[identity.key, default: 0] == generation,
+              permits(lease, for: identity), var current = readable(identity) else { return Data() }
+        switch result {
+        case .invalid: discard(identity.key); return Data()
+        case .unavailable: return Data()   // FD pressure or other transient I/O is not corruption.
+        case .bytes(let data):
+            guard data.count == count else { return Data() }
             if writable {
-                index.lastUse = now()
-                entries[identity.key] = index
+                current.lastUse = now()
+                entries[identity.key] = current
                 pendingTouches.insert(identity.key)
                 if lease == nil { flushTouch(identity.key) }
             }
             return data
-        } catch {
-            discard(identity.key)
-            return Data()
         }
+    }
+
+    enum DiskRead: Sendable { case bytes(Data), unavailable, invalid }
+    typealias DiskReader = @Sendable (URL, Int64, Int64, Int) async -> DiskRead
+
+    private nonisolated static func readDisk(_ file: URL, _ expected: Int64, _ start: Int64, _ count: Int) -> DiskRead {
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            return [ENOENT, ENOTDIR, ELOOP].contains(errno) ? .invalid : .unavailable
+        }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return .unavailable }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size == expected else { return .invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        do {
+            try handle.seek(toOffset: UInt64(start))
+            var result = Data()
+            while result.count < count {
+                let limit = min(count - result.count, 1024 * 1024)
+                guard let part = try handle.read(upToCount: limit), !part.isEmpty else { return .unavailable }
+                if result.isEmpty { result = part } else { result.append(part) }
+            }
+            return .bytes(result)
+        } catch { return .unavailable }
     }
 
     /// The file is synchronized before publishing a bit. Staging is for a 200 response
@@ -220,12 +293,14 @@ actor RemoteByteStore {
     func write(_ data: Data, at offset: Int64, for identity: RemoteCacheIdentity, lease: Lease? = nil,
                contentType: String? = nil, staging: Bool = false) async -> Bool {
         let key = identity.key
+        guard writable else { return false }
+        let admittedGeneration = permissionGeneration
         while writingKeys.contains(key) {
             await withCheckedContinuation { continuation in
                 writeWaiters[key, default: []].append(continuation)
             }
         }
-        guard enabled, writable, capacity > 0, identity.isCacheable, let length = identity.totalLength,
+        guard admittedGeneration == permissionGeneration, enabled, writable, capacity > 0, identity.isCacheable, let length = identity.totalLength,
               let validator = identity.validatorDigest, offset >= 0, offset < length, offset % blockSize == 0,
               Int64(data.count) == min(blockSize, length - offset), permits(lease, for: identity), load() else { return false }
         let old = entries[key]
@@ -268,6 +343,17 @@ actor RemoteByteStore {
         let pendingURL = entryDir.appendingPathComponent("\(Self.writeTemporaryPrefix)\(UUID().uuidString)")
         let syncHook = onWriteSync
 
+        // Admission covers one immutable sparse block. If completion is invalidated while the
+        // descriptor is in flight, do not leave unindexed payload in a pre-existing file.
+        defer {
+            if !isNew, keyGenerations[key, default: 0] == generation, let retained = entries[key],
+               !retained.hasBlock(block), !Self.restoreHole(file: dataFileURL, offset: offset, count: count) {
+                // The operating system could neither deallocate nor zero that uncommitted extent.
+                // Fail closed by evicting *this cache entry*, never the original media.
+                discard(key)
+            }
+        }
+
         // Phase 2 (off-actor): perform data write + fsync + pending-index write + fsync without
         // blocking the RemoteByteStore actor.
         let diskOutcome: Result<Void, Error> = await Task.detached(priority: .utility) {
@@ -294,7 +380,9 @@ actor RemoteByteStore {
             return false
         }
         let alreadyPresent = entries[key]?.hasBlock(block) == true
-        guard enabled, writable, capacity > 0,
+        // A write already on disk is finalized while a disable drains it. This keeps
+        // data and metadata atomic across restart; the disable cannot return before this point.
+        guard enabled, (writable || drainingWrites), capacity > 0,
               keyGenerations[key, default: 0] == generation,
               permits(lease, for: identity),
               staging ? (lease != nil && (entries[key] == nil || stagingOwners[key] == lease)) : (stagingOwners[key] == nil),
@@ -323,9 +411,10 @@ actor RemoteByteStore {
         if writeTime > committed.lastUse { committed.lastUse = writeTime }
         if let mappedMediaType { committed.mediaType = mappedMediaType }
         if staging { stagingOwners[key] = lease }
+        storedBytes += committed.bytesPresent - (entries[key]?.bytesPresent ?? 0)
         entries[key] = committed
         pendingTouches.remove(key)
-        publishSnapshot()
+        publishSnapshot(key: key)
         return true
     }
 
@@ -336,7 +425,7 @@ actor RemoteByteStore {
         do {
             try save(index)
             stagingOwners.removeValue(forKey: lease.key)
-            publishSnapshot()
+            publishSnapshot(key: lease.key)
             return true
         } catch { return false }
     }
@@ -347,6 +436,28 @@ actor RemoteByteStore {
     }
     func coveredRanges(for identity: RemoteCacheIdentity) -> [Range<Int64>] { readable(identity)?.coveredRanges() ?? [] }
     func bytesPresent(for identity: RemoteCacheIdentity) -> Int64 { readable(identity)?.bytesPresent ?? 0 }
+
+    // Outer nil = cold store (caller may load on the actor); inner nil = verified absence.
+    private nonisolated func displayEntry(_ identity: RemoteCacheIdentity) -> EntrySnapshot?? {
+        snapshot.withLock { state in
+            guard state.enabled, state.capacity > 0, identity.isCacheable else { return .some(nil) }
+            guard state.loaded else { return nil }
+            guard let entry = state.entries[identity.key], !entry.staged, entry.sourceKey == identity.sourceKey,
+                  entry.validator == identity.validatorDigest, entry.totalLength == identity.totalLength else { return .some(nil) }
+            return .some(entry)
+        }
+    }
+
+    /// Compute potentially large range arrays outside the snapshot lock; never wait for uncommitted writes.
+    nonisolated func displayRangesIfLoaded(for identity: RemoteCacheIdentity) -> [Range<Int64>]? {
+        guard let loaded = displayEntry(identity) else { return nil }
+        guard let entry = loaded else { return [] }
+        return Self.coveredRanges(blocks: entry.blocks, totalLength: entry.totalLength, blockSize: blockSize) ?? []
+    }
+    nonisolated func displayBytesIfLoaded(for identity: RemoteCacheIdentity) -> Int64? {
+        guard let loaded = displayEntry(identity) else { return nil }
+        return loaded?.bytesPresent ?? 0
+    }
 
     /// Lock-protected nonisolated content-type lookup (core:S2); returns `nil` only before initial `load()`.
     nonisolated func contentTypeIfLoaded(for identity: RemoteCacheIdentity) -> String?? {
@@ -428,10 +539,22 @@ actor RemoteByteStore {
         if masked != 0 {
             firstBit = masked.trailingZeroBitCount
         } else {
-            guard let nextWord = blocks.compactMap({ $0.key > word && $0.value != 0 ? $0.key : nil }).min(),
-                  let nextBits = blocks[nextWord], nextBits != 0 else { return nil }
-            word = nextWord
-            firstBit = nextBits.trailingZeroBitCount
+            guard word < finalBlock / 64 else { return nil }
+            // Common case after seeking across a hole: probe the adjacent word once.
+            // For distant islands select the lowest word in one pass, without a temporary array.
+            if let adjacent = blocks[word + 1], adjacent != 0 {
+                word += 1
+                firstBit = adjacent.trailingZeroBitCount
+            } else {
+                var nextWord = Int64.max, nextBits: UInt64 = 0
+                for (candidate, value) in blocks where candidate > word && candidate < nextWord && value != 0 {
+                    nextWord = candidate
+                    nextBits = value
+                }
+                guard nextBits != 0 else { return nil }
+                word = nextWord
+                firstBit = nextBits.trailingZeroBitCount
+            }
         }
         let firstBlock = word * 64 + Int64(firstBit)
         guard firstBlock <= finalBlock else { return nil }
@@ -454,20 +577,6 @@ actor RemoteByteStore {
         }
     }
 
-    /// Finds an already-cached readable entry matching `sourceKey` and `totalLength` without mutating disk.
-    /// When `requireETag` is true, only entries whose stored validator came from an ETag match so a file
-    /// replaced with a different `modified` timestamp of the same size never reuses stale cached bytes (N-2).
-    func cachedIdentity(forSourceKey sourceKey: String, totalLength: Int64, kind: RemoteCacheIdentity.Kind,
-                        requireETag: Bool = true) -> RemoteCacheIdentity? {
-        guard enabled, capacity > 0, totalLength > 0, load() else { return nil }
-        guard let index = entries.values.first(where: {
-            $0.sourceKey == sourceKey && $0.totalLength == totalLength && stagingOwners[$0.key] == nil
-                && $0.bytesPresent > 0 && (!requireETag || $0.isETagValidator == true)
-        }) else { return nil }
-        return RemoteCacheIdentity.stored(kind: kind, key: index.key, sourceKey: index.sourceKey,
-                                          totalLength: index.totalLength, validatorDigest: index.validator, label: index.label)
-    }
-
     /// Logical bytes occupying cache space, including staged writes and excluding sparse holes.
     func usage() -> Int64 { load() ? storedBytes : 0 }
 
@@ -476,10 +585,10 @@ actor RemoteByteStore {
 
     func clear() {
         _ = load()
-        for key in Array(entries.keys) { discard(key) }
+        for key in Array(entries.keys) { discard(key, publish: false) }
         for key in writingKeys { keyGenerations[key, default: 0] &+= 1 }
         leases.removeAll()
-        publishSnapshot()
+        publishSnapshot(replaceAll: true)
     }
 
     func remove(_ identity: RemoteCacheIdentity) {
@@ -489,27 +598,31 @@ actor RemoteByteStore {
 
     private func finishWritingKey(_ key: String) {
         writingKeys.remove(key)
+        if writingKeys.isEmpty, !drainWaiters.isEmpty {
+            let waiters = drainWaiters; drainWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
         if let waiters = writeWaiters.removeValue(forKey: key) {
             for waiter in waiters { waiter.resume() }
         }
     }
 
-    private func publishSnapshot() {
-        var mapped: [String: EntrySnapshot] = [:]
-        mapped.reserveCapacity(entries.count)
-        for (key, index) in entries {
-            mapped[key] = EntrySnapshot(
-                sourceKey: index.sourceKey,
-                validator: index.validator,
-                totalLength: index.totalLength,
-                blocks: index.blocks,
-                contentType: index.contentType,
-                staged: stagingOwners[key] != nil
-            )
+    /// The synchronous readers see one entry update, never an O(all cached versions) repack per block.
+    private func publishSnapshot(key: String? = nil, replaceAll: Bool = false) {
+        func view(_ index: Index) -> EntrySnapshot {
+            EntrySnapshot(sourceKey: index.sourceKey, validator: index.validator, totalLength: index.totalLength,
+                          blocks: index.blocks, contentType: index.contentType, staged: stagingOwners[index.key] != nil,
+                          bytesPresent: index.bytesPresent)
         }
-        let next = ReadableSnapshot(enabled: enabled, capacity: capacity, loaded: loaded,
-                                    entries: mapped, activeLeases: leases)
-        snapshot.withLock { $0 = next }
+        let all = replaceAll ? entries.mapValues(view) : nil
+        let one = key.flatMap { entries[$0].map(view) }
+        let flags = (enabled, capacity, loaded), active = leases
+        snapshot.withLock { state in
+            state.enabled = flags.0; state.capacity = flags.1; state.loaded = flags.2
+            state.activeLeases = active
+            if let all { state.entries = all }
+            else if let key { state.entries[key] = one }
+        }
     }
 
     private nonisolated static func writeBlockToDiskOffActor(
@@ -552,6 +665,28 @@ actor RemoteByteStore {
         }
     }
 
+    private nonisolated static func restoreHole(file url: URL, offset: Int64, count: Int64) -> Bool {
+        guard let file = try? openFileDescriptor(url, flags: O_RDWR) else { return false }
+        defer { try? file.close() }
+        do {
+            var hole = fpunchhole_t()
+            hole.fp_offset = offset; hole.fp_length = count
+            if fcntl(file.fileDescriptor, F_PUNCHHOLE, &hole) != 0 {
+                // Non-APFS volumes or a partial filesystem block: clear exactly the unindexed
+                // bytes; never punch the neighbouring valid data just to obtain block alignment.
+                try file.seek(toOffset: UInt64(offset))
+                var remaining = count
+                let zeros = Data(repeating: 0, count: Int(min(count, 65536)))
+                while remaining > 0 {
+                    let n = min(remaining, Int64(zeros.count))
+                    try file.write(contentsOf: zeros.prefix(Int(n)))
+                    remaining -= n
+                }
+            }
+            try file.synchronize(); return true
+        } catch { return false }
+    }
+
     private nonisolated static func openFileDescriptor(_ url: URL, flags: Int32) throws -> FileHandle {
         let fd = url.path.withCString { Darwin.open($0, flags | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600)) }
         guard fd >= 0 else { throw DiskFault.unavailable }
@@ -572,40 +707,59 @@ actor RemoteByteStore {
 
     private func load() -> Bool {
         guard !loaded else { return true }
-        guard fileManager.fileExists(atPath: root.path) else {
-            loaded = true
-            publishSnapshot()
-            return true
+        var rootInfo = stat()
+        if lstat(root.path, &rootInfo) != 0 {
+            guard errno == ENOENT else { return false }
+            loaded = true; publishSnapshot(); return true
         }
-        guard attributes(root)?[.type] as? FileAttributeType == .typeDirectory,
+        guard (rootInfo.st_mode & S_IFMT) == S_IFDIR,
               let directories = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return false }
-        loaded = true
+        // Stage the complete cold scan. If any metadata cannot currently be read, keep the cache
+        // untouched and retry on the next use. A partial scan must not enable fresh writes or evictions.
+        var found: [String: Index] = [:], invalid: [String] = [], total: Int64 = 0
         for directory in directories where Self.isDigest(directory.lastPathComponent) {
             let key = directory.lastPathComponent
-            guard attributes(directory)?[.type] as? FileAttributeType == .typeDirectory,
-                  attributes(indexURL(key))?[.type] as? FileAttributeType == .typeRegular,
-                  let data = try? Data(contentsOf: indexURL(key)),
-                  let index = try? JSONDecoder().decode(Index.self, from: data), index.version == 1,
-                  index.key == key, Self.isDigest(index.validator), Self.isDigest(index.sourceKey),
-                  index.blockSize == blockSize, index.bytesPresent > 0,
-                  let file = attributes(dataURL(key)), file[.type] as? FileAttributeType == .typeRegular,
-                  (file[.size] as? NSNumber)?.int64Value == index.totalLength,
-                  let ranges = index.coveredRanges(), ranges.reduce(0, { $0 + ($1.upperBound - $1.lowerBound) }) == index.bytesPresent else {
-                discard(key)
-                continue
+            switch loadEntry(key, directory) {
+            case .unavailable: return false
+            case .invalid: invalid.append(key)
+            case .valid(let item):
+                let sum = total.addingReportingOverflow(item.bytesPresent)
+                guard !sum.overflow else { return false }
+                found[key] = item; total = sum.partialValue
             }
-            entries[key] = index
-            removeTemporaries(in: directory)
         }
+        entries = found; storedBytes = total
+        for key in invalid { discard(key, publish: false) }
+        for key in found.keys { removeTemporaries(in: entryDirectory(key)) }
         _ = trim()
-        publishSnapshot()
+        loaded = true
+        publishSnapshot(replaceAll: true)
         return true
     }
 
-    private var storedBytes: Int64 {
-        entries.values.reduce(0) { total, entry in
-            total + min(Int64.max - total, entry.bytesPresent)
+    private enum LoadEntry { case valid(Index), invalid, unavailable }
+    private func loadEntry(_ key: String, _ directory: URL) -> LoadEntry {
+        func fault(_ code: Int32) -> LoadEntry {
+            [ENOENT, ENOTDIR, ELOOP].contains(code) ? .invalid : .unavailable
         }
+        var st = stat()
+        guard lstat(directory.path, &st) == 0 else { return fault(errno) }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return .invalid }
+        let fd = Darwin.open(indexURL(key).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return fault(errno) }
+        defer { Darwin.close(fd) }
+        guard fstat(fd, &st) == 0 else { return .unavailable }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .invalid }
+        let bytes: Data
+        do { bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data() }
+        catch { return .unavailable }
+        guard let index = try? JSONDecoder().decode(Index.self, from: bytes), index.version == 1,
+              index.key == key, Self.isDigest(index.validator), Self.isDigest(index.sourceKey),
+              index.blockSize == blockSize, index.bytesPresent > 0 else { return .invalid }
+        guard lstat(dataURL(key).path, &st) == 0 else { return fault(errno) }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size == index.totalLength,
+              let ranges = index.coveredRanges(), ranges.reduce(0, { $0 + ($1.upperBound - $1.lowerBound) }) == index.bytesPresent else { return .invalid }
+        return .valid(index)
     }
 
     @discardableResult
@@ -635,12 +789,12 @@ actor RemoteByteStore {
         discard(key)
     }
 
-    private func discard(_ key: String) {
+    private func discard(_ key: String, publish: Bool = true) {
         keyGenerations[key, default: 0] &+= 1
-        entries.removeValue(forKey: key)
+        if let removed = entries.removeValue(forKey: key) { storedBytes -= removed.bytesPresent }
         stagingOwners.removeValue(forKey: key)
         pendingTouches.remove(key)
-        publishSnapshot()
+        if publish { publishSnapshot(key: key) }
         if attributes(root)?[.type] as? FileAttributeType == .typeDirectory {
             try? fileManager.removeItem(at: entryDirectory(key))
         }

@@ -205,7 +205,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
 }
 
 @MainActor private func yieldUntil(_ condition: () -> Bool) async throws {
-    for _ in 0..<2_000 { if condition() { return }; await Task.yield() }
+    if await wait(until: condition) { return }
     throw MPVBackendError.timedOut
 }
 
@@ -253,7 +253,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         navigation.select(.home)
         navigation.openTitle(key: "t")
         #expect(navigation.back() && navigation.route == .home)
-        for page in [HomePage.home, .recents, .drives] { #expect(HomeRoute.root(of: page).page == page) }
+        for page in [HomePage.home, .recents, .drives, .cinema] { #expect(HomeRoute.root(of: page).page == page) }
     }
 
     @Test func theBrowserIsOnScreenAsThePageWithoutMediaOrAsThePanel() {
@@ -1585,7 +1585,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
                 open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
                 makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
                 probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [drive] },
-                sleep: { _ in })
+                sleep: { if $0 == DriveFootnote.doneDuration { try await picSleeper.sleep($0) } })
             let state = NASBrowserState(
                 environment: env,
                 services: DriveBrowserServices(listing: FakeDriveListing(), watch: FakeDriveWatchStore(), pictures: service, lookup: NoDriveOnlineLookup())
@@ -1597,7 +1597,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         let pageB = makePage(drive: driveB)
         let taskStatusA = Task { await pageA.state.followPictureStatus() }
         let taskStatusB = Task { await pageB.state.followPictureStatus() }
-        defer { taskStatusA.cancel(); taskStatusB.cancel() }
+        defer { taskStatusA.cancel(); taskStatusB.cancel(); picSleeper.fireAll(matching: DriveFootnote.doneDuration) }
 
         // Open drive A's folder and trigger a 30 s slow-drive pause with a2 waiting.
         pageA.state.refreshDrives()
@@ -2027,5 +2027,292 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         }
         try await yieldUntil { state.pictureStatus.driveReadsFinished == 3 && state.pictureStatus.driveReadsTotal == 3 }
         #expect(state.pictureStatus.readFailures.isEmpty)
+    }
+}
+
+// URL drives row identity, not image lifetime. These tests refresh the same remote folder;
+// there is no navigation, network, re-login, cache purge or change of playback/history URL.
+@MainActor @Suite struct DriveSameURLRefreshTests {
+    private func video(_ name: String = "Harbor.2020.mkv", helper: String = "one",
+                       tag: String? = "v1", modified: TimeInterval = 100) -> NetworkShareEntry {
+        var result = entry(name, modified: Date(timeIntervalSince1970: modified))
+        result.helperFrameScope = .verified(helper)
+        result.etag = tag
+        return result
+    }
+
+    private func identity(_ item: NetworkShareEntry, in rig: Rig) throws -> DriveFileIdentity {
+        let folder = DriveFolderRef(source: .remote(driveID: rig.drive.id), url: rig.drive.rootFolder.url)
+        return try #require(rig.state.services?.listing.identity(for: item, in: folder))
+    }
+
+    private func list(_ items: [NetworkShareEntry], in rig: Rig, first: Bool = false) async throws {
+        rig.drive.answerNext(.success(items))
+        if first { rig.state.selectDrive(rig.drive.id) } else { rig.state.reload() }
+        try await yieldUntil { !rig.state.loading && rig.state.files == items }
+    }
+
+    @Test(arguments: ["helper", "etag", "modified", "listing", "unchanged"])
+    func refreshRetainsTheRowButVersionsItsPictureAndInspector(_ change: String) async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let state = rig.state
+        let original = video(tag: change == "modified" ? nil : "v1")
+        var next = video(helper: change == "helper" ? "two" : "one",
+                         tag: change == "etag" ? "v2" : original.etag, modified: change == "modified" ? 200 : 100)
+        if change == "listing" { next.helperFrameScope = .listing(UUID()) }
+        let other = video("Separate.2021.mkv")
+        let firstID = try identity(original, in: rig)
+        let nextID = try identity(next, in: rig)
+        let before = DrivePictureState.picture(DriveFakePictures.picture(.driveFrame, seed: "first"))
+        let after = DrivePictureState.picture(DriveFakePictures.picture(.driveFrame, seed: "second"))
+        let unchanged = change == "unchanged"
+        #expect((firstID.cacheKey == nextID.cacheKey) == unchanged)
+        rig.pictures.script(before, for: firstID)
+        if !unchanged { rig.pictures.script(after, for: nextID) }
+        try await list([original, other], in: rig, first: true)
+        let oldTile = try #require(state.pictureModel(for: original, order: 0))
+        let neighbor = try #require(state.pictureModel(for: other, order: 1))
+        state.showDetail(original)
+        let oldLevel = try #require(state.detail)
+        state.selectAll(in: state.files)
+        state.setFocusedID(original.id)
+        state.entryAppeared(original.id)
+        let generation = state.navigationGeneration
+        let path = state.libraryPath(of: original)
+        let initialRequests = rig.pictures.requests.count
+
+        try await list([next, other], in: rig)
+        let tile = try #require(state.pictureModel(for: next, order: 0))
+        let level = try #require(state.detail)
+        #expect((tile === oldTile) == unchanged)
+        #expect((level.binding === oldLevel.binding) == unchanged)
+        #expect(level.entry == next && level.binding.entries.values.contains(next))
+        #expect(tile.request.identity.cacheKey == nextID.cacheKey)
+        #expect(tile.state == (unchanged ? before : after))
+        #expect(state.pictureModel(for: original, order: 0) === tile, "an old lazy row cannot roll back the model")
+        #expect(state.pictureModel(for: other, order: 1) === neighbor)
+        #expect(state.navigationGeneration == generation && state.libraryPath(of: next) == path)
+        #expect(state.visibleEntryIDs.contains(next.id) && state.focusedID == next.id)
+        #expect(state.itemSelection.ids == [next.id, other.id])
+        #expect(rig.pictures.requests.count == initialRequests)
+    }
+
+    @Test func connectionLossRetainsOldRowsThenRecountsOnlySurvivingFailures() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let first = video(), hidden = video("Hidden.mkv"), kept = video("Kept.mkv")
+        let firstID = try identity(first, in: rig)
+        let hiddenID = try identity(hidden, in: rig)
+        let keptID = try identity(kept, in: rig)
+        for id in [firstID, hiddenID, keptID] { rig.pictures.script(.noData, for: id) }
+        try await list([first, hidden, kept], in: rig, first: true)
+        let old = try #require(rig.state.pictureModel(for: first, order: 0))
+        old.appear(); old.disappear()
+        rig.state.showDetail(first)
+        let binding = try #require(rig.state.detail?.binding)
+        #expect(rig.pictures.countedFailureCacheKeys.count == 3 && rig.state.failedPictures == 1)
+        rig.drive.answerNext(.failure(FlayerError(category: .network, message: "offline")))
+        rig.state.reload()
+        try await yieldUntil { !rig.state.loading && rig.state.disconnected }
+        #expect(rig.state.files == [first, hidden, kept] && rig.state.detail?.binding === binding)
+        #expect(rig.state.pictureModel(for: first, order: 0) === old)
+        #expect(rig.pictures.countedFailureCacheKeys.count == 3)
+
+        let replacement = video(tag: "v2")
+        try await list([replacement, kept], in: rig)
+        #expect(!rig.state.disconnected && rig.state.failedPictures == 0)
+        #expect(rig.pictures.countedFailureCacheKeys == [keptID.cacheKey])
+        #expect(rig.pictures.readAgainCalls.isEmpty)
+        #expect(rig.state.pictureModel(for: replacement, order: 0) !== old)
+        #expect(rig.state.pictureModel(for: hidden, order: 1) == nil)
+    }
+
+    @Test func removedThenReaddedWithSameKeyCannotBeUpdatedByRetiredTile() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        defer { rig.sleeper.release() }
+        let file = video(), id = try identity(file, in: rig)
+        rig.pictures.script(.loading, for: id)
+        try await list([file], in: rig, first: true)
+        let retired = try #require(rig.state.pictureModel(for: file, order: 0))
+        retired.appear()
+        // The same manual clock also drives the folder skeleton delay.
+        try await yieldUntil { rig.sleeper.requested.contains(DriveTilePicture.visibleDelay) }
+        rig.sleeper.release()
+        try await yieldUntil { rig.pictures.requests.count == 1 }
+        rig.state.showDetail(file)
+        try await list([], in: rig)
+        try await yieldUntil { rig.pictures.dropped.contains(id) }
+        #expect(rig.state.detail == nil && !retired.isRunning)
+
+        let replacement = DrivePictureState.picture(DriveFakePictures.picture(.driveFrame, seed: "new lifetime"))
+        rig.pictures.script(replacement, for: id)
+        try await list([file], in: rig)
+        let current = try #require(rig.state.pictureModel(for: file, order: 0))
+        #expect(current !== retired && current.request.identity.cacheKey == retired.request.identity.cacheKey)
+        retired.appear() // SwiftUI may still deliver an appearance for a captured pre-refresh row.
+        #expect(!retired.isRunning)
+        rig.pictures.resolve(id, with: .noData)
+        rig.sleeper.release()
+        #expect(current.state == replacement && rig.state.failedPictures == 0)
+        #expect(rig.state.pictureModel(for: file, order: 0) === current)
+        #expect(rig.pictures.requests.count == 1)
+    }
+
+    @Test func aRetiredDetailCannotResetTheNewTileEvenWhenItsImageKeyIsReused() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let file = video(), id = try identity(file, in: rig)
+        rig.pictures.script(.noData, for: id)
+        try await list([file], in: rig, first: true)
+        rig.state.showDetail(file)
+        let old = try #require(rig.state.detail?.binding)
+        let oldFile = try #require(old.local.playbackFile)
+        try await list([], in: rig)
+        try await list([file], in: rig)
+        rig.state.showDetail(file)
+        let tile = try #require(rig.state.pictureModel(for: file, order: 0))
+        #expect(tile.hasFailed && rig.state.failedPictures == 1)
+
+        old.readAgain(oldFile)
+        #expect(rig.pictures.readAgainCalls.isEmpty)
+        #expect(tile.hasFailed && rig.state.failedPictures == 1)
+        let current = try #require(rig.state.detail?.binding)
+        let currentFile = try #require(current.local.playbackFile)
+        current.readAgain(currentFile)
+        #expect(rig.pictures.readAgainCalls == [[id]])
+        #expect(!tile.hasFailed && rig.state.failedPictures == 0)
+    }
+
+    @Test func anOffscreenProvisionalTileAdoptsTheFinalFailureWithoutANewRequest() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        defer { rig.sleeper.release() }
+        let file = video(), id = try identity(file, in: rig)
+        rig.pictures.script(.loading, for: id)
+        try await list([file], in: rig, first: true)
+        let tile = try #require(rig.state.pictureModel(for: file, order: 0))
+        tile.appear()
+        // The same manual clock also drives the folder skeleton delay.
+        try await yieldUntil { rig.sleeper.requested.contains(DriveTilePicture.visibleDelay) }
+        rig.sleeper.release()
+        try await yieldUntil { rig.pictures.requests.count == 1 }
+        rig.pictures.yieldProvisional(.generated(.waitedTooLong), for: id)
+        try await yieldUntil { tile.state == .generated(.waitedTooLong) }
+        tile.disappear()
+        try await yieldUntil { rig.pictures.dropped.contains(id) }
+        rig.pictures.resolve(id, with: .noData)
+        tile.appear()
+        #expect(tile.hasFailed && rig.state.failedPictures == 1)
+        #expect(rig.pictures.requests.count == 1)
+        tile.disappear()
+    }
+
+    @Test func largeFolderRefreshKeepsVisibleRowsAndOnlyRerunsSortOnRelevantChanges() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let state = rig.state
+        let sort = DriveBrowserSort(field: .modified)
+        var rows = (0..<512).map { video("Clip\($0).mkv", modified: TimeInterval(1_000 + $0)) }
+        try await list(rows, in: rig, first: true)
+        await state.arrange(sort: sort, showsSubtitles: false)
+        let priorRevision = state.arrangedRevision
+        #expect(state.visibleEntries(sort: sort, showsSubtitles: false).count == rows.count)
+
+        rows[256].etag = "new"
+        try await list(rows, in: rig)
+        let refreshed = state.visibleEntries(sort: sort, showsSubtitles: false)
+        #expect(refreshed.count == rows.count && refreshed.dropFirst(256).first == rows[256])
+        #expect(!state.isArranging(sort: sort, showsSubtitles: false))
+        await state.arrange(sort: sort, showsSubtitles: false)
+        #expect(state.arrangedRevision == priorRevision)
+
+        rows[0] = video("Clip0.mkv", modified: 10_000)
+        try await list(rows, in: rig)
+        let waiting = state.visibleEntries(sort: sort, showsSubtitles: false)
+        #expect(waiting.count == rows.count && waiting.first == rows[0])
+        #expect(state.isArranging(sort: sort, showsSubtitles: false))
+        await state.arrange(sort: sort, showsSubtitles: false)
+        #expect(state.visibleEntries(sort: sort, showsSubtitles: false).last == rows[0])
+        #expect(state.order(of: rows[0]) == 511)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func replacingOneFilePreservesSiblingReadsAndTheirFailureSummary() async throws {
+        let dir = try ArtworkTestSupport.scratchFolder("drive-same-url-retained-batch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let drive = GatedDrive(id: "quarkfs"), gate = PageReaderGate()
+        let old = video(), changed = video(tag: "v2"), kept = video("Pending.mkv")
+        let calls = DriveFakeLock(0)
+        let service = LiveDrivePictureService(
+            lookup: nil, frameCache: DriveFrameCache(directory: dir.appendingPathComponent("frames")),
+            meteredMonitor: StaticDriveMeteredPathMonitor(isMetered: false),
+            remoteReader: { source, _, _ in
+                calls.withLock { $0 += 1 }
+                if source.url.lastPathComponent == kept.name { await gate.enter(kept.name) }
+                return RemotePosterSampleResult(outcome: .none(reason: "fixture", candidates: []),
+                                                failure: .noData, bytesRead: 12)
+            }, cachedBytesReader: { _, _ in nil })
+        service.apply(DrivePicturePolicy(persistHistory: false, onlineMatching: false))
+        let env = NASBrowserEnvironment(
+            mounter: NetFSShareMounter(), playlist: PlaylistStore(fileURL: dir.appendingPathComponent("queue.json")),
+            open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+            makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: "test") },
+            probe: { _ in throw CancellationError() }, dismiss: {}, mountedVolumes: { [] }, drives: { [drive] },
+            sleep: { _ in })
+        let state = NASBrowserState(environment: env, services: DriveBrowserServices(
+            listing: FakeDriveListing(), watch: FakeDriveWatchStore(), pictures: service, lookup: NoDriveOnlineLookup()))
+        let observer = Task { await state.followPictureStatus() }
+        defer { gate.releaseAllAndAutoRelease(); observer.cancel(); service.endSession() }
+        state.refreshDrives()
+        drive.answerNext(.success([old, kept]))
+        state.selectDrive(drive.id)
+        try await yieldUntil { !state.loading && state.files == [old, kept] }
+        let a = try #require(state.pictureModel(for: old, order: 0))
+        let b = try #require(state.pictureModel(for: kept, order: 1))
+        a.appear()
+        try await yieldUntil { a.hasFailed && state.pictureStatus.readFailures.noData == 1 }
+        b.appear()
+        await gate.waitStarted(kept.name)
+        #expect(service.status.driveReadsFinished == 1 && service.status.driveReadsTotal == 2)
+        drive.answerNext(.success([changed, kept]))
+        state.reload()
+        try await yieldUntil { !state.loading && state.files == [changed, kept] }
+        #expect(state.pictureModel(for: kept, order: 1) === b)
+        #expect(service.status.driveReadsFinished == 0 && service.status.driveReadsTotal == 1)
+        #expect(service.countedFailureCacheKeys.isEmpty && state.failedPictures == 0)
+        gate.releaseAllAndAutoRelease()
+        try await yieldUntil { b.hasFailed && state.pictureStatus.driveReadsFinished == 1 && state.showsReadingDone }
+        #expect(state.pictureStatus.driveReadsTotal == 1 && state.pictureStatus.readFailures.noData == 1)
+        #expect(service.countedFailureCacheKeys == [b.request.identity.cacheKey])
+        #expect(calls.withLock { $0 } == 2)
+    }
+
+    @Test func deferredDetailActionUsesTheCurrentVersionAndIgnoresRemovedRows() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let original = video(), changed = video(tag: "v2")
+        let neighbor = video("Separate.2021.mkv")
+        try await list([original, neighbor], in: rig, first: true)
+        let menuAction = { rig.state.showDetail(original) }
+        try await list([changed, neighbor], in: rig)
+        menuAction()
+        #expect(rig.state.detail?.entry == changed)
+        let binding = try #require(rig.state.detail?.binding)
+        menuAction()
+        #expect(rig.state.detail?.binding === binding)
+
+        try await list([neighbor], in: rig)
+        menuAction()
+        #expect(rig.state.detail == nil)
+        rig.state.showDetail(neighbor)
+        menuAction()
+        #expect(rig.state.detail?.entry == neighbor)
+    }
+
+    @Test func sameURLChangingToAFolderClosesDetailAndDropsTheMediaSelection() async throws {
+        let rig = try Rig(drive: GatedDrive(id: "quarkfs"))
+        let file = video()
+        try await list([file], in: rig, first: true)
+        _ = try #require(rig.state.pictureModel(for: file, order: 0))
+        rig.state.showDetail(file)
+        rig.state.selectAll(in: [file])
+        let folder = entry(file.name, .folder)
+        try await list([folder], in: rig)
+        #expect(rig.state.detail == nil && rig.state.itemSelection.isEmpty)
+        #expect(rig.state.pictureModel(for: file, order: 0) == nil)
     }
 }

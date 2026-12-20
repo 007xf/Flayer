@@ -4,6 +4,58 @@ enum RemoteCachePriority: Int, Sendable {
     case background, player
 }
 
+/// Bitrate-scaled disk read-ahead horizon for a persistent sequential player run.
+struct RemotePlaybackReadAhead: Sendable, Equatable {
+    /// Default read-ahead horizon in seconds of media beyond mpv's read cursor when a bitrate is known.
+    static let defaultTargetSeconds: TimeInterval = 180
+    /// Upper bound on automatic read-ahead horizon (1 GiB) so one file does not monopolise the cache.
+    static let defaultMaximumBytes: Int64 = 1024 * 1024 * 1024
+    /// Upper bound for an explicit user-triggered "buffer ahead, then play" request (2 GiB).
+    static let bufferAheadMaximumBytes: Int64 = 2 * 1024 * 1024 * 1024
+
+    let bitrateBitsPerSecond: Double
+    let targetSeconds: TimeInterval
+    let maximumBytes: Int64
+
+    init?(bitrateBitsPerSecond: Double,
+          targetSeconds: TimeInterval = RemotePlaybackReadAhead.defaultTargetSeconds,
+          maximumBytes: Int64 = RemotePlaybackReadAhead.defaultMaximumBytes) {
+        guard bitrateBitsPerSecond.isFinite, bitrateBitsPerSecond > 0,
+              targetSeconds.isFinite, targetSeconds > 0,
+              maximumBytes > 0 else { return nil }
+        self.bitrateBitsPerSecond = bitrateBitsPerSecond
+        self.targetSeconds = targetSeconds
+        self.maximumBytes = maximumBytes
+    }
+
+    /// Once clamped, a changing decoder bitrate often describes the same horizon. For estimates
+    /// taken from the live stream, tolerate 5% jitter around the last applied horizon; an actual
+    /// size/duration estimate is exact and should not be throttled.
+    func needsAutomaticUpdate(after old: Self?, approximate: Bool) -> Bool {
+        guard let old else { return true }
+        let bytes = targetBytes, previous = old.targetBytes
+        if bytes == previous { return false }
+        return !approximate || max(bytes, previous) - min(bytes, previous) > previous / 20
+    }
+
+    var targetBytes: Int64 {
+        let raw = (bitrateBitsPerSecond / 8.0) * targetSeconds
+        guard !raw.isNaN, raw > 0 else { return 0 }
+        if raw >= Double(maximumBytes) { return maximumBytes }
+        return Int64(raw.rounded(.up))
+    }
+}
+
+/// Read-only snapshot of a player run's read-ahead progress ahead of downstream handoff.
+struct RemoteReadAheadStatus: Sendable, Equatable {
+    let leadBytes: Int64
+    let horizonBytes: Int64
+    let horizonReached: Bool
+    let reachedEOF: Bool
+    let diskPersistenceBlocked: Bool
+    let failed: Bool
+}
+
 /// One scheduler and keep-alive transport per representation. Sequential player demand is served
 /// by streaming runs backed by per-run memory, committing complete 1 MiB blocks asynchronously to
 /// `RemoteByteStore`. Origins that ignore `Range` (200) or non-cacheable sources use the raw path.
@@ -124,6 +176,8 @@ actor RemoteRangeFetcher {
         var finished = false
         var canStore = false
         var wholeBlockStorable = true
+        var persistedBlocks: Set<Int64> = []
+        var diskPersistenceBlocked = false
         var hasSeenResponse = false
         var seenETag: String?
         var seenLastModified: Int64?
@@ -231,10 +285,11 @@ actor RemoteRangeFetcher {
     }
 
     private struct Renewal {
-        let id = UUID()
+        let id: UUID
         let original: RemoteCacheUpstream
         let attempted: RemoteCacheUpstream
-        let task: Task<RemoteCacheUpstream, Error>
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<RemoteCacheUpstream, Error>] = [:]
         var result: RemoteCacheUpstream?
     }
 
@@ -256,11 +311,18 @@ actor RemoteRangeFetcher {
     private let pacingHighWater: Int64
     private let pacingLowWater: Int64
     private let maxQueuedWriteBytes: Int64
+    private var readAhead: RemotePlaybackReadAhead?
+    /// True from a refused store write (full, read-only, free-space floor, history off) until the next one that lands: while it holds, bytes
+    /// that were not stored cannot be read back, so the look-ahead trigger stays at the legacy window.
+    private var storeRefusedLastWrite = false
     private var readers: [UUID: Reader] = [:]
     private var runs: [UUID: Run] = [:]
     private var playerGraceTokens: [UUID: PlayerGrace] = [:]
     private var retiredRegistrations: Set<UUID> = []
     private var invalidated = false
+    // A declared DAV version can differ from the HTTP ETag. Compare verified helper body tags
+    // with one another across independent seeks, never with PROPFIND or a CDN's validator.
+    private var quarkFSBodyTag: Data?
     private var renewals: [Renewal] = []
     private var writes: [Int64: WriteJob] = [:]
     private var queuedWriteBytes: Int64 = 0
@@ -276,6 +338,7 @@ actor RemoteRangeFetcher {
     private var deliveredPrefix = false
     private var fallbackEarlyBodyEnd = false
     private var earlyBodyEnds: Set<UUID> = []
+    private var quarkFSReadRefusals: Set<UUID> = []
     private var playerUpstreamNetworkFailure: RemoteCacheFetchError?
     private var upstreamNetworkFailures: [UUID: RemoteCacheFetchError] = [:]
     /// Since when (fetcher clock) a player has been waiting for the first upstream body byte, per registration.
@@ -298,7 +361,8 @@ actor RemoteRangeFetcher {
          timerSleep: @escaping Sleeper = { try await Task.sleep(for: $0) },
          pacingHighWater: Int64 = RemoteRangeFetcher.pacingHighWater,
          pacingLowWater: Int64 = RemoteRangeFetcher.pacingLowWater,
-         maxQueuedWriteBytes: Int64 = RemoteRangeFetcher.defaultMaxQueuedWriteBytes) {
+         maxQueuedWriteBytes: Int64 = RemoteRangeFetcher.defaultMaxQueuedWriteBytes,
+         readAhead: RemotePlaybackReadAhead? = nil) {
         self.identity = identity
         self.store = store
         self.clock = clock
@@ -317,9 +381,11 @@ actor RemoteRangeFetcher {
         self.pacingHighWater = max(1, pacingHighWater)
         self.pacingLowWater = max(0, min(pacingLowWater, max(1, pacingHighWater)))
         self.maxQueuedWriteBytes = max(1, maxQueuedWriteBytes)
+        self.readAhead = readAhead
     }
 
     deinit {
+        for renewal in renewals { renewal.task.cancel() }
         for (id, entry) in playerGraceTokens {
             entry.timer.cancel()
             transport.unregisterPlayer(id)
@@ -417,9 +483,11 @@ actor RemoteRangeFetcher {
         }
         if let registrationID {
             earlyBodyEnds.remove(registrationID)
+            quarkFSReadRefusals.remove(registrationID)
             upstreamNetworkFailures.removeValue(forKey: registrationID)
             playerAwaitingFirstByteSince.removeValue(forKey: registrationID)
         } else {
+            quarkFSReadRefusals.removeAll()
             earlyBodyEnds.removeAll()
             fallbackEarlyBodyEnd = false
             upstreamNetworkFailures.removeAll()
@@ -463,7 +531,10 @@ actor RemoteRangeFetcher {
 
     private func cleanupIdleRenewals() {
         if readers.values.allSatisfy(\.cacheOnly) && runs.isEmpty {
-            for renewal in renewals where renewal.result == nil { renewal.task.cancel() }
+            for renewal in renewals where renewal.result == nil {
+                renewal.task.cancel()
+                for waiter in renewal.waiters.values { waiter.resume(throwing: CancellationError()) }
+            }
             renewals.removeAll { $0.result == nil }
             speedWindow.reset()
         }
@@ -478,6 +549,7 @@ actor RemoteRangeFetcher {
     }
 
     func didFailUpstreamNetwork(for registrationID: UUID? = nil) -> RemoteCacheFetchError? {
+        if let registrationID, quarkFSReadRefusals.contains(registrationID) { return .quarkFSReadRefused }
         guard !deliveredPrefix else { return nil }
         if let registrationID { return upstreamNetworkFailures[registrationID] }
         return playerUpstreamNetworkFailure
@@ -557,6 +629,65 @@ actor RemoteRangeFetcher {
     /// Current bytes held in the in-memory store write queue (for test verification of M3 pacing).
     func pendingWriteBytesCount() -> Int64 { queuedWriteBytes }
 
+    private var activePlayerRun: Run? {
+        runs.values.lazy.filter { !$0.owners.isEmpty && $0.priority == .player }
+            .max { $0.requestedAt < $1.requestedAt }
+    }
+
+    /// Bytes between the upstream body cursor and acknowledged downstream delivery.
+    func sequentialLeadBytes() -> Int64? {
+        let run = activePlayerRun
+        guard let run, let anchor = pacingAnchor(for: run) else { return nil }
+        return max(0, run.position - anchor)
+    }
+
+    /// The read-ahead horizon currently configured on this fetcher.
+    func currentReadAhead() -> RemotePlaybackReadAhead? { readAhead }
+
+    /// Bytes the active player run holds in memory (its unevicted blocks and the partial block): the resident-memory bound of a disk read-ahead.
+    func heldBufferBytes() -> Int64? {
+        let run = activePlayerRun
+        return run.map { $0.buffers.values.reduce(Int64(0)) { $0 + Int64($1.count) } }
+    }
+
+    /// Updates the disk-backed read-ahead horizon for persistent player runs of this file.
+    func setReadAhead(_ readAhead: RemotePlaybackReadAhead?) {
+        self.readAhead = readAhead
+        for run in runs.values where !run.finished {
+            evictConsumedBlocks(of: run)
+            let highWater = diskHorizonHighWater(for: run)
+            if !run.pacingSuspended,
+               let lead = pacingMeasurements(for: run),
+               lead.total >= highWater || lead.memory >= pacingHighWater {
+                run.pacingSuspended = true
+                syncSuspensionState(run)
+                if lead.total >= highWater || highWater == pacingHighWater {
+                    onPacing?(run.position, lead.anchor)
+                }
+            } else {
+                resumeIfBelowLowWater(run)
+            }
+        }
+        signal()
+    }
+
+    /// Read-only status of the active player run's read-ahead progress and horizon completion.
+    func readAheadStatus() -> RemoteReadAheadStatus? {
+        let run = activePlayerRun
+        guard let run, let anchor = pacingAnchor(for: run) else { return nil }
+        let lead = max(0, run.position - anchor)
+        let horizon = diskHorizonHighWater(for: run)
+        let reachedEOF = run.position >= run.total
+        // A run suspended for its memory (16 MiB waiting to be written) is not at its horizon: the lead must have reached it.
+        let atHorizon = run.pacingSuspended && lead + extraQueuedWriteBytes(for: run) >= horizon
+        let failed = run.failure != nil || run.fallback.map { !(200...299).contains($0.response.statusCode) } == true
+        let horizonReached = !failed && (reachedEOF || atHorizon || run.diskPersistenceBlocked
+            || (run.finished && run.fallback == nil))
+        return RemoteReadAheadStatus(leadBytes: lead, horizonBytes: horizon,
+                                     horizonReached: horizonReached, reachedEOF: reachedEOF,
+                                     diskPersistenceBlocked: run.diskPersistenceBlocked, failed: failed)
+    }
+
     /// Synchronized timer inspection helpers for deterministic virtual-clock tests (tests:T4).
     func hasPendingGraceTimer() -> Bool { runs.values.contains { !$0.finished && $0.graceTimer != nil } }
     func hasPendingSuspensionTimer() -> Bool { runs.values.contains { !$0.finished && $0.suspensionTimer != nil } }
@@ -631,7 +762,7 @@ actor RemoteRangeFetcher {
                                        contentType: contentType ?? knownContentType ?? reader.contentTypeHint)
         }
         guard identity.isCacheable, !invalidated, let total = identity.totalLength, let range else {
-            return try await openRaw(id, method: method, rangeHeader: rangeHeader)
+            return try await openRaw(id, method: method, rangeHeader: rangeHeader, range: range)
         }
         if method == "HEAD" {
             let contentType = reader.lease == nil ? nil : await fastContentType()
@@ -690,7 +821,7 @@ actor RemoteRangeFetcher {
                 stretch = nil
             }
             guard readers[id] != nil, !Task.isCancelled else { throw CancellationError() }
-            if invalidated { return try await openRaw(id, method: method, rangeHeader: rangeHeader) }
+            if invalidated { return try await openRaw(id, method: method, rangeHeader: rangeHeader, range: range) }
             if let stretch, stretch.contains(range.lowerBound) {
                 // handoff:N6: a reader opening inside a cached stretch that needs no upstream request
                 // does not suspend any existing run (startAfterStretch preempts only if it starts a run).
@@ -872,6 +1003,20 @@ actor RemoteRangeFetcher {
                     // Run reached its limit, stopped at a cached/competing block, or was quietly
                     // replaced after suspension timeout. Detach and fall through to memory/disk or a new run.
                     detach(id, from: run, preserveGrace: false)
+                } else if run.finished,
+                          run.failure == nil,
+                          run.fallback == nil,
+                          run.suspendedTimedOut || run.position >= run.limit,
+                          diskHorizonHighWater(for: run) > pacingHighWater,
+                          run.position < range.upperBound,
+                          !storeRefusedLastWrite,
+                          run.firstHeld - reader.handed <= readerLookAheadLowWater(for: reader) {
+                    // Only with a disk read-ahead and only for a run that stopped cleanly (without a failure
+                    // or fallback; without read-ahead the reader stays attached, as on the baseline). A failed
+                    // or fallback run stays attached so its outcome is delivered once when the reader reaches it.
+                    // Cleanly finished runs stay attached while at EOF or still above the look-ahead trigger so
+                    // an unpersisted partial tail block is not discarded before downstream handoff can commit new blocks.
+                    detach(id, from: run, preserveGrace: false)
                 }
             }
 
@@ -951,15 +1096,27 @@ actor RemoteRangeFetcher {
 
     private func startAfterStretch(_ end: Int64, for id: UUID) {
         guard let reader = readers[id], let range = reader.range, let total = identity.totalLength,
-              !invalidated, !reader.cacheOnly, end < range.upperBound,
-              end - reader.cursor <= pacingLowWater, reader.run == nil else { return }
-        let block = alignedBlock(end, total: total)
+              !invalidated, !reader.cacheOnly, reader.run == nil else { return }
+        let lowWater = readerLookAheadLowWater(for: reader)
+        var stretchEnd = end
+        if lowWater > pacingLowWater,
+           stretchEnd - reader.cursor <= lowWater,
+           let lease = reader.lease,
+           case .present(let extra) = store.presentStretchIfLoaded(atOrAfter: stretchEnd, for: identity, lease: lease),
+           extra.lowerBound <= stretchEnd {
+            stretchEnd = extra.upperBound
+            readers[id]?.stretchEnd = stretchEnd
+        }
+        guard stretchEnd < range.upperBound else { return }
+        let anchor = lowWater > pacingLowWater ? reader.handed : reader.cursor
+        guard stretchEnd - anchor <= lowWater else { return }
+        let block = alignedBlock(stretchEnd, total: total)
         if writes[block.lowerBound] != nil || competingRun(for: block, excludingRun: nil, priority: reader.priority) {
             return
         }
         // Look-ahead run behind an already-delivering cached stretch: does not represent a cold
         // first-byte wait for this reader.
-        _ = attachOrStartRun(for: id, at: end, total: total, markAwaitingFirstByte: false)
+        _ = attachOrStartRun(for: id, at: stretchEnd, total: total, markAwaitingFirstByte: false)
     }
 
     private func pauseRateClock(of run: Run) {
@@ -1152,7 +1309,10 @@ actor RemoteRangeFetcher {
         guard !run.finished else { return }
         if run.isSuspended {
             run.wasSuspended = true
-            run.claimedBlock = nil
+            if run.claimedBlock != nil {
+                run.claimedBlock = nil
+                signal() // A competing reader may now claim this block without waiting for the old owner.
+            }
             pauseRateClock(of: run)
             endFirstByteWait(for: run)
             run.exchange?.setSuspended(true)
@@ -1192,7 +1352,7 @@ actor RemoteRangeFetcher {
         existing.preemptedBy.remove(id)
         cancelGraceTimer(for: existing)
         readers[id]?.run = existing.id
-        if existing.pacingSuspended, let lead = pacingLead(for: existing), lead < pacingLowWater {
+        if existing.pacingSuspended, canResumeFromPacing(existing) {
             existing.pacingSuspended = false
         }
         syncSuspensionState(existing)
@@ -1380,21 +1540,66 @@ actor RemoteRangeFetcher {
         } else {
             keepFrom = alignedBlock(anchor, total: run.total).lowerBound
         }
-        let evictBefore: Int64
+        var evictBefore: Int64
         if run.position >= run.total {
             evictBefore = keepFrom
         } else {
             let currentBlockStart = alignedBlock(run.position, total: run.total).lowerBound
             evictBefore = run.position == currentBlockStart ? keepFrom : min(keepFrom, currentBlockStart)
         }
+        // When disk-backed read-ahead is active and the producer has pulled more than `pacingLowWater`
+        // ahead of downstream delivery, release already-committed full blocks from RAM so `run.buffers`
+        // stays bounded by `pacingHighWater` while the read-ahead horizon grows on disk.
+        if diskHorizonHighWater(for: run) > pacingHighWater, run.position - maxHanded > pacingLowWater {
+            var diskEvict = max(run.firstHeld, evictBefore)
+            let currentBlockStart: Int64 = run.position >= run.total
+                ? run.total
+                : alignedBlock(run.position, total: run.total).lowerBound
+            while diskEvict < currentBlockStart {
+                let block = alignedBlock(diskEvict, total: run.total)
+                guard diskEvict == block.lowerBound,
+                      block.upperBound <= currentBlockStart,
+                      run.persistedBlocks.contains(block.lowerBound) else { break }
+                diskEvict = block.upperBound
+            }
+            evictBefore = max(evictBefore, diskEvict)
+        }
         if evictBefore > run.firstHeld {
             run.buffers = run.buffers.filter { $0.key >= evictBefore }
+            run.persistedBlocks = run.persistedBlocks.filter { $0 >= evictBefore }
             run.firstHeld = min(evictBefore, run.position)
         }
     }
 
+    private func diskHorizonHighWater(for run: Run) -> Int64 {
+        // Before its first response a run has not yet learned whether its bytes can be stored (`canStore`), but it also holds no bytes: it is
+        // taken as storable, so that a look-ahead run started far behind the reader is not paused at the legacy window before it sends its request.
+        guard run.priority == .player, run.canStore || run.headers == nil, !run.diskPersistenceBlocked,
+              runLease(for: run) != nil, let readAhead else {
+            return pacingHighWater
+        }
+        return max(pacingHighWater, readAhead.targetBytes)
+    }
+
+    private func diskHorizonLowWater(for run: Run) -> Int64 {
+        let high = diskHorizonHighWater(for: run)
+        guard high > pacingHighWater else { return pacingLowWater }
+        let hysteresis = max(store.blockSize, pacingHighWater - pacingLowWater)
+        return max(pacingLowWater, high - hysteresis)
+    }
+
+    private func readerLookAheadLowWater(for reader: Reader) -> Int64 {
+        guard reader.priority == .player, reader.lease != nil, !storeRefusedLastWrite,
+              let readAhead, readAhead.targetBytes > pacingHighWater else {
+            return pacingLowWater
+        }
+        let high = max(pacingHighWater, readAhead.targetBytes)
+        let hysteresis = max(store.blockSize, pacingHighWater - pacingLowWater)
+        return max(pacingLowWater, high - hysteresis)
+    }
+
     private func pacingAnchor(for run: Run) -> Int64? {
-        run.owners.compactMap { readers[$0]?.handed }.max()
+        run.owners.lazy.compactMap { self.readers[$0]?.handed }.max()
     }
 
     private func extraQueuedWriteBytes(for run: Run) -> Int64 {
@@ -1404,9 +1609,20 @@ actor RemoteRangeFetcher {
         }
     }
 
-    private func pacingLead(for run: Run) -> Int64? {
-        guard let maxHanded = pacingAnchor(for: run) else { return nil }
-        return max(0, run.position - maxHanded) + extraQueuedWriteBytes(for: run)
+    /// Both limits use the same downstream handoff and pending writes. Take one actor-local
+    /// measurement per decision instead of re-enumerating the reader and write lists twice per chunk.
+    private func pacingMeasurements(for run: Run) -> (anchor: Int64, total: Int64, memory: Int64)? {
+        guard let anchor = pacingAnchor(for: run) else { return nil }
+        let queued = extraQueuedWriteBytes(for: run)
+        return (anchor, max(0, run.position - anchor) + queued,
+                max(0, run.position - max(anchor, run.firstHeld)) + queued)
+    }
+
+    private func canResumeFromPacing(_ run: Run) -> Bool {
+        guard let lead = pacingMeasurements(for: run) else { return false }
+        let lowWater = diskHorizonLowWater(for: run)
+        let memReady = pacingLowWater > 0 ? lead.memory < pacingLowWater : lead.memory == 0
+        return lead.total < lowWater && memReady
     }
 
     private var writeQueueResumeThreshold: Int64 {
@@ -1416,7 +1632,7 @@ actor RemoteRangeFetcher {
     private func resumeIfBelowLowWater(_ run: Run) {
         guard !run.finished, !run.suspendedTimedOut else { return }
         var changed = false
-        if run.pacingSuspended, let lead = pacingLead(for: run), lead < pacingLowWater {
+        if run.pacingSuspended, canResumeFromPacing(run) {
             run.pacingSuspended = false
             changed = true
         }
@@ -1499,11 +1715,14 @@ actor RemoteRangeFetcher {
     private func waitWhileSuspended(_ run: Run) async throws {
         while !run.suspendedTimedOut && !Task.isCancelled && !invalidated {
             var newlySuspended = false
-            var emitPacing = false
-            if !run.pacingSuspended, let lead = pacingLead(for: run), lead >= pacingHighWater {
+            var pacingAnchorToPublish: Int64?
+            let highWater = diskHorizonHighWater(for: run)
+            if !run.pacingSuspended,
+               let lead = pacingMeasurements(for: run),
+               lead.total >= highWater || lead.memory >= pacingHighWater {
                 run.pacingSuspended = true
                 newlySuspended = true
-                emitPacing = true
+                if lead.total >= highWater || highWater == pacingHighWater { pacingAnchorToPublish = lead.anchor }
             }
             if !run.writeQueuePaused, run.canStore, queuedWriteBytes > maxQueuedWriteBytes {
                 run.writeQueuePaused = true
@@ -1511,7 +1730,7 @@ actor RemoteRangeFetcher {
             }
             if newlySuspended {
                 syncSuspensionState(run)
-                if emitPacing, let anchor = pacingAnchor(for: run) {
+                if let anchor = pacingAnchorToPublish {
                     onPacing?(run.position, anchor)
                 }
                 signal()
@@ -1565,8 +1784,8 @@ actor RemoteRangeFetcher {
         let task = Task { [store, identity] in
             await previous?.value
             if let beforeHook { await beforeHook(offset) }
-            _ = await store.write(bytes, at: offset, for: identity, lease: lease, contentType: contentType)
-            self.finishWrite(offset: offset, id: jobID)
+            let persisted = await store.write(bytes, at: offset, for: identity, lease: lease, contentType: contentType)
+            self.finishWrite(offset: offset, id: jobID, persisted: persisted)
         }
         writeTail = (jobID, task)
         queuedWriteBytes += Int64(bytes.count)
@@ -1574,13 +1793,25 @@ actor RemoteRangeFetcher {
                                   lease: lease, registrationID: registrationID, task: task)
     }
 
-    private func finishWrite(offset: Int64, id: UUID) {
+    private func finishWrite(offset: Int64, id: UUID, persisted: Bool) {
         if let job = writes[offset], job.id == id {
             writes[offset] = nil
             queuedWriteBytes = max(0, queuedWriteBytes - Int64(job.data.count))
         }
         if writeTail?.id == id { writeTail = nil }
+        storeRefusedLastWrite = !persisted
         for run in runs.values where !run.finished {
+            if run.priority == .player && run.canStore {
+                if persisted {
+                    if offset >= run.firstHeld && offset < run.position {
+                        run.persistedBlocks.insert(offset)
+                    }
+                    run.diskPersistenceBlocked = false
+                } else {
+                    run.diskPersistenceBlocked = true
+                }
+                evictConsumedBlocks(of: run)
+            }
             resumeIfBelowLowWater(run)
         }
         signal()
@@ -1656,6 +1887,8 @@ actor RemoteRangeFetcher {
             }
             var consecutiveFailures = 0
             var failureBudgetAnchor: Int64?
+            var lastBridgeTag: Data?
+            var requiredResumeTag: Data?
             while run.position < run.limit {
                 try Task.checkCancellation()
                 try await waitWhileSuspended(run)
@@ -1738,12 +1971,32 @@ actor RemoteRangeFetcher {
                         }
                         throw RemoteCacheFetchError.changed
                     }
+                    if response.status == 503, exchange.quarkFSOriginRead,
+                       run.position > run.start, let lastBridgeTag, !run.owners.isEmpty,
+                       !run.isSuspended, !run.awaitingPostResumeByte,
+                       (http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) ?? "0") == "0" {
+                        // The next request starts at run.position and shares the existing failure
+                        // budget. Do not consume the error body or retry ahead of a server delay.
+                        requiredResumeTag = lastBridgeTag
+                        throw RemoteCacheFetchError.upstream
+                    }
+                    let bridgeTag = exchange.quarkFSOriginRead ? Self.bridgeBodyTag(http) : nil
+                    if let requiredResumeTag, (200...299).contains(response.status),
+                       response.status != 206 || bridgeTag != requiredResumeTag {
+                        await invalidateRepresentation()
+                        throw RemoteCacheFetchError.changed
+                    }
+                    if let bridgeTag, let previous = quarkFSBodyTag, bridgeTag != previous {
+                        await invalidateRepresentation()
+                        throw RemoteCacheFetchError.changed
+                    }
                     if response.status == 200 {
                         // core:F1: adopt a 200 only when starting a fresh run and its length equals total (identity-encoded).
                         if run.position == run.start,
                            response.contentLength == run.total,
                            Self.identityEncoded(http),
                            readers[run.primaryOwner] != nil {
+                            if let bridgeTag { quarkFSBodyTag = bridgeTag }
                             run.fallback = exchange
                             run.fallbackOwner = run.primaryOwner
                             run.exchange = nil
@@ -1809,6 +2062,10 @@ actor RemoteRangeFetcher {
                             run.wholeBlockStorable = false
                         }
                     }
+                    if let bridgeTag { quarkFSBodyTag = bridgeTag }
+                    // A later tagged chunk cannot retroactively validate an untagged prefix.
+                    if start == run.start { lastBridgeTag = bridgeTag }
+                    else if bridgeTag == nil { lastBridgeTag = nil }
                     run.headers = response
                     if let ct = response.contentType { knownContentType = ct }
                     run.canStore = Self.storable(http) && runLease(for: run) != nil
@@ -1859,7 +2116,7 @@ actor RemoteRangeFetcher {
                             // on a run that already delivered data is an ordinary network failure.
                             let requiredPrefix = min(Int64(4), run.total - run.start)
                             retryableFailure = (run.position - run.start >= requiredPrefix) ? .upstream : nil
-                        case .unauthorized, .invalidResponse, .redirectRefused, .changed, .refreshFailed, .nonNetwork:
+                        case .unauthorized, .invalidResponse, .redirectRefused, .changed, .refreshFailed, .nonNetwork, .quarkFSReadRefused:
                             retryableFailure = nil
                         }
                     } else if error is AttemptFailure {
@@ -2007,6 +2264,10 @@ actor RemoteRangeFetcher {
         guard response.status == 200 else {
             return try adoptRaw(exchange, id: id, method: "GET")
         }
+        if identity.requiresRealSeek && range.lowerBound > 0 {
+            exchange.cancel()
+            throw RemoteCacheFetchError.invalidResponse
+        }
         guard response.contentLength == total, Self.identityEncoded(http) else {
             exchange.cancel()
             throw RemoteCacheFetchError.invalidResponse
@@ -2026,6 +2287,9 @@ actor RemoteRangeFetcher {
         let raw = Self.rawResponse(http)
         let code = http.statusCode
         guard [200, 206, 405, 416, 501].contains(code) else { return raw }
+        if identity.requiresRealSeek && range.lowerBound > 0 && code == 200 {
+            throw RemoteCacheFetchError.invalidResponse
+        }
         let observed = Self.observedLength(http, raw: raw)
         if (observed != nil && observed != total) || Self.validatorStatus(identity, http) == false {
             await invalidateRepresentation()
@@ -2040,8 +2304,13 @@ actor RemoteRangeFetcher {
         return Self.rawResponse(original.response)
     }
 
-    private func openRaw(_ id: UUID, method: String, rangeHeader: String?) async throws -> Response {
+    private func openRaw(_ id: UUID, method: String, rangeHeader: String?, range: Range<Int64>?) async throws -> Response {
         let exchange = try await upstream(id, method: method, range: rangeHeader)
+        if identity.requiresRealSeek, rangeHeader != nil, (range?.lowerBound ?? 1) > 0,
+           exchange.response.statusCode == 200 {
+            exchange.cancel()
+            throw RemoteCacheFetchError.invalidResponse
+        }
         return try adoptRaw(exchange, id: id, method: method)
     }
 
@@ -2184,52 +2453,75 @@ actor RemoteRangeFetcher {
                                  firstByteToken: UUID?,
                                  requestHandle: RemoteCacheRequestHandle?,
                                  runID: UUID?) async throws -> (RemoteCacheHTTPExchange, RemoteCacheUpstream) {
-        let attempted = renewals.last(where: { $0.original == original && $0.result != nil })?.result ?? original
+        // Only the active player registration can retain a verified refusal. Never retain
+        // requests or credentials; a later open of the same file has a different registration.
+        let readRegistration = priority == .player && method == "GET" ? registrationID : nil
+        func checkRegistration() throws {
+            if let readRegistration, quarkFSReadRefusals.contains(readRegistration) {
+                throw RemoteCacheFetchError.quarkFSReadRefused
+            }
+        }
+        func refuse(_ registrationID: UUID) throws -> Never {
+            guard !Task.isCancelled, requestHandle?.wasPreempted != true,
+                  !retiredRegistrations.contains(registrationID), let playerReader,
+                  readers[playerReader]?.registrationID == registrationID else { throw CancellationError() }
+            if let runID {
+                guard let run = runs[runID], !run.finished, run.registrationID == registrationID,
+                      run.primaryOwner == playerReader else { throw CancellationError() }
+            }
+            quarkFSReadRefusals.insert(registrationID)
+            throw RemoteCacheFetchError.quarkFSReadRefused
+        }
+        func checkRead(_ exchange: RemoteCacheHTTPExchange) throws {
+            guard exchange.quarkFSReadRefused, let readRegistration else { return }
+            exchange.cancel()
+            requestHandle?.detachHop()
+            try refuse(readRegistration)
+        }
+        try checkRegistration()
+        let previous = renewals.last(where: { $0.original == original && $0.result != nil })
+        let attempted = previous?.result ?? original
         let exchange = try await transport.open(attempted, method: method, range: range,
                                                 priority: priority, playerReader: playerReader,
                                                 firstByteToken: firstByteToken, requestHandle: requestHandle)
+        try checkRead(exchange)
         guard [401, 403, 410].contains(exchange.response.statusCode), let refresh else {
             return (exchange, attempted)
         }
         exchange.cancel()
         requestHandle?.detachHop()
-        let renewalID: UUID
-        let task: Task<RemoteCacheUpstream, Error>
-        if let existing = renewals.last(where: { $0.original == original && $0.attempted == attempted }) {
-            renewalID = existing.id
-            task = existing.task
-        } else {
-            let createdTask = Task { try await refresh() }
-            let renewal = Renewal(original: original, attempted: attempted, task: createdTask)
-            renewalID = renewal.id
-            task = createdTask
-            renewals.append(renewal)
+        try checkRegistration()
+        if let recover = exchange.recoverUnauthorizedRequest {
+            do { try await recover() }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw RemoteCacheFetchError.refreshFailed }
         }
-        // core:F6 / failures:F2 / failures:F3: separate refresh/resolve failures from upstream media
-        // transport failures so drive link-API/sign-out/keychain errors (including DriveFileBodyFailure
-        // thrown by refresh itself) are never mapped to .endedEarly, never retried as network failures,
-        // and never suppress the direct playback fallback.
+        try checkRegistration()
+        // A slow 403 from an older generation may arrive after another reader has already renewed.
+        // Reuse only that newer result, never an already-finished task for a URL that rotated A→B→A.
         let fresh: RemoteCacheUpstream
-        do {
-            fresh = try await task.value
-        } catch is CancellationError {
-            renewals.removeAll { $0.id == renewalID && $0.result == nil }
-            throw CancellationError()
-        } catch {
-            renewals.removeAll { $0.id == renewalID && $0.result == nil }
-            throw RemoteCacheFetchError.refreshFailed
+        if let newest = renewals.last(where: { $0.original == original && $0.result != nil }),
+           newest.id != previous?.id, let result = newest.result {
+            fresh = result
+        } else {
+            do {
+                fresh = try await renew(original: original, attempted: attempted, refresh: refresh)
+            } catch RemoteCacheFetchError.quarkFSReadRefused {
+                // The shared renewal's own tiny GET was refused. Each waiter independently
+                // checks its current owner and registration before recording that result.
+                guard let readRegistration, original.authorize?.quarkFSReadScope?(original.url) == true else {
+                    throw RemoteCacheFetchError.refreshFailed
+                }
+                try refuse(readRegistration)
+            }
         }
         try Task.checkCancellation()
-        if let index = renewals.lastIndex(where: { $0.id == renewalID }) {
-            renewals[index].result = fresh
-        }
-        if renewals.count > 8, let old = renewals.firstIndex(where: { $0.result != nil }) {
-            renewals.remove(at: old)
-        }
+        try checkRegistration()
         do {
             let refreshedExchange = try await transport.open(fresh, method: method, range: range,
                                                              priority: priority, playerReader: playerReader,
                                                              firstByteToken: firstByteToken, requestHandle: requestHandle)
+            try checkRead(refreshedExchange)
             return (refreshedExchange, fresh)
         } catch is CancellationError {
             throw CancellationError()
@@ -2243,6 +2535,65 @@ actor RemoteRangeFetcher {
             }
             throw RemoteCacheHTTPTransport.classifyTransportError(error)
         }
+    }
+
+    /// Share only active renewals. An individual reader must be able to leave even if the provider
+    /// is still resolving another reader's URL. Orphaned/late completions never repopulate the cache.
+    private func renew(original: RemoteCacheUpstream, attempted: RemoteCacheUpstream,
+                       refresh: @escaping Refresh) async throws -> RemoteCacheUpstream {
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                if let index = renewals.lastIndex(where: {
+                    $0.original == original && $0.attempted == attempted && $0.result == nil
+                }) {
+                    renewals[index].waiters[waiterID] = continuation
+                    return
+                }
+                let id = UUID()
+                let task = Task { [weak self] in
+                    let outcome: Result<RemoteCacheUpstream, Error>
+                    do { outcome = .success(try await refresh()) }
+                    catch is CancellationError { outcome = .failure(CancellationError()) }
+                    catch let error as FlayerError where QuarkFSBridge.isReadRefusal(error) {
+                        outcome = .failure(RemoteCacheFetchError.quarkFSReadRefused)
+                    }
+                    catch { outcome = .failure(RemoteCacheFetchError.refreshFailed) }
+                    await self?.finishRenewal(id, outcome: outcome)
+                }
+                renewals.append(Renewal(id: id, original: original, attempted: attempted, task: task,
+                                        waiters: [waiterID: continuation]))
+            }
+        } onCancel: {
+            Task { await self.cancelRenewalWaiter(waiterID) }
+        }
+    }
+
+    #if DEBUG
+    var renewalWaiterCountForTesting: Int { renewals.reduce(0) { $0 + $1.waiters.count } }
+    #endif
+
+    private func cancelRenewalWaiter(_ waiterID: UUID) {
+        guard let index = renewals.firstIndex(where: { $0.waiters[waiterID] != nil }),
+              let waiter = renewals[index].waiters.removeValue(forKey: waiterID) else { return }
+        if renewals[index].waiters.isEmpty { renewals.remove(at: index).task.cancel() }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func finishRenewal(_ id: UUID, outcome: Result<RemoteCacheUpstream, Error>) {
+        guard let index = renewals.firstIndex(where: { $0.id == id }) else { return }
+        var done = renewals.remove(at: index)
+        let waiters = done.waiters
+        if case .success(let value) = outcome {
+            done.waiters.removeAll()
+            done.result = value
+            renewals.removeAll { $0.original == done.original && $0.result != nil }
+            renewals.append(done)
+            if renewals.lazy.filter({ $0.result != nil }).count > 8,
+               let oldest = renewals.firstIndex(where: { $0.result != nil }) { renewals.remove(at: oldest) }
+        }
+        for waiter in waiters.values { waiter.resume(with: outcome) }
     }
 
     private func alignedBlock(_ offset: Int64, total: Int64) -> Range<Int64> {
@@ -2312,7 +2663,8 @@ actor RemoteRangeFetcher {
         }
     }
 
-    private static func parseContentRange(_ http: HTTPURLResponse) -> (range: Range<Int64>, total: Int64?)? {
+    /// Shared by range reads, the first-byte metadata probe and full-file WebDAV sidecar validation.
+    static func parseContentRange(_ http: HTTPURLResponse) -> (range: Range<Int64>, total: Int64?)? {
         guard http.statusCode == 206, let value = http.value(forHTTPHeaderField: "Content-Range"),
               value.lowercased().hasPrefix("bytes ") else { return nil }
         let sides = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
@@ -2338,6 +2690,18 @@ actor RemoteRangeFetcher {
     private static func storable(_ response: HTTPURLResponse) -> Bool {
         let cacheControl = response.value(forHTTPHeaderField: "Cache-Control") ?? ""
         return !cacheControl.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "no-store" }
+    }
+
+    /// Opaque ETags compare byte-for-byte. Never authorize a retry with a weak, unquoted
+    /// or combined header. Very long tags can still play but cannot opt into this recovery.
+    private static func bridgeBodyTag(_ response: HTTPURLResponse) -> Data? {
+        guard response.statusCode == 200 || response.statusCode == 206,
+              let tag = strongETag(response), (2...1024).contains(tag.utf8.count),
+              tag.utf8.first == 34, tag.utf8.last == 34,
+              tag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 33 || (35...126).contains($0) || $0 >= 128 }) else {
+            return nil
+        }
+        return Data(tag.utf8)
     }
 
     private static func strongETag(_ response: HTTPURLResponse) -> String? {

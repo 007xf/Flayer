@@ -17,7 +17,7 @@ struct YouTubeBrowserSessionCheckTests {
             self.result = result
         }
 
-        func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> LiveToolOutput {
+        func run(executable: URL, arguments: [String], timeout: TimeInterval, privateDirectory: URL?) async throws -> LiveToolOutput {
             calls.append(.init(executable: executable, arguments: arguments))
             return try result.get()
         }

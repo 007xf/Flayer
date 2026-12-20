@@ -30,7 +30,10 @@ public final class PlaylistStore: ObservableObject {
     @Published public private(set) var items: [MediaSource] = []
     @Published public private(set) var currentIndex: Int = -1
     @Published public var shuffleEnabled: Bool = false {
-        didSet { if !isRestoring { persistSoon() } }
+        didSet {
+            if oldValue != shuffleEnabled { shuffleHistory.removeAll() }
+            if !isRestoring { persistSoon() }
+        }
     }
     @Published public var repeatMode: RepeatMode = .none {
         didSet {
@@ -62,7 +65,8 @@ public final class PlaylistStore: ObservableObject {
     private var saveTask: Task<Void, Never>?
     private var autosaveWasCleared = false
     private var isRestoring = false
-    private var shuffleHistory: [Int] = []
+    // Rows move when the user inserts, sorts, or drags an item. History tracks files, not row offsets.
+    private var shuffleHistory: [UUID] = []
     /// Durations parsed from playlist files (#EXTINF / PLS Length), keyed by item id.
     private var knownDurations: [UUID: Double] = [:]
 
@@ -129,8 +133,15 @@ public final class PlaylistStore: ObservableObject {
         guard persistHistory, let data = try? Data(contentsOf: fileURL),
               let state = try? JSONDecoder().decode(SavedState.self, from: data) else { return }
         isRestoring = true
-        items = state.items
-        currentIndex = state.items.isEmpty ? -1 : max(0, min(state.currentIndex, state.items.count - 1))
+        // A saved list written before the hand-off existed may hold a magnet link or a .torrent file; those are not kept.
+        let saved = PlaylistHandoffGuard.allowed(state.items)
+        // The saved index counts the dropped items too: it moves up by the number of dropped items before it, so it keeps
+        // pointing at the same item (or, when that one was dropped, at the next one kept).
+        let oldIndex = max(0, min(state.currentIndex, state.items.count - 1))
+        let keptBefore = state.items.prefix(oldIndex).filter { !PlaylistHandoffGuard.isRecognised($0.url) }.count
+        shuffleHistory.removeAll()
+        items = saved
+        currentIndex = saved.isEmpty ? -1 : min(keptBefore, saved.count - 1)
         shuffleEnabled = state.shuffleEnabled
         repeatMode = state.repeatMode
         isPlaylistMode = state.isPlaylistMode
@@ -210,6 +221,38 @@ public final class PlaylistStore: ObservableObject {
         }
     }
 
+    /// Do not reload the queue or reopen the playing item. Retain IDs, the current row,
+    /// overrides, durations and shuffle history; commit through the normal privacy gates.
+    func followOrganizer(_ receipt: LocalFileOrganizer.Receipt, root: URL, playing: MediaSource?) -> MediaSource? {
+        guard receipt.action == .move, receipt.phase == .applied || receipt.phase == .undone else { return playing }
+        var paths: [String: URL] = [:]
+        for entry in receipt.entries {
+            guard let to = entry.to else { continue }
+            let (old, new) = receipt.phase == .undone ? (to, entry.from) : (entry.from, to)
+            let destination = root.appendingPathComponent(new, isDirectory: false)
+            for path in OrganizerLibraryIndex.variants(root.standardizedFileURL.path + "/" + old) {
+                paths[path] = destination
+            }
+        }
+        func moved(_ url: URL?) -> URL? {
+            guard let url, url.isFileURL, ["", "localhost"].contains((url.host ?? "").lowercased()) else { return nil }
+            return paths[url.standardizedFileURL.path]
+        }
+        func remap(_ source: MediaSource) -> MediaSource {
+            var item = source
+            if source.isLocalFile, let next = moved(source.url) { item.url = next }
+            if let next = moved(source.subtitleURL) { item.subtitleURL = next }
+            if let next = moved(source.audioURL) { item.audioURL = next }
+            return item
+        }
+        let updated = items.map(remap)
+        if updated != items {
+            items = updated
+            autosaveNow()
+        }
+        return playing.map(remap)
+    }
+
     /// Flush pending writes (called on app termination).
     public func flush() {
         saveTask?.cancel(); saveTask = nil
@@ -258,6 +301,7 @@ public final class PlaylistStore: ObservableObject {
 
     /// /add: appends items at the end of the playlist (never interrupts playback).
     public func add(contentsOf sources: [MediaSource]) {
+        let sources = PlaylistHandoffGuard.allowed(sources)
         guard !sources.isEmpty else { return }
         let wasEmpty = items.isEmpty
         items.append(contentsOf: sources)
@@ -272,6 +316,7 @@ public final class PlaylistStore: ObservableObject {
     public func append(_ source: MediaSource) { add(contentsOf: [source]) }
 
     public func add(contentsOf sources: [MediaSource], at index: Int) {
+        let sources = PlaylistHandoffGuard.allowed(sources)
         guard !sources.isEmpty else { return }
         let insertion = max(0, min(index, items.count))
         items.insert(contentsOf: sources, at: insertion)
@@ -283,6 +328,7 @@ public final class PlaylistStore: ObservableObject {
     /// /insert: inserts the items just below the item being played, or at the
     /// end of the playlist when nothing is playing.
     public func insertNext(contentsOf sources: [MediaSource]) {
+        let sources = PlaylistHandoffGuard.allowed(sources)
         guard !sources.isEmpty else { return }
         let insertion = (currentIndex >= 0 && currentIndex < items.count) ? currentIndex + 1 : items.count
         items.insert(contentsOf: sources, at: insertion)
@@ -294,6 +340,7 @@ public final class PlaylistStore: ObservableObject {
 
     /// Replaces the whole playlist.
     public func load(sources: [MediaSource]) {
+        let sources = PlaylistHandoffGuard.allowed(sources)
         items = sources
         currentIndex = sources.isEmpty ? -1 : 0
         shuffleHistory.removeAll()
@@ -308,6 +355,8 @@ public final class PlaylistStore: ObservableObject {
     public func setCurrent(_ source: MediaSource) {
         if let index = index(of: source) {
             currentIndex = index
+        } else if PlaylistHandoffGuard.isRecognised(source.url) {
+            return
         } else {
             items.append(source)
             currentIndex = items.count - 1
@@ -334,6 +383,22 @@ public final class PlaylistStore: ObservableObject {
         if let item = currentItem { onRequestPlay?(item) }
     }
 
+    /// Availability for user-initiated navigation; the menu and every transport share this policy.
+    public var canGoNext: Bool {
+        guard items.indices.contains(currentIndex) else { return false }
+        return currentIndex < items.count - 1 || repeatMode != .none || (shuffleEnabled && items.count > 1)
+    }
+    public var canGoPrevious: Bool {
+        guard items.indices.contains(currentIndex) else { return false }
+        return currentIndex > 0 || (shuffleEnabled && shuffleHistory.contains { $0 != currentItem?.id })
+    }
+    public func requestNext() {
+        if let item = next() { onRequestPlay?(item) }
+    }
+    public func requestPrevious() {
+        if let item = previous() { onRequestPlay?(item) }
+    }
+
     /// The item next() will return, without advancing. nil when shuffle makes
     /// the choice random or the list ends with repeat off.
     public var upcomingItem: MediaSource? {
@@ -355,8 +420,8 @@ public final class PlaylistStore: ObservableObject {
         if shuffleEnabled {
             let candidates = items.indices.filter { $0 != currentIndex }
             target = candidates.randomElement() ?? 0
-            if currentIndex >= 0 {
-                shuffleHistory.append(currentIndex)
+            if let current = currentItem {
+                shuffleHistory.append(current.id)
                 if shuffleHistory.count > 1000 { shuffleHistory.removeFirst(shuffleHistory.count - 1000) }
             }
         } else {
@@ -373,15 +438,18 @@ public final class PlaylistStore: ObservableObject {
 
     /// Steps back through the playlist (shuffle history aware).
     public func previous() -> MediaSource? {
-        guard !items.isEmpty else { return nil }
-        if shuffleEnabled, let last = shuffleHistory.popLast(), items.indices.contains(last) {
-            currentIndex = last
-            persistSoon()
-            return items[last]
+        guard canGoPrevious else { return nil }
+        if shuffleEnabled {
+            while let id = shuffleHistory.popLast() {
+                if id != currentItem?.id, let row = items.firstIndex(where: { $0.id == id }) {
+                    currentIndex = row
+                    persistSoon()
+                    return items[row]
+                }
+            }
         }
-        var target = currentIndex - 1
-        if currentIndex < 0 { target = items.count - 1 }
-        if target < 0 { target = 0 }
+        let target = currentIndex - 1
+        guard items.indices.contains(target) else { return nil }
         currentIndex = target
         persistSoon()
         return items[target]
@@ -399,7 +467,7 @@ public final class PlaylistStore: ObservableObject {
         } else if index == currentIndex {
             currentIndex = min(currentIndex, items.count - 1)
         }
-        shuffleHistory.removeAll(where: { $0 == index })
+        shuffleHistory.removeAll(where: { $0 == removed.id })
         persistSoon()
         return removed
     }
@@ -622,22 +690,47 @@ public final class PlaylistStore: ObservableObject {
 
     /// Enumerates playable media files inside a folder, sorted naturally.
     nonisolated public static func mediaFiles(in folder: URL, recursive: Bool = false) -> [URL] {
-        let fileManager = FileManager.default
+        (try? checkedMediaFiles(in: folder, recursive: recursive)) ?? []
+    }
+
+    /// Unlike the convenience playlist API, a library scan must not confuse an unreadable
+    /// directory or cancelled traversal with a successfully empty one.
+    nonisolated static func checkedMediaFiles(in folder: URL, recursive: Bool, excludingSubtrees: Set<String> = []) throws -> [URL] {
+        let fm = FileManager.default
+        try Task.checkCancellation()
         var results: [URL] = []
-        if recursive {
-            let keys: [URLResourceKey] = [.isRegularFileKey]
-            guard let enumerator = fileManager.enumerator(at: folder,
-                                                          includingPropertiesForKeys: keys,
-                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
-            for case let url as URL in enumerator where isMediaFile(url) && !PlaylistCodec.isPlaylistFile(url) {
-                results.append(url)
-            }
-        } else {
-            let entries = (try? fileManager.contentsOfDirectory(at: folder,
-                                                                includingPropertiesForKeys: nil,
-                                                                options: [.skipsHiddenFiles])) ?? []
-            results = entries.filter { isMediaFile($0) && !PlaylistCodec.isPlaylistFile($0) }
+        let excludedLeafNames = Set(excludingSubtrees.map { ($0 as NSString).lastPathComponent })
+        func excludes(_ url: URL) -> Bool {
+            guard !excludedLeafNames.isEmpty, excludedLeafNames.contains(url.lastPathComponent) else { return false }
+            return excludingSubtrees.contains("/" + url.noFollowPathComponents.joined(separator:"/"))
         }
+        func add(_ url: URL) throws {
+            try Task.checkCancellation()
+            guard isMediaFile(url), !PlaylistCodec.isPlaylistFile(url),
+                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return }
+            results.append(url)
+        }
+        if recursive {
+            let root = try folder.resourceValues(forKeys: [.isDirectoryKey])
+            guard root.isDirectory == true else { throw CocoaError(.fileReadUnknown) }
+            var failure: Error?
+            guard let walker = fm.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in
+                        failure = error; return false
+                    }) else { throw CocoaError(.fileReadUnknown) }
+            for case let url as URL in walker {
+                try Task.checkCancellation()
+                if excludes(url) { walker.skipDescendants(); continue }
+                try add(url)
+            }
+            if let failure { throw failure }
+        } else {
+            for url in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                                  options: [.skipsHiddenFiles]) {
+                if !excludes(url) { try add(url) }
+            }
+        }
+        try Task.checkCancellation()
         return results.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 

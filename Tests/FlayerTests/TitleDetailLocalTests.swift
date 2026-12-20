@@ -10,7 +10,7 @@ struct TitleDetailLocalTests {
         defer { rig.finish() }
         let library = rig.library
         let database = try #require(library.database)
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults)
         let configuration = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                              persistHistory: false, playbackRangeStorageURL: nil)
@@ -59,7 +59,7 @@ struct TitleDetailLocalTests {
         defer { rig.finish() }
         let library = rig.library
         let database = try #require(library.database)
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults)
         let configuration = PlaybackCoordinatorConfiguration(softwareRendering: true, audioEnabled: false,
                                                              persistHistory: true, playbackRangeStorageURL: nil)
@@ -627,7 +627,7 @@ struct TitleDetailLocalTests {
         // 4. playAlternate uses the alternate copy's own resume position (never the primary copy's resume position).
         let rig = try HomeLibraryRig(label: "play-alternate-resume")
         defer { rig.finish() }
-        let defaults = FlayerFixtureDefaults()
+        let defaults = TemporaryDefaults.make()
         let playlist = PlaylistStore(fileURL: rig.root.appendingPathComponent("playlist.json"), defaults: defaults, persistHistory: false)
         let controller = PlaybackCoordinator(
             configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false, playbackRangeStorageURL: nil),

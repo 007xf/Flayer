@@ -28,6 +28,11 @@ public enum MediaProbe {
         }, onCancel: { asset.cancelLoading() })
     }
 
+    static func localFileSize(for url: URL) -> Int64? {
+        guard url.isFileURL, let number = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else { return nil }
+        return number.int64Value
+    }
+
     private static func readMetadata(asset: AVURLAsset, source: MediaSource) async
         -> (metadata: MediaMetadata, audioTrackCount: Int?, subtitleTrackCount: Int?) {
         var meta = MediaMetadata()
@@ -39,9 +44,7 @@ public enum MediaProbe {
             meta.duration = fallback
         }
 
-        if let fileSize = try? FileManager.default.attributesOfItem(atPath: source.url.path)[.size] as? NSNumber {
-            meta.fileSize = fileSize.int64Value
-        }
+        if let size = localFileSize(for: source.url) { meta.fileSize = size }
         meta.container = source.url.pathExtension.lowercased()
         meta.isPlayable = try? await asset.load(.isPlayable)
 
@@ -96,8 +99,8 @@ public enum MediaProbe {
             meta.subtitleTracks.append(info)
         }
 
-        if let chapters = try? await asset.loadChapterMetadataGroups(withTitleLocale: Locale(identifier: "en_US")),
-           !chapters.isEmpty {
+        if let chapters = try? await asset.loadChapterMetadataGroups(withTitleLocale: Locale(identifier: "en_US")) {
+            meta.didReadChapters = true
             for (index, group) in chapters.enumerated() {
                 let start = CMTimeGetSeconds(group.timeRange.start)
                 let duration = CMTimeGetSeconds(group.timeRange.duration)
