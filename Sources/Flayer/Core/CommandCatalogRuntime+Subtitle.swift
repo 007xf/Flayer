@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 /// "subtitle." catalog actions. Mapping data: the catalog action maps (development files, not part of the public source).
@@ -45,8 +44,7 @@ extension CommandCatalogRuntime {
         case "subtitle.copyCurrent":
             launch { [weak self] _ in
                 guard let text = await media.currentSubtitleText() else { self?.notify(FL("当前没有显示中的字幕")); return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
+                FlayerPlatformActions.copyString(text)
                 self?.notify(FL("已复制当前字幕"))
             }
         case "subtitle.placement":

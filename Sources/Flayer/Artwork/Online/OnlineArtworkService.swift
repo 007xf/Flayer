@@ -1,17 +1,12 @@
 import Foundation
 
-/// UI-test and snapshot runs are isolated: no online request is made and no secret store is touched. The same two
-/// signals the other services use: the `FLAYER_UI_TEST_ROOT` data root of a packaged GUI test, and the snapshot renderer
-/// (`--render-ui`, which scopes its data root and sets `FlayerSnapshotMode`).
-public enum ArtworkOnlineEnvironment {
-    public static var isIsolated: Bool { FlayerUITestEnvironment.requested || FlayerSnapshotMode.isActive }
-}
+/// UI-test and snapshot runs are isolated: no online request is made and no secret store is touched.
+/// Process-wide isolation is wired at the application composition root.
+public enum ArtworkOnlineEnvironment {}
 
-/// The privacy switch as the queue and the clients can read it from any thread. The preferences store keeps it in step
-/// with "online poster matching".
+/// The privacy switch as the queue and the clients can read it from any thread.
+/// The process-wide shared instance is wired at the application composition root.
 public final class OnlineArtworkSwitch: @unchecked Sendable {
-    /// Starts from the stored preference, so a stored "off" holds from the first request of the process.
-    public static let shared = OnlineArtworkSwitch(isOn: FlayerPreferencesStore.storedOnlinePosterMatching())
     private let lock = NSLock()
     private var on: Bool
 

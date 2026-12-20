@@ -39,10 +39,11 @@ struct CinemaShelvesView: View {
     }
 
     private func shelfView(_ shelf: CinemaShelf) -> some View {
+        let totalCount = data.shelfTotalCounts[shelf.id] ?? shelf.titles.count
         let items = shelf.titles.map { CinemaShelfItem(title: $0, shelfID: shelf.id) }
         let jump = CinemaPageRules.jump(for: shelf.kind)
-        let shows = CinemaPageRules.showsAll(shelf, visibleCount: Self.visibleCount(layout: layout))
-        return FlayerShelf(title: CinemaPageRules.shelfTitle(shelf), titleStyle: .title, count: FL("\(shelf.titles.count) 部"),
+        let shows = CinemaPageRules.showsAll(shelf, totalCount: totalCount, visibleCount: Self.visibleCount(layout: layout))
+        return FlayerShelf(title: CinemaPageRules.shelfTitle(shelf), titleStyle: .title, count: FL("\(totalCount) 部"),
                            trailing: shows && jump != nil ? FlayerShelfTrailing(title: FL("显示全部")) { if let jump { actions.jump(jump) } } : nil,
                            items: items, itemWidth: layout.tileWidth,
                            focusedID: focused.flatMap { $0.shelf == shelf.id ? $0.title : nil }) { item in

@@ -967,9 +967,9 @@ private extension Publisher where Output == AppSettings, Failure == Never {
 }
 
 public enum AppInfo {
-    public static let version = "0.7.0"
+    public static let version = "0.7.1"
     public static let name = "Flayer"
-    public static let build = "10"
+    public static let build = "11"
     /// The copyright and licence line shown in the About panel and written to the bundle's NSHumanReadableCopyright.
     public static let copyright = "Copyright © 2026 Flayer contributors. Licensed under the GNU General Public License, version 3 or later."
 }

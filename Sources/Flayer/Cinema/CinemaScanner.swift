@@ -289,7 +289,35 @@ private final class CinemaSidecars {
     }
 }
 
+/// Completed listings and accepted (unique) videos; never contains a path, title or drive identity.
+struct CinemaScanProgress: Equatable, Sendable {
+    var foldersScanned: Int = 0
+    var videosFound: Int = 0
+}
+
 struct CinemaScanner: Sendable {
+    typealias ProgressHandler = @Sendable (CinemaScanProgress) async -> Void
+
+    /// Owned by a single traversal. There is no task fan-out or unbounded queue of UI updates.
+    private struct Reporter {
+        let publish: ProgressHandler
+        private var folders = 0
+        private var lastFolders = 0
+        private var lastTime = ContinuousClock.now
+
+        init(_ publish: @escaping ProgressHandler) { self.publish = publish }
+
+        mutating func finishedFolder(videos: Int, final: Bool) async {
+            folders += 1
+            let now = ContinuousClock.now
+            guard folders == 1 || final || folders - lastFolders >= 10
+                    || lastTime.duration(to: now) >= .milliseconds(250) else { return }
+            lastTime = now
+            lastFolders = folders
+            await publish(CinemaScanProgress(foldersScanned: folders, videosFound: videos))
+        }
+    }
+
     static let hardEntryLimit = 50_000
     private let volumeResolver: CinemaVolumeResolver
     private let remoteListing: any CinemaRemoteListing
@@ -304,17 +332,19 @@ struct CinemaScanner: Sendable {
         self.maxEntries = min(Self.hardEntryLimit, max(0, maxEntries))
     }
 
-    func scan(_ source: CinemaSource) async throws -> [CinemaEntry] {
+    func scan(_ source: CinemaSource, onProgress: ProgressHandler? = nil) async throws -> [CinemaEntry] {
         try Task.checkCancellation()
         try CinemaPath.validate(source)
         if source.kind == .localFolder || source.kind == .removableVolume {
-            return try scanDisk(source)
+            return try await scanDisk(source, onProgress: onProgress)
         }
-        if source.kind != .quarkFS && source.shareID != "quarkfs" { return try await scanRemote(source) }
+        if source.kind != .quarkFS && source.shareID != "quarkfs" {
+            return try await scanRemote(source, onProgress: onProgress)
+        }
         let lane = CinemaQuarkLane.shared
         try await lane.enter()
         do {
-            let entries = try await scanRemote(source)
+            let entries = try await scanRemote(source, onProgress: onProgress)
             await lane.leave()
             return entries
         } catch {
@@ -323,7 +353,8 @@ struct CinemaScanner: Sendable {
         }
     }
 
-    private func scanDisk(_ source: CinemaSource) throws -> [CinemaEntry] {
+    private func scanDisk(_ source: CinemaSource, onProgress: ProgressHandler?) async throws -> [CinemaEntry] {
+        var reporter = onProgress.map(Reporter.init)
         let root = try volumeResolver.resolve(source)
         let identity = try CinemaDirectory.Identity(root)
         var folders = [(root, 0)], result: [CinemaEntry] = [], remaining = maxEntries
@@ -331,7 +362,7 @@ struct CinemaScanner: Sendable {
             let page = try CinemaDirectory.read(folder, limit: remaining, root: identity)
             remaining -= page.visited
             // One short-lived descriptor cache per folder; never open the media payload.
-            let sidecars = CinemaSidecars(root: root)
+            lazy var sidecars = CinemaSidecars(root: root)
             for row in page.rows {
                 try Task.checkCancellation()
                 if row.kind == .folder {
@@ -342,6 +373,7 @@ struct CinemaScanner: Sendable {
                 guard let parts = CatalogDisk.relative(row.url, to: root) else { throw CinemaError.unsafePath }
                 result.append(try sidecars.entry(source: source, url: row.url, relativePath: parts.joined(separator: "/")))
             }
+            await reporter?.finishedFolder(videos: result.count, final: folders.isEmpty)
         }
         try Task.checkCancellation()
         guard try volumeResolver.resolve(source) == root, try CinemaDirectory.Identity(root) == identity else {
@@ -350,7 +382,8 @@ struct CinemaScanner: Sendable {
         return result.sorted { $0.id < $1.id }
     }
 
-    private func scanRemote(_ source: CinemaSource) async throws -> [CinemaEntry] {
+    private func scanRemote(_ source: CinemaSource, onProgress: ProgressHandler?) async throws -> [CinemaEntry] {
+        var reporter = onProgress.map(Reporter.init)
         try Task.checkCancellation()
         let revision = remoteListing.revision
         let root = try remoteListing.root(for: source)
@@ -381,11 +414,10 @@ struct CinemaScanner: Sendable {
                 } else {
                     guard CinemaPath.contains(row.url, in: root.url, kind: source.kind) else { throw CinemaError.unsafePath }
                 }
-                let relative = path + [row.name]
                 if row.kind == .folder {
                     guard CatalogDisk.mayDescend(row.name), seen.insert(row.url).inserted else { continue }
                     guard path.count < maxDepth else { throw CinemaError.scanLimitExceeded }
-                    folders.append((RemoteDriveFolder(url: row.url, itemID: row.itemID), relative))
+                    folders.append((RemoteDriveFolder(url: row.url, itemID: row.itemID), path + [row.name]))
                     continue
                 }
                 guard CatalogDisk.isVideo(URL(fileURLWithPath: row.name, isDirectory: false)) else { continue }
@@ -395,11 +427,12 @@ struct CinemaScanner: Sendable {
                 } else {
                     guard CinemaPath.contains(stable, in: root.url, kind: source.kind) else { throw CinemaError.unsafePath }
                 }
-                let relativePath = relative.joined(separator: "/")
+                let relativePath = (path + [row.name]).joined(separator: "/")
                 let entry = try CinemaEntry.file(source: source, url: stable, relativePath: relativePath,
                                                 parsed: MediaTitleParser.parse(path: relativePath))
                 if ids.insert(entry.id).inserted { result.append(entry) }
             }
+            await reporter?.finishedFolder(videos: result.count, final: folders.isEmpty)
         }
         try Task.checkCancellation()
         guard revision == remoteListing.revision, try remoteListing.root(for: source) == root else {

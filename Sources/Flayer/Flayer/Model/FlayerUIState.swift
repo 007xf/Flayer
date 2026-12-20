@@ -33,6 +33,7 @@ enum FlayerInspectorTab: String, CaseIterable, Identifiable {
 enum FlayerOverlay: Equatable {
     case none
     case palette
+    case mediaSearch
     case openURL
     case live
     case translate

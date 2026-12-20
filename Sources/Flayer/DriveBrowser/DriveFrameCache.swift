@@ -1,4 +1,3 @@
-import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -149,7 +148,7 @@ private final class DriveFrameCacheCoordinator: @unchecked Sendable {
         if !terminationObserverRegistered {
             terminationObserverRegistered = true
             NotificationCenter.default.addObserver(
-                forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+                forName: FlayerPlatformActions.appWillTerminateNotification, object: nil, queue: nil
             ) { _ in
                 flushAllCoordinators()
             }

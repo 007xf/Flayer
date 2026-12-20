@@ -4,7 +4,9 @@ import Foundation
 public enum VodFollowError: String, Error, Equatable, Sendable {
     case disabled, invalidInput, notFound, ambiguous, noSources, unavailable, stale, storage, conflict, limit
 }
-public enum VodChartKind: String, Codable, Hashable, Sendable { case calendar, popular }
+public enum VodChartKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case calendar, popular, movies, tvSeries, variety
+}
 public enum VodFollowFeature: String, Codable, Sendable { case subscriptions, preferences, upgrades, upcoming, calendar, popular }
 public struct VodFollowPreferences: Codable, Equatable, Sendable {
     public var preferredSourceID: UUID?

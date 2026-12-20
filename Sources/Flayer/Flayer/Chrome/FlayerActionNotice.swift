@@ -185,12 +185,13 @@ struct FlayerActionNoticeLive: View {
     private var ui: FlayerUIState { session.ui }
 
     var body: some View {
+        let present = FlayerActionNoticeRules.isPresent(hasNotice: ui.actionNotice != nil, hasMedia: session.hasMedia, isMiniMode: ui.isMiniMode, overlay: ui.overlay)
         GeometryReader { proxy in
             let inspector = ui.inspectorVisible ? FlayerMetrics.inspectorWidth(scale: textScale) : nil
             let top = FlayerActionNoticeRules.top(osdHeight: osdHeight)
             VStack(alignment: .leading, spacing: 0) {
                 if let item = ui.actionNotice,
-                   FlayerActionNoticeRules.isPresent(hasNotice: true, hasMedia: session.hasMedia, isMiniMode: ui.isMiniMode, overlay: ui.overlay),
+                   present,
                    FlayerActionNoticeRules.hasRoom(windowWidth: proxy.size.width, inspectorWidth: inspector) {
                     FlayerMeasuredActionNotice(
                         top: top, transportMinY: transportMinY, showChrome: showChrome,
@@ -219,6 +220,7 @@ struct FlayerActionNoticeLive: View {
             .padding(.leading, FlayerActionNoticeRules.leadingInset)
             .focusSection()
         }
+        .allowsHitTesting(present)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: ui.actionNotice?.id)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: osdHeight)
         .onChange(of: ui.isMiniMode || !session.hasMedia) { _, gone in

@@ -38,6 +38,7 @@ struct VodFeatureSettingsTests {
             .vod(.upcomingSubscriptions): .vod(.seriesSubscriptions),
             .vod(.midrollSkips): .vod(.skipPoints),
             .vod(.skipPointTransfer): .vod(.skipPoints),
+            .animeOnlyCharts: .vod(.homeRankings),
             .interval: .vod(.seriesSubscriptions),
             .notifications: .vod(.seriesSubscriptions),
             .authorization: .notifications,

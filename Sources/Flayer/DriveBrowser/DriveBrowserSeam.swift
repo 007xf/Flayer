@@ -326,12 +326,6 @@ struct DrivePicturePolicy: Equatable, Sendable {
         self.frameReading = frameReading; self.networkMediaOpen = networkMediaOpen
     }
 
-    init(preferences: FlayerPreferences, networkMediaOpen: Bool) {
-        self.init(persistHistory: preferences.persistHistory, onlineMatching: preferences.onlinePosterMatching,
-                  onlineNoticeAcknowledged: preferences.onlinePosterNoticeAcknowledged,
-                  frameReading: preferences.driveFrameReading, networkMediaOpen: networkMediaOpen)
-    }
-
     /// Shares and volumes are always read (no switch for them); a remote drive follows its switch.
     func readsFrames(from source: DriveBrowserSource) -> Bool {
         guard let id = source.driveID else { return true }

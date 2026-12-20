@@ -1,0 +1,366 @@
+{
+  "bidirectional_cycle_count": 54,
+  "compiled_c": {
+    "files": 9,
+    "loc": 4090
+  },
+  "compiled_swift": {
+    "files": 679,
+    "loc": 246914
+  },
+  "excluded_uiswiftui": {
+    "files": 17,
+    "loc": 4853
+  },
+  "global_state_smells": {
+    "dispatch_queue": 74,
+    "explicit_locks": 125,
+    "nonisolated_unsafe": 17,
+    "notification_center": 50,
+    "shared_refs": 464,
+    "static_var": 347,
+    "task_detached": 89,
+    "unchecked_sendable": 133,
+    "unstructured_task": 570,
+    "user_defaults_standard": 11
+  },
+  "key_cycles": {
+    "Artwork <-> Library": {
+      "a_to_b": 26,
+      "b_to_a": 44
+    },
+    "Cinema <-> Flayer/Model": {
+      "a_to_b": 7,
+      "b_to_a": 10
+    },
+    "Core <-> Media": {
+      "a_to_b": 74,
+      "b_to_a": 40
+    },
+    "Flayer/Model <-> Library": {
+      "a_to_b": 38,
+      "b_to_a": 2
+    },
+    "Flayer/Model <-> Media": {
+      "a_to_b": 49,
+      "b_to_a": 6
+    },
+    "Media <-> Subtitles": {
+      "a_to_b": 19,
+      "b_to_a": 27
+    }
+  },
+  "non_ui_appkit_imports": {
+    "Artwork": [
+      "Sources/Flayer/Artwork/GeneratedPosterRenderer.swift"
+    ],
+    "Cinema": [
+      "Sources/Flayer/Cinema/CinemaArtworkService.swift",
+      "Sources/Flayer/Cinema/CinemaVolumeMonitor.swift"
+    ],
+    "Contract": [
+      "Sources/Flayer/Contract/FlayerContract.swift"
+    ],
+    "Core": [
+      "Sources/Flayer/Core/CommandCatalogRuntime+Subtitle.swift",
+      "Sources/Flayer/Core/CommandCatalogRuntime+System.swift",
+      "Sources/Flayer/Core/CommandCatalogRuntime+Video.swift",
+      "Sources/Flayer/Core/CommandCatalogRuntime.swift",
+      "Sources/Flayer/Core/FlayerExternalOpenService.swift",
+      "Sources/Flayer/Core/FlayerSystemCommandService.swift"
+    ],
+    "DriveBrowser": [
+      "Sources/Flayer/DriveBrowser/DriveBrowserTileModel.swift",
+      "Sources/Flayer/DriveBrowser/DriveDetailBinding.swift",
+      "Sources/Flayer/DriveBrowser/DriveFrameCache.swift",
+      "Sources/Flayer/DriveBrowser/NASBrowserState+Detail.swift"
+    ],
+    "Flayer/Vod": [
+      "Sources/Flayer/Flayer/Vod/CreatorFeedAppBindings.swift",
+      "Sources/Flayer/Flayer/Vod/VodBossCommand.swift"
+    ],
+    "Library": [],
+    "Media": [
+      "Sources/Flayer/Media/Capture/CaptureService.swift",
+      "Sources/Flayer/Media/Capture/PlaybackCaptureController.swift",
+      "Sources/Flayer/Media/HDROutputPolicy.swift",
+      "Sources/Flayer/Media/Live/DefaultBrowser.swift",
+      "Sources/Flayer/Media/MPV/MPVRenderSurface.swift",
+      "Sources/Flayer/Media/Network/QuarkFSBridge.swift",
+      "Sources/Flayer/Media/Network/WebDAVClient.swift",
+      "Sources/Flayer/Media/PlaybackAdvancedMedia.swift",
+      "Sources/Flayer/Media/PlaybackCoordinator.swift",
+      "Sources/Flayer/Media/PlaybackEngine.swift",
+      "Sources/Flayer/Media/PlaybackSystemIntegration.swift"
+    ],
+    "Playlist": [],
+    "Subtitles": []
+  },
+  "non_ui_appkit_total": 27,
+  "pure_target_violations": {},
+  "pure_targets": {},
+  "reverse_layer_edge_total": 23,
+  "reverse_layer_edges": {
+    "Artwork": {
+      "DriveTitleDetailSource": [],
+      "FlayerPreferencesStore": [
+        "Sources/Flayer/Artwork/Online/OnlineArtworkService.swift"
+      ],
+      "FlayerSnapshotMode": [
+        "Sources/Flayer/Artwork/Online/OnlineArtworkService.swift"
+      ]
+    },
+    "Core": {
+      "FlayerPreferences": [],
+      "FlayerPreferencesStore": [
+        "Sources/Flayer/Core/FlayerUpdateChecker.swift"
+      ],
+      "PlaybackCoordinator": [
+        "Sources/Flayer/Core/AudioContentFacts.swift",
+        "Sources/Flayer/Core/AudioEffectHost.swift",
+        "Sources/Flayer/Core/CommandCatalogRuntime+System.swift",
+        "Sources/Flayer/Core/CommandCatalogRuntime.swift",
+        "Sources/Flayer/Core/CommandMPVServices.swift",
+        "Sources/Flayer/Core/FlayerMediaCommandService.swift",
+        "Sources/Flayer/Core/FlayerSystemCommandService.swift",
+        "Sources/Flayer/Core/FlayerVideoCommandService.swift",
+        "Sources/Flayer/Core/PictureEffectHost.swift"
+      ],
+      "VodPlayerError": [
+        "Sources/Flayer/Core/PictureEffectController.swift"
+      ]
+    },
+    "DriveBrowser": {
+      "FlayerHomeService": [
+        "Sources/Flayer/DriveBrowser/DriveBrowserLive.swift"
+      ],
+      "FlayerPreferences": [
+        "Sources/Flayer/DriveBrowser/DriveBrowserSeam.swift"
+      ],
+      "FlayerPreferencesStore": [
+        "Sources/Flayer/DriveBrowser/DriveBrowserLive.swift"
+      ]
+    },
+    "Library": {
+      "FlayerHomeService": [],
+      "FlayerSession": [],
+      "FlayerUITestEnvironment": [
+        "Sources/Flayer/Library/MediaLibrary.swift"
+      ]
+    },
+    "Media": {
+      "FlayerPreferences": [
+        "Sources/Flayer/Media/Offline/OfflineWebDAV.swift"
+      ],
+      "FlayerPreferencesStore": [
+        "Sources/Flayer/Media/Live/BrowserAccountsPaneModel.swift",
+        "Sources/Flayer/Media/Offline/OfflineWebDAV.swift"
+      ],
+      "FlayerSession": [
+        "Sources/Flayer/Media/PlaybackCoordinator.swift"
+      ],
+      "VodURLCodec": [
+        "Sources/Flayer/Media/PlaybackCoordinator.swift",
+        "Sources/Flayer/Media/SeriesTrackMemory.swift"
+      ]
+    }
+  },
+  "subsystems": {
+    "App": {
+      "files": 10,
+      "loc": 2319
+    },
+    "Artwork": {
+      "files": 32,
+      "loc": 16650
+    },
+    "CFlayerMPV": {
+      "files": 5,
+      "loc": 3657
+    },
+    "CLI": {
+      "files": 7,
+      "loc": 1951
+    },
+    "CVodPublicHTTP": {
+      "files": 4,
+      "loc": 433
+    },
+    "Cinema": {
+      "files": 11,
+      "loc": 4521
+    },
+    "Contract": {
+      "files": 1,
+      "loc": 657
+    },
+    "Core": {
+      "files": 45,
+      "loc": 10963
+    },
+    "DriveBrowser": {
+      "files": 13,
+      "loc": 9528
+    },
+    "Extensions": {
+      "files": 7,
+      "loc": 2798
+    },
+    "Flayer/Chrome": {
+      "files": 22,
+      "loc": 13333
+    },
+    "Flayer/Cloud": {
+      "files": 14,
+      "loc": 3151
+    },
+    "Flayer/DesignSystem": {
+      "files": 14,
+      "loc": 5721
+    },
+    "Flayer/Dialogs": {
+      "files": 8,
+      "loc": 2469
+    },
+    "Flayer/Features": {
+      "files": 60,
+      "loc": 28878
+    },
+    "Flayer/Handoff": {
+      "files": 15,
+      "loc": 3657
+    },
+    "Flayer/Inspector": {
+      "files": 7,
+      "loc": 2762
+    },
+    "Flayer/Model": {
+      "files": 46,
+      "loc": 16383
+    },
+    "Flayer/Overlays": {
+      "files": 7,
+      "loc": 1671
+    },
+    "Flayer/Panels": {
+      "files": 9,
+      "loc": 7681
+    },
+    "Flayer/Settings": {
+      "files": 23,
+      "loc": 9104
+    },
+    "Flayer/Vod": {
+      "files": 43,
+      "loc": 11698
+    },
+    "Flayer/Window": {
+      "files": 8,
+      "loc": 2557
+    },
+    "Library": {
+      "files": 27,
+      "loc": 15556
+    },
+    "Media": {
+      "files": 131,
+      "loc": 43071
+    },
+    "Playlist": {
+      "files": 7,
+      "loc": 2177
+    },
+    "Snapshot": {
+      "files": 43,
+      "loc": 10095
+    },
+    "Subtitles": {
+      "files": 47,
+      "loc": 12585
+    },
+    "UI": {
+      "files": 22,
+      "loc": 4978
+    }
+  },
+  "targets": [
+    {
+      "kind": "target",
+      "name": "CFlayerMPV"
+    },
+    {
+      "kind": "target",
+      "name": "CVodPublicHTTP"
+    },
+    {
+      "kind": "executableTarget",
+      "name": "Flayer"
+    },
+    {
+      "kind": "testTarget",
+      "name": "FlayerTests"
+    }
+  ],
+  "top_files_by_loc": [
+    {
+      "file": "Sources/Flayer/Media/PlaybackCoordinator.swift",
+      "loc": 5292
+    },
+    {
+      "file": "Sources/Flayer/Flayer/Model/TitleDetailModel.swift",
+      "loc": 3743
+    },
+    {
+      "file": "Sources/Flayer/Flayer/Chrome/TitleDetailPageModel.swift",
+      "loc": 3104
+    },
+    {
+      "file": "Sources/Flayer/Artwork/ArtworkStore.swift",
+      "loc": 3046
+    },
+    {
+      "file": "Sources/Flayer/Artwork/MediaTitleParser.swift",
+      "loc": 2792
+    },
+    {
+      "file": "Sources/Flayer/Media/Network/RemoteRangeFetcher.swift",
+      "loc": 2735
+    },
+    {
+      "file": "Sources/Flayer/DriveBrowser/DrivePictureServiceLive.swift",
+      "loc": 2534
+    },
+    {
+      "file": "Sources/Flayer/Library/SeriesUnitResolver.swift",
+      "loc": 2435
+    },
+    {
+      "file": "Sources/Flayer/Flayer/Features/NASBrowserView.swift",
+      "loc": 2385
+    },
+    {
+      "file": "Sources/Flayer/Media/Video/MetalEffectCatalog+Generated.swift",
+      "loc": 2364
+    },
+    {
+      "file": "Sources/Flayer/Library/MediaLibrary.swift",
+      "loc": 2122
+    },
+    {
+      "file": "Sources/Flayer/Flayer/Chrome/TitleDetailRows.swift",
+      "loc": 1899
+    },
+    {
+      "file": "Sources/Flayer/Flayer/Panels/FlayerFeaturePanels.swift",
+      "loc": 1782
+    },
+    {
+      "file": "Sources/Flayer/Flayer/DesignSystem/FlayerFitting.swift",
+      "loc": 1767
+    },
+    {
+      "file": "Sources/Flayer/Media/MPV/MPVBackend.swift",
+      "loc": 1621
+    }
+  ]
+}

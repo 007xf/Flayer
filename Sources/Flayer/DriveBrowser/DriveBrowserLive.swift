@@ -23,23 +23,19 @@ final class DriveLivePolicyBox: @unchecked Sendable {
 }
 
 extension DriveBrowserServices {
-    /// The app's live drive-browser services: listing through the registered providers and `NetworkShareBrowser`,
-    /// watch state from the library, live picture pipeline (online stills/backdrops -> `drive-frames` cache ->
-    /// `RemoteMediaCache` cached bytes -> drive/share frames -> generated) and live folder-level online lookup.
+    /// Pure dependency-injected assembly of the live drive-browser services: listing through registered providers and
+    /// `NetworkShareBrowser`, watch state from the library, live picture pipeline (online stills/backdrops ->
+    /// `drive-frames` cache -> `RemoteMediaCache` cached bytes -> drive/share frames -> generated), and folder-level
+    /// online lookup. App-layer defaults (`FlayerPreferencesStore`, `FlayerHomeService`) are wired at the composition root.
     @MainActor
     static func live(library: MediaLibrary,
-                     recordsHistory: @escaping @MainActor () -> Bool = { FlayerPreferencesStore.shared.value.persistHistory },
+                     initialPolicy: DrivePicturePolicy,
+                     recordsHistory: @escaping @MainActor () -> Bool,
                      drives: @escaping @Sendable () -> [any RemoteDriveProvider] = { RemoteDriveRegistry.live.providers },
                      online: OnlineArtworkService? = nil,
                      remoteCache: RemoteMediaCache? = ArtworkOnlineEnvironment.isIsolated ? nil : .shared) -> DriveBrowserServices {
-        let prefs = FlayerPreferencesStore.shared.value
-        let policyBox = DriveLivePolicyBox(DrivePicturePolicy(
-            persistHistory: recordsHistory(),
-            onlineMatching: OnlineArtworkSwitch.shared.isOn,
-            onlineNoticeAcknowledged: prefs.onlinePosterNoticeAcknowledged,
-            frameReading: prefs.driveFrameReading
-        ))
-        let lookup = LiveDriveOnlineLookup(online: online ?? FlayerHomeService.defaultOnlineService(),
+        let policyBox = DriveLivePolicyBox(initialPolicy)
+        let lookup = LiveDriveOnlineLookup(online: online,
                                            artworkStore: library.artworkStore,
                                            policyProvider: { policyBox.current })
         let frameCache = DriveFrameCache(directories: library.artworkDirectories)

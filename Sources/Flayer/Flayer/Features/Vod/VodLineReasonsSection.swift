@@ -65,6 +65,7 @@ enum VodLineReasonRules {
         if let quality = VodDetailRules.quality(height: d.resolutionHeight) { words.append(quality) }
         if let bitrate = d.bitrate, bitrate > 0 { words.append(FL("码率 \(bitrateText(bitrate))")) }
         if let band = d.fluencyBand, let rating = VodFluencyRating(rawValue: band) { words.append(VodDetailRules.fluencyText(rating)) }
+        if d.requiresPlaybackVerification { words.append(FL("待播放验证")) }
         if showsHealth { words.append(FL("成功率 \(d.healthPercent)%")) }
         if d.episodeCount > 0 { words.append(FL("\(d.episodeCount) 集")) }
         if d.eligible, d.reason != .unprobed, d.rankScorePercent.isFinite { words.append(FL("得分 \(Int(min(100, max(0, d.rankScorePercent)).rounded()))%")) }

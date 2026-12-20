@@ -21,9 +21,17 @@ struct VodChartsData: Equatable {
     var today: Int
     var calendar: [VodChartCard]?
     var popular: [VodChartCard]?
+    var movies: [VodChartCard]? = nil
+    var tvSeries: [VodChartCard]? = nil
+    var variety: [VodChartCard]? = nil
+    var animeOnly = false
     var phase: VodChartsPhase = .quiet
     var failure: VodChartsFailure?
-    var hasPages: Bool { calendar != nil && popular != nil }
+    var hasMediaShelves: Bool {
+        !(movies ?? []).isEmpty || !(tvSeries ?? []).isEmpty || !(variety ?? []).isEmpty
+    }
+    var hasAnimeShelves: Bool { calendar != nil || popular != nil }
+    var hasPages: Bool { (calendar != nil && popular != nil) || movies != nil || tvSeries != nil || variety != nil }
     var allowsUpcoming = false
     var narrow = false
     var enabledSources = 0
@@ -71,9 +79,12 @@ enum VodChartsRules {
                             spokenValue: [caption, rank].compactMap { $0 }.joined(separator: ", "))
     }
 
-    static func notice(_ error: VodChartsFailure, now: Date) -> String {
+    static func notice(_ error: VodChartsFailure, now: Date, animeOnly: Bool = true) -> String {
         switch error {
-        case .unavailable: return FL("无法载入今日放送与热门。Bangumi 暂时无法访问。")
+        case .unavailable:
+            return animeOnly
+                ? FL("无法载入今日放送与热门。Bangumi 暂时无法访问。")
+                : FL("无法载入热门榜单，请稍后重试。")
         case .entryExpired: return FL("榜单已更新，请重新选择。")
         case .staleCache(let fetchedAt):
             let formatter = RelativeDateTimeFormatter()
@@ -82,17 +93,28 @@ enum VodChartsRules {
             return FL("无法刷新，显示的是 \(verbatim: time)的结果。")
         }
     }
+
+    static func attribution(for data: VodChartsData) -> String {
+        if !data.animeOnly && data.hasMediaShelves && data.hasAnimeShelves {
+            return FL("数据来自 TMDB 与 Bangumi。")
+        }
+        if !data.animeOnly && data.hasMediaShelves {
+            return FL("数据来自 TMDB。")
+        }
+        return FL("数据来自 Bangumi，只包含动画。")
+    }
 }
 
-/// One task owns both responses. A user changing weekday only asks for the calendar; the new pair is published together.
+/// One task owns the active chart responses. A user changing weekday only asks for the calendar; the pair is published together.
 struct VodChartsRequest: Equatable {
     enum Reason: Equatable { case initial, weekday, refresh, expired }
     var weekday: Int
     var reason: Reason = .initial
     var serial = 0
+    var animeOnly = false
 
-    func next(_ reason: Reason, day: Int? = nil) -> Self {
-        Self(weekday: day ?? weekday, reason: reason, serial: serial &+ 1)
+    func next(_ reason: Reason, day: Int? = nil, animeOnly: Bool? = nil) -> Self {
+        Self(weekday: day ?? weekday, reason: reason, serial: serial &+ 1, animeOnly: animeOnly ?? self.animeOnly)
     }
 }
 
@@ -100,41 +122,76 @@ struct VodChartsState {
     var data: VodChartsData
     private var calendarPage: VodChartPage?
     private var popularPage: VodChartPage?
+    private var moviesPage: VodChartPage?
+    private var tvSeriesPage: VodChartPage?
+    private var varietyPage: VodChartPage?
     private var loadedWeekday: Int?
 
-    init(today: Int) { data = VodChartsData(weekday: today, today: today) }
+    init(today: Int, animeOnly: Bool = false) {
+        data = VodChartsData(weekday: today, today: today, animeOnly: animeOnly)
+    }
 
     var popular: VodChartPage? { popularPage }
+    var movies: VodChartPage? { moviesPage }
+    var tvSeries: VodChartPage? { tvSeriesPage }
+    var variety: VodChartPage? { varietyPage }
 
     mutating func begin(_ request: VodChartsRequest) {
         data.weekday = request.weekday
+        data.animeOnly = request.animeOnly
         data.failure = nil
         data.phase = data.hasPages ? .refreshing : .quiet
     }
 
-    /// Keep the original entry from this exact shelf. The calendar and popular lists can contain the same id.
+    /// Keep the original entry from this exact shelf. Distinct shelves can contain matching numeric IDs.
     func entry(for card: VodChartCard) -> VodChartEntry? {
-        let page = card.kind == .calendar ? calendarPage : popularPage
+        let page: VodChartPage? = switch card.kind {
+        case .calendar: calendarPage
+        case .popular: popularPage
+        case .movies: moviesPage
+        case .tvSeries: tvSeriesPage
+        case .variety: varietyPage
+        }
         return page?.entries.first { $0.id == card.id && VodChartsRules.card(from: $0, kind: card.kind) == card }
     }
 
     mutating func publish(calendar: VodChartPage, popular: VodChartPage, for request: VodChartsRequest, current: VodChartsRequest) {
+        publishAll(calendar: calendar, popular: popular, movies: nil, tvSeries: nil, variety: nil, for: request, current: current)
+    }
+
+    mutating func publishAll(
+        calendar: VodChartPage?,
+        popular: VodChartPage?,
+        movies: VodChartPage?,
+        tvSeries: VodChartPage?,
+        variety: VodChartPage?,
+        for request: VodChartsRequest,
+        current: VodChartsRequest
+    ) {
         guard request == current else { return }
         calendarPage = calendar
         popularPage = popular
+        moviesPage = request.animeOnly ? nil : movies
+        tvSeriesPage = request.animeOnly ? nil : tvSeries
+        varietyPage = request.animeOnly ? nil : variety
         loadedWeekday = request.weekday
         data.weekday = request.weekday
-        data.calendar = calendar.entries.map { VodChartsRules.card(from: $0, kind: .calendar) }
-        data.popular = popular.entries.map { VodChartsRules.card(from: $0, kind: .popular) }
+        data.animeOnly = request.animeOnly
+        data.calendar = calendar?.entries.map { VodChartsRules.card(from: $0, kind: .calendar) }
+        data.popular = popular?.entries.map { VodChartsRules.card(from: $0, kind: .popular) }
+        data.movies = moviesPage?.entries.map { VodChartsRules.card(from: $0, kind: .movies) }
+        data.tvSeries = tvSeriesPage?.entries.map { VodChartsRules.card(from: $0, kind: .tvSeries) }
+        data.variety = varietyPage?.entries.map { VodChartsRules.card(from: $0, kind: .variety) }
         data.failure = request.reason == .expired ? .entryExpired : nil
         data.phase = .ready
     }
 
     mutating func failed(_ request: VodChartsRequest, current: VodChartsRequest) {
         guard request == current else { return }
-        if let calendarPage, let popularPage, let loadedWeekday {
+        let existingDates = [calendarPage, popularPage, moviesPage, tvSeriesPage, varietyPage].compactMap { $0?.fetchedAt }
+        if let oldest = existingDates.min(), let loadedWeekday {
             data.weekday = loadedWeekday
-            data.failure = .staleCache(fetchedAt: min(calendarPage.fetchedAt, popularPage.fetchedAt))
+            data.failure = .staleCache(fetchedAt: oldest)
         } else {
             data.failure = .unavailable
         }
@@ -161,8 +218,9 @@ struct VodChartsLive: View {
     init(session: FlayerSession) {
         self.session = session
         let today = VodDiscoveryCenter.bangumiWeekday(on: Date())
-        _state = StateObject(wrappedValue: FlayerLocal(VodChartsState(today: today)))
-        _request = StateObject(wrappedValue: FlayerLocal(VodChartsRequest(weekday: today)))
+        let animeOnly = (session.attachedPreferences ?? .shared).value.vodSupply.options.animeOnlyCharts
+        _state = StateObject(wrappedValue: FlayerLocal(VodChartsState(today: today, animeOnly: animeOnly)))
+        _request = StateObject(wrappedValue: FlayerLocal(VodChartsRequest(weekday: today, animeOnly: animeOnly)))
     }
 
     func onSearch(_ started: @escaping () -> Void) -> Self {
@@ -173,6 +231,7 @@ struct VodChartsLive: View {
 
     /// Check the live grant again before handling a click from an already-open menu.
     private var preferences: FlayerPreferences { (session.attachedPreferences ?? .shared).value }
+    private var animeOnly: Bool { preferences.vodSupply.options.animeOnlyCharts }
     private var active: Bool {
         preferences.allowsVod(.homeRankings) && session.ui.vodPageMode == .search && !session.vod.enabledSources.isEmpty
     }
@@ -188,10 +247,15 @@ struct VodChartsLive: View {
                 guard !Task.isCancelled, key == request.value, active, state.value.data.phase == .quiet else { return }
                 state.value.data.phase = .skeleton
             }
+            .onChange(of: animeOnly) { _, newValue in
+                guard active, request.value.animeOnly != newValue else { return }
+                request.value = request.value.next(.initial, day: state.value.data.weekday, animeOnly: newValue)
+            }
     }
 
     private var displayed: VodChartsData {
         var data = state.value.data
+        data.animeOnly = animeOnly
         data.allowsUpcoming = preferences.allowsVod(.upcomingSubscriptions)
         data.enabledSources = session.vod.enabledSources.count
         return data
@@ -201,7 +265,7 @@ struct VodChartsLive: View {
         var a = VodChartsActions()
         a.selectWeekday = { day in
             guard active, (1...7).contains(day), day != state.value.data.weekday else { return }
-            request.value = request.value.next(.weekday, day: day)
+            request.value = request.value.next(.weekday, day: day, animeOnly: animeOnly)
         }
         a.refresh = refresh
         a.retry = refresh
@@ -213,7 +277,7 @@ struct VodChartsLive: View {
             } catch VodFollowError.disabled {
                 return
             } catch {
-                request.value = request.value.next(.expired, day: state.value.data.weekday)
+                request.value = request.value.next(.expired, day: state.value.data.weekday, animeOnly: animeOnly)
             }
         }
         a.upcoming = { card in
@@ -227,7 +291,7 @@ struct VodChartsLive: View {
 
     private func refresh() {
         guard active else { return }
-        request.value = request.value.next(.refresh, day: state.value.data.weekday)
+        request.value = request.value.next(.refresh, day: state.value.data.weekday, animeOnly: animeOnly)
     }
 
     private func load(_ key: VodChartsRequest) async {
@@ -235,23 +299,83 @@ struct VodChartsLive: View {
         state.value.begin(key)
         let discovery = session.vod.discovery
         let refresh = key.reason == .refresh
-        do {
-            let calendar: VodChartPage
-            let popular: VodChartPage
-            if key.reason == .weekday, let old = state.value.popular {
-                calendar = try await discovery.chart(.calendar, weekday: key.weekday)
-                popular = old
-            } else {
-                async let daily = discovery.chart(.calendar, weekday: key.weekday, refresh: refresh)
-                async let hot = discovery.chart(.popular, refresh: refresh)
-                (calendar, popular) = try await (daily, hot)
+        if key.animeOnly {
+            do {
+                let calendar: VodChartPage
+                let popular: VodChartPage
+                if key.reason == .weekday, let old = state.value.popular {
+                    calendar = try await discovery.chart(.calendar, weekday: key.weekday)
+                    popular = old
+                } else {
+                    async let daily = discovery.chart(.calendar, weekday: key.weekday, refresh: refresh)
+                    async let hot = discovery.chart(.popular, refresh: refresh)
+                    (calendar, popular) = try await (daily, hot)
+                }
+                guard !Task.isCancelled, active else { return }
+                state.value.publishAll(calendar: calendar, popular: popular, movies: nil, tvSeries: nil, variety: nil,
+                                       for: key, current: request.value)
+            } catch VodFollowError.disabled {
+                return
+            } catch {
+                guard !Task.isCancelled, active else { return }
+                state.value.failed(key, current: request.value)
             }
-            guard !Task.isCancelled, active else { return }
-            state.value.publish(calendar: calendar, popular: popular, for: key, current: request.value)
-        } catch VodFollowError.disabled {
             return
-        } catch {
-            guard !Task.isCancelled, active else { return }
+        }
+
+        // All-media mode: fetch TMDB (movies, TV dramas, variety) and Bangumi (anime calendar + popular) concurrently.
+        // Either provider failing independently still shows the other provider's shelves cleanly.
+        if key.reason == .weekday, let oldPopular = state.value.popular {
+            do {
+                let calendar = try await discovery.chart(.calendar, weekday: key.weekday)
+                guard !Task.isCancelled, active else { return }
+                state.value.publishAll(calendar: calendar, popular: oldPopular,
+                                       movies: state.value.movies, tvSeries: state.value.tvSeries, variety: state.value.variety,
+                                       for: key, current: request.value)
+            } catch VodFollowError.disabled {
+                return
+            } catch {
+                guard !Task.isCancelled, active else { return }
+                state.value.failed(key, current: request.value)
+            }
+            return
+        }
+
+        async let dailyResult: Result<VodChartPage, Error> = {
+            do { return .success(try await discovery.chart(.calendar, weekday: key.weekday, refresh: refresh)) }
+            catch { return .failure(error) }
+        }()
+        async let hotResult: Result<VodChartPage, Error> = {
+            do { return .success(try await discovery.chart(.popular, refresh: refresh)) }
+            catch { return .failure(error) }
+        }()
+        async let moviesResult: Result<VodChartPage, Error> = {
+            do { return .success(try await discovery.chart(.movies, refresh: refresh)) }
+            catch { return .failure(error) }
+        }()
+        async let tvResult: Result<VodChartPage, Error> = {
+            do { return .success(try await discovery.chart(.tvSeries, refresh: refresh)) }
+            catch { return .failure(error) }
+        }()
+        async let varietyResult: Result<VodChartPage, Error> = {
+            do { return .success(try await discovery.chart(.variety, refresh: refresh)) }
+            catch { return .failure(error) }
+        }()
+
+        let (daily, hot, movies, tv, variety) = await (dailyResult, hotResult, moviesResult, tvResult, varietyResult)
+        guard !Task.isCancelled, active else { return }
+        for result in [daily, hot, movies, tv, variety] {
+            if case .failure(VodFollowError.disabled) = result { return }
+        }
+        let calPage = try? daily.get()
+        let popPage = try? hot.get()
+        let movPage = try? movies.get()
+        let tvPage = try? tv.get()
+        let varPage = try? variety.get()
+        if calPage != nil || popPage != nil || movPage != nil || tvPage != nil || varPage != nil {
+            state.value.publishAll(calendar: calPage, popular: popPage, movies: movPage, tvSeries: tvPage, variety: varPage,
+                                   for: key, current: request.value)
+        } else {
             state.value.failed(key, current: request.value)
         }
     }
@@ -288,11 +412,14 @@ struct VodChartsBody: View {
     @Environment(\.flayerTextScale) private var textScale
     @FocusState private var calendarFocus: Int?
     @FocusState private var popularFocus: Int?
+    @FocusState private var moviesFocus: Int?
+    @FocusState private var tvSeriesFocus: Int?
+    @FocusState private var varietyFocus: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
             if let failure = data.failure {
-                FlayerInlineNotice(text: VodChartsRules.notice(failure, now: now),
+                FlayerInlineNotice(text: VodChartsRules.notice(failure, now: now, animeOnly: data.animeOnly),
                                    actions: failure == .entryExpired ? [] : [FlayerNoticeAction(title: FL("重试"), action: actions.retry)])
             }
             if data.failure == .unavailable {
@@ -301,34 +428,54 @@ struct VodChartsBody: View {
                     .frame(maxWidth: .infinity).frame(height: FlayerMetrics.vodEmptyAreaMinHeight)
             } else if data.phase != .quiet {
                 VStack(alignment: .leading, spacing: FlayerSpace.xl) {
-                    shelf(.calendar, title: FL("今日放送"), cards: data.calendar ?? [], focus: $calendarFocus)
-                    shelf(.popular, title: FL("热门"), cards: data.popular ?? [], focus: $popularFocus)
+                    if !data.animeOnly {
+                        if data.phase == .skeleton || !(data.movies ?? []).isEmpty {
+                            shelf(.movies, title: FL("热门电影"), cards: data.movies ?? [], focus: $moviesFocus,
+                                  showsStandaloneRefresh: data.calendar == nil)
+                        }
+                        if data.phase == .skeleton || !(data.tvSeries ?? []).isEmpty {
+                            shelf(.tvSeries, title: FL("热门剧集"), cards: data.tvSeries ?? [], focus: $tvSeriesFocus)
+                        }
+                        if data.phase == .skeleton || !(data.variety ?? []).isEmpty {
+                            shelf(.variety, title: FL("热门综艺"), cards: data.variety ?? [], focus: $varietyFocus)
+                        }
+                    }
+                    if data.phase == .skeleton || data.animeOnly || data.calendar != nil {
+                        shelf(.calendar, title: FL("今日放送"), cards: data.calendar ?? [], focus: $calendarFocus)
+                    }
+                    if data.phase == .skeleton || data.animeOnly || data.popular != nil {
+                        let animeHotTitle = (!data.animeOnly && data.hasMediaShelves) ? FL("热门动漫") : FL("热门")
+                        shelf(.popular, title: animeHotTitle, cards: data.popular ?? [], focus: $popularFocus)
+                    }
                 }
                 .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                Text(FL("数据来自 Bangumi，只包含动画。")).flayerFont(.caption).foregroundStyle(FlayerPalette.textTertiary)
+                Text(VodChartsRules.attribution(for: data)).flayerFont(.caption).foregroundStyle(FlayerPalette.textTertiary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.phase)
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.weekday)
+        .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.animeOnly)
     }
 
     private struct Block: Identifiable { let id: Int }
 
     @ViewBuilder private func shelf(_ kind: VodChartKind, title: String, cards: [VodChartCard],
-                                    focus: FocusState<Int?>.Binding) -> some View {
+                                    focus: FocusState<Int?>.Binding, showsStandaloneRefresh: Bool = false) -> some View {
         if data.phase == .skeleton {
             FlayerShelf(title: title, titleStyle: .title, items: (0..<7).map { Block(id: $0) }, itemWidth: FlayerMetrics.posterWidth,
                         spacing: FlayerSpace.md) { _ in
                 VodChartSkeleton().accessibilityHidden(true)
             } accessory: {
                 if kind == .calendar { controls }
+                else if showsStandaloneRefresh { refreshButton }
             }
         } else if cards.isEmpty {
             VStack(alignment: .leading, spacing: FlayerMetrics.sectionHeaderGap) {
                 HStack(alignment: .firstTextBaseline) {
                     FlayerSectionHeader(title: title, count: nil, titleStyle: .title)
                     if kind == .calendar { controls }
+                    else if showsStandaloneRefresh { refreshButton }
                 }
                 VodChartSkeleton().frame(width: FlayerMetrics.posterWidth).hidden()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -357,15 +504,27 @@ struct VodChartsBody: View {
                     }
             } accessory: {
                 if kind == .calendar { controls }
+                else if showsStandaloneRefresh { refreshButton }
             }
             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+        }
+    }
+
+    @ViewBuilder private var refreshButton: some View {
+        let loading = data.phase == .skeleton || data.phase == .refreshing
+        if data.phase == .refreshing {
+            VodBusySpinner().frame(width: FlayerMetrics.rowButton, height: FlayerMetrics.rowButton)
+                .accessibilityElement().accessibilityLabel(FL("刷新今日放送与热门"))
+                .accessibilityAddTraits(.isButton).disabled(true)
+        } else {
+            FlayerIconButton(symbol: "arrow.clockwise", label: FL("刷新今日放送与热门"), size: FlayerMetrics.rowButton,
+                             isEnabled: !loading, action: actions.refresh)
         }
     }
 
     private var controls: some View {
         let segments = VodChartsRules.weekdayItems(today: data.today)
         let selection = Binding(get: { data.weekday }, set: actions.selectWeekday)
-        let loading = data.phase == .skeleton || data.phase == .refreshing
         return HStack(spacing: FlayerSpace.sm) {
             Group {
                 if narrow || data.narrow {
@@ -377,14 +536,7 @@ struct VodChartsBody: View {
                 }
             }
             .disabled(data.phase == .skeleton)
-            if data.phase == .refreshing {
-                VodBusySpinner().frame(width: FlayerMetrics.rowButton, height: FlayerMetrics.rowButton)
-                    .accessibilityElement().accessibilityLabel(FL("刷新今日放送与热门"))
-                    .accessibilityAddTraits(.isButton).disabled(true)
-            } else {
-                FlayerIconButton(symbol: "arrow.clockwise", label: FL("刷新今日放送与热门"), size: FlayerMetrics.rowButton,
-                                 isEnabled: !loading, action: actions.refresh)
-            }
+            refreshButton
         }
     }
 }
@@ -397,9 +549,19 @@ private struct VodChartTile: View {
     let open: () -> Void
     @StateObject private var poster = FlayerLocal<NSImage?>(nil)
 
+    private var placeholderSymbol: String {
+        switch card.kind {
+        case .calendar: return "calendar"
+        case .popular: return "chart.bar"
+        case .movies: return "film"
+        case .tvSeries: return "tv"
+        case .variety: return "sparkles.tv"
+        }
+    }
+
     var body: some View {
         FlayerPosterTile(title: card.title, caption: card.caption, image: picture ?? poster.value,
-                         placeholderSymbol: card.kind == .calendar ? "calendar" : "chart.bar", help: card.title,
+                         placeholderSymbol: placeholderSymbol, help: card.title,
                          textAlignment: .leading, titleLineLimit: 2, reserveTitleLines: reserveTitleLines,
                          pictureChip: card.rankChip.map { label in { _ in AnyView(VodSourceChip(text: label)) } },
                          spokenValueOverride: card.spokenValue, action: open)

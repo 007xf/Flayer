@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 /// Observes macOS volume mount and unmount notifications so Private Cinema can update USB / external drive
@@ -15,7 +14,7 @@ public final class CinemaVolumeMonitor {
     private var handler: (@MainActor (Event) -> Void)?
 
     public init(notificationCenter: NotificationCenter? = nil) {
-        self.notificationCenter = notificationCenter ?? NSWorkspace.shared.notificationCenter
+        self.notificationCenter = notificationCenter ?? FlayerPlatformActions.workspaceNotificationCenter
     }
 
     deinit {
@@ -30,7 +29,7 @@ public final class CinemaVolumeMonitor {
         handler = onEvent
         guard tokens.isEmpty else { return }
         let mountToken = notificationCenter.addObserver(
-            forName: NSWorkspace.didMountNotification,
+            forName: FlayerPlatformActions.volumeDidMountNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
@@ -40,7 +39,7 @@ public final class CinemaVolumeMonitor {
             }
         }
         let unmountToken = notificationCenter.addObserver(
-            forName: NSWorkspace.didUnmountNotification,
+            forName: FlayerPlatformActions.volumeDidUnmountNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
@@ -62,7 +61,7 @@ public final class CinemaVolumeMonitor {
     }
 
     nonisolated private static func volumeURL(from notification: Notification) -> URL? {
-        if let url = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, url.isFileURL {
+        if let url = notification.userInfo?[FlayerPlatformActions.volumeURLUserInfoKey] as? URL, url.isFileURL {
             return url.standardizedFileURL
         }
         if let path = notification.userInfo?["NSDevicePath"] as? String, path.hasPrefix("/") {

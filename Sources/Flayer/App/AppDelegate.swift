@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let persistHistory = FlayerPreferencesStore.shared.value.persistHistory
         let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: persistHistory, playbackRangeStorageURL: root.appendingPathComponent("04 区间.json")),  // l10n-ignore
             playlist: PlaylistStore(fileURL: root.appendingPathComponent("02 播放列表.json"), defaults: defaults, persistHistory: persistHistory),  // l10n-ignore
-            library: MediaLibrary(databaseURL: root.appendingPathComponent("03 媒体库.sqlite")), commandDefaults: defaults)  // l10n-ignore
+            library: MediaLibrary(databaseURL: root.appendingPathComponent("03 媒体库.sqlite"), useApplicationSubtitleCaches: true), commandDefaults: defaults)  // l10n-ignore
         coordinator.commandRuntime?.shaderFolderOverride = root.appendingPathComponent("06 自定义着色器", isDirectory: true)  // l10n-ignore
         for (kind, name) in [(FlayerSystemCommandService.CaptureKind.image,"图片"),(.video,"视频"),(.audio,"音频")] {  // l10n-ignore
             let folder = root.appendingPathComponent("05 测试输出", isDirectory: true).appendingPathComponent(name, isDirectory: true)  // l10n-ignore
@@ -394,4 +394,207 @@ extension Notification.Name {
     static let flayerShowOpenPanel = Notification.Name("app.flayer.showOpenPanel")
     static let flayerShowAbout = Notification.Name("app.flayer.showAbout")
     static let flayerShowPlayInfo = Notification.Name("app.flayer.showPlayInfo")
+}
+
+// MARK: - Composition Root Wiring
+
+extension FlayerUpdateChecker {
+    /// Application-level update checker wired to `FlayerPreferencesStore` and process isolation flags.
+    static let shared = FlayerUpdateChecker(
+        readSchedule: {
+            let preferences = FlayerPreferencesStore.shared.value
+            return Schedule(automaticEnabled: preferences.appUpdateWeeklyCheck, lastCheck: preferences.appUpdateLastCheck,
+                            lastAnnouncedVersion: preferences.appUpdateLastAnnouncedVersion)
+        },
+        recordCheck: { FlayerPreferencesStore.shared.value.appUpdateLastCheck = $0 },
+        recordAnnouncement: { FlayerPreferencesStore.shared.value.appUpdateLastAnnouncedVersion = $0 },
+        isUITest: { FlayerUITestEnvironment.requested },
+        isSnapshot: { FlayerSnapshotMode.isActive })
+}
+
+extension DrivePicturePolicy {
+    init(preferences: FlayerPreferences, networkMediaOpen: Bool) {
+        self.init(persistHistory: preferences.persistHistory, onlineMatching: preferences.onlinePosterMatching,
+                  onlineNoticeAcknowledged: preferences.onlinePosterNoticeAcknowledged,
+                  frameReading: preferences.driveFrameReading, networkMediaOpen: networkMediaOpen)
+    }
+}
+
+extension DriveBrowserServices {
+    /// Convenience factory wiring `FlayerPreferencesStore`, `OnlineArtworkSwitch`, and `FlayerHomeService` at the app composition root.
+    @MainActor
+    static func live(library: MediaLibrary,
+                     recordsHistory: @escaping @MainActor () -> Bool = { FlayerPreferencesStore.shared.value.persistHistory },
+                     drives: @escaping @Sendable () -> [any RemoteDriveProvider] = { RemoteDriveRegistry.live.providers },
+                     online: OnlineArtworkService? = nil,
+                     remoteCache: RemoteMediaCache? = ArtworkOnlineEnvironment.isIsolated ? nil : .shared) -> DriveBrowserServices {
+        let prefs = FlayerPreferencesStore.shared.value
+        let initialPolicy = DrivePicturePolicy(
+            persistHistory: recordsHistory(),
+            onlineMatching: OnlineArtworkSwitch.shared.isOn,
+            onlineNoticeAcknowledged: prefs.onlinePosterNoticeAcknowledged,
+            frameReading: prefs.driveFrameReading
+        )
+        return live(library: library,
+                    initialPolicy: initialPolicy,
+                    recordsHistory: recordsHistory,
+                    drives: drives,
+                    online: online ?? FlayerHomeService.defaultOnlineService(),
+                    remoteCache: remoteCache)
+    }
+}
+
+public extension ArtworkOnlineEnvironment {
+    /// UI-test (`FLAYER_UI_TEST_ROOT`) and snapshot renderer (`--render-ui`) isolation policy.
+    static var isIsolated: Bool { FlayerUITestEnvironment.requested || FlayerSnapshotMode.isActive }
+}
+
+public extension OnlineArtworkSwitch {
+    /// Starts from the stored preference, so a stored "off" holds from the first request of the process.
+    static let shared = OnlineArtworkSwitch(isOn: FlayerPreferencesStore.storedOnlinePosterMatching())
+}
+
+extension PictureEffectController {
+    func vodSelectionError(_ value: PictureEffectAnimeChain?, for url: URL) -> VodPlayerError? {
+        switch temporaryAnimeChainRejection(value, for: url, isAllowedURL: VodURLCodec.isVodURL) {
+        case nil: return nil
+        case .sourceMismatch: return .notVodPlayback
+        case .effectsUnavailable: return .effectsUnavailable
+        case .incompatiblePictureMode: return .incompatiblePictureMode
+        }
+    }
+
+    /// A close may invalidate the source before the session asks to clear the old choice.
+    func clearVodChain(for url: URL) {
+        clearTemporaryAnimeChain(for: url)
+    }
+
+    /// Temporary explicit VOD choice. Never changes the global mode/chain or overrides off/custom, HDR, thermal or tier limits.
+    func selectVodChain(_ value: PictureEffectAnimeChain?, for url: URL) -> Bool {
+        selectTemporaryAnimeChain(value, for: url, isAllowedURL: VodURLCodec.isVodURL)
+    }
+}
+
+extension FlayerPreferencesStore: BrowserAccountsPreferencesStore {
+    var browserAccountsSetting: GoogleBrowserLoginSetting { value.browserAccountsSetting }
+    var googleBrowserLogin: GoogleBrowserLoginSetting { value.googleBrowserLogin }
+    var browserAccountLastRead: BrowserAccountsReadRecord? { value.browserAccountLastRead }
+    var youtubeBrowserReadPaused: Bool { value.youtubeBrowserReadPaused }
+
+    func disableBrowserAccounts() {
+        value.googleBrowserLoginEnabled = false
+    }
+
+    func confirmBrowserAccountsConsent(browserName: String, noticeVersion: Int) {
+        var next = value
+        next.googleBrowserName = browserName
+        next.googleBrowserNoticeVersion = noticeVersion
+        next.googleBrowserLoginEnabled = true
+        value = next
+    }
+
+    func setBrowserAccountsBrowserName(_ name: String) {
+        value.googleBrowserName = name
+    }
+
+    func setYouTubeBrowserReadPaused(_ paused: Bool) {
+        value.youtubeBrowserReadPaused = paused
+    }
+
+    func recordBrowserAccountsRead(_ record: BrowserAccountsReadRecord) {
+        var next = value
+        next.browserAccountLastRead = record
+        next.youtubeBrowserReadPaused = false
+        value = next
+    }
+}
+
+extension BrowserAccountsPaneModel {
+    convenience init(preferences: FlayerPreferencesStore, sessions: LiveBrowserSessionStore) {
+        self.init(preferences: preferences as any BrowserAccountsPreferencesStore,
+                  youTube: .shared,
+                  defaultBrowser: { DefaultBrowser.currentBrowser() },
+                  importBrowser: { try await BrowserCookieImport().read(browser: $0, into: sessions) },
+                  ownSignIn: { await sessions.signInState(for: $0) },
+                  clearOwnStore: { await sessions.signOut(platformID: $0) },
+                  onAccountsChanged: { FlayerAccountsFlow.notifyChanged() })
+    }
+
+    convenience init(preferences: FlayerPreferencesStore, youTube: YouTubeBrowserAccountModel,
+                     defaultBrowser: @escaping @MainActor () -> YtDlpBrowser?,
+                     importBrowser: @escaping @MainActor (YtDlpBrowser) async throws -> BrowserCookieImportReport,
+                     ownSignIn: @escaping @MainActor (LoginPlatform) async -> AccountSignIn,
+                     clearOwnStore: @escaping @MainActor (String) async -> Void) {
+        self.init(preferences: preferences as any BrowserAccountsPreferencesStore,
+                  youTube: youTube,
+                  defaultBrowser: defaultBrowser,
+                  importBrowser: importBrowser,
+                  ownSignIn: ownSignIn,
+                  clearOwnStore: clearOwnStore,
+                  onAccountsChanged: { FlayerAccountsFlow.notifyChanged() })
+    }
+}
+
+public extension FlayerPlatformActions {
+    @discardableResult
+    static func openURL(_ url: URL) -> Bool {
+        NSWorkspace.shared.open(url)
+    }
+
+    static func revealFiles(_ urls: [URL]) {
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    @MainActor
+    static func copyString(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @MainActor
+    static func copyURLs(_ urls: [URL]) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects(urls as [NSURL])
+        NSPasteboard.general.setString(urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n"), forType: .string)
+    }
+
+    @MainActor
+    static func readPasteboardURLsAndText() -> (urls: [URL], text: String) {
+        let urls = (NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        return (urls, text)
+    }
+
+    @MainActor
+    static func copyImageFile(at url: URL) {
+        guard let image = NSImage(contentsOf: url) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+    }
+
+    @MainActor
+    static func clearRecentDocuments() {
+        NSDocumentController.shared.clearRecentDocuments(nil)
+    }
+
+    static var workspaceNotificationCenter: NotificationCenter {
+        NSWorkspace.shared.notificationCenter
+    }
+
+    static func applicationURL(bundleID: String) -> URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
+
+    static func isApplicationRunning(bundleID: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
+    static func launchApplicationInBackground(bundleID: String) async {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.hides = true
+        configuration.addsToRecentItems = false
+        _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+    }
 }

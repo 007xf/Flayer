@@ -1,5 +1,4 @@
 import Foundation
-import AppKit
 
 public enum CommandInteraction: Sendable {
     case settings(FlayerSettingsPane)
@@ -72,7 +71,7 @@ public final class CommandCatalogRuntime {
     public var hasPendingCommands: Bool { !tasks.isEmpty }
     /// Presentation boundary. Backend acceptance can inspect the actual output
     /// files without launching another application or changing the user's focus.
-    public var revealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+    public var revealFiles: ([URL]) -> Void = { FlayerPlatformActions.revealFiles($0) }
     /// Hosts may isolate the writable shader directory from the user's library.
     var shaderFolderOverride: URL?
 
@@ -305,7 +304,7 @@ public final class CommandCatalogRuntime {
                     let file = folder.appendingPathComponent(name)
                     let saved = try await captureServices.snapshot(.init(destination: file, format: format, includeSubtitles: include, renderedDisplay: include))
                     self.systemService?.noteCapture(saved)
-                    if copy, let image = NSImage(contentsOf: saved) { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }
+                    if copy { FlayerPlatformActions.copyImageFile(at: saved) }
                 }
             } else { launch { _ = try await $0.snapshot(.init(includeSubtitles: include, copyToPasteboard: copy)) } }
         default:

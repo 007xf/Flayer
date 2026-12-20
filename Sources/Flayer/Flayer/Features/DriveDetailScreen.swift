@@ -249,7 +249,7 @@ struct DriveDetailScreen: View {
                     stickyTitle: showsSticky ? stickyTitle : nil,
                     play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) { playPinned() } : nil)
                 HomeTopRow(compact: home.layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: home.page, selectPage: home.selectPage,
-                           openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
+                           openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
                     .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
             }
         case .overlay:

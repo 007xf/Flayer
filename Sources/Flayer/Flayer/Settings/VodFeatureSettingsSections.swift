@@ -10,7 +10,7 @@ extension FlayerMetrics {
 struct VodSettingsRowSpec: Identifiable {
     enum Kind: Hashable {
         case vod(VodFeature), local(FlayerLocalFeature)
-        case height, bitrate, pages, interval, notifications, authorization
+        case height, bitrate, pages, interval, notifications, authorization, animeOnlyCharts
         case hlsRules, transfer, displayMode, showOfflineVolumeTitles, autoRefreshOnOpen
         case preferLocalSourceOverRemote, showSourceShelves, onlineEnrichment, offline
 
@@ -18,6 +18,7 @@ struct VodSettingsRowSpec: Identifiable {
             switch self {
             case .vod(let feature): return feature.parent.map(Kind.vod)
             case .local(let feature): return feature.parent.map(Kind.local)
+            case .animeOnlyCharts: return .vod(.homeRankings)
             case .interval, .notifications: return .vod(.seriesSubscriptions)
             case .authorization: return .notifications
             case .hlsRules: return .vod(.hlsEdits)
@@ -45,6 +46,7 @@ struct VodSettingsRowSpec: Identifiable {
             case .vod(let feature): return p.featureOptedIn(feature)
             case .local(let feature): return p.isLocalFeatureOn(feature)
             case .notifications: return notifications
+            case .animeOnlyCharts: return p.vodSupply.options.animeOnlyCharts
             case .showOfflineVolumeTitles: return p.cinema.showOfflineVolumeTitles
             case .autoRefreshOnOpen: return p.cinema.autoRefreshOnOpen
             case .preferLocalSourceOverRemote: return p.cinema.preferLocalSourceOverRemote
@@ -101,7 +103,9 @@ enum VodFeatureSettingsRules {
             .init(.search, .vod(.categoryBrowse), FL("分类浏览"),
                   FL("影视页出现“分类”，可以按源的分类、年份和类型浏览。")),
             .init(.search, .vod(.homeRankings), FL("今日放送与热门"),
-                  FL("影视页搜索前显示 Bangumi 的放送表和热门榜。开启后会连接 Bangumi，不发送你的搜索或观看记录。"), visible: true),
+                  FL("影视页搜索前显示热门电影、电视剧、综艺以及 Bangumi 动画放送表与热门榜。开启后会连接 TMDB 与 Bangumi，不发送你的搜索或观看记录。"), visible: true),
+            .init(.search, .animeOnlyCharts, FL("追番模式（只显示动漫）"),
+                  FL("开启后只在影视页展示 Bangumi 动画今日放送与热门榜；关闭时同时展示热门电影、电视剧、综艺与动漫。"), visible: true),
             .init(.follow, .vod(.seriesSubscriptions), FL("追更"),
                   FL("在影视详情点“追更”后，Flayer 会按检查间隔在后台向你启用的影视源查询新的一集，有更新时显示在首页“剧集更新”。只保存片名、年份和看到第几集。"), visible: true),
             .init(.follow, .interval, FL("检查间隔")),
@@ -638,6 +642,10 @@ struct VodFeatureSettingsLive: View {
                         guard canFollow else { return }
                         try session.vod.discovery.setSystemNotificationsEnabled(on)
                         refreshPermission(request: on)
+                    case .animeOnlyCharts:
+                        var next = store.value
+                        next.vodSupply.options.animeOnlyCharts = on
+                        try store.commitVodSupply(next)
                     case .showOfflineVolumeTitles: store.value.cinema.showOfflineVolumeTitles = on
                     case .autoRefreshOnOpen: store.value.cinema.autoRefreshOnOpen = on
                     case .preferLocalSourceOverRemote: store.value.cinema.preferLocalSourceOverRemote = on

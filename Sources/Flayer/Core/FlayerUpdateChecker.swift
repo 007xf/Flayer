@@ -132,15 +132,6 @@ final class FlayerUpdateChecker {
 
     typealias Transport = @Sendable (URLRequest, Int) async throws -> Response
 
-    static let shared = FlayerUpdateChecker(
-        readSchedule: {
-            let preferences = FlayerPreferencesStore.shared.value
-            return Schedule(automaticEnabled: preferences.appUpdateWeeklyCheck, lastCheck: preferences.appUpdateLastCheck,
-                            lastAnnouncedVersion: preferences.appUpdateLastAnnouncedVersion)
-        },
-        recordCheck: { FlayerPreferencesStore.shared.value.appUpdateLastCheck = $0 },
-        recordAnnouncement: { FlayerPreferencesStore.shared.value.appUpdateLastAnnouncedVersion = $0 })
-
     nonisolated static let endpoint = URL(string: "https://api.github.com/repos/007xf/Flayer/releases/latest")!
     nonisolated static let maximumResponseBytes = 256 * 1024
     nonisolated static let maximumNotesScalars = 1_200
@@ -164,8 +155,8 @@ final class FlayerUpdateChecker {
          recordCheck: @escaping (Date) -> Void,
          recordAnnouncement: @escaping (String) -> Void,
          clock: @escaping () -> Date = { Date() },
-         isUITest: @escaping () -> Bool = { FlayerUITestEnvironment.requested },
-         isSnapshot: @escaping () -> Bool = { FlayerSnapshotMode.isActive },
+         isUITest: @escaping () -> Bool = { false },
+         isSnapshot: @escaping () -> Bool = { false },
          transport: @escaping Transport = { try await FlayerUpdateChecker.githubTransport($0, maximumBytes: $1) }) {
         self.runningVersion = runningVersion.flatMap(FlayerReleaseVersion.init)
         self.readSchedule = readSchedule

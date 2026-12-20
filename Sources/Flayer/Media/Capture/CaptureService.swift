@@ -41,7 +41,6 @@ import CoreMedia
 import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
-import AppKit
 import Combine
 
 // MARK: - Errors

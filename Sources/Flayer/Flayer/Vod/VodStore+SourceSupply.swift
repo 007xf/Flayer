@@ -360,7 +360,7 @@ extension VodStore {
                     if byFollowLabel { return followPosition(n, in: title, on: key) == nil }
                     return !line.episodes.contains { $0.number == n }
                 }) == true { reason = .missingEpisode }
-                else if result?.playable == false {
+                else if result?.canAttemptPlayback == false {
                     switch result?.failure { case .timeout: reason = .timeout; case .notVideo: reason = .notVideo; default: reason = .unreachable }
                 } else if options.minimumHeight > 0 && (result?.resolutionHeight ?? 0) < options.minimumHeight { reason = result?.resolutionHeight == nil ? .qualityUnknown : .lowResolution }
                 else if options.minimumBitrate > 0 && (result?.bandwidthBitsPerSecond ?? 0) < options.minimumBitrate { reason = result?.bandwidthBitsPerSecond == nil ? .qualityUnknown : .lowBitrate }
@@ -391,7 +391,7 @@ extension VodStore {
             let p = key.flatMap { probes[$0] }
             return .init(sourceID:id, line:key, eligible:rank != nil, reason:reason, rank:rank, rankScorePercent:rank.map { 100.0*Double(ordered.count+1-$0)/Double(ordered.count) } ?? 0, healthPercent:health[id] ?? 50,
                          resolutionHeight:p?.resolutionHeight, bitrate:p?.bandwidthBitsPerSecond, episodeCount:p?.episodeCount ?? key.flatMap { counts[$0] } ?? 0,
-                         fluencyBand:p?.fluency?.rawValue)
+                         fluencyBand:p?.fluency?.rawValue, requiresPlaybackVerification:p?.requiresPlaybackVerification == true)
         }
         return ordered.enumerated().map { pos, k in
             let reason: VodLineReason

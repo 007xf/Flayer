@@ -100,6 +100,8 @@ public struct VodSupplyOptions: Equatable, Codable, Sendable {
     public var importEnabled = false, subscriptionsEnabled = false, healthEnabled = false
     public var variantSearch = false, hideAdult = true, browsingEnabled = false, explanationsEnabled = false
     public var streamSearchResults = false
+    /// When true (追番模式), home charts show Bangumi anime shelves only; when false, movies, TV dramas, variety, and anime are all shown.
+    public var animeOnlyCharts = false
     public var maxPages = 8
     public var minimumHeight = 0, minimumBitrate = 0
     public init() {}
@@ -111,6 +113,7 @@ public struct VodSupplyOptions: Equatable, Codable, Sendable {
         healthEnabled = flag(.healthEnabled,false); variantSearch = flag(.variantSearch,false)
         hideAdult = flag(.hideAdult,true); browsingEnabled = flag(.browsingEnabled,false)
         explanationsEnabled = flag(.explanationsEnabled,false); streamSearchResults = flag(.streamSearchResults,false)
+        animeOnlyCharts = flag(.animeOnlyCharts,false)
         maxPages = min(20,max(1,(try? c.decode(Int.self,forKey:.maxPages)) ?? 8))
         minimumHeight = min(16_384,max(0,(try? c.decode(Int.self,forKey:.minimumHeight)) ?? 0))
         minimumBitrate = min(1_000_000_000,max(0,(try? c.decode(Int.self,forKey:.minimumBitrate)) ?? 0))
@@ -140,4 +143,24 @@ public struct VodLineDecision: Equatable, Sendable {
     public let resolutionHeight, bitrate: Int?
     public let episodeCount: Int
     public let fluencyBand: Int?
+    /// Declared AES-128 HLS candidate awaiting player verification (not a confirmed probe pass).
+    public let requiresPlaybackVerification: Bool
+
+    public init(sourceID: UUID, line: VodLineSelection?, eligible: Bool, reason: VodLineReason,
+                rank: Int?, rankScorePercent: Double, healthPercent: Int,
+                resolutionHeight: Int?, bitrate: Int?, episodeCount: Int, fluencyBand: Int?,
+                requiresPlaybackVerification: Bool = false) {
+        self.sourceID = sourceID
+        self.line = line
+        self.eligible = eligible
+        self.reason = reason
+        self.rank = rank
+        self.rankScorePercent = rankScorePercent
+        self.healthPercent = healthPercent
+        self.resolutionHeight = resolutionHeight
+        self.bitrate = bitrate
+        self.episodeCount = episodeCount
+        self.fluencyBand = fluencyBand
+        self.requiresPlaybackVerification = requiresPlaybackVerification
+    }
 }

@@ -751,11 +751,20 @@ enum MediaTitleParserAudio061 {
         }
     }
 
+    private static let normaliseReplacementMap: [Character: Character] = [
+        "【": "[", "】": "]", "〔": "[", "〕": "]", "「": " ", "」": " ", "『": " ", "』": " ",  // l10n-ignore: file name vocabulary, matched against names, never shown
+        "《": " ", "》": " ", "–": "-", "—": "-", "―": "-", "‐": "-", "\u{3000}": " "  // l10n-ignore: file name vocabulary, matched against names, never shown
+    ]
+
     private static func normalise(_ input: String) -> String {
-        var chars = Array(input)
+        if isAllASCII(input) {
+            return input.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let chars = Array(input)
         // Full-width ！？，：；: after a Latin word they are ASCII plus a space, between CJK characters the
         // full-width mark survives (it is shown in the title, but never part of a match key).
         var staged: [Character] = []
+        staged.reserveCapacity(chars.count)
         var index = 0
         while index < chars.count {
             let c = chars[index]
@@ -776,20 +785,18 @@ enum MediaTitleParserAudio061 {
             }
             index += 1
         }
-        chars = staged
-        var text = String(chars).precomposedStringWithCompatibilityMapping
-        for (from, to) in [("【", "["), ("】", "]"), ("〔", "["), ("〕", "]"), ("「", " "), ("」", " "), ("『", " "), ("』", " "),  // l10n-ignore: file name vocabulary, matched against names, never shown
-                           ("《", " "), ("》", " "), ("–", "-"), ("—", "-"), ("―", "-"), ("‐", "-"), ("\u{3000}", " ")] {  // l10n-ignore: file name vocabulary, matched against names, never shown
-            text = text.replacingOccurrences(of: from, with: to)
-        }
+        let folded = String(staged).precomposedStringWithCompatibilityMapping
+        let text = String(folded.map { normaliseReplacementMap[$0] ?? $0 })
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func restorePlaceholders(_ text: String) -> String {
-        String(text.map { cjkRestore[$0] ?? $0 })
+        guard !isAllASCII(text) else { return text }
+        return String(text.map { cjkRestore[$0] ?? $0 })
     }
 
     private static func protectDates(_ text: String) -> String {
+        guard text.utf8.contains(where: { $0 == 0x2D || $0 == 0x2E }), mayContainRegexDigit(text) else { return text }
         let range = NSRange(text.startIndex..., in: text)
         return dateRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1-$2-$3")
     }
@@ -915,6 +922,7 @@ enum MediaTitleParserAudio061 {
     private static let strongTags: Set<String> = [
         "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "bdmv", "web-dl", "webdl", "webrip", "web-rip", "hdtv", "pdtv", "tvrip",
         "dvdrip", "dvdscr", "hdrip", "hdcam", "camrip", "remux", "uhd", "fhd", "hevc", "avc", "xvid", "divx", "av1", "vc1", "vc-1",
+        "h264", "h265", "x264", "x265",
         "10bit", "8bit", "10-bit", "hi10p", "hi10", "hdr10", "hdr10+", "hdr10plus", "dovi", "hlg", "eac3", "ac3", "dts", "dts-hd", "dtshd",
         "dts-x", "truehd", "flac", "aac", "opus", "lpcm", "atmos", "hevc-10bit"
     ]
@@ -929,8 +937,8 @@ enum MediaTitleParserAudio061 {
     ]
 
     private static func isCJKTag(_ token: String) -> Bool {
+        guard let firstByte = token.utf8.first, firstByte >= 0x80 else { return false }
         var rest = Substring(token)
-        guard !rest.isEmpty else { return false }
         outer: while !rest.isEmpty {
             for tag in cjkTags where rest.hasPrefix(tag) {
                 rest = rest.dropFirst(tag.count)
@@ -941,25 +949,28 @@ enum MediaTitleParserAudio061 {
         return true
     }
 
+    private static let codecTags: Set<String> = ["h264", "h265", "x264", "x265", "hevc", "10bit", "8bit"]
+
     private static func noiseLevel(_ token: String) -> NoiseLevel {
         let lower = token.lowercased()
         if lower.isEmpty { return .none }
         if strongTags.contains(lower) { return .strong }
         if isCJKTag(token) { return .strong }
-        if resolutionRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
-        if codecRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
-        if audioRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .strong }
-        if crcRegex.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)) != nil { return .strong }
+        if mayContainRegexDigit(lower), matchesRegex(resolutionRegex, in: lower) { return .strong }
+        if isCodecTagWithTrailingNewline(lower) { return .strong }
+        if mayStartAudioTag(lower), matchesRegex(audioRegex, in: lower) { return .strong }
+        if isCRCChecksum(token) { return .strong }
         if weakTags.contains(lower) { return .weak }
-        if channelRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil { return .weak }
+        if isAudioChannelLayout(lower) { return .weak }
         if ultraWeakTags.contains(lower) { return .ultraWeak }
         // "x264-GRP", "HEVC-10bit", "5.1-GRP": a tag with a release group or flavour glued on.
         if let hyphen = lower.firstIndex(of: "-"), hyphen != lower.startIndex {
             let head = String(lower[..<hyphen])
-            if strongTags.contains(head) || codecRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
-                || audioRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
-                || resolutionRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil
-                || channelRegex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) != nil { return .strong }
+            if strongTags.contains(head)
+                || isCodecTagWithTrailingNewline(head)
+                || (mayStartAudioTag(head) && matchesRegex(audioRegex, in: head))
+                || (mayContainRegexDigit(head) && matchesRegex(resolutionRegex, in: head))
+                || isAudioChannelLayout(head) { return .strong }
         }
         return .none
     }
@@ -1048,7 +1059,7 @@ enum MediaTitleParserAudio061 {
 
         if token.bracket == nil, lower == "-" {
             // "Title - 05": anime style episode number.
-            if let next, nextIsPlain, next.text.range(of: #"^\d{1,4}(v\d)?$"#, options: .regularExpression) != nil,
+            if let next, nextIsPlain, mayContainRegexDigit(next.text), matchesRegex(dashEpisodeNumberRegex, in: next.text),
                let value = Int(next.text.prefix { $0.isNumber }),
                // A year-shaped number is not an episode number, whether or not it is a plausible release year.
                bareYear(String(next.text.prefix { $0.isNumber }), maxYear: 2099) == nil {
@@ -1199,7 +1210,7 @@ enum MediaTitleParserAudio061 {
             let glued = group(m, 2, lower).flatMap(Int.init)
             var value = glued
             var consumed = 1
-            if value == nil, let next, nextIsPlain, next.text.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil,
+            if value == nil, let next, nextIsPlain, mayContainRegexDigit(next.text), matchesRegex(oneToThreeDigitsRegex, in: next.text),
                ["ova", "oad", "ovas"].contains(rawTag) {
                 value = Int(next.text)
                 consumed = 2
@@ -1224,13 +1235,13 @@ enum MediaTitleParserAudio061 {
         if let m = partGluedRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)), let part = group(m, 2, lower).flatMap(Int.init) {
             return Marker(consumed: 1) { work in work.result.part = part }
         }
-        if token.bracket == nil, ["part", "pt"].contains(lower), let next, nextIsPlain, next.text.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil,
+        if token.bracket == nil, ["part", "pt"].contains(lower), let next, nextIsPlain, mayContainRegexDigit(next.text), matchesRegex(oneOrTwoDigitsRegex, in: next.text),
            let part = Int(next.text) {
             return Marker(consumed: 2) { work in work.result.part = part }
         }
         if token.bracket == "[", hasGroup, !titleEmpty,
            (i + 1 >= tokens.count || tokens[i + 1].group != token.group), (i == 0 || tokens[i - 1].group != token.group) {
-            if text.range(of: #"^\d{1,3}(v\d)?$"#, options: .regularExpression) != nil, let value = Int(text.prefix { $0.isNumber }) {
+            if mayContainRegexDigit(text), matchesRegex(bracketAudioEpisodeRegex, in: text), let value = Int(text.prefix { $0.isNumber }) {
                 return Marker(consumed: 1) { work in
                     if work.result.episode == nil { work.result.episode = value; work.viaDash = true }
                 }
@@ -1268,7 +1279,8 @@ enum MediaTitleParserAudio061 {
                     work.result.specialTag = work.result.specialTag ?? "总集篇"  // l10n-ignore: file name vocabulary, matched against names
                 }
             }
-            if text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+            if text.utf8.count >= 10, let first = text.utf8.first, mayBeRegexDigit(first), text.utf8.contains(0x2D),
+               matchesRegex(isoDateRegex, in: text) {
                 return Marker(consumed: 1, episodic: false) { work in work.result.airDate = text }
             }
             if ["director's", "directors"].contains(lower), let next, next.text.lowercased() == "cut" {
@@ -1357,11 +1369,19 @@ enum MediaTitleParserAudio061 {
 
     // MARK: Context from parent folders
 
+    private static let unusableGenericStems: Set<String> = [
+        "video", "movie", "film", "main", "index", "untitled", "output", "clip", "file"
+    ]
+
     private static func isUnusableStem(_ stem: String) -> Bool {
         let lower = stem.lowercased()
         if lower.count >= 8, lower.allSatisfy({ $0.isHexDigit }), lower.contains(where: { $0.isNumber }), lower.contains(where: { $0.isLetter }) { return true }
-        if lower.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#, options: .regularExpression) != nil { return true }
-        return lower.range(of: #"^(video|movie|film|main|index|untitled|output|clip|file)$"#, options: .regularExpression) != nil
+        let stripped = stripSingleTrailingNewline(lower)
+        if stripped.utf8.count == 36, stripped.utf8.contains(0x2D), matchesRegex(uuidStemRegex, in: lower) { return true }
+        if stripped.utf8.count == lower.utf8.count {
+            return unusableGenericStems.contains(lower)
+        }
+        return unusableGenericStems.contains(String(stripped))
     }
 
     private static func applyContext(to result: inout ParsedMediaTitle, leafName: String, parents: [String], maxYear: Int) {
@@ -1430,12 +1450,79 @@ enum MediaTitleParserAudio061 {
         }
     }
 
-    // MARK: Regular expressions
+    // MARK: Regular expressions & fast UTF-8 pre-guards
+
+    private static func isAllASCII(_ text: String) -> Bool {
+        text.utf8.allSatisfy { $0 < 0x80 }
+    }
+
+    private static func mayBeRegexDigit(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39) || byte >= 0x80
+    }
+
+    private static func mayContainRegexDigit(_ text: String) -> Bool {
+        text.utf8.contains { ($0 >= 0x30 && $0 <= 0x39) || $0 >= 0x80 }
+    }
+
+    private static func mayStartAudioTag(_ lower: String) -> Bool {
+        guard let b0 = lower.utf8.first else { return false }
+        return b0 == 0x61 || b0 == 0x64 || b0 == 0x65 || b0 == 0x66
+    }
+
+    private static func stripSingleTrailingNewlineIfPresent(_ text: String) -> Substring? {
+        guard let lastByte = text.utf8.last,
+              (lastByte >= 0x0A && lastByte <= 0x0D) || lastByte >= 0x80 else {
+            return nil
+        }
+        return text.last?.isNewline == true ? text.dropLast() : nil
+    }
+
+    private static func stripSingleTrailingNewline(_ text: String) -> Substring {
+        stripSingleTrailingNewlineIfPresent(text) ?? text[...]
+    }
+
+    private static func isCodecTagWithTrailingNewline(_ lower: String) -> Bool {
+        guard let stripped = stripSingleTrailingNewlineIfPresent(lower) else { return false }
+        return codecTags.contains(String(stripped))
+    }
+
+    private static func isCRCChecksum(_ text: String) -> Bool {
+        let bytes = stripSingleTrailingNewline(text).utf8
+        guard bytes.count == 8 else { return false }
+        var hasDigit = false
+        var hasUpperHex = false
+        for b in bytes {
+            if b >= 0x30 && b <= 0x39 { hasDigit = true }
+            else if b >= 0x41 && b <= 0x46 { hasUpperHex = true }
+            else { return false }
+        }
+        return hasDigit && hasUpperHex
+    }
+
+    private static func isAudioChannelLayout(_ text: String) -> Bool {
+        var it = stripSingleTrailingNewline(text).utf8.makeIterator()
+        guard let b0 = it.next(), b0 >= 0x31 && b0 <= 0x39,
+              let b1 = it.next(), b1 == 0x2E,
+              let b2 = it.next(), b2 == 0x30 || b2 == 0x31,
+              it.next() == nil else { return false }
+        return true
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
 
     private static func rx(_ pattern: String, _ options: NSRegularExpression.Options = [.caseInsensitive]) -> NSRegularExpression {
         // swiftlint:disable:next force_try
         try! NSRegularExpression(pattern: pattern, options: options)
     }
+
+    private static let oneOrTwoDigitsRegex = rx(#"^\d{1,2}$"#, [])
+    private static let oneToThreeDigitsRegex = rx(#"^\d{1,3}$"#, [])
+    private static let bracketAudioEpisodeRegex = rx(#"^\d{1,3}(v\d)?$"#, [])
+    private static let dashEpisodeNumberRegex = rx(#"^\d{1,4}(v\d)?$"#, [])
+    private static let isoDateRegex = rx(#"^\d{4}-\d{2}-\d{2}$"#, [])
+    private static let uuidStemRegex = rx(#"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#, [])
 
     private static let idRegex = rx(#"[\[\{\(]\s*(tmdbid|tmdb|imdbid|imdb|tvdbid|tvdb|tvmaze|bangumi|bgm)\s*[-=:]\s*(tt\d+|\d+)\s*[\]\}\)]"#)
     private static let extraSuffixRegex = rx(#"(?:-(?:trailer|sample|featurette|behindthescenes|deleted|deletedscene|interview|scene|short)|\.(?:trailer|sample))\s*$"#)
@@ -1456,10 +1543,7 @@ enum MediaTitleParserAudio061 {
     private static let chineseFractionalEpisodeRegex = rx(#"^第(\d{1,3})\.([1-9]\d?)[集话話期回]$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseSpecialKeywords: Set<String> = ["特别篇", "特別篇", "总集篇", "總集篇", "番外", "番外篇", "特典"]  // l10n-ignore: file name vocabulary, matched against names, never shown
     private static let chineseSpecialGroupRegex = rx(#"^(特别篇|特別篇|总集篇|總集篇|番外篇|番外|特典)(\d{1,3})?$"#)  // l10n-ignore: file name vocabulary, matched against names, never shown
-    private static let codecRegex = rx(#"^(?:[hx]26[45]|hevc|10bit|8bit)$"#)
     private static let audioRegex = rx(#"^(?:ddp?|dd\+|aac|ac3|eac3|dts|flac)\d?(?:\.\d)?$"#)
-    private static let channelRegex = rx(#"^[1-9]\.[01]$"#)
-    private static let crcRegex = rx(#"^(?=.*[A-F])(?=.*\d)[0-9A-F]{8}$"#, [])
     private static let seasonEpisodeRegex = rx(#"^s(\d{1,2})e(\d{1,4})((?:-?e?\d{1,4})*+)$"#)
     private static let seasonOnlyRegex = rx(#"^(?:s|season)(\d{1,2})$"#)
     private static let seasonRangeRegex = rx(#"^s(\d{1,2})-s?(\d{1,2})$"#)

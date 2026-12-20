@@ -149,6 +149,22 @@ struct VodPlaylistParserTests {
         ])
     }
 
+    @Test func additionalMediaFormatsAndExplicitHLSHintsExcludeWebAndImageDisguises() throws {
+        let host = "https://media.example.invalid"
+        let accepted = ["/media.m3u", "/movie.mov", "/movie.WEBM", "/movie.m4v",
+                        "/hls/stream", "/stream?format=m3u8", "/stream?type=HLS"]
+        let rejected = ["/watch", "/not-hls/123", "/watch?ad=hls", "/play?url=/file.m3u8",
+                        "/cover.jpg?format=hls", "/embed.php?format=hls", "/file%5cname.m3u8",
+                        "/play?format=hls" + String(repeating: "&k=v", count: 20)]
+        let input = (accepted + rejected).map { host + $0 }.joined(separator: "#")
+        let lines = VodPlaylistParser.parse(playFrom: "archive", playURL: input)
+        #expect(lines.first?.episodes.map(\.streamURL.absoluteString) == accepted.map { host + $0 })
+        let image = try #require(URL(string: host + "/cover.png"))
+        #expect(!VodPlaylistParser.isDirectlyPlayable(image, lineName: "hls_m3u8"))
+        let login = try #require(URL(string: "https://user@media.example.invalid/hls/stream"))
+        #expect(!VodPlaylistParser.isDirectlyPlayable(login))
+    }
+
     @Test func htmlOverviewIsStrippedToPlainText() {
         let raw = "<p>故事发生在<strong>雾港</strong>&nbsp;&amp;&nbsp;星环。</p><br /><p>&#39;第1章&#39; &lt;开始&gt;&#x2014;完。</p>"
         let plain = VodPlaylistParser.stripHTML(raw)

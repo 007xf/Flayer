@@ -60,7 +60,7 @@ public struct VodOffer: Equatable, Hashable, Sendable, Identifiable {
             actors: item.actors,
             director: item.director,
             lines: lines,
-            detailLoaded: item.hasPlayList
+            detailLoaded: !lines.isEmpty
         )
     }
 }
@@ -159,7 +159,7 @@ public struct VodNormalizedTitle: Equatable, Hashable, Sendable {
         pattern: #"\s*[\(（\[【]\s*(?:19|20)\d{2}\s*[\)）\]】]\s*$"#  // l10n-ignore: year delimiter pattern
     )
     private static let chineseSeasonRegex = try! NSRegularExpression(
-        pattern: #"第\s*([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*季"#  // l10n-ignore: season pattern
+        pattern: #"第\s*([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*(?:季|期(?=$|[\s._:\-–—/\)\]）】]))"#  // l10n-ignore: season pattern
     )
     private static let englishSeasonWordRegex = try! NSRegularExpression(
         pattern: #"(?:^|[\s._:\-–—\(\[（【]|(?<=[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]))(?:season|series)[\s._\-]*0*([0-9]{1,2})(?=$|[\s._:\-–—/\)\]）】])"#,  // l10n-ignore: season pattern
@@ -352,6 +352,7 @@ public struct VodCatalog: Sendable {
             let budget = rawBudget.isFinite ? min(600,max(0.1,rawBudget)) : perSourceTimeout
             let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(budget))
             var result = VodCMSPage(page: targetPage, pageCount: targetPage, limit: 20, total: 0, items: [])
+            var furthestPage = targetPage
             // Primary results retain source order. Fallback (never an extra request for a hit) lets a one-script index match.
             for variant in variants {
                 try Task.checkCancellation()
@@ -360,11 +361,11 @@ public struct VodCatalog: Sendable {
                 guard seconds > 0 else { throw VodClientError.timeout }
                 result = try await client.search(source: source, query: variant, page: targetPage, timeout: seconds)
                 result.isVariantMatch = variant != trimmed
-                let rawHit = !result.items.isEmpty
+                furthestPage = max(furthestPage, result.pageCount)
                 result.applyFilter(hideAdult: options.hideAdult, knownHidden:knownHidden(for:source))
-                if rawHit || result.hasMore { break }
+                if !result.items.isEmpty { break }
             }
-            result.pageCount = min(result.pageCount, min(options.maxPages, source.maximumSearchPages ?? 20))
+            result.pageCount = min(furthestPage, min(options.maxPages, source.maximumSearchPages ?? 20))
             return result
         }
         let results: [UUID: Result<VodCMSPage, FetchFailure>]

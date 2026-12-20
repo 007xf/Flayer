@@ -1,5 +1,6 @@
-import AppKit
 import Combine
+import CoreGraphics
+import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -402,7 +403,7 @@ public enum PlaybackRecordingState: Equatable, Sendable {
         guard width * columns * height * rows <= 48_000_000 else { throw failure(FL("联系表像素总量超过 4800 万")) }
         guard let context = CGContext(data: nil, width: width * columns, height: height * rows, bitsPerComponent: 8, bytesPerRow: 0,
                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw failure(FL("联系表内存不足")) }
-        context.setFillColor(NSColor.black.cgColor); context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1); context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
         for (index, image) in images.enumerated() { context.draw(image, in: CGRect(x: (index % columns) * width, y: (rows - 1 - index / columns) * height, width: image.width, height: image.height)) }
         guard let output = context.makeImage() else { throw failure(FL("联系表合成失败")) }; return output
     }

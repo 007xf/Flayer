@@ -4,8 +4,6 @@ import UniformTypeIdentifiers
 // MARK: - Settings window (native AppKit)
 //
 // Preferences window with the classic option groups as tabs.
-// Part of the pure-AppKit UI variant (the SwiftUI variant lives in
-// Sources/Flayer/UISwiftUI and is excluded from the SwiftPM build).
 
 @MainActor
 final class SettingsWindowController: NSWindowController {

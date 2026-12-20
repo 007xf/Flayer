@@ -42,6 +42,10 @@ struct VodDetailData: Equatable {
     var panSouRevision = 0
     /// The corner button's change (add or remove) is under way.
     var cinemaIsBusy = false
+    /// True while searching other enabled sources for additional offers of this title.
+    var isFindingMoreSources = false
+    /// Number of enabled sources not yet represented on `title.offers`.
+    var otherEnabledSourceCount = 0
 }
 
 enum VodDetailKind: Equatable {
@@ -263,7 +267,18 @@ enum VodDetailRules {
         guard !data.isLoadingDetail, !data.isProbing else { return false }
         let all = allSelections(data.title)
         if all.isEmpty { return true }
-        return all.allSatisfy { data.probes[$0]?.playable == false }
+        return all.allSatisfy { data.probes[$0]?.canAttemptPlayback == false }
+    }
+
+    /// True when the title actually has parsed stream lines, but every line failed pre-probing:
+    /// offers explicit "Try playing anyway" and "Re-probe" recovery instead of dead-locking playback.
+    static func canFallbackPlay(_ data: VodDetailData) -> Bool {
+        hasNoPlayableLine(data) && !allSelections(data.title).isEmpty
+    }
+
+    /// True when the user has additional enabled sources not yet attached to this title.
+    static func canFindMoreSources(_ data: VodDetailData) -> Bool {
+        !data.isLoadingDetail && data.otherEnabledSourceCount > 0
     }
 
     /// The chosen line carries the episode (0: the film).
@@ -317,11 +332,11 @@ enum VodDetailRules {
     /// choose (before any result, the first line), and only a title whose lists have not arrived yet (nothing to play from) waits.
     static func isPlayable(episode: Int, _ data: VodDetailData) -> Bool {
         if hasNoPlayableLine(data) { return false }
-        if let chosen = data.chosen, data.probes[chosen]?.playable != false, chosenLineHas(episode, data) { return true }
+        if let chosen = data.chosen, data.probes[chosen]?.canAttemptPlayback != false, chosenLineHas(episode, data) { return true }
         // No line is chosen yet: while the lines are measured any line that carries the episode will do (as `chosenLine` picks the first).
         guard !data.isLoadingDetail else { return false }
         return allSelections(data.title).contains { selection in
-            guard data.probes[selection]?.playable != false, let found = resolve(selection, in: data.title) else { return false }
+            guard data.probes[selection]?.canAttemptPlayback != false, let found = resolve(selection, in: data.title) else { return false }
             return episode <= 0 ? !found.line.episodes.isEmpty : found.line.episodes.contains { $0.number == episode }
         }
     }
@@ -406,6 +421,22 @@ enum VodDetailRules {
             let complete = line.episodes.count >= total
             let text = total > 1 ? episodesText(count: line.episodes.count, complete: complete) : ""
             return (text, .idle, text, total > 1 && !complete ? [text] : [])
+        }
+        if result.requiresPlaybackVerification {
+            var parts: [String] = []
+            if let quality = quality(height: result.resolutionHeight) { parts.append(quality) }
+            let pending = FL("待播放验证")
+            parts.append(pending)
+            let count = result.episodeCount > 0 ? result.episodeCount : line.episodes.count
+            let incomplete = total > 1 && count < total
+            var warnings: [String] = [pending]
+            if total > 1 {
+                let counted = episodesText(count: count, complete: !incomplete)
+                parts.append(counted)
+                if incomplete { warnings.append(counted) }
+            }
+            let text = parts.joined(separator: " · ")
+            return (text, .warning, FL("加密流，需实际播放确认"), warnings)
         }
         guard result.playable else {
             return (FL("打不开"), .failed, failureReason(result.failure), [])

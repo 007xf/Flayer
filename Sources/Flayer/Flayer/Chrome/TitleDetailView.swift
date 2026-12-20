@@ -206,7 +206,7 @@ struct TitleDetailScreen: View {
                 if let request = continueReq { TitleDetailOfflinePlay.play(request, model: model, session: session) }
             } : nil)
         return HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
-                          openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
+                          openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
     }
 

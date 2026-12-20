@@ -24,7 +24,7 @@ struct CinemaPageView: View {
                 ZStack(alignment: .top) {
                     CinemaPageLive(session: session, layout: layout, scrolled: { if scrolled.value != $0 { scrolled.value = $0 } })
                     HomeTopRow(compact: layout.compactTopRow, scrolled: scrolled.value || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
-                               openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
+                               openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
                         .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolled.value)
                 }
                 .opacity(showingDetail ? 0 : 1)
@@ -434,6 +434,9 @@ struct CinemaPageBody: View {
             HStack(spacing: FlayerSpace.sm) {
                 if showsSummary {
                     Text(data.summary.text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                    if data.showsScanIndicator, let session, session.hasCinemaLoaded {
+                        CinemaScanProgressText(cinema: session.cinema)
+                    }
                     if case .filtered = data.summary {
                         FlayerPillButton(title: FL("重置筛选"), style: .ghost, size: .compact) { actions.resetFilters() }
                             .fixedSize().cinemaMeasure("reset", report: headerMeasurement)
@@ -532,10 +535,7 @@ struct CinemaPageBody: View {
         Group {
             if data.showsScanIndicator {
                 HStack(spacing: compact ? FlayerSpace.xs : FlayerSpace.sm) {
-                    ProgressView().controlSize(.small).frame(width: FlayerSpace.lg)
-                        .help(scanTitle)
-                        .accessibilityLabel(scanTitle)
-                        .accessibilityAddTraits(.updatesFrequently)
+                    CinemaScanSpinner(cinema: session?.hasCinemaLoaded == true ? session?.cinema : nil, fallbackLabel: scanTitle)
                     if compact {
                         FlayerIconButton(symbol: "stop.circle", label: FL("停止扫描"), size: FlayerMetrics.rowButton) { actions.stopScan() }
                     } else {
@@ -788,6 +788,87 @@ struct CinemaPageBody: View {
     }
 }
 
+// MARK: - Scan progress indicators
+
+/// CoreAnimation-rotated ring replacing AppKit's `NSProgressIndicator` (`ProgressView`), which triggers continuous
+/// 60 Hz `NSHostingView.layout()` invalidation inside `ScrollView` on macOS. Observes `cinema.scanProgress` in
+/// isolation so progress ticks never re-evaluate `CinemaPageBody` or diff the catalog.
+private struct CinemaScanSpinner: View {
+    let cinema: CinemaService?
+    let fallbackLabel: String
+
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerSnapshot) private var snapshot
+    @StateObject private var rotating = FlayerLocal(false)
+
+    private var animates: Bool { !reduceMotion && snapshot == nil }
+
+    private var label: String {
+        guard let cinema else { return fallbackLabel }
+        let totals = cinema.scanProgress.values.reduce(into: (folders: 0, videos: 0)) { acc, item in
+            acc.folders += item.foldersScanned
+            acc.videos += item.videosFound
+        }
+        guard totals.folders > 0 || totals.videos > 0 else { return fallbackLabel }
+        return FL("正在扫描（已查 \(totals.folders) 目录 · \(totals.videos) 影片）")
+    }
+
+    var body: some View {
+        let spoken = label
+        ZStack {
+            Circle()
+                .stroke(FlayerPalette.textSecondary.opacity(0.24), lineWidth: FlayerMetrics.vodBusySpinnerLine)
+            Circle()
+                .trim(from: 0, to: FlayerMetrics.vodBusySpinnerArc)
+                .stroke(FlayerPalette.textSecondary, style: StrokeStyle(lineWidth: FlayerMetrics.vodBusySpinnerLine, lineCap: .round))
+                .rotationEffect(.degrees(rotating.value ? 270 : -90))
+        }
+        .frame(width: FlayerMetrics.vodBusySpinnerSize, height: FlayerMetrics.vodBusySpinnerSize)
+        .frame(width: FlayerSpace.lg, height: FlayerSpace.lg)
+        .help(spoken)
+        .accessibilityLabel(spoken)
+        .accessibilityAddTraits(.updatesFrequently)
+        .onAppear {
+            guard animates, !rotating.value else { return }
+            withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                rotating.value = true
+            }
+        }
+        .onChange(of: animates) { _, now in
+            if now {
+                rotating.value = false
+                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                    rotating.value = true
+                }
+            } else {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { rotating.value = false }
+            }
+        }
+    }
+}
+
+/// Isolated summary suffix showing live folder/video counts during an active Cinema scan without invalidating the
+/// parent page body or shelf views.
+private struct CinemaScanProgressText: View {
+    let cinema: CinemaService
+
+    var body: some View {
+        let totals = cinema.scanProgress.values.reduce(into: (folders: 0, videos: 0)) { acc, item in
+            acc.folders += item.foldersScanned
+            acc.videos += item.videosFound
+        }
+        if totals.folders > 0 || totals.videos > 0 {
+            Text(FL("已扫 \(totals.folders) 目录 · \(totals.videos) 影片"))
+                .flayerFont(.cardCaption)
+                .foregroundStyle(FlayerPalette.textTertiary)
+                .lineLimit(1)
+                .monospacedDigit()
+        }
+    }
+}
+
 // MARK: - A menu in the form of a pill
 
 /// A capsule that opens a menu: the drive browser's 添加… in the cinema's header. The label is what a screen reader says; `value` is
@@ -808,14 +889,21 @@ struct CinemaMenuPill<Content: View>: View {
             HStack(spacing: FlayerMetrics.capsuleGap) {
                 Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.capsuleGlyph, weight: .semibold)).accessibilityHidden(true)
                 if isRegular { Text(title).flayerFont(.cardTitle).lineLimit(1) } else { Text(title).flayerFont(.cardCaption, emphasized: true).lineLimit(1) }
+                if isRegular {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.flayerGlyph(FlayerMetrics.popupChevron, weight: .semibold))
+                        .foregroundStyle(FlayerPalette.textTertiary)
+                        .accessibilityHidden(true)
+                }
             }
             .foregroundStyle(FlayerPalette.textPrimary)
+            .padding(.horizontal, isRegular ? FlayerMetrics.capsulePadding : FlayerMetrics.chipPadding)
+            .frame(minHeight: isRegular ? FlayerMetrics.capsuleHeight : FlayerMetrics.chipHeight)
+            .background(Capsule().fill(FlayerPalette.selectedFill))
+            .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton).menuIndicator(isRegular ? .visible : .hidden)
-        .padding(.horizontal, isRegular ? FlayerMetrics.capsulePadding : FlayerMetrics.chipPadding)
-        .frame(minHeight: isRegular ? FlayerMetrics.capsuleHeight : FlayerMetrics.chipHeight)
-        .background(Capsule().fill(FlayerPalette.selectedFill))
-        .contentShape(Capsule())
+        .menuStyle(.button).menuIndicator(.hidden)
+        .buttonStyle(FlayerPressStyle(focusShape: .capsule)).focusEffectDisabled()
         .fixedSize()
         .help(label)
         .accessibilityLabel(label)

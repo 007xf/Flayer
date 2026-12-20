@@ -25,6 +25,34 @@ struct CinemaSourceScanSummary: Equatable, Sendable {
     let lastError: String?
 }
 
+/// FlayerPreferencesStore observes its entire value; compare only inputs consumed by Cinema.
+private struct CinemaPreferenceInputs {
+    let persistHistory: Bool
+    let onlinePosterMatching: Bool
+    let vodEnabled: Bool
+    let cinema: CinemaPreferences
+
+    init(_ value: FlayerPreferences) {
+        persistHistory = value.persistHistory
+        onlinePosterMatching = value.onlinePosterMatching
+        vodEnabled = value.vodEnabled
+        cinema = value.cinema
+    }
+
+    func artworkPolicyChanged(from old: Self) -> Bool {
+        persistHistory != old.persistHistory || onlinePosterMatching != old.onlinePosterMatching
+            || cinema.onlineEnrichment != old.cinema.onlineEnrichment
+    }
+
+    func snapshotChanged(from old: Self) -> Bool {
+        // Cache invalidation drops artwork's title registrations; a refresh reinstalls them.
+        artworkPolicyChanged(from: old) || vodEnabled != old.vodEnabled
+            || cinema.showOfflineVolumeTitles != old.cinema.showOfflineVolumeTitles
+            || cinema.showSourceShelves != old.cinema.showSourceShelves
+            || cinema.preferLocalSourceOverRemote != old.cinema.preferLocalSourceOverRemote
+    }
+}
+
 /// View-facing `@MainActor @Observable` façade for Private Cinema (`影院`), completely separate from
 /// `NASBrowserState` (`NAS 与媒体库`) and owned lazily by `FlayerSession.cinema`.
 ///
@@ -42,6 +70,7 @@ final class CinemaService {
     private(set) var excludedEntries: [CinemaEntry] = []
     private(set) var connectableDrives: [CinemaConnectableDrive] = []
     private(set) var scanningSourceIDs: Set<String> = []
+    private(set) var scanProgress: [String: CinemaScanProgress] = [:]
     private(set) var isLoading: Bool = false
     private(set) var lastError: String?
     private(set) var lastNotice: String?
@@ -203,22 +232,19 @@ final class CinemaService {
             }
         }
 
+        let prefs = preferencesProvider()
+        let initialInputs = CinemaPreferenceInputs(prefs.value)
         preferenceTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let prefs = self?.preferencesProvider() else { return }
-                await FlayerObservation.nextChange {
-                    _ = prefs.value.persistHistory
-                    _ = prefs.value.onlinePosterMatching
-                    _ = prefs.value.vodEnabled
-                    _ = prefs.value.cinema
-                }
-                guard !Task.isCancelled, let self else { return }
-                if !prefs.value.persistHistory || !prefs.value.onlinePosterMatching || !prefs.value.cinema.onlineEnrichment {
-                    self.artwork.clearRemoteCache()
-                }
-                let mode = CinemaDisplayMode(rawValue: prefs.value.cinema.defaultDisplayMode) ?? .shelves
-                if self.displayMode != mode { self.displayMode = mode }
-                await self.refresh().value
+            var previous = initialInputs
+            while !Task.isCancelled, self != nil {
+                let current = CinemaPreferenceInputs(prefs.value)
+                if current.artworkPolicyChanged(from: previous) { self?.artwork.clearRemoteCache() }
+                let mode = CinemaDisplayMode(rawValue: current.cinema.defaultDisplayMode) ?? .shelves
+                if self?.displayMode != mode { self?.displayMode = mode }
+                if current.snapshotChanged(from: previous) { _ = self?.refresh() }
+                previous = current
+                // Do not wait for SQLite before observing the next privacy/layout change.
+                await FlayerObservation.nextChange { _ = prefs.value }
             }
         }
 
@@ -429,9 +455,14 @@ final class CinemaService {
         scanTasks[id]?.cancel()
         let token = UUID()
         scanTokens[id] = token
+        scanProgress[id] = CinemaScanProgress()
         scanningSourceIDs.insert(id)
         lastError = nil
 
+        let onProgress: CinemaScanner.ProgressHandler = { @MainActor [weak self] progress in
+            guard !Task.isCancelled, let self, self.scanTokens[id] == token else { return }
+            self.scanProgress[id] = progress
+        }
         let scanner = self.scanner
         let store = self.store
         let task = Task { @MainActor [weak self] in
@@ -439,6 +470,7 @@ final class CinemaService {
                 if self?.scanTokens[id] == token {
                     self?.scanTokens.removeValue(forKey: id)
                     self?.scanningSourceIDs.remove(id)
+                    self?.scanProgress.removeValue(forKey: id)
                     self?.scanTasks.removeValue(forKey: id)
                 }
             }
@@ -447,7 +479,7 @@ final class CinemaService {
                 var baseline = source
                 do {
                     baseline = try store.scanSnapshot(for: source)
-                    let entries = try await scanner.scan(baseline)
+                    let entries = try await scanner.scan(baseline, onProgress: onProgress)
                     try Task.checkCancellation()
                     try store.commit(entries, for: baseline, requiringUnchangedScan: true)
                     return (baseline, .success(entries.count))
@@ -458,6 +490,7 @@ final class CinemaService {
             let (baseline, outcome) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
 
             guard !Task.isCancelled, let self, self.scanTokens[id] == token else { return }
+            self.scanProgress.removeValue(forKey: id)
             switch outcome {
             case .success:
                 self.recordScanError(nil, source: source)
@@ -486,7 +519,15 @@ final class CinemaService {
             }
         }
         scanTasks[id] = task
-        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        await withTaskCancellationHandler { await task.value } onCancel: { [weak self] in
+            task.cancel()
+            // An uncooperative provider can still be inside its listing. Retire the visible
+            // generation now, but never clear a replacement that acquired this ID first.
+            Task { @MainActor in
+                guard let self, self.scanTokens[id] == token else { return }
+                self.cancelScan(sourceID: id)
+            }
+        }
     }
 
     private func refreshScanSummaries(from input: CinemaCatalogInput) {
@@ -526,6 +567,7 @@ final class CinemaService {
             scanTokens.removeValue(forKey: sourceID)
             scanTasks.removeValue(forKey: sourceID)?.cancel()
             scanningSourceIDs.remove(sourceID)
+            scanProgress.removeValue(forKey: sourceID)
         } else {
             scanEpoch &+= 1
             autoScanTask?.cancel(); autoScanTask = nil
@@ -533,6 +575,7 @@ final class CinemaService {
             for task in scanTasks.values { task.cancel() }
             scanTasks.removeAll()
             scanningSourceIDs.removeAll()
+            scanProgress.removeAll()
         }
     }
 

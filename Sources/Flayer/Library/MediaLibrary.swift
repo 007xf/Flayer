@@ -93,19 +93,22 @@ public final class MediaLibrary: ObservableObject {
     }
 
     /// With no `databaseURL` the application's own folder is used (scratch storage in a test process); an explicit
-    /// database location keeps its thumbnails and poster folders next to it unless `artworkDirectories` says otherwise.
-    public convenience init(databaseURL: URL?, artworkDirectories: ArtworkDirectories? = nil) {
-        self.init(databaseURL: databaseURL, artworkDirectories: artworkDirectories, drives: RemoteDriveRegistry.live)
+    /// database location keeps its thumbnails and poster folders next to it unless `artworkDirectories` or
+    /// `useApplicationSubtitleCaches` says otherwise.
+    public convenience init(databaseURL: URL?, artworkDirectories: ArtworkDirectories? = nil, useApplicationSubtitleCaches: Bool = false) {
+        self.init(databaseURL: databaseURL, artworkDirectories: artworkDirectories, drives: RemoteDriveRegistry.live,
+                  useApplicationSubtitleCaches: useApplicationSubtitleCaches)
     }
 
-    init(databaseURL: URL?, artworkDirectories: ArtworkDirectories? = nil, drives: any RemoteDriveResolving) {
+    init(databaseURL: URL?, artworkDirectories: ArtworkDirectories? = nil, drives: any RemoteDriveResolving,
+         useApplicationSubtitleCaches: Bool = false) {
         self.drives = drives
         let base = databaseURL?.deletingLastPathComponent() ?? FlayerStorageLocations.applicationSupport
         self.thumbnailsDirectory = base.appendingPathComponent("thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
         let resolved = databaseURL ?? base.appendingPathComponent("library.sqlite")
         self.databaseURL = resolved
-        self.subtitleCaches = databaseURL == nil || FlayerUITestEnvironment.requested ? .application : .besideDatabase(resolved)
+        self.subtitleCaches = (databaseURL == nil || useApplicationSubtitleCaches) ? .application : .besideDatabase(resolved)
         self.webResolutionDirectory = databaseURL.map {
             $0.deletingLastPathComponent().appendingPathComponent("WebResolution", isDirectory: true)
         } ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?

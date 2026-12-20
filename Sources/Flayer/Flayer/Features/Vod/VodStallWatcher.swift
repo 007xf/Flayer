@@ -48,7 +48,7 @@ enum VodStallRules {
             for line in offer.lines where !line.episodes.isEmpty {
                 let selection = VodDetailRules.selection(offer, line)
                 guard eligible?.contains(selection) != false, selection != current,
-                      !tried.contains(selection), probes[selection]?.playable != false,
+                      !tried.contains(selection), probes[selection]?.canAttemptPlayback != false,
                       episode <= 0 || VodFollowCatalog.switchedEpisode(in: line, current: currentEpisode,
                           position: currentEpisode?.number ?? episode, season: season) != nil else { continue }
                 let measured = probes[selection]?.measuredBytesPerSecond

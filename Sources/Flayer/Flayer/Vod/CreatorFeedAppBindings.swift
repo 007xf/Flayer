@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 extension FlayerSession {
@@ -12,12 +11,12 @@ extension FlayerSession {
             guard let epoch, prefs.creatorGrant == epoch,
                   let current = try? await service.creatorAction(id) else { return false }
             return current == action && prefs.creatorGrant == epoch
-        },play:{ _,_ in false },browse:{ NSWorkspace.shared.open($0) })
+        },play:{ _,_ in false },browse:{ FlayerPlatformActions.openURL($0) })
     }
     @discardableResult
     func openSubscriptionItem(feed: UUID, item: String, originalOnly: Bool = false,
                               using input: CreatorSubscriptionStore? = nil,
-                              browse: CreatorFeedRouting.Browser = { NSWorkspace.shared.open($0) }) async throws -> CreatorActivation {
+                              browse: CreatorFeedRouting.Browser = { FlayerPlatformActions.openURL($0) }) async throws -> CreatorActivation {
         let prefs = attachedPreferences ?? .shared, epoch = prefs.creatorGrant
         let service = input ?? creatorSubscriptions, action = try await service.itemAction(feed:feed,item:item,originalOnly:originalOnly)
         var expected = controller.generation

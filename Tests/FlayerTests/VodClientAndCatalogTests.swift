@@ -491,6 +491,49 @@ struct VodClientAndCatalogTests {
         #expect(ghostFailures.isEmpty && !detailedGhost.needsDetailLoad && detailedGhost.offers[0].lines.isEmpty)
     }
 
+    @Test func visibleFallbackAndUnplayableListingsGetOneSuccessfulDetailOpportunity() async throws {
+        let server = try LoopbackHTTPServer { request in
+            let row: [String: Any]
+            if request.query["ac"] == "detail" {
+                row = ["vod_id": 7, "vod_name": "Fixture", "vod_play_from": "direct",
+                       "vod_play_url": "https://media.example.invalid/watch.html"]
+            } else if request.query["wd"] == "進擊" {
+                row = ["vod_id": 3, "vod_name": "Hidden", "type_name": "成人"]
+            } else if request.query["wd"] == "进击" {
+                row = ["vod_id": 7, "vod_name": "Fixture", "type_name": "动画", "vod_play_from": "direct",
+                       "vod_play_url": "https://media.example.invalid/watch.html"]
+            } else { return .notFound }
+            return .json(["code": 1, "page": 1, "pagecount": request.query["wd"] == "進擊" ? 3 : 1, "list": [row]])
+        }
+        let base = try await server.start(); defer { server.stop() }
+        let source = VodSource(name: "Fixture", baseURL: base)
+        let catalog = VodCatalog()
+        var options = VodSupplyOptions(); options.variantSearch = true; options.hideAdult = true; options.maxPages = 3
+        let result = await catalog.search(query: "進擊", sources: [source], options: options)
+        let item = try #require(result.titles.first)
+        #expect(result.failures.isEmpty && result.titles.count == 1 && result.hasMore)
+        #expect(item.title == "Fixture" && item.hasVariantMatches && item.needsDetailLoad)
+        let first = await catalog.loadDetail(for: item)
+        #expect(first.failures.isEmpty && !first.title.needsDetailLoad && first.title.maxEpisodeCount == 0)
+        let again = await catalog.loadDetail(for: first.title)
+        #expect(again.title == first.title && again.failures.isEmpty)
+        #expect(server.requests.compactMap { $0.query["wd"] } == ["進擊", "进击"])
+        #expect(server.requests.filter { $0.query["ac"] == "detail" }.count == 1)
+    }
+
+    @Test func explicitIssueSeasonNormalizesWithoutMergingYearsOrUndatedOffers() throws {
+        let a = try VodSource(address: "https://a.example.invalid"), b = try VodSource(address: "https://b.example.invalid")
+        let one = VodOffer(source: a, vodID: "1", title: "Fixture 第十二期", year: 2025)
+        var other = VodOffer(source: b, vodID: "2", title: "Fixture S12", year: 2025)
+        #expect(VodCatalog.merge(offers: [one, other], sourceOrder: [a.id, b.id]).count == 1)
+        other.year = 2024
+        #expect(VodCatalog.merge(offers: [one, other], sourceOrder: [a.id, b.id]).count == 2)
+        other.year = nil
+        #expect(VodCatalog.merge(offers: [one, other], sourceOrder: [a.id, b.id]).count == 2)
+        #expect(VodNormalizedTitle.parse("Fixture 第二期待").season == nil)
+        #expect(VodNormalizedTitle.parse("第十二期").season == nil)
+    }
+
     @Test func normalizedTitleSeasonPatternsMergeSafetyAndSeededPropertyTest() throws {
         // Season extraction positive and negative edge cases (#24).
         #expect(VodNormalizedTitle.parse("时轨之门S02") == VodNormalizedTitle(normalizedTitle: "时轨之门", season: 2))

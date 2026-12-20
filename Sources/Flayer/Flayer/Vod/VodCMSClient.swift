@@ -117,7 +117,7 @@ public struct VodCMSPage: Equatable, Sendable {
 
 /// HTTP client for MacCMS v10 JSON endpoints.
 ///
-/// Makes only two GET requests against the user-configured host:
+/// Supports these GET operations against the user-configured host:
 /// - `<baseURL>/api.php/provide/vod/?ac=videolist&wd=<query>&pg=<n>`
 /// - `<baseURL>/api.php/provide/vod/?ac=detail&ids=<ids>`
 ///
@@ -278,31 +278,76 @@ public struct VodCMSClient: Sendable {
             try Task.checkCancellation()
             guard await sourceEpoch() == epoch, try await sourcePolicy(source) == policy else { throw VodNetworkPolicyError.sourceChanged }
         }
-        try await stillAllowed()
-        if source.publicNetworkOnly {
-            guard policy?.customRoute != true else { throw VodNetworkPolicyError.importedRouteNotAllowed }
-            let data = try await publicTransport.get(url, timeout: timeout, cap: maxBytes, userAgent: ua)
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.clampedTimeout(timeout)
+        // Each attempt uses the original policy/epoch, identity, route and endpoint. Both
+        // transfers together have only the original time and byte budget.
+        func read(_ target: URL, cap: Int) async throws -> (Data, String?, Bool) {
             try await stillAllowed()
-            var page = try Self.decodePage(data: data)
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0, target == url || remaining >= 0.1 else { throw VodClientError.timeout }
+            guard cap > 0 else { throw VodClientError.tooLarge }
+            if source.publicNetworkOnly {
+                guard policy?.customRoute != true else { throw VodNetworkPolicyError.importedRouteNotAllowed }
+                let data = try await publicTransport.get(target, timeout: remaining, cap: cap, userAgent: ua)
+                try await stillAllowed()
+                return (data, nil, true)
+            }
+            if let policy, policy.customRoute {
+                let data = try await policyTransport.get(source: source, url: target, policy: policy, userAgent: ua,
+                                                         timeout: remaining, cap: cap, authorized: stillAllowed)
+                try await stillAllowed()
+                return (data, nil, true)
+            }
+            let response = try await fetch(url: target, timeout: remaining, cap: cap, userAgent: ua)
+            try await stillAllowed()
+            let mayNegotiate = response.http.statusCode == 200 && response.http.url == target
+                && response.http.value(forHTTPHeaderField: "WWW-Authenticate") == nil
+                && response.http.value(forHTTPHeaderField: "Proxy-Authenticate") == nil
+            return (response.data, response.http.value(forHTTPHeaderField: "Content-Type"), mayNegotiate)
+        }
+        let (data, type, mayNegotiate) = try await read(url, cap: maxBytes)
+        var page: VodCMSPage
+        do {
+            page = try Self.decodePage(data: data, contentType: type)
+        } catch VodClientError.unsupportedXML {
+            guard mayNegotiate, Self.isCatalogXML(data), let jsonURL = Self.negotiatedJSONURL(url) else {
+                throw VodClientError.unsupportedXML
+            }
+            let (second, secondType, _) = try await read(jsonURL, cap: maxBytes - data.count)
+            page = try Self.decodePage(data: second, contentType: secondType)
+        }
+        if source.publicNetworkOnly {
             for i in page.items.indices {
                 page.items[i].importedPublicSource = true
                 if let u = page.items[i].posterURL, (try? LiveURLPolicy.validatedURL(u.absoluteString)) == nil { page.items[i].posterURL = nil }
             }
-            return page
         }
-        if let policy, policy.customRoute {
-            let data = try await policyTransport.get(source: source, url: url, policy: policy, userAgent: ua, timeout: timeout, cap: maxBytes, authorized: stillAllowed)
-            try await stillAllowed()
-            return try Self.decodePage(data: data)
-        }
-        let response = try await fetch(url: url, timeout: timeout, userAgent: ua)
-        try await stillAllowed()
-        return try Self.decodePage(data: response.data, contentType: response.http.value(forHTTPHeaderField: "Content-Type"))
+        return page
+    }
+
+    /// Require an empty catalog list or an actual first video item, not an XML error or generic RSS feed.
+    private static func isCatalogXML(_ data: Data) -> Bool {
+        let prefix = String(decoding: stripBOMAndLeadingWhitespace(Data(data.prefix(2048))), as: UTF8.self)
+        let pattern = #"(?i)^(?:<\?xml\s[^?]*\?>\s*)?<rss(?:\s[^<>]*?)?>\s*<list(?:\s[^<>]*?)?(?:/\s*>|>\s*(?:</list\s*>|<video(?:\s|>)))"#
+        return prefix.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    static func negotiatedJSONURL(_ url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              !(components.queryItems ?? []).contains(where: { $0.name.lowercased() == "at" })
+        else { return nil }
+        let path = components.path.lowercased().split(separator: "/")
+        guard !path.contains("xml"), !path.contains("json"), !path.contains("at"),
+              !(path.last?.contains("xml") ?? false), !(path.last?.contains("json") ?? false) else { return nil }
+        // Preserve encoded query bytes (e.g. PHP distinguishes literal + from %2B). Only append a parameter.
+        let query = components.percentEncodedQuery ?? ""
+        components.percentEncodedQuery = query.isEmpty ? "at=json" : query + "&at=json"
+        return components.url
     }
 
     // MARK: Network
 
-    private func fetch(url: URL, timeout: TimeInterval, userAgent: String) async throws -> BoundedHTTPTransfer.Response {
+    private func fetch(url: URL, timeout: TimeInterval, cap: Int, userAgent: String) async throws -> BoundedHTTPTransfer.Response {
         let effectiveTimeout = Self.clampedTimeout(timeout)
         let baseConfig = configurationFactory(effectiveTimeout)
         let config = BoundedHTTPTransfer.hardenedConfiguration(baseConfig, timeout: effectiveTimeout)
@@ -316,7 +361,7 @@ public struct VodCMSClient: Sendable {
 
         let transfer = BoundedHTTPTransfer(
             configuration: config,
-            maximumBytes: maxBytes,
+            maximumBytes: cap,
             redirects: .sameOrigin(maximum: maxRedirects)
         )
         let response: BoundedHTTPTransfer.Response

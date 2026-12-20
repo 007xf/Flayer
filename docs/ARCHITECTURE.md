@@ -1,61 +1,13 @@
-# Architecture Contract
+# Flayer 架构索引
 
-This file is the interface contract for parallel implementation. Component owners
-must implement exactly the types/signatures listed here so the Lead can wire
-`AppState` without merge conflicts.
+**先看播放入口，再看包清单。** `Sources/Flayer/App/AppDelegate.swift` 按启动方式装配两条路径。默认入口创建 `PlaybackCoordinator`，由 `FlayerSession` 连接窗口与播放；`--classic-ui` 则经 `AppState` 建立传统窗口和播放线。共享部分存储并不表示两个引擎可以同时发声。`Sources/Flayer/Contract/FlayerContract.swift` 定义界面与后端的契约：播放器模型由后端在主 actor 上写，前端只读并发送意图。
 
-## Module ownership
+| 需要知道什么 | 从这里读 |
+|---|---|
+| 当前依赖、目录与编译目标的区别、改造先后 | [阶段方案和组件决策](architecture/phase2-3-architecture-and-tech-stack.md)、[ADR-001](adr/ADR-001-spm-module-boundaries.md)、仓库根目录 `Package.swift` |
+| 为什么保留 Swift、libmpv、FFmpeg、AVFoundation | [ADR-002](adr/ADR-002-swift-and-libmpv-retention.md)、[构建与运行时](BUILD.md) |
+| 为何不能把进度、标记、回调代次与资源身份混用 | [ADR-003](adr/ADR-003-playback-dual-clock-and-lease-ownership.md) |
+| 渲染与传统外壳替代前需要什么证据 | [ADR-004](adr/ADR-004-opengl-to-metal-and-classic-shell-roadmap.md) |
+| 谁能写、怎样验证、怎样交接未测部分 | [贡献者入口](../AGENTS.md)、[ADR-005](adr/ADR-005-test-tiering-and-ai-agent-workflow.md)、[可靠性清单](verification/reliability-checklist.md) |
 
-| Area | Files | Owner |
-|---|---|---|
-| App lifecycle, state | `Sources/Flayer/App/` | Lead |
-| Core (settings/localization/logging/IDs/utils) | `Sources/Flayer/Core/` | Lead |
-| Playback + probing + network | `Sources/Flayer/Media/{PlaybackEngine,MediaProbe,MediaSource,Network}*.swift` | Lead |
-| Effects, audio processing, capture | `Sources/Flayer/Media/{Video,Audio,Capture}/` | port-media |
-| Subtitles + playlist + library + extensions + CLI | `Sources/Flayer/{Subtitles,Playlist,Library,Extensions,CLI}/` | port-content |
-| UI, themes, OSD, settings views | `Sources/Flayer/UI/`, `Resources/Themes/` | port-ui |
-| Resources (language, shaders) | `Sources/Flayer/Resources/{Language,Shaders}/` | Lead+port-media |
-
-## Core contracts (Lead provides)
-
-```swift
-@MainActor final class AppState: ObservableObject {
-    static let shared: AppState
-    let settings: SettingsStore
-    let playback: PlaybackEngine
-    let playlist: PlaylistStore
-    let subtitles: SubtitleController
-    let library: MediaLibrary
-    let effects: VideoEffectPipeline
-    let audio: AudioProcessor
-    let capture: CaptureService
-    let extensions: ScriptExtensionHost
-    let themes: ThemeManager
-    ...
-}
-```
-
-## Component APIs (owners must provide)
-
-### port-media
-- `VideoEffectPipeline: ObservableObject` — `init(settings: SettingsStore)`, `var configuration: VideoEffectSettings`, `func apply(to item: AVPlayerItem)`, `func makeVideoComposition(for asset: AVAsset) -> AVVideoComposition?`.
-- `AudioProcessor: ObservableObject` — EQ bands (10/20-band), balance, normalize, delay, channel mapping; `func attach(to player: AVPlayer)`, `func detach()`.
-- `CaptureService: ObservableObject` — snapshot PNG, record video/audio to file, screen capture via ScreenCaptureKit; `func snapshot(from player: AVPlayer) async throws -> URL`, recording start/stop with format settings.
-- `Media/Video/MetalEffectLibrary.swift` — runtime Metal shader compilation + the filter catalog of the classic effect set.
-
-### port-content
-- `PlaylistStore: ObservableObject` — items, currentIndex, shuffle/repeat, add/remove/move/open-files/folder, m3u/asx/pls/wpl import/export, persistence.
-- `SubtitleController: ObservableObject` — `func load(url:subtitleURL:)`, parsers for SRT/ASS/SSA/VTT/SMI/SUB/MPL2/TMP, `var cues`, current cue lookup with offset, styling settings, AI transcription via Speech.
-- `MediaLibrary` — SQLite schema, scan, metadata, recent/favorites, search.
-- `ScriptExtensionHost` — JavaScriptCore host implementing a subset of the classic `Host*` extension API, plugin load/unload, event dispatch.
-- `CLIParser` — classic-style argv parsing with slash switches (the switch list is in `Sources/Flayer/CLI/CLIHelp.swift`).
-
-### port-ui
-- `MainPlayerWindow` / `PlayerRootView` — SwiftUI root with video surface, controls, playlist sidebar.
-- `PlayerControlsView`, `PlaylistView`, `SettingsWindow` (all preference tabs), `MiniPlayerView`, `OSDView`.
-- `ThemeManager: ObservableObject` + `Theme` model (colors, metrics, control layouts) representing Skins/.dsf compatibly (zip → Theme JSON fallback).
-- Video surface via `NSViewRepresentable` wrapping the AVPlayerLayer from `PlaybackEngine.videoLayer`.
-
-Keep files small; do not edit files owned by other modules. Run `swift build` to verify
-your module compiles; transient errors caused by other in-flight modules are expected —
-fix only your own files and report cross-module API mismatches to the Lead.
+这些 ADR 以 `10fce1f4` 为审计基线，明确区分已有行为、采用的约束和带前置条件的路线图；不是给旧版界面分工的 API 草案。后续变更以其提交中的实际清单、代码及验证记录为准。

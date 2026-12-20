@@ -317,7 +317,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     private var nativeGeneration: UInt64? {
         didSet { if nativeGeneration != oldValue { mpvChapters = .init() } }
     }
-    private var liveResolution: LiveRoomResolution?
+    private(set) var liveResolution: LiveRoomResolution?
     public let liveHTTPSession = LiveHTTPSession()
     public lazy var liveBrowserSessions = LiveBrowserSessionStore(httpSession: liveHTTPSession)
     /// Set before opening Douyin. The frontend owns layout; no host means an
@@ -378,9 +378,9 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
     private var danmakuConnector: (any LiveDanmakuConnector)?
     private var preferredLiveVariant: String?
-    private var lastSave = Date.distantPast
-    private var resumedGeneration: UInt64?
-    private var resumeHistoryRevision: UInt64?
+    var lastResumeSave = Date.distantPast
+    private(set) var resumedGeneration: UInt64?
+    private(set) var resumeHistoryRevision: UInt64?
     private var endedGeneration: UInt64?
     // Consuming an undo dismisses the notice synchronously, but native EOF
     // notifications can still be in flight while the return seek is restoring.
@@ -623,13 +623,20 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
 
     // Logical source and physical backing are separate. Only a store-issued verified lease may
     // populate this slot; no API accepts an arbitrary replacement URL for another library row.
-    private var offlineSelection: OfflinePlaybackSelection?
+    private(set) var offlineSelection: OfflinePlaybackSelection?
 
     /// A genuine title fallback to the same logical URL must not retry the failed offline copy.
     func discardFailedTitleCopy(for url: URL) {
         if item.stage == .failed, offlineSelection?.original == url { offlineSelection = nil }
     }
-    private var offlineBacking: OfflinePlaybackBacking?
+    private var offlineOwner: PlaybackGenerationLease<OfflinePlaybackBacking>?
+    private var offlineBacking: OfflinePlaybackBacking? { offlineOwner?.resource(for: generation) }
+
+    /// Detach synchronously, before suspending to stop the engine or release its backing.
+    private func takeOfflineOwner() -> PlaybackGenerationLease<OfflinePlaybackBacking>? {
+        defer { offlineOwner = nil }
+        return offlineOwner
+    }
     private var offlineRetirement: Task<Void, Never>?
 
     public func openOfflineEpisode(_ identity: OfflineEpisodeIdentity, using store: OfflineEpisodeService,
@@ -650,7 +657,10 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         try Task.checkCancellation()
         if let expectedGeneration { try check(expectedGeneration) }
         if request.appendToPlaylist {
-            playlist.add(contentsOf: try await sources(for: request.source, expandSimilar: false).compactMap(persistableSource))
+            let appended = try await sources(for: request.source, expandSimilar: false).compactMap(persistableSource)
+            try Task.checkCancellation()
+            if let expectedGeneration { try check(expectedGeneration) }
+            playlist.add(contentsOf: appended)
             return
         }
         if let handle = creatorMediaHandle {
@@ -751,8 +761,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             setArtworkPlaybackSource(nil)
             resetWebQuality()
             dropRemoteCacheRoute()
-            let retiring = offlineBacking; offlineBacking = nil
-            if let retiring { await retiring.release(); guard generation == token else { throw CancellationError() } }
+            let retiring = takeOfflineOwner()
+            if let retiring { await retiring.invalidate(); guard generation == token else { throw CancellationError() } }
             let failure = Self.openFailure(mapError(error), request: request)
             // The source stays: the error card's engine switch reopens it. The item stage (.failed) gates everything else.
             liveResolution = nil; nativeGeneration = nil
@@ -788,7 +798,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         avEngine.unload()
         // An automatic advance onto the preloaded file keeps mpv's queue intact; load() switches to it.
         var adoptsPreload = false
-        if offline == nil, offlineBacking == nil, case .url(let next) = request.source, virtualSources[next] == nil, nativeGeneration != nil,
+        if offline == nil, offlineOwner == nil, case .url(let next) = request.source, virtualSources[next] == nil, nativeGeneration != nil,
            (request.enginePreference ?? configuration.defaultEngine) == .mpv, let core = mpv {
             adoptsPreload = await core.isPreloaded(next)
         }
@@ -796,7 +806,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         if let core = mpv, !adoptsPreload { try await core.stop() }
         try check(token)
         // Previous engines have released the file, including on same-item engine switches.
-        if let retiring = offlineBacking { offlineBacking = nil; await retiring.release(); try check(token) }
+        if let retiring = takeOfflineOwner() { await retiring.invalidate(); try check(token) }
         setArtworkPlaybackSource(nil)
         nativeGeneration = nil; originalSource = nil; liveResolution = nil; resetWebQuality()
         dropRemoteCacheRoute()
@@ -809,10 +819,14 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         var sources: [MediaSource]
         if let offline {
             let backing = try await offline.acquire(in: library)
+            let owner = PlaybackGenerationLease(generation: token, resource: backing) { await $0.release() }
             do { try check(token); sources = [try offline.logicalSource(in: library, drives: drives)] }
-            catch { await backing.release(); throw error }
-            offlineBacking = backing
-        } else { sources = try await self.sources(for: request.source) }
+            catch { await owner.invalidate(); throw error }
+            offlineOwner = owner
+        } else {
+            sources = try await self.sources(for: request.source)
+            try check(token)
+        }
         mark("prepare")
         // A single opened file stays the one that plays even when its siblings join the playlist.
         var requested: URL?
@@ -1312,7 +1326,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             if let lease, backend.enabled(.hlsEdits) {
                 vodHLSLease = lease
                 adjusted.url = lease.url
-                adjusted.startPosition = adjusted.startPosition.map(lease.rendition.playerTime(for:))
+                adjusted.startPosition = adjusted.startPosition.map(playbackTimes.playerTime(forSource:))
                 // Do not forward origin credentials to the private playlist route.
                 adjusted.headers = [:]; adjusted.referer = nil
             }
@@ -1566,14 +1580,14 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
 
     private func releaseOfflineOnUnload() {
-        let retiring = offlineBacking
-        offlineBacking = nil; offlineSelection = nil
+        let retiring = takeOfflineOwner()
+        offlineSelection = nil
         let core = mpv, native = nativeGeneration ?? preloadHandoff
         if let retiring {
             let previous = offlineRetirement
             offlineRetirement = Task {
                 if let core, let native { _ = await core.stopIfGeneration(native) }
-                await retiring.release()
+                await retiring.invalidate()
                 await previous?.value
             }
         }
@@ -1772,7 +1786,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         return webQualityEndedAfterSwitch == generation || model.phase == .ended
     }
     public func stop() {
-        if offlineSelection != nil || offlineBacking != nil { close() }
+        if offlineSelection != nil || offlineOwner != nil { close() }
         else if openTask != nil { cancelOpen() } else { pause(); seek(.absolute(0)) }
     }
     public func seek(_ target: FlayerSeekTarget) {
@@ -2343,11 +2357,6 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             c.commandRuntime?.mediaService?.audioDelayChanged(seconds)
         }
     }
-    /// Convert once at the boundary: transport/seek positions use player seconds, the next open uses source seconds.
-    func vodSourceSeconds(atPlayerTime seconds: Double) -> Double {
-        vodHLSLease?.rendition.sourceTime(for: seconds) ?? seconds
-    }
-
     public func switchEngine(_ engine: FlayerEngineKind) async throws { try await switchEngine(engine, carrying: []) }
     /// `subtitles` are loaded into the reopened file (mpv only).
     func switchEngine(_ engine: FlayerEngineKind, carrying subtitles: [URL], expectedGeneration: UInt64? = nil) async throws {
@@ -3558,15 +3567,22 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         marked.driveID = playlist.items.first { $0.url == source.url && $0.driveID != nil }?.driveID ?? drives.driveID(of: source.url)
         return marked
     }
+    /// Test synchronization hook invoked off-actor after a directory/playlist probe returns, before `@MainActor` resume.
+    var directoryProbeAfterScan: (@Sendable () async -> Void)?
+    /// Test synchronization hook invoked on `@MainActor` after a directory/playlist probe returns, before `Task.checkCancellation()`.
+    var directoryProbeAfterReturn: (@MainActor () async -> Void)?
+
     /// Directory listings run off the main actor: a folder behind a system privacy prompt blocks `open()` until the
     /// prompt is answered, and the interface must stay responsive meanwhile.
     private func plainSources(for source: FlayerOpenRequest.Source, expandSimilar: Bool) async throws -> [MediaSource] {
+        let afterScan = directoryProbeAfterScan
         switch source {
         case .files(let urls):
             let policy = configuration.similarFiles
             if expandSimilar, urls.count == 1, urls[0].isFileURL, policy != .selected {
                 let file = urls[0]
-                let siblings = await Task.detached(priority: .userInitiated) { Self.similarFiles(to: file, policy: policy) }.value
+                let siblings = try await PlaybackDirectoryProbe.run({ try Self.scanSiblings(of: file, policy: policy) }, afterScan: afterScan)
+                if let afterReturn = directoryProbeAfterReturn { await afterReturn() }
                 try Task.checkCancellation()
                 if let siblings, siblings.count > 1 { return siblings.map { MediaSource(url: $0) } }
             }
@@ -3588,16 +3604,16 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             return [MediaSource(url: URL(fileURLWithPath: (value as NSString).expandingTildeInPath))]
         case .folder(let url):
             guard url.isFileURL else { throw FlayerError(category: .unsupportedFormat, message: FL("文件夹必须是本地路径")) }
-            let files = await Task.detached(priority: .userInitiated) { Self.folderMediaFiles(in: url) }.value
+            let files = try await PlaybackDirectoryProbe.run({ try Self.scanFolder(in: url) }, afterScan: afterScan)
+            if let afterReturn = directoryProbeAfterReturn { await afterReturn() }
             try Task.checkCancellation()
             return files.map { MediaSource(url: $0) }
-        case .playlist(let url): return try PlaylistCodec.parse(url: url).map(\.source)
+        case .playlist(let url):
+            let entries = try await PlaybackDirectoryProbe.playlist(at: url, afterScan: afterScan)
+            if let afterReturn = directoryProbeAfterReturn { await afterReturn() }
+            try Task.checkCancellation()
+            return entries
         }
-    }
-    /// What a folder open plays, in play order (recursive, by path); the first file plays first.
-    nonisolated static func folderMediaFiles(in url: URL) -> [URL] {
-        let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
-        return (files?.allObjects as? [URL] ?? []).filter { PlaylistStore.isMediaFile($0) }.sorted { $0.path < $1.path }
     }
     nonisolated static func isTransientLiveFailure(_ error: Error) -> Bool {
         if error is CancellationError { return false }
@@ -3607,30 +3623,6 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost, .notConnectedToInternet, .badServerResponse].contains(url.code)
         }
         return (error as NSError).domain == NSURLErrorDomain
-    }
-    /// Media files next to `file`: all of them, or those sharing its name stem (series episodes).
-    nonisolated static func similarFiles(to file: URL, policy: SimilarFilesPolicy) -> [URL]? {
-        let folder = file.deletingLastPathComponent()
-        guard let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
-        let media = items.filter { PlaylistStore.isMediaFile($0) && !PlaylistStore.isPlaylistFile($0) }
-        let selected: [URL]
-        switch policy {
-        case .selected: return [file]
-        case .all: selected = media
-        case .similar:
-            let stem = similarityStem(file.deletingPathExtension().lastPathComponent)
-            let kind = PlaylistStore.isAudioFile(file)
-            selected = media.filter { similarityStem($0.deletingPathExtension().lastPathComponent) == stem && PlaylistStore.isAudioFile($0) == kind }
-        }
-        return selected.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-    }
-    /// Name with digits, brackets and separators removed: "Show S01E03 [1080p]" → "show s e p".
-    nonisolated static func similarityStem(_ name: String) -> String {
-        name.lowercased()
-            .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|【[^】]*】"#, with: " ", options: .regularExpression)  // l10n-ignore
-            .replacingOccurrences(of: #"\d+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"[\s._\-]+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
     }
     /// An opaque request handle keeps the private URL out of commands/retry identity; .virtual keeps the source
     /// out of history/playlist persistence and bypasses site/page resolvers. Only one handle is retained.
@@ -3689,28 +3681,6 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
     private static func overrideKey(_ url: URL) -> URL { url.isFileURL ? url.standardizedFileURL : url }
     private func persistableSource(_ source: MediaSource) -> MediaSource? { MediaPersistence.source(source) }
-    private func resumeSource(for source: MediaSource, opened: Bool = false) -> MediaSource? {
-        guard !isLiveTransport, liveResolution?.room.isLive != true else { return nil }
-        if let offline = offlineSelection, offline.original == source.url {
-            return (try? offline.logicalSource(in: library, drives: drives)).flatMap { MediaPersistence.resumeSource($0) }
-        }
-        if opened, !source.isLocalFile {
-            guard let duration = model.duration, duration.isFinite, duration > 0, model.capabilities.canSeek else { return nil }
-        }
-        return MediaPersistence.resumeSource(source, webVideoURL: liveResolution?.room.pageURL)
-    }
-    private func openingPosition(for request: FlayerOpenRequest, source: MediaSource) -> Double? {
-        if let explicit = request.startTime { return explicit }
-        if let choice = offlineSelection, choice.original == source.url {
-            return configuration.persistHistory ? library.item(id: choice.identity.mediaID)?.resumePosition : nil
-        }
-        if source.isLocalFile { return library.resumePosition(for: source.url) }
-        guard configuration.persistHistory, configuration.automaticallyResumeNetworkPlayback,
-              let saved = resumeSource(for: source) else { return nil }
-        let position = library.resumePosition(for: saved, legacyURL: source.url)
-        guard let position, position.isFinite, position > 5 else { return nil }
-        return position
-    }
     /// Follow a successful organizer receipt without reloading the already open file descriptor.
     func followOrganizer(_ receipt: LocalFileOrganizer.Receipt, root: URL) {
         originalSource = playlist.followOrganizer(receipt, root: root, playing: originalSource)
@@ -3770,20 +3740,6 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             let id = UUID(); bookIDs[id] = saved.id; return .init(id: id, title: saved.title, time: saved.time)
         }
     }
-    /// Writes the resume position now (quit); nothing while history recording is off.
-    func flushResumePosition() { saveResume(force: true) }
-    private func saveResume(force: Bool = false) {
-        guard configuration.persistHistory, resumedGeneration == generation, resumeHistoryRevision == library.historyRevision,
-              force || Date().timeIntervalSince(lastSave) >= 5, let source = originalSource,
-              let saved = resumeSource(for: source, opened: true), model.position.isFinite, model.position > 1 else { return }
-        if let offline = offlineSelection, (try? offline.logicalSource(in: library, drives: drives)) == nil { return }
-        // A finished file starts from the beginning next time.
-        let finished = model.phase == .ended || (model.duration.map { $0 > 0 && $0 - model.position < 5 } ?? false)
-        library.saveResumePosition(source: saved, seconds: finished ? 0 : vodSourceSeconds(atPlayerTime: model.position),
-                                   duration: vodHLSLease?.rendition.sourceDuration ?? model.duration)
-        lastSave = Date()
-    }
-
     /// Audio/subtitle language preferences; only fills in what the file and the user left unselected
     /// (see `preferredSubtitle` for subtitles attached unselected).
     private func applyTrackPreferences(_ core: MPVBackend, token: UInt64, native: UInt64, selectSubtitle: Bool,
@@ -4182,7 +4138,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             // receives whether the queue has another item before advancing.
             if self.configuration.persistHistory, self.resumeHistoryRevision == self.library.historyRevision,
                let finishedSource = self.originalSource, let saved = self.resumeSource(for: finishedSource, opened: true) {
-                self.library.saveResumePosition(source: saved, seconds: 0, duration: self.vodHLSLease?.rendition.sourceDuration ?? self.model.duration)
+                self.library.saveResumePosition(source: saved, seconds: 0, duration: self.playbackTimes.sourceDuration(playerDuration: self.model.duration))
             }
             if let finished = self.onPlaybackFinished, finished(!hasNext) { return }
             guard token == self.generation, self.userWantsPlayback else { return }

@@ -23,6 +23,12 @@ struct OverlayHostView: View {
                     Spacer()
                 }
                 .transition(FlayerMotion.transition(.move(.top), reduceMotion: reduceMotion))
+            case .mediaSearch:
+                VStack {
+                    MediaSearchView(session: session).padding(.top, FlayerMetrics.paletteTopInset)
+                    Spacer()
+                }
+                .transition(FlayerMotion.transition(.move(.top), reduceMotion: reduceMotion))
             case .openURL:
                 OpenURLSheet(session: session).transition(pop)
             case .live:

@@ -40,6 +40,9 @@ public enum VodFluencyRating: Int, Comparable, Equatable, Hashable, Sendable {
 public struct VodLineProbeResult: Equatable, Hashable, Sendable {
     public var selection: VodLineSelection
     public var playable: Bool
+    /// A supported encrypted HLS declaration and opaque transport sample, not evidence of decoded media.
+    /// Never a playable/cacheable success. A playback-aware consumer can distinguish this from failure.
+    public fileprivate(set) var requiresPlaybackVerification = false
     public var episodeCount: Int
     /// Video height in pixels read from HLS `RESOLUTION` (nil when unknown).
     public var resolutionHeight: Int?
@@ -48,14 +51,17 @@ public struct VodLineProbeResult: Equatable, Hashable, Sendable {
     /// Measured download speed in bytes/sec from sampling up to 512 KiB of the first segment.
     public var measuredBytesPerSecond: Double?
     public var failure: VodProbeFailure?
+    /// The episode actually sampled, not a guarantee about all episodes on the line.
+    public var sampledEpisodeNumber: Int? = nil
     public var probedAt: Date
 
     public init(selection: VodLineSelection, playable: Bool, episodeCount: Int,
                 resolutionHeight: Int? = nil, bandwidthBitsPerSecond: Int? = nil,
                 measuredBytesPerSecond: Double? = nil, failure: VodProbeFailure? = nil,
-                probedAt: Date = Date()) {
+                probedAt: Date = Date(), requiresPlaybackVerification: Bool = false) {
         self.selection = selection
         self.playable = playable
+        self.requiresPlaybackVerification = requiresPlaybackVerification
         self.episodeCount = episodeCount
         self.resolutionHeight = resolutionHeight
         self.bandwidthBitsPerSecond = bandwidthBitsPerSecond
@@ -63,6 +69,9 @@ public struct VodLineProbeResult: Equatable, Hashable, Sendable {
         self.failure = failure
         self.probedAt = probedAt
     }
+
+    /// True when the line is either confirmed playable or a declared AES-128 HLS stream awaiting playback verification.
+    public var canAttemptPlayback: Bool { playable || requiresPlaybackVerification }
 
     /// Coarse resolution tier for ranking (4K=4, 1080p=3, 720p=2, 480p=1, unknown/SD=0).
     public var resolutionTier: Int {
@@ -104,13 +113,19 @@ public enum VodHLSParser {
         case invalid
     }
 
+    fileprivate enum SegmentKey { case clear, identityAES128, unsupported }
+
     public static func parse(_ text: String, baseURL: URL) -> ParsedPlaylist {
+        parseForProbe(text, baseURL: baseURL).playlist
+    }
+
+    fileprivate static func parseForProbe(_ text: String, baseURL: URL, requireTargetDuration: Bool = false)
+        -> (playlist: ParsedPlaylist, key: SegmentKey) {
         var stripped = text
         if stripped.hasPrefix("\u{FEFF}") {
             stripped.removeFirst()
         }
         let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("#EXTM3U") else { return .invalid }
 
         let lines = trimmed
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -119,6 +134,12 @@ public enum VodHLSParser {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
+        guard lines.first == "#EXTM3U" else { return (.invalid, .unsupported) }
+        var effectiveKey: SegmentKey = .clear
+        var firstKey: SegmentKey = .clear
+        var hasTargetDuration = false
+        var pendingDuration = false
+        var firstHasDuration = false
         var variants: [Variant] = []
         var pendingStreamInf: (height: Int?, bandwidth: Int?)?
         var firstSegment: URL?
@@ -130,13 +151,26 @@ public enum VodHLSParser {
                 pendingStreamInf = parseStreamInfAttributes(attrs)
                 continue
             }
-            if line.hasPrefix("#EXTINF:") || line.hasPrefix("#EXT-X-TARGETDURATION:") {
+            if line.hasPrefix("#EXT-X-KEY:") {
+                effectiveKey = segmentKey(String(line.dropFirst("#EXT-X-KEY:".count)), baseURL: baseURL)
+                continue
+            }
+            if line.hasPrefix("#EXTINF:") {
+                let field = line.dropFirst("#EXTINF:".count)
+                pendingDuration = field.firstIndex(of: ",").flatMap { Double(field[..<$0]) }
+                    .map { $0.isFinite && $0 > 0 } ?? false
+                sawMediaTag = true
+                continue
+            }
+            if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                hasTargetDuration = Int(line.dropFirst("#EXT-X-TARGETDURATION:".count)).map { $0 > 0 } ?? false
                 sawMediaTag = true
                 continue
             }
             if line.hasPrefix("#") {
                 continue
             }
+            defer { pendingDuration = false }
             guard let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL,
                   VodProbe.isAllowedFetchURL(resolved, initialURL: baseURL, previousURL: baseURL) else {
                 pendingStreamInf = nil
@@ -147,16 +181,49 @@ public enum VodHLSParser {
                 pendingStreamInf = nil
             } else if firstSegment == nil {
                 firstSegment = resolved
+                firstKey = effectiveKey
+                firstHasDuration = pendingDuration
             }
         }
 
         if !variants.isEmpty {
-            return .master(variants)
+            return (.master(variants), .clear)
         }
         if let firstSegment, sawMediaTag {
-            return .media(firstSegmentURL: firstSegment)
+            // A plain extended M3U also has #EXTINF. New HLS hints and encrypted
+            // candidates require both an HLS-specific target and a duration on this URI.
+            let validDuration = hasTargetDuration && firstHasDuration
+            if requireTargetDuration && !validDuration { return (.invalid, .unsupported) }
+            return (.media(firstSegmentURL: firstSegment), firstKey == .identityAES128 && !validDuration ? .unsupported : firstKey)
         }
-        return .invalid
+        return (.invalid, .unsupported)
+    }
+
+    // Recognize only the standard identity key declaration. Inspect metadata only:
+    // no key requests, no decryption, and no token or credential handling.
+    private static func segmentKey(_ raw: String, baseURL: URL) -> SegmentKey {
+        if raw == "METHOD=NONE" { return .clear }
+        guard !raw.isEmpty, raw.utf8.count <= 16_384, !raw.hasSuffix(",") else { return .unsupported }
+        var attrs: [String: String] = [:]
+        for pair in splitAttributes(raw) {
+            guard let equal = pair.firstIndex(of: "=") else { return .unsupported }
+            let name = String(pair[..<equal]), value = String(pair[pair.index(after: equal)...])
+            guard ["METHOD", "URI", "KEYFORMAT", "KEYFORMATVERSIONS", "IV"].contains(name),
+                  !value.isEmpty, attrs.updateValue(value, forKey: name) == nil else { return .unsupported }
+        }
+        guard attrs["METHOD"] == "AES-128", (attrs["KEYFORMAT"] ?? "\"identity\"") == "\"identity\"",
+              (attrs["KEYFORMATVERSIONS"] ?? "\"1\"") == "\"1\"", let uri = attrs["URI"],
+              uri.count > 2, uri.first == "\"", uri.last == "\"" else { return .unsupported }
+        let ref = String(uri.dropFirst().dropLast())
+        guard !ref.contains("\""), !ref.contains("\\"), !ref.contains(where: { $0.isWhitespace }),
+              let keyURL = URL(string: ref, relativeTo: baseURL)?.absoluteURL,
+              VodProbe.isAllowedFetchURL(keyURL, initialURL: baseURL, previousURL: baseURL) else { return .unsupported }
+        if let iv = attrs["IV"] {
+            guard iv.hasPrefix("0x") || iv.hasPrefix("0X"), (1...32).contains(iv.utf8.count - 2),
+                  iv.dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+            else { return .unsupported }
+        }
+        return .identityAES128
     }
 
     /// Selects the highest-resolution (then highest-bandwidth) variant from a master playlist.
@@ -220,9 +287,9 @@ public enum VodHLSParser {
 
 /// Probes VOD play lines concurrently and caches results in memory for 30 minutes (never written to disk).
 public actor VodProbe {
-    public static let defaultPerLineTimeout: TimeInterval = 5
+    public static let defaultPerLineTimeout: TimeInterval = 10
     public static let defaultMaxSampleBytes: Int = 512 * 1024
-    public static let defaultMaxPlaylistBytes: Int = 1024 * 1024
+    public static let defaultMaxPlaylistBytes: Int = 2 * 1024 * 1024
     public static let defaultCacheTTL: TimeInterval = 30 * 60
     public static let defaultMaxConcurrency: Int = 6
     public static let defaultMaxCacheEntries: Int = 512
@@ -261,9 +328,9 @@ public actor VodProbe {
                 configuration: @escaping @Sendable (TimeInterval) -> URLSessionConfiguration = {
                     BoundedHTTPTransfer.hardenedConfiguration(timeout: $0)
                 }) {
-        self.perLineTimeout = perLineTimeout.isFinite ? min(600, max(0.1, perLineTimeout)) : Self.defaultPerLineTimeout
-        self.maxSampleBytes = max(1024, maxSampleBytes)
-        self.maxPlaylistBytes = max(1024, maxPlaylistBytes)
+        self.perLineTimeout = perLineTimeout.isFinite ? min(Self.defaultPerLineTimeout, max(0.1, perLineTimeout)) : Self.defaultPerLineTimeout
+        self.maxSampleBytes = min(Self.defaultMaxSampleBytes, max(1024, maxSampleBytes))
+        self.maxPlaylistBytes = min(Self.defaultMaxPlaylistBytes, max(1024, maxPlaylistBytes))
         self.cacheTTL = cacheTTL.isFinite ? max(0, cacheTTL) : Self.defaultCacheTTL
         self.maxCacheEntries = max(1, maxCacheEntries)
         self.maxConcurrency = max(1, maxConcurrency)
@@ -347,8 +414,8 @@ public actor VodProbe {
             return Int64(min(speed, 1e12).rounded())
         }()
         return SortKey(
-            playable: item.playable ? 1 : 0,
-            isManual: (item.playable && manualChoice == item.selection) ? 1 : 0,
+            playable: item.playable ? 2 : (item.requiresPlaybackVerification ? 1 : 0),
+            isManual: (item.canAttemptPlayback && manualChoice == item.selection) ? 1 : 0,
             episodeCount: item.episodeCount,
             resolutionTier: item.resolutionTier,
             health: health,
@@ -456,8 +523,6 @@ public actor VodProbe {
     }
 
     private func storeCacheEntry(_ result: VodLineProbeResult, titleKey: String) {
-        // Do not cache transient network failures (.timeout / .unreachable) for 30 minutes.
-        guard result.playable || result.failure == .notVideo else { return }
         let current = now()
         let key = CacheKey(titleKey: titleKey, selection: result.selection)
         cache[key] = CacheEntry(result: result, expiresAt: current.addingTimeInterval(cacheTTL))
@@ -473,7 +538,7 @@ public actor VodProbe {
         }
     }
 
-    /// Probes every line across all offers of `title` concurrently (bounded concurrency, 5 s each).
+    /// Probes every line across all offers of `title` concurrently (bounded concurrency, one shared deadline per line).
     /// Returns ranked results, using cached results within the 30-minute TTL unless `forceRefresh` is true.
     public func probe(
         title: VodTitle,
@@ -485,14 +550,15 @@ public actor VodProbe {
             let order: Int
             let selection: VodLineSelection
             let episodeCount: Int
-            let probeURL: URL
+            let episodes: [VodEpisode]
+            var probeURL: URL { episodes[0].streamURL }
             let configuredOrigin: URL
         }
 
         var targets: [Target] = []
         for offer in title.offers {
             for line in offer.lines {
-                guard let firstEpisode = line.episodes.first else { continue }
+                guard !line.episodes.isEmpty else { continue }
                 let selection = VodLineSelection(
                     sourceID: offer.source.id,
                     vodID: offer.vodID,
@@ -503,7 +569,7 @@ public actor VodProbe {
                     order: targets.count,
                     selection: selection,
                     episodeCount: line.episodes.count,
-                    probeURL: firstEpisode.streamURL, configuredOrigin: offer.source.baseURL
+                    episodes: Array(line.episodes.prefix(2)), configuredOrigin: offer.source.baseURL
                 ))
             }
         }
@@ -538,7 +604,7 @@ public actor VodProbe {
         let startSourceGens = Dictionary(uniqueKeysWithValues: Set(toProbe.map(\.selection.sourceID)).map { ($0, sourceGenerations[$0] ?? 0) })
 
         if !toProbe.isEmpty {
-            await withTaskGroup(of: (Int, VodLineProbeResult)?.self) { group in
+            await withTaskGroup(of: (Int, LineEvidence)?.self) { group in
                 var nextIndex = 0
                 let initial = min(maxConcurrency, toProbe.count)
 
@@ -548,7 +614,7 @@ public actor VodProbe {
                         guard let result = await Self.probeLine(
                             selection: target.selection,
                             episodeCount: target.episodeCount,
-                            url: target.probeURL,
+                            episodes: target.episodes, configuredOrigin: target.configuredOrigin,
                             timeout: timeout,
                             maxSampleBytes: maxSample,
                             maxPlaylistBytes: maxPlaylist,
@@ -568,11 +634,13 @@ public actor VodProbe {
                 }
 
                 while let finished = await group.next() {
-                    if let (order, result) = finished, !Task.isCancelled {
+                    if let (order, evidence) = finished, !Task.isCancelled {
+                        let result = evidence.result
                         byOrder[order] = result
                         let srcGen = startSourceGens[result.selection.sourceID] ?? 0
                         if globalGeneration == startGlobalGen && (sourceGenerations[result.selection.sourceID] ?? 0) == srcGen {
-                            storeCacheEntry(result, titleKey: title.titleKey)
+                            if evidence.cacheable { storeCacheEntry(result, titleKey: title.titleKey) }
+                            else { cache.removeValue(forKey: CacheKey(titleKey: title.titleKey, selection: result.selection)) }
                         }
                         await onLineFinished?(result)
                     }
@@ -590,174 +658,150 @@ public actor VodProbe {
 
     // MARK: Network probe for one line
 
+    /// Keep protocol status and response evidence until the final result. In particular, a
+    /// nested missing segment is not a missing episode, and a policy rejection is never a placeholder.
+    private indirect enum ProbeIssue: Error {
+        case timeout, unreachable, inconclusive
+        case http(Int)
+        case nonMedia(status: Int, placeholder: Bool, confirmed: Bool)
+        case child(ProbeIssue)
+        case afterAlternative(ProbeIssue)
+
+        var publicReason: VodProbeFailure {
+            switch self {
+            case .timeout: return .timeout
+            case .unreachable, .http, .inconclusive: return .unreachable
+            case .nonMedia: return .notVideo
+            case .child(let issue), .afterAlternative(let issue): return issue.publicReason
+            }
+        }
+        var permitsAlternative: Bool {
+            switch self {
+            case .http(404), .nonMedia(_, true, _): return true
+            default: return false
+            }
+        }
+        var cacheable: Bool {
+            switch self {
+            case .nonMedia(200, _, true): return true
+            case .child(let issue): return issue.cacheable
+            default: return false
+            }
+        }
+    }
+
+    private struct LineEvidence: Sendable {
+        var result: VodLineProbeResult
+        var cacheable: Bool
+    }
+
     private static func probeLine(
-        selection: VodLineSelection,
-        episodeCount: Int,
-        url: URL,
-        timeout: TimeInterval,
-        maxSampleBytes: Int,
-        maxPlaylistBytes: Int,
-        userAgent: String,
+        selection: VodLineSelection, episodeCount: Int, episodes: [VodEpisode], configuredOrigin: URL,
+        timeout: TimeInterval, maxSampleBytes: Int, maxPlaylistBytes: Int, userAgent: String,
         configurationFactory: @Sendable (TimeInterval) -> URLSessionConfiguration,
         now: @Sendable () -> Date
-    ) async -> VodLineProbeResult? {
-        guard !Task.isCancelled else { return nil }
-        guard isAllowedFetchURL(url, initialURL: url, previousURL: nil) else {
-            return failed(selection, episodeCount: episodeCount, reason: .unreachable, at: now())
-        }
+    ) async -> LineEvidence? {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .milliseconds(Int((timeout * 1000).rounded())))
+        var usedRangeFallback = false
 
-        func remainingSeconds() -> TimeInterval {
-            let remaining = clock.now.duration(to: deadline)
-            return Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
-        }
-
-        let isExplicitM3U8 = url.pathExtension.lowercased() == "m3u8"
-        let mayBePlaylist = !isExplicitM3U8 && selection.lineName.lowercased().contains("m3u8")
-
-        var resolutionHeight: Int?
-        var bandwidth: Int?
-        var sampleURL = url
-        var sampleParentURL = url
-
-        if isExplicitM3U8 || mayBePlaylist {
-            let rem1 = remainingSeconds()
-            guard rem1 > 0.05 else {
-                return failed(selection, episodeCount: episodeCount, reason: .timeout, at: now())
+        func fetch(_ url: URL, root: URL, parent: URL?, playlist: Bool, ambiguous: Bool = false) async throws -> SampleFetch {
+            func attempt(range: Bool) async throws -> SampleFetch {
+                try Task.checkCancellation()
+                let left = clock.now.duration(to: deadline).components
+                let seconds = Double(left.seconds) + Double(left.attoseconds) / 1e18
+                guard seconds > 0 else { throw ProbeIssue.timeout }
+                guard let outcome = await fetchCapped(
+                    url: url, initialURL: root, previousURL: parent,
+                    maxBytes: playlist ? maxPlaylistBytes : maxSampleBytes, timeout: seconds,
+                    sendRangeHeader: range, stopAtCap: !playlist, retainFullData: playlist,
+                    ambiguousSampleCap: ambiguous ? maxSampleBytes : nil,
+                    userAgent: userAgent, configurationFactory: configurationFactory
+                ) else { throw CancellationError() }
+                return try outcome.get()
             }
-            // For ambiguous non-`.m3u8` URLs on `*m3u8` lines, fetch once with `stopAtCap: true` so large direct
-            // videos succeed in a single request while playlists (starting with `#EXTM3U`) still parse as HLS.
-            guard let firstFetch = await fetchCapped(
-                url: url,
-                initialURL: url,
-                previousURL: nil,
-                maxBytes: isExplicitM3U8 ? maxPlaylistBytes : maxSampleBytes,
-                timeout: rem1,
-                sendRangeHeader: false,
-                stopAtCap: mayBePlaylist,
-                retainFullData: true,
-                userAgent: userAgent,
-                configurationFactory: configurationFactory
-            ) else {
-                return nil
-            }
-            switch firstFetch {
-            case .failure(let reason):
-                return failed(selection, episodeCount: episodeCount, reason: reason, at: now())
-            case .success(let fetched):
-                let base = fetched.finalURL ?? url
-                let hasM3UHeader = startsWithEXTM3U(fetched.data)
-                if hasM3UHeader {
-                    let text = String(decoding: fetched.data, as: UTF8.self)
-                    switch VodHLSParser.parse(text, baseURL: base) {
-                    case .invalid:
-                        return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-                    case .media(let firstSegment):
-                        sampleURL = firstSegment
-                        sampleParentURL = base
-                    case .master(let variants):
-                        guard let best = VodHLSParser.bestVariant(in: variants) else {
-                            return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-                        }
-                        resolutionHeight = best.resolutionHeight
-                        bandwidth = best.bandwidthBitsPerSecond
-
-                        let rem2 = remainingSeconds()
-                        guard rem2 > 0.05 else {
-                            return failed(selection, episodeCount: episodeCount, reason: .timeout, at: now())
-                        }
-                        guard let variantFetch = await fetchCapped(
-                            url: best.url,
-                            initialURL: url,
-                            previousURL: base,
-                            maxBytes: maxPlaylistBytes,
-                            timeout: rem2,
-                            sendRangeHeader: false,
-                            stopAtCap: false,
-                            retainFullData: true,
-                            userAgent: userAgent,
-                            configurationFactory: configurationFactory
-                        ) else {
-                            return nil
-                        }
-                        switch variantFetch {
-                        case .failure(let reason):
-                            return failed(selection, episodeCount: episodeCount, reason: reason, at: now())
-                        case .success(let mediaPlaylist):
-                            let mediaText = String(decoding: mediaPlaylist.data, as: UTF8.self)
-                            let mediaBase = mediaPlaylist.finalURL ?? best.url
-                            guard case .media(let firstSegment) = VodHLSParser.parse(mediaText, baseURL: mediaBase) else {
-                                return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-                            }
-                            sampleURL = firstSegment
-                            sampleParentURL = mediaBase
-                        }
-                    }
-                } else if isExplicitM3U8 {
-                    return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-                } else {
-                    // Extensionless URL on `*m3u8` line returned non-playlist bytes: reject text/HTML/JSON/XML errors,
-                    // or reuse the already-sampled binary video bytes without a second request.
-                    guard fetched.byteCount > 0,
-                          !looksLikeNonVideoResponse(data: fetched.data, contentType: fetched.contentType) else {
-                        return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-                    }
-                    let elapsed = max(0.001, fetched.elapsedSeconds)
-                    let speed = Double(fetched.byteCount) / elapsed
-                    return VodLineProbeResult(
-                        selection: selection,
-                        playable: true,
-                        episodeCount: episodeCount,
-                        resolutionHeight: nil,
-                        bandwidthBitsPerSecond: nil,
-                        measuredBytesPerSecond: speed,
-                        failure: nil,
-                        probedAt: now()
-                    )
-                }
+            let ranged = !playlist
+            do { return try await attempt(range: ranged) }
+            catch ProbeIssue.http(let status) where ranged && !usedRangeFallback && [405, 416, 501].contains(status) {
+                usedRangeFallback = true
+                return try await attempt(range: false)
             }
         }
 
-        let remSample = remainingSeconds()
-        guard remSample > 0.05 else {
-            return failed(selection, episodeCount: episodeCount, reason: .timeout, at: now())
-        }
-        guard let sampleResult = await fetchCapped(
-            url: sampleURL,
-            initialURL: url,
-            previousURL: sampleParentURL,
-            maxBytes: maxSampleBytes,
-            timeout: remSample,
-            sendRangeHeader: true,
-            stopAtCap: true,
-            retainFullData: false,
-            userAgent: userAgent,
-            configurationFactory: configurationFactory
-        ) else {
-            return nil
-        }
-        switch sampleResult {
-        case .failure(let reason):
-            return failed(selection, episodeCount: episodeCount, reason: reason, at: now())
-        case .success(let sample):
-            guard sample.byteCount > 0,
-                  !looksLikeNonVideoResponse(data: sample.data, contentType: sample.contentType) else {
-                return failed(selection, episodeCount: episodeCount, reason: .notVideo, at: now())
-            }
-            let elapsed = max(0.001, sample.elapsedSeconds)
-            let speed = Double(sample.byteCount) / elapsed
-            return VodLineProbeResult(
-                selection: selection,
-                playable: true,
-                episodeCount: episodeCount,
-                resolutionHeight: resolutionHeight,
-                bandwidthBitsPerSecond: bandwidth,
-                measuredBytesPerSecond: speed,
-                failure: nil,
-                probedAt: now()
+        func sample(_ bytes: SampleFetch, episode: VodEpisode, variant: VodHLSParser.Variant? = nil,
+                    key: VodHLSParser.SegmentKey = .clear) throws -> VodLineProbeResult {
+            guard key != .unsupported else { throw ProbeIssue.inconclusive }
+            let encrypted = key == .identityAES128
+            if let issue = nonMediaIssue(bytes, encrypted: encrypted) { throw issue }
+            var result = VodLineProbeResult(
+                selection: selection, playable: !encrypted, episodeCount: episodeCount,
+                resolutionHeight: variant?.resolutionHeight, bandwidthBitsPerSecond: variant?.bandwidthBitsPerSecond,
+                measuredBytesPerSecond: encrypted ? nil : Double(bytes.byteCount) / max(0.001, bytes.elapsedSeconds), probedAt: now()
             )
+            result.requiresPlaybackVerification = encrypted
+            result.sampledEpisodeNumber = episode.number
+            return result
         }
+
+        func episodeResult(_ episode: VodEpisode) async throws -> VodLineProbeResult {
+            let url = episode.streamURL
+            guard isAllowedFetchURL(url, initialURL: configuredOrigin),
+                  isAllowedFetchURL(url, initialURL: episodes[0].streamURL) else { throw ProbeIssue.unreachable }
+            let ext = url.pathExtension.lowercased()
+            let explicit = ext == "m3u" || ext == "m3u8"
+            let playlist = explicit || (ext.isEmpty && VodPlaylistParser.isDirectlyPlayable(url, lineName: selection.lineName))
+            let requireTargetDuration = ext == "m3u" || (!explicit && !selection.lineName.lowercased().contains("m3u8"))
+            let first = try await fetch(url, root: url, parent: nil, playlist: playlist, ambiguous: playlist && !explicit)
+            guard playlist, startsWithEXTM3U(first.data) else {
+                if explicit { throw nonMediaIssue(first) ?? ProbeIssue.inconclusive }
+                return try sample(first, episode: episode)
+            }
+            if isDocumentMIME(first.contentType) { throw ProbeIssue.nonMedia(status: first.status, placeholder: false, confirmed: false) }
+            let base = first.finalURL ?? url
+            guard let text = String(data: first.data, encoding: .utf8) else { throw ProbeIssue.inconclusive }
+            let manifest = VodHLSParser.parseForProbe(text, baseURL: base, requireTargetDuration: requireTargetDuration)
+            switch manifest.playlist {
+            case .invalid: throw ProbeIssue.inconclusive
+            case .media(let segment):
+                guard manifest.key != .unsupported else { throw ProbeIssue.inconclusive }
+                do { return try sample(try await fetch(segment, root: url, parent: base, playlist: false), episode: episode, key: manifest.key) }
+                catch let issue as ProbeIssue { throw ProbeIssue.child(issue) }
+            case .master(let variants):
+                guard let best = VodHLSParser.bestVariant(in: variants) else { throw ProbeIssue.inconclusive }
+                var choices = [best]
+                if let next = VodHLSParser.bestVariant(in: variants.filter({ $0.url != best.url })) { choices.append(next) }
+                for (i, variant) in choices.enumerated() {
+                    do {
+                        let media = try await fetch(variant.url, root: url, parent: base, playlist: true)
+                        guard !isDocumentMIME(media.contentType), let text = String(data: media.data, encoding: .utf8)
+                        else { throw nonMediaIssue(media) ?? ProbeIssue.inconclusive }
+                        let mediaBase = media.finalURL ?? variant.url
+                        let manifest = VodHLSParser.parseForProbe(text, baseURL: mediaBase, requireTargetDuration: requireTargetDuration)
+                        guard case .media(let segment) = manifest.playlist, manifest.key != .unsupported else { throw ProbeIssue.inconclusive }
+                        let bytes = try await fetch(segment, root: url, parent: mediaBase, playlist: false)
+                        return try sample(bytes, episode: episode, variant: variant, key: manifest.key)
+                    } catch let issue as ProbeIssue {
+                        if i == 0, choices.count > 1, issue.permitsAlternative { continue }
+                        throw ProbeIssue.child(i == 0 ? issue : .afterAlternative(issue))
+                    }
+                }
+                throw ProbeIssue.inconclusive
+            }
+        }
+
+        for (index, episode) in episodes.enumerated() {
+            do {
+                let result = try await episodeResult(episode)
+                // A later episode is evidence for the line, not a cached success for the missing first episode.
+                return LineEvidence(result: result, cacheable: index == 0 && result.playable)
+            } catch let issue as ProbeIssue {
+                if index == 0, episodes.count == 2, episode.streamURL != episodes[1].streamURL,
+                   issue.permitsAlternative { continue }
+                return LineEvidence(result: failed(selection, episodeCount: episodeCount, reason: issue.publicReason, at: now()),
+                                    cacheable: index == 0 && issue.cacheable)
+            } catch { return nil }
+        }
+        return nil
     }
 
     private static func failed(_ selection: VodLineSelection, episodeCount: Int, reason: VodProbeFailure, at date: Date) -> VodLineProbeResult {
@@ -788,32 +832,105 @@ public actor VodProbe {
         strippedPrefix(data, maxCount: 16).hasPrefix("#EXTM3U")
     }
 
-    private static func looksLikeNonVideoResponse(data: Data, contentType: String?) -> Bool {
-        let lowerType = contentType?.lowercased() ?? ""
-        if lowerType.contains("text/html")
-            || lowerType.contains("application/xhtml")
-            || lowerType.contains("application/json")
-            || lowerType.contains("text/json")
-            || lowerType.contains("application/xml")
-            || lowerType.contains("text/xml")
-            || lowerType.contains("text/plain") {
-            return true
+    private static func isDocumentMIME(_ value: String?) -> Bool {
+        let type = value?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        return ["text/html", "text/xml", "application/xml", "application/json", "text/json"].contains(type)
+            || type.hasSuffix("+xml") || type.hasSuffix("+json")
+    }
+
+    private static func nonMediaIssue(_ sample: SampleFetch, encrypted: Bool = false) -> ProbeIssue? {
+        guard sample.byteCount > 0 else { return .inconclusive }
+        let type = sample.contentType?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let prefix = strippedPrefix(sample.data, maxCount: 96).lowercased()
+        if isDocumentMIME(type) || ["<", "{", "["].contains(where: { prefix.hasPrefix($0) }) {
+            // A web page or error envelope may be an access refusal. Do not try another address.
+            return .nonMedia(status: sample.status, placeholder: false, confirmed: false)
         }
-        let prefix = strippedPrefix(data, maxCount: 64).lowercased()
-        return prefix.hasPrefix("<!doctype")
-            || prefix.hasPrefix("<html")
-            || prefix.hasPrefix("<head")
-            || prefix.hasPrefix("<body")
-            || prefix.hasPrefix("<script")
-            || prefix.hasPrefix("<?xml")
-            || prefix.hasPrefix("<rss")
-            || prefix.hasPrefix("<xml")
-            || prefix.hasPrefix("<error")
-            || prefix.hasPrefix("{")
-            || prefix.hasPrefix("[")
+        let bytes = Array(sample.data.prefix(4096))
+        let png = bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10])
+        let jpeg = bytes.starts(with: [0xff, 0xd8, 0xff])
+        let gif = bytes.starts(with: Array("GIF87a".utf8)) || bytes.starts(with: Array("GIF89a".utf8))
+        let webp = bytes.starts(with: Array("RIFF".utf8)) && bytes.dropFirst(8).starts(with: Array("WEBP".utf8))
+        if type.hasPrefix("image/") || png || jpeg || gif || webp {
+            // Even images can be denial notices. Only an explicitly labelled plain placeholder below
+            // authorizes sampling a different episode; an image is not evidence of a playable container.
+            return .nonMedia(status: sample.status, placeholder: false, confirmed: false)
+        }
+        if encrypted {
+            let mediaType = type.hasPrefix("video/") || type.hasPrefix("audio/")
+            // A capped sample need not end on a block boundary. Reject ordinary notices even if mislabeled.
+            let textual = String(bytes: bytes, encoding: .utf8).map { value in
+                value.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }
+            } ?? false
+            guard bytes.count >= 16, !textual,
+                  mediaType || ["", "application/octet-stream", "text/plain"].contains(type) else {
+                return .nonMedia(status: sample.status, placeholder: false, confirmed: false)
+            }
+            return nil // caller returns provisional only, even for a video/* MIME
+        }
+        if type.hasPrefix("video/") || type.hasPrefix("audio/") { return nil }
+        if hasContainerStructure(bytes) { return nil }
+        let plain = type == "text/plain"
+        let fullText = sample.byteCount == sample.data.count && sample.byteCount <= 128
+            ? String(data: sample.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : nil
+        let placeholder = plain && ["placeholder", "episode placeholder", "coming soon", "暂无视频", "敬请期待"].contains(fullText ?? "")  // l10n-ignore
+        // Opaque bytes are not affirmative media evidence. They are also not a confirmed negative to cache.
+        return .nonMedia(status: sample.status, placeholder: placeholder, confirmed: placeholder)
+    }
+
+    /// A few structured, clear media containers, not "non-UTF8 means video". Inspect only the prefix.
+    private static func hasContainerStructure(_ b: [UInt8]) -> Bool {
+        // MPEG-TS: three full 188-byte packets with sane unencrypted payload headers and at least
+        // one recognizable PSI/PES payload start. A repeated 0x47 or encrypted data does not qualify.
+        if b.count >= 3 * 188 {
+            var starts = false
+            var valid = true
+            for offset in [0, 188, 376] {
+                let control = (b[offset + 3] >> 4) & 3
+                guard b[offset] == 0x47, b[offset + 1] & 0x80 == 0, b[offset + 3] & 0xc0 == 0, control != 0
+                else { valid = false; break }
+                var payload = offset + 4
+                if control >= 2 {
+                    let length = Int(b[payload])
+                    guard control == 2 ? length == 183 : length <= 182 else { valid = false; break }
+                    payload += 1 + length
+                }
+                if control != 2, b[offset + 1] & 0x40 != 0, payload + 3 < offset + 188 {
+                    let pid = (Int(b[offset + 1] & 0x1f) << 8) | Int(b[offset + 2])
+                    if pid == 0 {
+                        let section = payload + 1 + Int(b[payload])
+                        if section + 7 < offset + 188, b[section] == 0, b[section+1] & 0xf0 == 0xb0 { starts = true }
+                    } else if b[payload] == 0, b[payload + 1] == 0, b[payload + 2] == 1,
+                              (0xc0...0xef).contains(b[payload + 3]) { starts = true }
+                }
+            }
+            if valid && starts { return true }
+        }
+        // ISO BMFF: require an actual ftyp box with a known media major brand AND a following
+        // media or movie box, not an isolated "ftyp" string (HEIF/AVIF are not video here).
+        guard b.count >= 25 else { return false }
+        func size(_ i: Int) -> Int { Int(b[i]) << 24 | Int(b[i+1]) << 16 | Int(b[i+2]) << 8 | Int(b[i+3]) }
+        func tag(_ i: Int) -> String { String(decoding: b[i..<i+4], as: UTF8.self) }
+        let next = size(0)
+        guard tag(4) == "ftyp", next >= 16, (next - 16).isMultiple(of: 4), next <= b.count - 9,
+              ["isom","iso2","iso5","iso6","mp41","mp42","avc1","M4V ","qt  "].contains(tag(8)),
+              size(next) >= 9 else { return false }
+        guard next <= b.count - 24 else { return false }
+        let child = next + 8
+        let childSize = size(child)
+        guard childSize >= 16, childSize <= size(next) - 8 else { return false }
+        if tag(next + 4) == "moof" && tag(child + 4) == "mfhd" {
+            return childSize == 16 && size(child + 8) == 0
+        }
+        guard tag(next + 4) == "moov", tag(child + 4) == "mvhd", b[child + 8] <= 1 else { return false }
+        let v1 = b[child + 8] == 1
+        let timescale = child + (v1 ? 28 : 20)
+        return childSize >= (v1 ? 120 : 108) && timescale <= b.count - 4 && size(timescale) > 0
     }
 
     private struct SampleFetch: Sendable {
+        let status: Int
         let data: Data
         let byteCount: Int
         let elapsedSeconds: Double
@@ -830,16 +947,18 @@ public actor VodProbe {
         sendRangeHeader: Bool,
         stopAtCap: Bool,
         retainFullData: Bool,
+        ambiguousSampleCap: Int?,
         userAgent: String,
         configurationFactory: @Sendable (TimeInterval) -> URLSessionConfiguration
-    ) async -> Result<SampleFetch, VodProbeFailure>? {
+    ) async -> Result<SampleFetch, ProbeIssue>? {
         guard isAllowedFetchURL(url, initialURL: initialURL, previousURL: previousURL) else {
             return .failure(.unreachable)
         }
         let clamped = timeout.isFinite ? min(600, max(0.1, timeout)) : defaultPerLineTimeout
         let baseConfig = configurationFactory(clamped)
         let config = BoundedHTTPTransfer.hardenedConfiguration(baseConfig, timeout: clamped)
-        config.timeoutIntervalForResource = config.timeoutIntervalForRequest
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -857,6 +976,7 @@ public actor VodProbe {
             maxBytes: maxBytes,
             stopAtCap: stopAtCap,
             retainFullData: retainFullData,
+            ambiguousSampleCap: ambiguousSampleCap,
             userAgent: userAgent,
             rangeHeader: sendRangeHeader ? "bytes=0-\(maxBytes - 1)" : nil
         )
@@ -873,11 +993,12 @@ public actor VodProbe {
         private let maxBytes: Int
         private let stopAtCap: Bool
         private let retainFullData: Bool
+        private let ambiguousSampleCap: Int?
         private let userAgent: String
         private let rangeHeader: String?
         private let lock = NSLock()
         private var currentURL: URL
-        private var continuation: CheckedContinuation<Result<SampleFetch, VodProbeFailure>?, Never>?
+        private var continuation: CheckedContinuation<Result<SampleFetch, ProbeIssue>?, Never>?
         private var session: URLSession?
         private var response: HTTPURLResponse?
         private var data = Data()
@@ -892,6 +1013,7 @@ public actor VodProbe {
              maxBytes: Int,
              stopAtCap: Bool,
              retainFullData: Bool,
+             ambiguousSampleCap: Int?,
              userAgent: String,
              rangeHeader: String?) {
             self.configuration = configuration
@@ -900,11 +1022,12 @@ public actor VodProbe {
             self.maxBytes = maxBytes
             self.stopAtCap = stopAtCap
             self.retainFullData = retainFullData
+            self.ambiguousSampleCap = ambiguousSampleCap
             self.userAgent = userAgent
             self.rangeHeader = rangeHeader
         }
 
-        func run(_ request: URLRequest) async -> Result<SampleFetch, VodProbeFailure>? {
+        func run(_ request: URLRequest) async -> Result<SampleFetch, ProbeIssue>? {
             await withTaskCancellationHandler(operation: {
                 if Task.isCancelled { return nil }
                 return await withCheckedContinuation { continuation in
@@ -932,7 +1055,7 @@ public actor VodProbe {
             finish(nil)
         }
 
-        private func finish(_ result: Result<SampleFetch, VodProbeFailure>?) {
+        private func finish(_ result: Result<SampleFetch, ProbeIssue>?) {
             lock.lock()
             let cont = continuation
             let sess = session
@@ -981,14 +1104,21 @@ public actor VodProbe {
                 finish(.failure(.unreachable))
                 return
             }
-            guard (200...299).contains(http.statusCode) else {
+            if http.value(forHTTPHeaderField: "WWW-Authenticate") != nil || http.value(forHTTPHeaderField: "Proxy-Authenticate") != nil {
                 completionHandler(.cancel)
-                finish(.failure(http.statusCode == 404 || http.statusCode == 403 ? .notVideo : .unreachable))
+                finish(.failure(.unreachable))
                 return
             }
-            if !stopAtCap, response.expectedContentLength > Int64(maxBytes) {
+            guard (200...299).contains(http.statusCode) else {
                 completionHandler(.cancel)
-                finish(.failure(.notVideo))
+                // Do not repeat an original request after a redirected target returned an error.
+                let direct = lock.withLock { redirects == 0 }
+                finish(.failure(direct ? .http(http.statusCode) : .unreachable))
+                return
+            }
+            if !stopAtCap, ambiguousSampleCap == nil, response.expectedContentLength > Int64(maxBytes) {
+                completionHandler(.cancel)
+                finish(.failure(.inconclusive))
                 return
             }
             lock.lock()
@@ -1000,10 +1130,18 @@ public actor VodProbe {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
             lock.lock()
             guard continuation != nil else { lock.unlock(); return }
-            let remaining = maxBytes - byteCount
+            // Extensionless resources can be either a playlist or a large direct video. Decide
+            // from a bounded prefix before choosing the cap; never parse a truncated playlist.
+            var directCap: Int?
+            if let ambiguousSampleCap, byteCount + chunk.count >= min(ambiguousSampleCap, maxBytes) {
+                var prefix = Data(data.prefix(100))
+                prefix.append(contentsOf: chunk.prefix(100 - prefix.count))
+                if !VodProbe.startsWithEXTM3U(prefix) { directCap = min(ambiguousSampleCap, maxBytes) }
+            }
+            let remaining = (directCap ?? maxBytes) - byteCount
             let keepLimit = retainFullData ? maxBytes : 4096
             if chunk.count >= remaining {
-                if stopAtCap {
+                if stopAtCap || directCap != nil {
                     let take = chunk.prefix(remaining)
                     if data.count < keepLimit {
                         data.append(contentsOf: take.prefix(keepLimit - data.count))
@@ -1015,6 +1153,7 @@ public actor VodProbe {
                     let totalBytes = byteCount
                     lock.unlock()
                     finish(.success(SampleFetch(
+                        status: http?.statusCode ?? 0,
                         data: capturedData,
                         byteCount: totalBytes,
                         elapsedSeconds: elapsed,
@@ -1024,7 +1163,7 @@ public actor VodProbe {
                     return
                 } else if chunk.count > remaining {
                     lock.unlock()
-                    finish(.failure(.notVideo))
+                    finish(.failure(.inconclusive))
                     return
                 }
             }
@@ -1048,8 +1187,9 @@ public actor VodProbe {
 
                 if code == .cancelled {
                     finish((wasCancelled || Task.isCancelled) ? nil : .failure(.unreachable))
-                } else if code == .timedOut, stopAtCap, let http, totalBytes > 0 {
+                } else if code == .timedOut, (stopAtCap || (ambiguousSampleCap != nil && !VodProbe.startsWithEXTM3U(capturedData))), let http, totalBytes > 0 {
                     finish(.success(SampleFetch(
+                        status: http.statusCode,
                         data: capturedData,
                         byteCount: totalBytes,
                         elapsedSeconds: elapsed,
@@ -1073,6 +1213,7 @@ public actor VodProbe {
                 return
             }
             finish(.success(SampleFetch(
+                status: http.statusCode,
                 data: capturedData,
                 byteCount: totalBytes,
                 elapsedSeconds: elapsed,

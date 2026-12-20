@@ -13,11 +13,14 @@ public enum VodSourceOrigin: Codable, Equatable, Hashable, Sendable {
 public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
-    public var baseURL: URL
+    public var baseURL: URL {
+        didSet { if baseURL != oldValue { importedEndpoint = nil } }
+    }
     public internal(set) var origin: VodSourceOrigin = .manual
     /// Sources originating in externally supplied lists always use public-address-only transport.
     public internal(set) var publicNetworkOnly = false
-    /// Exact directly callable nonstandard endpoint for an imported type-1 site, including a meaningful trailing slash.
+    /// Exact validated direct endpoint when the canonical derived path would change the request.
+    /// Keep the historical coding key for pre-existing imported sources.
     public internal(set) var importedEndpoint: URL?
     public var adult = false
     public var searchTimeout: TimeInterval?
@@ -33,8 +36,15 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     /// Validated initializer from user-entered address text.
     public init(id: UUID = UUID(), name: String = "", address: String, enabled: Bool = true) throws {
-        let normalized = try Self.validatedBaseURL(address)
+        let parts = try Self.addressComponents(address)
+        let normalized = try Self.normalizedBase(parts)
         self.init(id: id, name: name, baseURL: normalized, enabled: enabled)
+        if let exact = Self.directEndpoint(parts) {
+            // Keep the established canonical route for a manually pasted standard /vod[/at/json].
+            let path = parts.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let canonical = Self.apiSuffixRange(in: "/" + path) != nil
+            if !canonical || exact.query != nil || Self.standardJSONPath(exact) { importedEndpoint = exact }
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -50,13 +60,15 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
             ?? (restricted ? .importedConfig : .manual)
         // A provenance label can never revoke the public-address restriction, including on old data.
         publicNetworkOnly = restricted || origin != .manual
-        if publicNetworkOnly, let exact = try? container.decode(URL.self, forKey: .importedEndpoint),
-           var c = URLComponents(url: exact, resolvingAgainstBaseURL: false), c.user == nil, c.password == nil,
-           c.fragment == nil, (c.queryItems ?? []).allSatisfy({ $0.name == "at" && $0.value == "json" }) {
-            c.query = nil
-            if let clean = c.url, let root = try? Self.validatedBaseURL(clean.absoluteString), Self.addressKey(root) == Self.addressKey(validated) {
-                importedEndpoint = exact
-            }
+        if container.contains(.importedEndpoint), try !container.decodeNil(forKey: .importedEndpoint) {
+            let stored = try container.decode(URL.self, forKey: .importedEndpoint)
+            guard let parts = URLComponents(url: stored, resolvingAgainstBaseURL: false),
+                  let exact = Self.directEndpoint(parts),
+                  let root = try? Self.normalizedBase(parts),
+                  Self.addressKey(root) == Self.addressKey(validated),
+                  !publicNetworkOnly || VodPublicMetadataTransport().permitted(exact)
+            else { throw Self.invalidAddress() }
+            importedEndpoint = exact
         }
         adult = (try? container.decode(Bool.self, forKey: .adult)) ?? false
         searchTimeout = (try? container.decode(Double.self, forKey: .searchTimeout)).map { min(60, max(0.25, $0)) }
@@ -65,10 +77,17 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     /// The MacCMS v10 JSON API endpoint (`<baseURL>/api.php/provide/vod/`).
     var fixedAPIQuery: [URLQueryItem] {
-        importedEndpoint.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        guard let exact = importedEndpoint else { return [] }
+        if !publicNetworkOnly, exact.query == nil, Self.standardJSONPath(exact) {
+            // The public canonical path is stable; convey a pasted /at/json in the actual request.
+            return [URLQueryItem(name: "at", value: "json")]
+        }
+        return URLComponents(url: exact, resolvingAgainstBaseURL: false)?.queryItems ?? []
     }
     public var apiEndpointURL: URL {
-        if publicNetworkOnly, let importedEndpoint { return importedEndpoint }
+        if let exact = importedEndpoint, publicNetworkOnly || exact.query != nil || !Self.standardJSONPath(exact) {
+            return exact
+        }
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) ?? URLComponents()
         var path = components.percentEncodedPath
         while path.hasSuffix("/") { path.removeLast() }
@@ -134,6 +153,10 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
     ///   and strips that suffix back to the site base URL;
     /// - strips trailing slashes and normalizes scheme and host to lowercase.
     public static func validatedBaseURL(_ text: String) throws -> URL {
+        try normalizedBase(addressComponents(text))
+    }
+
+    private static func addressComponents(_ text: String) throws -> URLComponents {
         var raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty,
               !raw.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
@@ -177,31 +200,74 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
             throw invalidAddress()
         }
 
-        var path = parts.percentEncodedPath
-        while path.hasSuffix("/") { path.removeLast() }
-
-        let strippedAPI: Bool
-        if let range = apiSuffixRange(in: path) {
-            path = String(path[..<range.lowerBound])
-            while path.hasSuffix("/") { path.removeLast() }
-            strippedAPI = true
-        } else {
-            strippedAPI = false
-        }
-
-        if parts.query != nil {
-            guard strippedAPI else { throw invalidAddress() }
-            parts.query = nil
-        }
-
         parts.scheme = rawScheme
         parts.host = rawHost.lowercased()
         if (rawScheme == "https" && parts.port == 443) || (rawScheme == "http" && parts.port == 80) {
             parts.port = nil
         }
+        return parts
+    }
+
+    private static func normalizedBase(_ components: URLComponents) throws -> URL {
+        var parts = components
+        guard let u = parts.url, u.user == nil, u.password == nil, u.fragment == nil,
+              !MediaPersistence.hasCredentialEvidence(u) else { throw invalidAddress() }
+        if parts.query != nil {
+            guard directEndpoint(parts) != nil else { throw invalidAddress() }
+            parts.query = nil
+        }
+        var path = parts.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+
+        if let range = apiSuffixRange(in: path) {
+            path = String(path[..<range.lowerBound])
+            while path.hasSuffix("/") { path.removeLast() }
+        }
         parts.percentEncodedPath = path
         guard let url = parts.url else { throw invalidAddress() }
         return url
+    }
+
+    /// Declarative MacCMS data routes only. The caller still applies its original network policy.
+    static func directEndpoint(_ input: URLComponents) -> URL? {
+        guard let raw = input.url, raw.absoluteString.utf8.count <= 4096,
+              let scheme = input.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = input.host, isValidHost(host),
+              input.port.map({ (1...65535).contains($0) }) ?? true,
+              input.user == nil, input.password == nil, input.fragment == nil,
+              !MediaPersistence.hasCredentialEvidence(raw) else { return nil }
+        let path = input.percentEncodedPath
+        guard !path.contains("//"), !path.contains("\\"),
+              !path.lowercased().contains("%2f"), !path.lowercased().contains("%25"),
+              let decoded = path.removingPercentEncoding, !decoded.contains("\\"),
+              !decoded.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !decoded.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+
+        var segments = path.lowercased().split(separator: "/")
+        let files: Set<Substring> = ["api", "apijson", "jsonapi", "api.json", "apijson.php", "jsonapi.php", "api.php"]
+        if !files.contains(segments.last ?? "") {
+            if segments.suffix(2).elementsEqual(["at", "json"]) { segments.removeLast(2) }
+            if segments.count >= 2, segments[segments.count - 2] == "from" {
+                let flag = segments[segments.count - 1]
+                guard (1...32).contains(flag.utf8.count),
+                      flag.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 })
+                else { return nil }
+                segments.removeLast(2)
+            }
+            guard segments.suffix(2).elementsEqual(["provide", "vod"]) else { return nil }
+        }
+        var seen = Set<String>(), fixed: [URLQueryItem] = []
+        for item in input.queryItems ?? [] {
+            guard seen.insert(item.name).inserted else { return nil }
+            switch (item.name, item.value) {
+            case ("at", "json"): fixed.append(item)
+            case ("ac", "list"), ("ac", "videolist"), ("ac", "detail"): break
+            default: return nil
+            }
+        }
+        var output = input
+        output.queryItems = fixed.isEmpty ? nil : fixed
+        return output.url
     }
 
     /// Deduplicates by id and normalized address, keeping valid entries in array order.
@@ -241,6 +307,11 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     private static func formattedHost(_ host: String) -> String {
         host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+    }
+
+    private static func standardJSONPath(_ url: URL) -> Bool {
+        let path = "/" + url.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return path.hasSuffix(apiPath + "/at/json")
     }
 
     private static func apiSuffixRange(in path: String) -> Range<String.Index>? {

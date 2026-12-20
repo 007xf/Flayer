@@ -260,17 +260,19 @@ struct VodProbeTests {
         let htmlResult = try #require(firstRun.first { $0.selection.lineName == "bad_m3u8" })
         #expect(htmlResult.playable == false && htmlResult.failure == .notVideo)
 
-        // Advance 29m59s -> cache HIT, zero additional network requests!
+        // At 29m59s only successful media are cached. HTML/JSON can represent a transient access denial.
         let countAfterFirst = server.requests.count
         clockState.withLock { $0 = $0.addingTimeInterval(29 * 60 + 59) }
         let cachedRun = await probe.probe(title: title)
         #expect(cachedRun.map(\.selection) == firstRun.map(\.selection))
-        #expect(server.requests.count == countAfterFirst, "29m59s must hit the 30-minute in-memory cache")
+        #expect(server.requests.dropFirst(countAfterFirst).map(\.path).sorted() == ["/extless-json-error", "/html-error.m3u8"])
+        #expect(rangeIgnoringServer.requestCount == 1)
 
         // Advance past 30m00s -> cache MISS, re-probed!
         clockState.withLock { $0 = $0.addingTimeInterval(2) }
         _ = await probe.probe(title: title)
-        #expect(server.requests.count > countAfterFirst, "30m01s must expire the cache and re-probe")
+        #expect(server.requests.filter { $0.path == "/extless-video" }.count == 2)
+        #expect(rangeIgnoringServer.requestCount == 2, "30m01s must expire successful media evidence and re-probe")
     }
 
     @Test func partialSegmentBytesOnTimeoutStillSucceedWhileZeroByteTimeoutIsUncached() async throws {
@@ -390,6 +392,245 @@ struct VodProbeTests {
         )
         _ = await probe.probe(title: boundedTitle)
         #expect(await probe.cachedEntryCount <= 2)
+    }
+
+
+    private func fixtureTitle(_ base: URL, paths: [String], name: String = "direct") -> VodTitle {
+        let source = VodSource(name: "Fixture", baseURL: base)
+        let episodes = paths.enumerated().map { VodEpisode(number: $0.offset + 1, label: "", streamURL: base.appendingPathComponent($0.element)) }
+        let line = VodPlayLine(index: 0, name: name, episodes: episodes)
+        return VodTitle(id: "fixture", titleKey: "fixture", title: "Fixture", year: nil,
+                        offers: [VodOffer(source: source, vodID: "1", title: "Fixture", year: nil, lines: [line], detailLoaded: true)])
+    }
+
+    @Test func plainMediaRequiresStructuredClearContainer() async throws {
+        // Three clear TS packets; the first begins an actual video PES header.
+        var packet = Data(repeating: 0, count: 188)
+        packet.replaceSubrange(0..<8, with: [0x47,0x41,0x00,0x10,0x00,0x00,0x01,0xe0] as [UInt8])
+        let ts = packet + packet + packet
+        var encrypted = ts
+        for i in [3,191,379] { encrypted[i] |= 0xc0 }
+        var fragment = Data([0,0,0,16])
+        fragment.append(contentsOf: "ftypisom".utf8)
+        fragment.append(contentsOf: [0,0,0,0,0,0,0,24])
+        fragment.append(contentsOf: "moof".utf8)
+        fragment.append(contentsOf: [0,0,0,16])
+        fragment.append(contentsOf: "mfhd".utf8)
+        fragment.append(contentsOf: [0,0,0,0,0,0,0,1])
+        let cases: [(String, Data, String, Bool)] = [
+            ("ts", ts, "text/plain", true), ("fragment", fragment, "text/plain; charset=utf-8", true),
+            ("encrypted", encrypted, "text/plain", false), ("random", Data(repeating: 0xff, count: 900), "text/plain", false),
+            ("magic", Data(ts.prefix(8)), "text/plain", false), ("ftyp", Data(fragment.prefix(16)), "text/plain", false),
+            ("png", Data([137,80,78,71,13,10,26,10]) + ts, "text/plain", false),
+            ("xml", fragment, "application/xml", false), ("html", Data("<html>Denied</html>".utf8), "video/mp4", false),
+            ("json", Data("{\"error\":\"denied\"}".utf8), "video/mp4", false),
+        ]
+        let server = try LoopbackHTTPServer { request in
+            guard let item = cases.first(where: { "/" + $0.0 == request.path }) else { return .notFound }
+            return .init(status: 200, headers: ["Content-Type": item.2], body: item.1)
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe()
+        for item in cases {
+            let title = fixtureTitle(base, paths: [item.0])
+            let results = await probe.probe(title: title)
+            #expect(results.first?.playable == item.3, "\(item.0)")
+            #expect(server.requests.filter { $0.path == "/" + item.0 }.count == 1)
+        }
+    }
+
+    @Test func m3uAndExtensionlessHLSUseManifestsNotGenericExtendedM3U() async throws {
+        let server = try LoopbackHTTPServer { request in
+            if request.path == "/segment" {
+                return .init(status: 200, headers: ["Content-Type": "video/mp2t"], body: Data(repeating: 0, count: 188))
+            }
+            if request.path == "/generic.m3u" || request.path == "/generic" { return .text("#EXTM3U\n#EXTINF:30,track\nsegment") }
+            if request.path == "/bad.m3u" { return .text("#EXTM3UX\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nsegment") }
+            return .text("#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nsegment")
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe()
+        for (path, label, ok) in [("index.M3U", "direct", true), ("live", "HD-HLS", true),
+                                  ("generic.m3u", "direct", false), ("generic", "hls", false),
+                                  ("bad.m3u", "direct", false), ("not-hinted", "notHLSword", false)] {
+            let seen = server.requests.count
+            let results = await probe.probe(title: fixtureTitle(base, paths: [path], name: label))
+            let result = try #require(results.first)
+            #expect(result.playable == ok)
+            #expect(!result.requiresPlaybackVerification)
+            #expect(server.requests.dropFirst(seen).filter { $0.path == "/segment" }.count == (ok ? 1 : 0))
+        }
+    }
+
+    @Test func opaqueDeclaredIdentityAES128IsOnlyProvisionalAndNeverFetchesKeys() async throws {
+        let server = try LoopbackHTTPServer { r in
+            let name = String(r.path.dropFirst())
+            if name == "master.m3u8" {
+                return .text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\nvariant.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100\nunused-variant")
+            }
+            if name.hasSuffix(".m3u8") {
+                let mode = String(name.dropLast(5))
+                let supported = "#EXT-X-KEY:METHOD=AES-128,URI=\"fixture,key\",KEYFORMAT=\"identity\",IV=0x01"
+                var tag = supported
+                switch mode {
+                case "repeat": tag += ",METHOD=NONE"
+                case "missing-uri": tag = "#EXT-X-KEY:METHOD=AES-128"
+                case "other-method": tag = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"fixture,key\""
+                case "other-format": tag = "#EXT-X-KEY:METHOD=AES-128,URI=\"fixture,key\",KEYFORMAT=\"example\""
+                case "bad-iv": tag += "Z"
+                case "reset": tag += "\n#EXT-X-KEY:METHOD=NONE"
+                case "late", "absent": tag = ""
+                default: break
+                }
+                let after = mode == "late" ? supported : "#EXT-X-KEY:METHOD=NONE"
+                return .text("#EXTM3U\n#EXT-X-TARGETDURATION:4\n\(tag)\n#EXTINF:4,\n\(mode).seg\n\(after)\n#EXTINF:4,\nunused-segment")
+            }
+            if name.hasSuffix(".seg") {
+                let mode = String(name.dropLast(4))
+                switch mode {
+                case "html": return .text("<html>Denied</html>", type: "application/octet-stream")
+                case "json": return .json(["denied": true])
+                case "notice": return .text("Access to this content is denied.", type: "application/octet-stream")
+                case "refused": return .init(status: 403)
+                case "challenge": return .init(status: 200, headers: ["WWW-Authenticate": "Basic"])
+                default:
+                    let type = mode == "typed" ? "video/mp2t" : "application/octet-stream"
+                    return .init(status: 200, headers: ["Content-Type": type], body: Data(repeating: 0xe3, count: 1024))
+                }
+            }
+            return .notFound
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe()
+        for name in ["master", "supported", "typed", "reset", "late", "absent", "missing-uri", "other-method",
+                     "other-format", "repeat", "bad-iv", "html", "json", "notice", "refused", "challenge"] {
+            let title = fixtureTitle(base, paths: [name + ".m3u8", "unused-episode"])
+            let start = server.requests.count
+            let results = await probe.probe(title: title)
+            let result = try #require(results.first)
+            let provisional = ["master", "supported", "typed"].contains(name)
+            #expect(!result.playable)
+            #expect(result.requiresPlaybackVerification == provisional, "\(name)")
+            #expect(VodProbe.bestLine(from: results) == nil)
+            #expect(await probe.cachedResult(titleKey: title.titleKey, selection: result.selection) == nil)
+            if provisional {
+                #expect(result.failure == nil && result.sampledEpisodeNumber == 1 && result.measuredBytesPerSecond == nil)
+            } else { #expect(result.failure != nil) }
+            let seen = server.requests.dropFirst(start).map(\.path)
+            #expect(!seen.contains { $0.contains("key") || $0.contains("unused") })
+            if name == "master" { #expect(seen == ["/master.m3u8", "/variant.m3u8", "/variant.seg"]) }
+            if ["refused", "challenge"].contains(name) { #expect(seen.count == 2) }
+        }
+    }
+
+    @Test func rangeNegotiationIsSingleCappedGetAndDoesNotRetryRefusal() async throws {
+        let server = try LoopbackHTTPServer { r in
+            if r.path == "/challenge" { return .init(status: 416, headers: ["WWW-Authenticate": "Basic realm=\"fixture\""]) }
+            if r.path == "/deny-after" { return .init(status: r.header("range") == nil ? 403 : 416) }
+            let status = Int(r.path.dropFirst()) ?? 500
+            if r.header("range") != nil { return .init(status: status) }
+            return .init(status: 200, headers: ["Content-Type": "video/mp4"], body: Data(repeating: 0, count: 16_384))
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe(maxSampleBytes: 1024, userAgent: "FlayerFixture/1")
+        for path in ["405","416","501","403","401","429","500","challenge","deny-after"] {
+            let eligible = ["405","416","501"].contains(path)
+            let title = fixtureTitle(base, paths: [path])
+            let results = await probe.probe(title: title)
+            let result = try #require(results.first)
+            #expect(result.playable == eligible)
+            let requests = server.requests.filter { $0.path == "/" + path }
+            #expect(requests.count == (eligible || path == "deny-after" ? 2 : 1))
+            #expect(requests.first?.header("range") == "bytes=0-1023")
+            if requests.count == 2 { #expect(requests[1].header("range") == nil) }
+            #expect(requests.allSatisfy { $0.method == "GET" && $0.header("user-agent") == "FlayerFixture/1" && $0.header("cookie") == nil && $0.header("referer") == nil })
+            if !eligible {
+                #expect(result.failure == .unreachable)
+                #expect(await probe.cachedResult(titleKey: title.titleKey, selection: result.selection) == nil)
+            }
+        }
+    }
+
+    @Test func episodeSamplingRequiresTopLevelMissingOrPlainPlaceholder() async throws {
+        let server = try LoopbackHTTPServer { r in
+            switch r.path {
+            case "/missing": return .notFound
+            case "/placeholder": return .text("Coming soon")
+            case "/deny": return .init(status: 403)
+            case "/page": return .text("<html>Log in</html>", type: "text/html")
+            case "/nested.m3u8": return .text("#EXTM3U\n#EXTINF:2,\nnested-missing")
+            case "/nested-missing": return .notFound
+            case "/second": return .init(status: 200, headers: ["Content-Type": "video/mp4"], body: Data(repeating: 0, count: 80))
+            default: return .notFound
+            }
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe()
+        for first in ["missing", "placeholder", "deny", "page", "nested.m3u8"] {
+            let allowed = first == "missing" || first == "placeholder"
+            let title = fixtureTitle(base, paths: [first, "second", "third"])
+            let before = server.requests.count
+            let results = await probe.probe(title: title)
+            let result = try #require(results.first)
+            #expect(result.playable == allowed)
+            #expect(result.sampledEpisodeNumber == (allowed ? 2 : nil))
+            let seen = server.requests.dropFirst(before)
+            #expect(seen.filter { $0.path == "/second" }.count == (allowed ? 1 : 0))
+            #expect(!seen.contains { $0.path == "/third" })
+            if allowed { #expect(await probe.cachedResult(titleKey: title.titleKey, selection: result.selection) == nil) }
+        }
+    }
+
+    @Test func masterTriesOnlyOneAdditionalDeclaredVariantAndStopsAtRefusal() async throws {
+        let server = try LoopbackHTTPServer { r in
+            if r.path.hasSuffix("master.m3u8") {
+                let mode = r.path.hasPrefix("/deny") ? "deny" : (r.path.hasPrefix("/all") ? "all" : "ok")
+                return .text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\n\(mode)-high\n#EXT-X-STREAM-INF:BANDWIDTH=200\n\(mode)-mid\n#EXT-X-STREAM-INF:BANDWIDTH=100\n\(mode)-low")
+            }
+            if r.path == "/deny-high" { return .init(status: 403) }
+            if r.path == "/ok-mid" { return .text("#EXTM3U\n#EXTINF:2,\nseg") }
+            if r.path == "/seg" { return .init(status: 200, headers: ["Content-Type":"video/mp2t"], body: Data(repeating: 0, count: 512)) }
+            return .notFound
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe()
+        for mode in ["deny","ok","all"] {
+            let title = fixtureTitle(base, paths: [mode + "-master.m3u8", "next-episode"])
+            let results = await probe.probe(title: title)
+            let result = try #require(results.first)
+            #expect(result.playable == (mode == "ok"))
+            if mode == "ok" { #expect(result.bandwidthBitsPerSecond == 200) }
+            #expect(server.requests.filter { $0.path == "/\(mode)-mid" }.count == (mode == "deny" ? 0 : 1))
+            #expect(!server.requests.contains { $0.path == "/\(mode)-low" || $0.path == "/next-episode" })
+        }
+    }
+
+    @Test func largePlaylistAcceptsBelowTwoMiBButNeverParsesOversizePrefix() async throws {
+        let prefix = "#EXTM3U\n#EXTINF:2,\nsegment\n#"
+        let large = Data((prefix + String(repeating: "x", count: 1_100_000)).utf8)
+        let over = Data((prefix + String(repeating: "x", count: 2 * 1024 * 1024)).utf8)
+        let server = try LoopbackHTTPServer { r in
+            if r.path == "/segment" { return .init(status: 200, headers: ["Content-Type":"video/mp2t"], body: Data(repeating: 0, count: 80)) }
+            return .init(status: 200, headers: ["Content-Type":"application/vnd.apple.mpegurl"], body: r.path.contains("over") ? over : large)
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let probe = VodProbe(maxSampleBytes: 1024)
+        for path in ["large.m3u8","large","over","over.m3u8"] {
+            let before = server.requests.count
+            let title = fixtureTitle(base, paths: [path], name: "hls_m3u8")
+            let results = await probe.probe(title: title)
+            let result = try #require(results.first)
+            #expect(result.playable == !path.contains("over"))
+            #expect(server.requests.dropFirst(before).filter { $0.path == "/segment" }.count == (result.playable ? 1 : 0))
+            if !result.playable { #expect(await probe.cachedResult(titleKey: title.titleKey, selection: result.selection) == nil) }
+        }
     }
 
     @Test func cancelledProbeDoesNotPoisonCache() async throws {

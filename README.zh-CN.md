@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.7.0 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
+Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.7.1 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
 
 <img src="docs/images/zh-Hans/player.png" width="820" alt="Flayer 的深色播放窗口">
 
@@ -14,10 +14,10 @@ Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 App
 - 字幕：多种格式、样式设置、次字幕、调整字幕时间、在线搜索、三类翻译服务，以及在本机运行的语音转字幕。
 - 首页有「继续观看」和海报墙，标题详情页有简介、演职员、剧集和文件信息。
 - 网盘：SMB 共享、Jellyfin 与 Emby 服务器、WebDAV 服务器（含 PikPak）、使用你自己的 OAuth Client ID 接入的 OneDrive 与 Google Drive，以及通过 [QuarkFS](https://github.com/007xf/QuarkFS) 接入的夸克网盘。
-- 在线影视（默认关闭）：搜索和播放你自己添加的源（苹果 CMS JSON 接口或 TVBox 配置），追更，跳过片头、片尾和插播广告。Flayer 不附带任何源。
+- 在线影视（默认关闭）：搜索和播放你自己添加的源（苹果 CMS JSON/XML 接口或 TVBox 配置），浏览电影、剧集、综艺与动漫榜单（可选开启追番模式），追更，跳过片头、片尾和插播广告。Flayer 不附带任何源。
 - 本地片库工具（默认关闭）：私人影院、整理文件、智能列表、检测片头片尾、WebDAV 离线剧集和语音对齐字幕。
 - 34 个平台的直播间，其中 5 个平台支持弹幕；另外支持 yt-dlp 能解析的网页视频。
-- 命令面板、可自定义的快捷键（[docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md)）、命令行和 `flayer://` 链接。
+- 统一影视搜索（输入 `>` 可内联切换命令面板）、可自定义的快捷键（[docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md)）、命令行和 `flayer://` 链接。
 - 界面有 10 种语言：简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil) 和 Русский。
 
 每项功能的详细说明见[用户指南](docs/USER_GUIDE.zh-CN.md#功能详述)。
@@ -50,7 +50,7 @@ Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 App
 
 在 [Releases](../../releases/latest) 页面下载磁盘映像，打开后把 Flayer 拖入「应用程序」。
 
-发布的应用需要 macOS 15.0 及以上，仅支持 Apple Silicon，不支持 Intel Mac。应用只在 macOS 27.2 上运行和测试过；对 macOS 15 与 26 的支持依据构建设置和静态检查，而非实机运行（见[已知限制](docs/USER_GUIDE.zh-CN.md#070-的已知限制)和[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)）。
+发布的应用需要 macOS 15.0 及以上，仅支持 Apple Silicon，不支持 Intel Mac。应用只在 macOS 27.3 上运行和测试过；对 macOS 15 与 26 的支持依据构建设置和静态检查，而非实机运行（见[已知限制](docs/USER_GUIDE.zh-CN.md#070-的已知限制)和[安装与构建详述](docs/USER_GUIDE.zh-CN.md#安装与构建详述)）。
 
 应用是临时（ad-hoc）签名，未经 Apple 开发者 ID 公证，首次打开会被 Gatekeeper 拦截，请按以下步骤操作：
 

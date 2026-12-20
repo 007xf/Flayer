@@ -732,6 +732,131 @@ import Testing
         #expect(minLuminance < 0.05 && maxLuminance >= 0.7 && contrast >= 4.5,
                 "\(appearance.rawValue): spinner contrast \(contrast) (minL=\(minLuminance), maxL=\(maxLuminance)) is too weak on dark opening disc")
     }
+
+    @Test func largeShelfCatalogCapsCarouselWhilePreservingTotalCountAndPosterWallGrid() {
+        let many = (1...60).map { title("Title \($0)") }
+        let shelf = CinemaShelf(id: "movies", title: FL("电影"), titles: many, kind: .movies)
+        var input = CinemaPageInput(hasLoadedOnce: true, sources: [CinemaSource(kind: .localFolder, name: "A", path: "/a")],
+                                    allTitles: many, filteredTitles: many, shelves: [shelf])
+        input.displayMode = .shelves
+        let shelvesData = CinemaPageData.make(input)
+        #expect(shelvesData.shelves.count == 1)
+        #expect(shelvesData.shelves[0].titles.count == CinemaPageRules.shelfCarouselLimit)
+        #expect(shelvesData.shelfTotalCounts["movies"] == 60)
+        #expect(shelvesData.gridTitles.isEmpty)
+        #expect(CinemaPageRules.showsAll(shelvesData.shelves[0], totalCount: 60, visibleCount: 6))
+
+        input.displayMode = .posterWall
+        let wallData = CinemaPageData.make(input)
+        #expect(wallData.shelves.isEmpty)
+        #expect(wallData.gridTitles.count == 60)
+    }
+
+    @Test func narrowHeaderControlsAreHitTestableAndClickableInsideFullWindowWhileScanning() async throws {
+        _ = NSApplication.shared
+        _ = FlayerLaunchState.takeDecision(hasMedia: true)
+        let (session, prefs, folder) = try makeSession(cinema: true)
+        defer { withExtendedLifetime(prefs) { try? FileManager.default.removeItem(at: folder) } }
+        let savedShared = FlayerPreferencesStore.shared.value
+        defer { FlayerPreferencesStore.shared.value = savedShared }
+        FlayerPreferencesStore.shared.value.vodEnabled = true
+        FlayerPreferencesStore.shared.value.cinemaEnabled = true
+
+        let item = title(gate)
+        var input = CinemaPageInput(hasLoadedOnce: true, sources: [CinemaSource(kind: .webDAV, name: "Remote", path: "https://example.invalid/")],
+                                    allTitles: [item], filteredTitles: [item], scanningCount: 1)
+        input.isNarrow = true
+        let data = CinemaPageData.make(input)
+        session.snapshotCinema = CinemaPageFixture(data: data)
+        session.ui.navigation.select(.cinema)
+
+        // 1. Dispatch real mouseDown + mouseUp events into a movable-by-background FlayerWindow hosting
+        //    CinemaPageBody + HomeTopRow + FlayerActionNoticeLive (hidden) while scanning is active.
+        var clicked: [String] = []
+        var actions = CinemaPageActions()
+        actions.manageSources = { clicked.append("sources") }
+        actions.setMode = { clicked.append("mode:\($0.rawValue)") }
+        actions.toggleFullBrowse = { clicked.append("browse") }
+        actions.stopScan = { clicked.append("stop") }
+        var frames: [String: CGRect] = [:]
+        let layout = HomeLayout.frame(windowWidth: 900)
+        let page = ZStack(alignment: .top) {
+            CinemaPageBody(data: data, layout: layout, draft: .constant(""), searchExpanded: .constant(false),
+                           artwork: CinemaPageLive.artwork(of: CinemaPageFixture(data: data)), actions: actions,
+                           headerMeasurement: { frames[$0] = $1 })
+            HomeTopRow(compact: layout.compactTopRow, scrolled: false, page: .cinema, selectPage: { _ in },
+                       openSearch: {}, openPalette: {}, openAction: { _ in })
+            FlayerActionNoticeLive(session: session)
+        }
+        let testWin = FlayerWindow(contentRect: NSRect(x: 100, y: 100, width: layout.contentWidth, height: 700),
+                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                   backing: .buffered, defer: false)
+        testWin.titlebarAppearsTransparent = true
+        testWin.titleVisibility = .hidden
+        testWin.isMovableByWindowBackground = true
+        testWin.isReleasedWhenClosed = false
+        let host = FlayerChromeHostingView(rootView: AnyView(page.flayerTextScaleRoot().flayerHostedRoot()))
+        host.frame = testWin.contentView?.bounds ?? NSRect(x: 0, y: 0, width: layout.contentWidth, height: 700)
+        host.autoresizingMask = [.width, .height]
+        testWin.contentView = host
+        testWin.makeKeyAndOrderFront(nil)
+        defer { testWin.orderOut(nil); testWin.contentView = nil; testWin.close() }
+        host.layoutSubtreeIfNeeded()
+        testWin.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+
+        func hitTest(topLeftPt: NSPoint) -> NSView? {
+            let pt = NSPoint(x: topLeftPt.x, y: host.isFlipped ? topLeftPt.y : (host.bounds.height - topLeftPt.y))
+            return host.hitTest(pt)
+        }
+        func click(topLeftPt: NSPoint) async {
+            let winPt = NSPoint(x: topLeftPt.x, y: host.bounds.height - topLeftPt.y)
+            let now = ProcessInfo.processInfo.systemUptime
+            if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: winPt, modifierFlags: [], timestamp: now,
+                                             windowNumber: testWin.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+               let up = NSEvent.mouseEvent(with: .leftMouseUp, location: winPt, modifierFlags: [], timestamp: now + 0.02,
+                                           windowNumber: testWin.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) {
+                testWin.sendEvent(down)
+                testWin.sendEvent(up)
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        let folderRect = try #require(frames["folder"])
+        let segmentRect = try #require(frames["segment"])
+        let filterRect = try #require(frames["filter"])
+        let browseRect = try #require(frames["browse"])
+        let scanRect = try #require(frames["scan"])
+        for (name, rect) in [("folder", folderRect), ("segment", segmentRect), ("filter", filterRect), ("browse", browseRect), ("scan", scanRect)] {
+            #expect(rect.width > 0 && rect.height > 0, "\(name) has zero size")
+            #expect(hitTest(topLeftPt: NSPoint(x: rect.midX, y: rect.midY)) != nil, "\(name) center missed hitTest")
+        }
+        // Verify CinemaMenuPill's full capsule (including leading/trailing padding) is hit-testable.
+        #expect(hitTest(topLeftPt: NSPoint(x: filterRect.minX + 4, y: filterRect.midY)) != nil)
+        #expect(hitTest(topLeftPt: NSPoint(x: filterRect.maxX - 4, y: filterRect.midY)) != nil)
+
+        await click(topLeftPt: NSPoint(x: folderRect.midX, y: folderRect.midY))
+        await click(topLeftPt: NSPoint(x: segmentRect.maxX - 15, y: segmentRect.midY))
+        await click(topLeftPt: NSPoint(x: browseRect.midX, y: browseRect.midY))
+        await click(topLeftPt: NSPoint(x: scanRect.maxX - 12, y: scanRect.midY))
+        #expect(clicked == ["sources", "mode:posterWall", "browse", "stop"])
+
+        // 2. Verify the real FlayerWindowController routes header-band hits directly to FlayerChromeHostingView.
+        let controller = FlayerWindowController(session: session)
+        let window = try #require(controller.window)
+        window.setContentSize(NSSize(width: 960, height: 700))
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.close() }
+        window.layoutIfNeeded()
+        let content = try #require(window.contentView)
+        for yFromTop in [26.0, 74.0, 128.0, 165.0] {
+            let pt = NSPoint(x: content.bounds.width - 40, y: content.isFlipped ? yFromTop : content.bounds.height - yFromTop)
+            let hit = content.hitTest(pt)
+            #expect(hit is FlayerChromeHostingView || hit?.isDescendant(of: content) == true,
+                    "Header band at yFromTop=\(yFromTop) did not route to chrome hosting view")
+        }
+    }
 }
 
 @Suite("Cinema categories: poster matching")

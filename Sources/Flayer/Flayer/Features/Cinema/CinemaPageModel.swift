@@ -273,9 +273,17 @@ enum CinemaPageRules {
         }
     }
 
+    /// Maximum tiles rendered inside one horizontal shelf carousel; 显示全部 jumps to the full filtered grid.
+    static let shelfCarouselLimit = 40
+
+    /// 显示全部 appears where the shelf maps to a filter and has more titles than the row shows.
+    static func showsAll(_ shelf: CinemaShelf, totalCount: Int, visibleCount: Int) -> Bool {
+        jump(for: shelf.kind) != nil && totalCount > visibleCount
+    }
+
     /// 显示全部 appears where the shelf maps to a filter and has more titles than the row shows.
     static func showsAll(_ shelf: CinemaShelf, visibleCount: Int) -> Bool {
-        jump(for: shelf.kind) != nil && shelf.titles.count > visibleCount
+        showsAll(shelf, totalCount: shelf.titles.count, visibleCount: visibleCount)
     }
 
     /// The filter after a jump, and whether the grid has to be opened by hand (a jump to 最近添加 sets no filter).
@@ -464,6 +472,7 @@ struct CinemaPageData: Equatable {
     var hero: [CinemaTitle]
     var heroIndex: Int
     var shelves: [CinemaShelf]
+    var shelfTotalCounts: [String: Int] = [:]
     var gridTitles: [CinemaTitle]
     var totalCount: Int
     var sourceCount: Int
@@ -496,12 +505,19 @@ struct CinemaPageData: Equatable {
             scanningCount: input.scanningCount, allSourcesOffline: !input.sources.isEmpty && input.sources.allSatisfy { !$0.isOnline },
             showsGrid: grid, matchCount: matches.count)
         let hero = CinemaPageRules.visibleHero(input.hero, creatorOn: input.creatorOn)
+        let rawShelves = grid ? [] : CinemaPageRules.visibleShelves(input.shelves, creatorOn: input.creatorOn)
+        let shelfTotalCounts = Dictionary(uniqueKeysWithValues: rawShelves.map { ($0.id, $0.titles.count) })
+        let shelves = rawShelves.map { shelf in
+            shelf.titles.count > CinemaPageRules.shelfCarouselLimit
+                ? CinemaShelf(id: shelf.id, title: shelf.title, titles: Array(shelf.titles.prefix(CinemaPageRules.shelfCarouselLimit)), kind: shelf.kind)
+                : shelf
+        }
         return CinemaPageData(
             phase: phase, showsGrid: grid,
             clickRule: CinemaPageRules.surface(showsGrid: grid, mode: input.displayMode, fullBrowse: input.fullBrowse),
             hero: hero, heroIndex: hero.isEmpty ? 0 : min(max(input.heroIndex, 0), hero.count - 1),
-            shelves: CinemaPageRules.visibleShelves(input.shelves, creatorOn: input.creatorOn),
-            gridTitles: matches, totalCount: all.count, sourceCount: input.sources.count,
+            shelves: shelves, shelfTotalCounts: shelfTotalCounts,
+            gridTitles: grid ? matches : [], totalCount: all.count, sourceCount: input.sources.count,
             summary: CinemaPageRules.summary(total: all.count, shown: matches.count, sourceCount: input.sources.count, state: input.state),
             state: input.state,
             filterMenu: CinemaPageRules.filterMenu(titles: all, sources: input.sources, state: input.state, narrow: input.isNarrow),

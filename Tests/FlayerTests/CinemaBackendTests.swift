@@ -355,7 +355,11 @@ struct CinemaBackendTests {
         let store = try CinemaStore(database: db, volumeResolver: resolver)
         for source in [folderSource, try resolver.source(for: media)] {
             try store.upsertSource(source)
-            let rows = try await scanner.scan(source)
+            let progress = ProgressSamples()
+            let rows = try await scanner.scan(source) { await progress.record($0) }
+            let samples = await progress.values
+            #expect(samples == [CinemaScanProgress(foldersScanned: 1, videosFound: 0),
+                                CinemaScanProgress(foldersScanned: 2, videosFound: 1)])
             #expect(rows.map(\.relativePath) == ["Story/Voyage.2019.mkv"])
             let entry = try #require(rows.first)
             #expect(entry.title != "Untrusted")
@@ -460,20 +464,58 @@ struct CinemaBackendTests {
         return (scanner, provider)
     }
 
+    @Test func webDAVDateParsingMatchesHTTPAndISOVariantsAcrossConcurrentDocuments() async throws {
+        let base = Date(timeIntervalSince1970: 784_111_777)
+        let cases: [(String, Date?)] = [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", base),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", base),
+            ("Sun Nov  6 08:49:37 1994", base),
+            ("1994-11-06T08:49:37Z", base),
+            ("1994-11-06T09:49:37.125+01:00", base.addingTimeInterval(0.125)),
+            ("not-a-date", nil)
+        ]
+        let responses = cases.enumerated().map { index, pair in
+            """
+            <response><href>/f\(index)</href><propstat><prop><getlastmodified>\(pair.0)</getlastmodified></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response>
+            """
+        }.joined()
+        let document = Data("<multistatus xmlns=\"DAV:\">\(responses)</multistatus>".utf8)
+        let expected = cases.map { $0.1 }
+        for _ in 0..<2 {
+            await withTaskGroup(of: [Date?]?.self) { group in
+                for _ in 0..<8 {
+                    group.addTask { WebDAVMultistatus.parse(document)?.map(\.modified) }
+                }
+                for await dates in group { #expect(dates == expected) }
+            }
+        }
+    }
+
+    private actor ProgressSamples {
+        private(set) var values: [CinemaScanProgress] = []
+        func record(_ value: CinemaScanProgress) { values.append(value) }
+    }
+
     @Test func passiveScansSerialQuarkOneDriveNestedGooglePickedOnly() async throws {
         for kind in [CinemaSourceKind.webDAV, .quarkFS, .oneDrive, .googleDrive] {
             let source = remoteSource(kind)
             let (scanner, provider) = try fixture(source)
             let entries: [CinemaEntry]
+            let progress = ProgressSamples()
+            let capture: CinemaScanner.ProgressHandler = { await progress.record($0) }
             if kind == .quarkFS {
-                async let one = scanner.scan(source)
+                async let one = scanner.scan(source, onProgress: capture)
                 async let two = scanner.scan(source)
                 let (left, right) = try await (one, two)
                 #expect(left.map(\.id) == right.map(\.id))
                 entries = left
             } else {
-                entries = try await scanner.scan(source)
+                entries = try await scanner.scan(source, onProgress: capture)
             }
+            let events = await progress.values
+            #expect(events.first == CinemaScanProgress(foldersScanned: 1, videosFound: 1))
+            #expect(events.last == CinemaScanProgress(foldersScanned: kind == .googleDrive ? 1 : 3, videosFound: entries.count))
             let counts = await provider.meter.summary()
             #expect(counts.peak == 1 && counts.forbidden == 0)
             if kind == .googleDrive {

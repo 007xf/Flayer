@@ -207,7 +207,8 @@ import Observation
         }
         switch feature {
         case .calendar: clearChart(.calendar)
-        case .popular: clearChart(.popular)
+        case .popular:
+            for kind in VodChartKind.allCases where kind != .calendar { clearChart(kind) }
         case .subscriptions, .preferences, .upgrades, .upcoming: configurationChanged()
         }
     }
@@ -262,8 +263,7 @@ import Observation
     private func invalidate() {
         nextHeights.removeAll()
         cancelFollows()
-        clearChart(.calendar)
-        clearChart(.popular)
+        for kind in VodChartKind.allCases { clearChart(kind) }
     }
     private func cancel(_ id: UUID, preservingDelivery: Bool = false) {
         nextHeights[id] = nil
@@ -615,12 +615,12 @@ import Observation
                 choices.append(
                     .init(
                         selection: sel, episodes: [episode], aligned: [episode], height: verifiedHeight,
-                        usable: probe?.playable != false))
+                        usable: probe?.canAttemptPlayback != false))
             }
         }
         func isUpgrade(_ candidate: VodFollowCandidate) -> Bool {
             guard let up = upgrade, let key = up.routeKey, let baseline = r.previousHeight else { return false }
-            return candidate.usable && candidate.selection.sourceID == up.sourceID && candidate.selection.lineName == up.line
+            return candidate.usable && probes[candidate.selection]?.playable != false && candidate.selection.sourceID == up.sourceID && candidate.selection.lineName == up.line
                 && VodFollowCatalog.routeKey(candidate.selection) == key && (candidate.height ?? 0) > baseline
         }
         if !preference {
@@ -733,8 +733,11 @@ import Observation
     public func today(timeZone: TimeZone = .current) async throws -> VodChartPage {
         try await chart(.calendar, weekday: Self.bangumiWeekday(on: now(), timeZone: timeZone))
     }
+    private func chartFeature(_ kind: VodChartKind) -> VodFollowFeature {
+        kind == .calendar ? .calendar : .popular
+    }
     public func chart(_ kind: VodChartKind, weekday: Int? = nil, refresh: Bool = false) async throws -> VodChartPage {
-        let f: VodFollowFeature = kind == .calendar ? .calendar : .popular
+        let f = chartFeature(kind)
         try require(f)
         guard weekday.map({ kind == .calendar && (1...7).contains($0) }) != false else { throw VodFollowError.invalidInput }
         let page: VodChartPage
@@ -770,10 +773,10 @@ import Observation
             entries: weekday.map { day in page.entries.filter { $0.weekday == day } } ?? page.entries, fetchedAt: page.fetchedAt)
     }
     private func canChart(_ k: VodChartKind, token: UUID) -> Bool {
-        chartJobs[k]?.0 == token && isOn(k == .calendar ? .calendar : .popular) && !Task.isCancelled
+        chartJobs[k]?.0 == token && isOn(chartFeature(k)) && !Task.isCancelled
     }
     public func searchTitle(for entry: VodChartEntry, from kind: VodChartKind) throws -> String {
-        try require(kind == .calendar ? .calendar : .popular)
+        try require(chartFeature(kind))
         guard let current = cachedCharts[kind], current.entries.contains(entry) else { throw VodFollowError.stale }
         return entry.title
     }

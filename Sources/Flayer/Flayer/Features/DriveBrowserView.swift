@@ -122,7 +122,7 @@ struct DriveBrowserView: View {
     @ViewBuilder private var homeTopRow: some View {
         if let home {
             HomeTopRow(compact: home.layout.compactTopRow, scrolled: false, page: home.page, selectPage: home.selectPage,
-                       openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
+                       openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
         }
     }
 

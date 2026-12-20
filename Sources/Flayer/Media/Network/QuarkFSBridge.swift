@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 
@@ -131,11 +130,11 @@ public struct QuarkFSBridge: Sendable {
                 engineRecordURL: URL? = nil,
                 settingsDomain: String = QuarkFSBridge.bundleID,
                 installedApplication: @escaping @Sendable () -> URL? = {
-                    NSWorkspace.shared.urlForApplication(withBundleIdentifier: QuarkFSBridge.bundleID)
+                    FlayerPlatformActions.applicationURL(bundleID: QuarkFSBridge.bundleID)
                 },
                 installedVersion: (@Sendable () -> String?)? = nil,
                 applicationRunning: @escaping @Sendable () -> Bool = {
-                    !NSRunningApplication.runningApplications(withBundleIdentifier: QuarkFSBridge.bundleID).isEmpty
+                    FlayerPlatformActions.isApplicationRunning(bundleID: QuarkFSBridge.bundleID)
                 },
                 processFacts: @escaping @Sendable (Int32) -> ProcessFacts? = { QuarkFSBridge.systemProcessFacts($0) },
                 loopbackListeners: @escaping @Sendable (Int) -> [LoopbackListener] = { QuarkFSBridge.systemLoopbackListeners(port: $0) },
@@ -632,10 +631,7 @@ public final class QuarkFSStarter: @unchecked Sendable {
 
     /// Opens the app hidden and without activating it, and without adding it to the recent items.
     public static func launchInBackground() async {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: QuarkFSBridge.bundleID) else { return }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false; configuration.hides = true; configuration.addsToRecentItems = false
-        _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        await FlayerPlatformActions.launchApplicationInBackground(bundleID: QuarkFSBridge.bundleID)
     }
 
     /// Returns at once when QuarkFS is reachable (1.1.3+ or legacy). Refuses immediately when the port is

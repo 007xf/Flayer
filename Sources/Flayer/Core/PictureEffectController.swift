@@ -45,33 +45,49 @@ final class PictureEffectController {
     private var bitrateReplanned = false
     private var noticeShown = false
     private var lastPowerState: PictureEffectPowerState?
+    /// Core-layer reasons a temporary per-URL anime-chain override cannot be applied.
+    enum TemporaryChainRejection: Equatable, Sendable {
+        case sourceMismatch
+        case effectsUnavailable
+        case incompatiblePictureMode
+    }
+
     var onVodChainCleared: (@MainActor (URL) -> Void)?
-    private var vodChain: (url: URL, value: PictureEffectAnimeChain)? {
+    private var vodChain: (url: URL, value: PictureEffectAnimeChain, isAllowedURL: (URL) -> Bool)? {
         didSet {
             if let oldValue, oldValue.url != vodChain?.url { onVodChainCleared?(oldValue.url) }
         }
     }
 
-    func vodSelectionError(_ value: PictureEffectAnimeChain?, for url: URL) -> VodPlayerError? {
-        guard host.media?.sourceURL == url, VodURLCodec.isVodURL(url) else { return .notVodPlayback }
+    func temporaryAnimeChainRejection(
+        _ value: PictureEffectAnimeChain?,
+        for url: URL,
+        isAllowedURL: (URL) -> Bool = { _ in true }
+    ) -> TemporaryChainRejection? {
+        guard host.media?.sourceURL == url, isAllowedURL(url) else { return .sourceMismatch }
         guard value != nil else { return nil }
         guard host.supportsEffects, host.media?.isAudioOnly != true, let settings else { return .effectsUnavailable }
         guard settings.mode != .off, settings.mode != .custom else { return .incompatiblePictureMode }
         return nil
     }
 
-    /// A close may invalidate the source before the session asks to clear the old choice.
-    func clearVodChain(for url: URL) {
+    /// A close may invalidate the source before the caller asks to clear the old temporary choice.
+    func clearTemporaryAnimeChain(for url: URL) {
         guard vodChain?.url == url else { return }
         vodChain = nil
         if host.media?.sourceURL == url, isControlling, host.supportsEffects { enqueueEvaluate(.animeHint) }
     }
 
-    /// Temporary explicit VOD choice. Never changes the global mode/chain or overrides off/custom, HDR, thermal or tier limits.
-    func selectVodChain(_ value: PictureEffectAnimeChain?, for url: URL) -> Bool {
-        guard vodSelectionError(value, for: url) == nil else { return false }
-        guard let value else { clearVodChain(for: url); return true }
-        vodChain = (url, value)
+    /// Temporary explicit anime-chain choice for `url`. Never changes the global mode/chain or overrides off/custom, HDR, thermal or tier limits.
+    @discardableResult
+    func selectTemporaryAnimeChain(
+        _ value: PictureEffectAnimeChain?,
+        for url: URL,
+        isAllowedURL: @escaping (URL) -> Bool = { _ in true }
+    ) -> Bool {
+        guard temporaryAnimeChainRejection(value, for: url, isAllowedURL: isAllowedURL) == nil else { return false }
+        guard let value else { clearTemporaryAnimeChain(for: url); return true }
+        vodChain = (url, value, isAllowedURL)
         if isControlling, host.supportsEffects { enqueueEvaluate(.animeHint) }
         return true
     }
@@ -208,7 +224,7 @@ final class PictureEffectController {
         failedShaders = []; fileCeilingCap = nil; fileStepDowns = 0; bitrateKnown = false; bitrateReplanned = false; noticeShown = false
         samples = []; evaluationToken += 1
         if let hints, hints.url != host.media?.sourceURL { self.hints = nil }
-        if let vodChain, vodSelectionError(vodChain.value, for: vodChain.url) != nil { self.vodChain = nil }
+        if let vodChain, temporaryAnimeChainRejection(vodChain.value, for: vodChain.url, isAllowedURL: vodChain.isAllowedURL) != nil { self.vodChain = nil }
         if host.coreIdentity != writtenCore { writtenShaders = nil; writtenCore = host.coreIdentity }
         writtenOptions = nil
         stopObserving()          // registered again by the evaluation, on the renderer of the current core

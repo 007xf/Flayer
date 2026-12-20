@@ -31,7 +31,7 @@ struct VodSectionView: View {
                 // A detail fixture stands in for the store as well: the page behind it is not built, so nothing creates one.
                 if !isDetailFixture { VodPageView(session: session, actions: pageActions) }
                 HomeTopRow(compact: layout.compactTopRow, scrolled: scrolled.value || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
-                           openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
+                           openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) })
                     .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolled.value)
             }
             .opacity(showingDetail ? 0 : 1)

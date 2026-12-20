@@ -253,6 +253,7 @@ enum FlayerUITestEnvironment {
         switch overlay {
         case .none: return "none"
         case .palette: return "palette"
+        case .mediaSearch: return "mediaSearch"
         case .openURL: return "openURL"
         case .live: return "live"
         case .translate: return "translate"

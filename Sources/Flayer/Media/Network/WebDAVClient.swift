@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 
@@ -321,7 +320,7 @@ public struct WebDAVClient: Sendable {
         }
         let run = parent.appendingPathComponent("run-" + UUID().uuidString, isDirectory: true)
         try? fm.createDirectory(at: run, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+        NotificationCenter.default.addObserver(forName: FlayerPlatformActions.appWillTerminateNotification, object: nil, queue: nil) { _ in
             try? FileManager.default.removeItem(at: run)
         }
         return run
@@ -637,6 +636,9 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
     static func parse(_ data: Data) -> [WebDAVMultistatusRow]? {
         let parser = XMLParser(data: data)
         let handler = WebDAVMultistatus()
+        defer {
+            if let formats = handler.dateFormats { datePool.recycle(formats) }
+        }
         parser.delegate = handler
         parser.shouldProcessNamespaces = true
         parser.shouldResolveExternalEntities = false
@@ -709,7 +711,31 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         text = ""
     }
 
-    // Per-parse ownership: reuse initialized formatters without shared mutable state or locks.
+    // Each synchronous XML parse exclusively owns one bundle. Only borrow it if a date occurs;
+    // the pool lock is taken per document, never per entry, and no formatter is used concurrently.
+    private static let datePool = WebDAVDatePool()
+    private var dateFormats: WebDAVDateFormats?
+
+    private func date(_ text: String) -> Date? {
+        if let dateFormats { return dateFormats.date(text) }
+        let formats = Self.datePool.borrow()
+        dateFormats = formats
+        return formats.date(text)
+    }
+}
+
+private final class WebDAVDatePool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var idle: [WebDAVDateFormats] = []
+
+    func borrow() -> WebDAVDateFormats { lock.withLock { idle.popLast() } ?? WebDAVDateFormats() }
+
+    func recycle(_ formats: WebDAVDateFormats) {
+        lock.withLock { if idle.count < 4 { idle.append(formats) } }
+    }
+}
+
+private final class WebDAVDateFormats {
     private lazy var httpDates: [DateFormatter] = [
         "EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"
     ].map { format in
@@ -725,7 +751,7 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         return f
     }()
 
-    private func date(_ text: String) -> Date? {
+    func date(_ text: String) -> Date? {
         for format in httpDates { if let value = format.date(from: text) { return value } }
         return isoDate.date(from: text) ?? fractionalISODate.date(from: text)
     }

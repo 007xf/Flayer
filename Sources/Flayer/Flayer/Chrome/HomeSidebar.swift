@@ -274,6 +274,7 @@ struct HomeTopRow: View {
     @Environment(\.flayerIncreaseContrast) private var increaseContrast
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerShowSidebar) private var showSidebar
+    let openSearch: () -> Void
     let openPalette: () -> Void
     let openAction: (HomeOpenAction) -> Void
     /// On a title's page: the back pill, and once the card's buttons have scrolled away the title and a compact play button.
@@ -316,7 +317,13 @@ struct HomeTopRow: View {
             } else if let detail {
                 detailRow(detail)
             } else {
-                HStack(spacing: FlayerSpace.md) { search }
+                ZStack {
+                    search
+                    HStack(spacing: FlayerSpace.sm) {
+                        Spacer(minLength: 0)
+                        paletteIcon
+                    }
+                }
             }
         }
         .padding(.horizontal, compact ? FlayerSpace.md : FlayerMetrics.homeMargin)
@@ -371,9 +378,13 @@ struct HomeTopRow: View {
                 Spacer(minLength: 0)
                 if let play = detail.play {
                     searchIcon
+                    paletteIcon
                     playPill(play)
                 } else if !sticky, !bar.showsSearch {
                     searchIcon
+                    paletteIcon
+                } else if !sticky {
+                    paletteIcon
                 }
             }
         }
@@ -411,6 +422,7 @@ struct HomeTopRow: View {
             search
         } trailing: {
             if form != .fieldAndSwitch { searchIcon }
+            paletteIcon
             if let play = detail?.play { playPill(play) }
             if form == .iconAndMenu { pageMenu } else { switchSlot }
             HStack(spacing: FlayerSpace.xxs) {
@@ -464,18 +476,25 @@ struct HomeTopRow: View {
         return items
     }
 
-    /// The search field's collapsed form: the magnifier as an icon button that opens the command palette.
+    /// The search field's collapsed form: the magnifier as an icon button that opens unified media search.
     private var searchIcon: some View {
-        FlayerIconButton(symbol: "magnifyingglass", label: FL("搜索或输入命令"), size: FlayerMetrics.homeCompactButton, action: openPalette)
-            .help(FL("命令面板"))
+        FlayerIconButton(symbol: "magnifyingglass", label: FL("搜索影视"), size: FlayerMetrics.homeCompactButton, action: openSearch)
+            .help(FL("搜索影视"))
+            .accessibilityHint(FL("打开影视搜索"))
+    }
+
+    /// Lightweight trailing trigger for the Command Palette (⌘K).
+    private var paletteIcon: some View {
+        FlayerIconButton(symbol: "command", label: FL("命令面板"), size: FlayerMetrics.homeCompactButton, action: openPalette)
+            .help(FL("⌘K 命令面板"))
             .accessibilityHint(FL("打开命令面板"))
     }
 
     private var search: some View {
-        Button(action: openPalette) {
+        Button(action: openSearch) {
             HStack(spacing: FlayerSpace.sm) {
                 Image(systemName: "magnifyingglass").font(.flayerGlyph(FlayerGlyph.sm, weight: .medium))
-                Text(FL("搜索或输入命令")).flayerFont(.callout).lineLimit(1)
+                Text(FL("搜索影视")).flayerFont(.callout).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(FlayerPalette.textTertiary)
@@ -489,9 +508,9 @@ struct HomeTopRow: View {
         }
         .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerMetrics.homeSearchRadius))).focusEffectDisabled()
         .frame(minWidth: FlayerMetrics.homeCompactSearchMin)
-        .help(FL("命令面板"))
-        .accessibilityLabel(FL("搜索或输入命令"))
-        .accessibilityHint(FL("打开命令面板"))
+        .help(FL("搜索影视"))
+        .accessibilityLabel(FL("搜索影视"))
+        .accessibilityHint(FL("打开影视搜索"))
     }
 }
 

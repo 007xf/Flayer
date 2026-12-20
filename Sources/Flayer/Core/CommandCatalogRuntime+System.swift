@@ -1,4 +1,3 @@
-import AppKit
 import AVFoundation
 import Foundation
 
@@ -35,7 +34,7 @@ extension CommandCatalogRuntime {
                 try await c.open(.init(source: .url(url)))
             }
         case "system.deviceSettings":
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!)
+            FlayerPlatformActions.openURL(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!)
         case "system.openBluray":
             guard let inputHandler else { throw systemInputMissing() }
             launch { c in
@@ -139,11 +138,11 @@ extension CommandCatalogRuntime {
             case "folder": text = url.isFileURL ? url.deletingLastPathComponent().path : url.deletingLastPathComponent().absoluteString
             default: text = url.isFileURL ? url.path : url.absoluteString
             }
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+            FlayerPlatformActions.copyString(text)
             notify(FL("已复制到剪贴板"))
         case "system.clearURLHistory":
             playlistServices?.library.clearURLHistory()
-            NSDocumentController.shared.clearRecentDocuments(nil)
+            FlayerPlatformActions.clearRecentDocuments()
             notify(FL("已清空打开记录"))
         // 截图 / 录制目录
         case "system.captureFolder":
@@ -152,7 +151,7 @@ extension CommandCatalogRuntime {
             if parts[1] == "open" {
                 let folder = system.captureFolder(kind)
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                NSWorkspace.shared.open(folder)
+                FlayerPlatformActions.openURL(folder)
             } else if parts[1] == "playFolder" {
                 system.update {
                     switch kind {
@@ -184,7 +183,7 @@ extension CommandCatalogRuntime {
             switch p {
             case "folder":
                 try? FileManager.default.createDirectory(at: FlayerSystemCommandService.vapoursynthFolder, withIntermediateDirectories: true)
-                NSWorkspace.shared.open(FlayerSystemCommandService.vapoursynthFolder)
+                FlayerPlatformActions.openURL(FlayerSystemCommandService.vapoursynthFolder)
             case "toggle" where system.preferences.vapoursynthScript != nil:
                 let on = !system.preferences.vapoursynthEnabled
                 launch { _ in try await system.setVapoursynth(enabled: on, script: nil) }
@@ -340,13 +339,10 @@ extension CommandCatalogRuntime {
             }
         case "copy":
             let urls = selectedSources().map(\.url)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects(urls as [NSURL])
-            NSPasteboard.general.setString(urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n"), forType: .string)
+            FlayerPlatformActions.copyURLs(urls)
             notify(FL("已复制 \(urls.count) 项"))
         case "paste":
-            let objectURLs = (NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []
-            let pasted = NSPasteboard.general.string(forType: .string) ?? ""
+            let (objectURLs, pasted) = FlayerPlatformActions.readPasteboardURLsAndText()
             let sources = Self.pasteSources(objectURLs: objectURLs, text: pasted, cloudAvailable: handoffCloudAvailable?(pasted) ?? false)
             if !sources.handoffItems.isEmpty { handoffHandler?(sources.handoffItems) }
             else if sources.invalidMagnets > 0, sources.urls.isEmpty { notify(FL("这不是有效的磁力链接")) }

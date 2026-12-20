@@ -834,6 +834,95 @@ struct CinemaServiceIntegrationTests {
         #expect(try rig.store.loadCatalog(persistHistory: false).entries.count == 1)
     }
 
+    @Test func cinemaDisplayAndAutoRefreshDoNotReloadTheOpenCatalog() async throws {
+        let root = try scratch()
+        defer { try? fm.removeItem(at: root) }
+        let rig = try Rig(root)
+        defer { rig.close() }
+        let service = rig.service
+        service.start()
+        try await eventually { !service.isLoading }
+        func insertMarker(_ name: String) throws -> CinemaSource {
+            try rig.store.upsertSource(CinemaSource(kind: .localFolder, name: name, path: try directory(root, name).path))
+        }
+        let first = try insertMarker("first")
+        // Bind to the actual refresh call's synchronous loading flag, not a sleep-based DB assertion.
+        let refreshed = ChangeFlag()
+        withObservationTracking { _ = service.isLoading } onChange: { refreshed.mark() }
+        rig.preferences.value.cinema.autoRefreshOnOpen = true
+        rig.preferences.value.cinema.defaultDisplayMode = "posterWall"
+        try await eventually { service.displayMode == .posterWall }
+        #expect(!refreshed.value && service.sources.isEmpty && !service.isScanning)
+        service.displayMode = .shelves
+        #expect(rig.preferences.value.cinema.defaultDisplayMode == "shelves")
+
+        // Every snapshot-relevant setting must still fetch actual, previously invisible SQLite rows.
+        rig.preferences.value.cinema.showSourceShelves.toggle()
+        try await eventually { service.sources.contains { $0.id == first.id } }
+        #expect(refreshed.value)
+        for (index, mutate) in ([
+            { rig.preferences.value.cinema.showOfflineVolumeTitles.toggle() },
+            { rig.preferences.value.cinema.preferLocalSourceOverRemote.toggle() },
+            { rig.preferences.value.persistHistory.toggle() }
+        ] as [@MainActor () -> Void]).enumerated() {
+            let source = try insertMarker("next-\(index)")
+            mutate()
+            try await eventually { service.sources.contains { $0.id == source.id } }
+        }
+    }
+
+    private struct ChildGateListing: CinemaRemoteListing {
+        let gate: Gate
+        let drive: Drive
+
+        func listIfReady(_ folder: RemoteDriveFolder, source: CinemaSource) async throws -> [NetworkShareEntry] {
+            if folder == drive.rootFolder {
+                let child = NetworkShareEntry(url: folder.url.appendingPathComponent("Sub", isDirectory: true),
+                                              name: "Sub", kind: .folder, size: nil, modified: nil)
+                let video = drive.row("Found.2020.mkv")
+                return [child, video, video] // Only unique accepted videos count.
+            }
+            _ = await gate.wait()
+            return []
+        }
+    }
+
+    @Test func partialScanProgressIsVisibleAndCancelClearsItBeforeAProviderReturns() async throws {
+        let root = try scratch()
+        defer { try? fm.removeItem(at: root) }
+        let rig = try Rig(root)
+        defer { rig.close() }
+        let gate = Gate()
+        defer { gate.finish() }
+        let drive = try Drive(.webDAV)
+        rig.drives.setProviders([drive], for: .webDAV)
+        let source = try await rig.service.addRemoteDriveSource(driveID: drive.id, kind: .webDAV, scanImmediately: false)
+        let service = CinemaService(
+            library: rig.library, store: rig.store,
+            scanner: CinemaScanner(remoteListing: ChildGateListing(gate: gate, drive: drive)),
+            volumeMonitor: CinemaVolumeMonitor(notificationCenter: rig.center), artwork: rig.service.artwork,
+            preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives }, mountedSharesProvider: { [] }
+        )
+        defer { service.stop() }
+        for cancelCaller in [false, true] {
+            let call = cancelCaller ? 2 : 1
+            let task = Task { await service.scanSource(id: source.id) }
+            try await eventually { gate.isWaiting(call) }
+            #expect(service.scanProgress == [source.id: CinemaScanProgress(foldersScanned: 1, videosFound: 1)])
+            if cancelCaller {
+                task.cancel()
+                try await eventually { !service.isScanning }
+            } else {
+                service.cancelScan()
+            }
+            #expect(!service.isScanning && service.scanProgress.isEmpty && gate.isWaiting(call))
+            gate.release(call)
+            await task.value
+            #expect(service.scanProgress.isEmpty && service.lastError == nil)
+        }
+        #expect(try rig.db.scalarInt("SELECT count(*) FROM cinema_entry") == 0)
+    }
+
     @Test func cancelledScanCannotCommitOrRetireTheReplacementScan() async throws {
         let root = try scratch()
         defer { try? fm.removeItem(at: root) }
@@ -852,15 +941,17 @@ struct CinemaServiceIntegrationTests {
         gate.release(1)
         await old.value
         #expect(service.scanningSourceIDs == [source.id])
+        #expect(service.scanProgress == [source.id: CinemaScanProgress()])
         #expect(try rig.db.scalarInt("SELECT count(*) FROM cinema_entry") == 0)
         gate.release(2)
         await new.value
-        #expect(!service.isScanning && service.lastError == nil)
+        #expect(!service.isScanning && service.scanProgress.isEmpty && service.lastError == nil)
         let expected = drive.row("Generation2.2020.mkv").url
         #expect(service.snapshot.allTitles.first?.primaryEntry?.stableURL == expected)
         let cancelled = Task { await service.scanSource(id: source.id) }
         try await eventually { gate.isWaiting(3) }
         service.cancelScan(sourceID: source.id)
+        #expect(service.scanProgress.isEmpty && !service.isScanning && gate.isWaiting(3))
         gate.release(3)
         await cancelled.value
         #expect(!service.isScanning && service.lastError == nil)
@@ -1291,6 +1382,7 @@ struct CinemaServiceIntegrationTests {
             await service.scanSource(id: source.id)
             let expected = incomplete ? CinemaError.incompleteScan.localizedDescription : FL("影院扫描失败")
             #expect(service.lastError == expected)
+            #expect(service.scanProgress.isEmpty && !service.isScanning)
             #expect(service.scanSummaries[source.id]?.lastError == expected)
         }
         let folder = try directory(root, "Files")

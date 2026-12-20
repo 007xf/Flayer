@@ -275,9 +275,12 @@ actor RemoteRangeFetcher {
 
         private mutating func prune(now: TimeInterval) {
             let cutoff = now - window
-            while let first = samples.first, first.time <= cutoff {
-                samples.removeFirst()
+            // Evict the same contiguous prefix in one shift when a burst ages out.
+            var expired = 0
+            while expired < samples.count, samples[expired].time <= cutoff {
+                expired += 1
             }
+            if expired > 0 { samples.removeFirst(expired) }
             if samples.isEmpty, let start = activeSince, now - start > window {
                 activeSince = nil
             }

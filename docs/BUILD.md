@@ -67,19 +67,6 @@ The Python tests of `scripts/` run with `cd scripts && python3 -I -m unittest di
 environment built from `scripts/requirements-streamget.txt`; without it they are skipped (reported as skipped, not passed).
 To run them, use that environment's interpreter: `cd scripts && <env>/bin/python3 -I -m unittest discover -s tests -p 'test_*.py'`.
 
-## Xcode / SwiftUI variant
-
-With full Xcode installed, the optional SwiftUI UI lives in
-`Sources/Flayer/UISwiftUI/` (excluded from the SwiftPM target). To build it:
-
-1. Remove `exclude: ["UISwiftUI"]` from Package.swift.
-2. Replace the AppKit entry point (`App/main.swift`) with
-   `UISwiftUI/FlayerApp.swift`.
-3. Delete or exclude the AppKit `UI/AppKit` window shell that duplicates it.
-
-The SwiftUI variant covers the same AppState API and relies on SwiftUI macros that
-require the Xcode toolchain.
-
 ## Bundled resources
 
 `Sources/Flayer/Resources` is copied into the SwiftPM resource bundle
@@ -89,8 +76,6 @@ require the Xcode toolchain.
 ## Troubleshooting
 
 - `no such module 'XCTest'/'Testing'` → you ran plain `swift test`; use `make test`.
-- `plugin for module 'SwiftUIMacros' not found` → you are compiling the optional
-  SwiftUI UI with CLT; use the AppKit UI or full Xcode.
 - App window opens but no video → AVFoundation may not demux the container. Flayer
   then needs libmpv (mpv engine) or a host FFmpeg (transcode fallback); install one of them.
 

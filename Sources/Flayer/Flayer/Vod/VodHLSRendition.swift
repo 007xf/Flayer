@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import FlayerDomainRules
 
 /// Explicit rules are origin-scoped. The opt-in automatic pass uses an ephemeral origin
 /// scope, never persists it, and never treats a CDN or duration change alone as evidence.
@@ -72,24 +73,45 @@ public struct VodHLSRendition: Sendable {
     public let parts: [VodHLSPart]
     public let skippedSegments: Int
     public let sourceDuration: Double
+    /// Pure dual-clock mapping rules derived from `parts` and `sourceDuration`.
+    public let clockRules: VodClockRules
+    private let effectiveSourceEnd: Double
+    private let totalProgrammeDuration: Double
+
+    public init(
+        disposition: VodHLSDisposition,
+        parts: [VodHLSPart],
+        skippedSegments: Int,
+        sourceDuration: Double
+    ) {
+        self.disposition = disposition
+        self.parts = parts
+        self.skippedSegments = skippedSegments
+        self.sourceDuration = sourceDuration
+
+        let spans = parts.compactMap { VodProgrammeSpan(sourceStart: $0.sourceStart, duration: $0.duration) }
+        let maxPartEnd = spans.map(\.sourceEnd).max() ?? 0
+        let finiteDuration = (sourceDuration.isFinite && sourceDuration > 0) ? sourceDuration : 0
+        let boundedEnd = max(finiteDuration, maxPartEnd)
+        let rules = VodClockRules(keptSpans: spans, sourceDuration: boundedEnd)
+
+        self.clockRules = rules
+        self.effectiveSourceEnd = boundedEnd
+        self.totalProgrammeDuration = spans.isEmpty ? 0 : rules.programmeDuration(sourceDuration: boundedEnd)
+    }
+
     /// Convert stable, original-title seconds to the edited player clock. Inside a removed interval starts at the next programme segment.
     public func playerTime(for source: Double) -> Double {
         guard !parts.isEmpty, source.isFinite else { return source }
-        var offset = 0.0
-        for part in parts {
-            if source < part.sourceStart + part.duration { return offset + max(0, source - part.sourceStart) }
-            offset += part.duration
-        }
-        return offset
+        return clockRules.boundedProgrammeTime(forSourceTime: source, sourceDuration: effectiveSourceEnd)
     }
+
     public func sourceTime(for player: Double) -> Double {
         guard !parts.isEmpty, player.isFinite else { return player }
-        var offset = 0.0
-        for p in parts {
-            if player < offset + p.duration { return p.sourceStart + max(0, player - offset) }
-            offset += p.duration
+        if player >= totalProgrammeDuration {
+            return sourceDuration
         }
-        return sourceDuration
+        return clockRules.boundedSourceTime(forProgrammeTime: player, sourceDuration: effectiveSourceEnd)
     }
 }
 enum VodHLSEditor {
@@ -268,6 +290,8 @@ enum VodHLSEditor {
             // Starting a new run in a dependency chain could drop a reference frame. Require independently decodable
             // media on a cut boundary unless the packager already declared a timestamp/encoding discontinuity there.
             if start > 0, segments[start].disc == segments[start-1].disc, !seen.contains("#EXT-X-INDEPENDENT-SEGMENTS") { return original(.ambiguous) }
+            // Require a strictly resolvable binary64 gap across every removed ad break so kept parts never overlap.
+            if let prev = parts.last, prev.sourceStart + prev.duration >= segments[start].start { return original(.ambiguous) }
             output.append("#EXT-X-ENDLIST"); output.append("")
             parts.append(.init(playlist: Data(output.joined(separator: "\n").utf8), duration: length, sourceStart: segments[start].start, firstSequence: first))
             if parts.count > 32 { return original(.unsupported) }

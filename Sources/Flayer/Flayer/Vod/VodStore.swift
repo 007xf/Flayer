@@ -103,6 +103,8 @@ public final class VodStore {
     public private(set) var isLoadingDetail: Bool = false
     /// Per-source failures encountered while loading detail for `selectedTitle`.
     public private(set) var detailFailures: [VodSourceFailure] = []
+    /// True while searching other enabled sources for additional lines on `selectedTitle`.
+    public private(set) var isFindingMoreSources: Bool = false
     /// True while lines of `selectedTitle` are being probed.
     public private(set) var isProbingLines: Bool = false
     /// True while switching line and reopening active playback.
@@ -303,6 +305,8 @@ public final class VodStore {
     /// Names of the sources seen in this session, so that the name of a source that was deleted can still be said.
     @ObservationIgnored private var sourceNamesSeen: [UUID: String] = [:]
     @ObservationIgnored private var rememberedTask: Task<Void, Never>?
+    @ObservationIgnored private var findMoreSourcesTask: Task<Void, Never>?
+    @ObservationIgnored private var findMoreSourcesGeneration: UInt64 = 0
 
     init(
         preferences: @escaping @MainActor () -> FlayerPreferencesStore = { .shared },
@@ -359,6 +363,7 @@ public final class VodStore {
         probeTask?.cancel()
         switchLineTask?.cancel()
         rememberedTask?.cancel()
+        findMoreSourcesTask?.cancel()
         testAllTask?.cancel()
         for task in sourceTestTasks.values { task.cancel() }
     }
@@ -958,6 +963,10 @@ public final class VodStore {
         rememberedTask?.cancel()
         rememberedTask = nil
         rememberedOrigin = nil
+        findMoreSourcesGeneration &+= 1
+        findMoreSourcesTask?.cancel()
+        findMoreSourcesTask = nil
+        isFindingMoreSources = false
         return beginDetail(for: title, autoProbe: autoProbe)
     }
 
@@ -1025,6 +1034,10 @@ public final class VodStore {
         rememberedTask?.cancel()
         rememberedTask = nil
         rememberedOrigin = nil
+        findMoreSourcesGeneration &+= 1
+        findMoreSourcesTask?.cancel()
+        findMoreSourcesTask = nil
+        isFindingMoreSources = false
     }
 
     /// Opens the detail layer for a remembered item (a row of the side table, as 最近播放 keeps it): the title, year and poster the table
@@ -1051,7 +1064,7 @@ public final class VodStore {
         let task = Task { @MainActor [weak self] in
             await detail.value
             guard let self, !Task.isCancelled, !others.isEmpty, self.isShowingRemembered(record) else { return }
-            let outcome = await catalog.search(query: record.title, sources: others, page: 1)
+            let outcome = await catalog.search(query: record.title, sources: others, page: 1, options: self.supplyOptions)
             guard !Task.isCancelled, self.isShowingRemembered(record), var current = self.selectedTitle else { return }
             let known = Set(current.offers.map(\.id))
             let found = outcome.titles.filter { $0.titleKey == record.titleKey }.flatMap(\.offers).filter { !known.contains($0.id) }
@@ -1062,6 +1075,66 @@ public final class VodStore {
             await self.beginDetail(for: current, autoProbe: true).value
         }
         rememberedTask = task
+        return task
+    }
+
+    /// Searches all enabled sources not yet represented on `input` and merges matching offers onto the open detail view.
+    /// Useful when a title was opened from single-source browsing or when other sources omitted `vod_year` during search.
+    @discardableResult
+    public func findMoreSources(for input: VodTitle) -> Task<Void, Never> {
+        guard isEnabled else { return Task {} }
+        let live = enabledSources
+        let presentSourceIDs = Set(input.offers.map(\.source.id))
+        let others = live.filter { !presentSourceIDs.contains($0.id) }
+        guard !others.isEmpty else { return Task {} }
+
+        findMoreSourcesGeneration &+= 1
+        let gen = findMoreSourcesGeneration
+        findMoreSourcesTask?.cancel()
+        isFindingMoreSources = true
+
+        let targetKey = input.titleKey
+        let targetParsed = VodNormalizedTitle.parse(input.title)
+        let targetYear = input.year.flatMap { (1900...2100).contains($0) ? $0 : nil }
+        let order = live.map(\.id)
+        let catalog = self.supplyCatalogSnapshot
+        let options = self.supplyOptions
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.findMoreSourcesGeneration == gen {
+                    self.isFindingMoreSources = false
+                }
+            }
+            let outcome = await catalog.search(query: input.title, sources: others, page: 1, options: options)
+            guard !Task.isCancelled, self.findMoreSourcesGeneration == gen, self.isEnabled,
+                  var current = self.selectedTitle, current.titleKey == targetKey else { return }
+            self.recordSearchHealth(outcome, attempted: others)
+            let knownOffers = Set(current.offers.map(\.id))
+            let matchedOffers = outcome.titles.flatMap(\.offers).filter { offer in
+                guard !knownOffers.contains(offer.id) else { return false }
+                let parsed = VodNormalizedTitle.parse(offer.title)
+                guard !parsed.normalizedTitle.isEmpty,
+                      parsed.normalizedTitle == targetParsed.normalizedTitle,
+                      parsed.season == targetParsed.season else { return false }
+                if let targetYear, let offerYear = offer.year, (1900...2100).contains(offerYear) {
+                    return abs(offerYear - targetYear) <= 1
+                }
+                return true
+            }
+            guard !matchedOffers.isEmpty else { return }
+            current.offers = (current.offers + matchedOffers).sorted {
+                (order.firstIndex(of: $0.source.id) ?? Int.max) < (order.firstIndex(of: $1.source.id) ?? Int.max)
+            }
+            if current.posterURL == nil { current.posterURL = matchedOffers.compactMap(\.posterURL).first }
+            if let bestOverview = matchedOffers.compactMap(\.overview).max(by: { $0.count < $1.count }),
+               bestOverview.count > (current.overview?.count ?? 0) {
+                current.overview = bestOverview
+            }
+            await self.beginDetail(for: current, autoProbe: true).value
+        }
+        findMoreSourcesTask = task
         return task
     }
 
@@ -1147,7 +1220,7 @@ public final class VodStore {
         guard isEnabled, !isSwitchingLine else { return false }
         let available = allLineSelections(in: title)
         if let selection {
-            guard available.contains(selection), probeResultsByTitleKey[title.titleKey]?[selection]?.playable != false else { return false }
+            guard available.contains(selection), probeResultsByTitleKey[title.titleKey]?[selection]?.canAttemptPlayback != false else { return false }
         }
 
         let currentURL = currentPlaybackURLProvider()
@@ -1279,6 +1352,12 @@ public final class VodStore {
         playbackSource(for: input, episode: episode, line: line, continuingSeries: false)
     }
 
+    /// Explicit user-triggered playback fallback when every line failed pre-probing (e.g., CDN timeout or nonstandard segment probe):
+    /// keeps all source-enabled, visibility, cooldown, and URL-safety checks intact, only bypassing the probe-playable gate.
+    public func playbackSourceAllowingUnverified(for input: VodTitle, episode: Int? = nil, line: VodLineSelection? = nil) -> MediaSource? {
+        playbackSource(for: input, episode: episode, line: line, continuingSeries: false, allowUnverifiedFallback: true)
+    }
+
     /// Only a unique, explicit label on the chosen line is evidence for a numbered follow action.
     func followPlaybackSource(for title: VodTitle, episode: Int) -> MediaSource? {
         guard episode > 0 else { return nil }
@@ -1294,7 +1373,7 @@ public final class VodStore {
     }
 
     private func playbackSource(for input: VodTitle, episode: Int?, line: VodLineSelection?, continuingSeries: Bool,
-                                byFollowLabel: Bool = false) -> MediaSource? {
+                                byFollowLabel: Bool = false, allowUnverifiedFallback: Bool = false) -> MediaSource? {
         // The model shown by the front end may predate removal, disabling, or reuse of a UUID with another origin.
         // No explicit/manual line is exempt, and rejection must precede even a session-only side-table write.
         guard isEnabled else { return nil }
@@ -1305,7 +1384,17 @@ public final class VodStore {
            followPosition(requested, in: title, on: manual) == nil { return nil }
         let automatic = line == nil
             ? decisions(for: title, episode: requested, honorManual: true, byFollowLabel: byFollowLabel).first(where: { $0.eligible }) : nil
-        guard let effectiveLine = line ?? automatic?.line,
+        let unverifiedFallback: VodLineSelection? = {
+            guard allowUnverifiedFallback, !byFollowLabel, line == nil, automatic == nil else { return nil }
+            let all = allLineSelections(in: title)
+            if let manual = manualSelections[title.titleKey],
+               all.contains(manual),
+               findEpisode(in: title, selection: manual, episodeNumber: requested) != nil {
+                return manual
+            }
+            return all.first { findEpisode(in: title, selection: $0, episodeNumber: requested) != nil }
+        }()
+        guard let effectiveLine = line ?? automatic?.line ?? unverifiedFallback,
               allLineSelections(in: title).contains(effectiveLine) else { return nil }
         let episodeNumber: Int
         if byFollowLabel {

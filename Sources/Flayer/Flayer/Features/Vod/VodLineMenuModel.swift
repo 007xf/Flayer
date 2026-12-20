@@ -91,7 +91,7 @@ enum VodLineMenuRules {
                 let selection = VodDetailRules.selection(offer, line)
                 let result = probes[selection]
                 return VodMenuLine(selection: selection, name: VodDetailRules.lineName(line),
-                                   quality: VodDetailRules.quality(height: result?.resolutionHeight), isPlayable: result?.playable != false)
+                                   quality: VodDetailRules.quality(height: result?.resolutionHeight), isPlayable: result?.canAttemptPlayback != false)
             }
             guard !lines.isEmpty else { return nil }
             let resting = cooling.contains(offer.source.id)

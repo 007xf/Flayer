@@ -675,8 +675,7 @@ enum SettingsPanes {
                 ])
             ]),
             SettingsUI.section("Notices", rows: [
-                SettingsUI.hint("Independent project; not affiliated with, endorsed by or sponsored by any media-player project, streaming service, platform or company."),
-                SettingsUI.hint("Optional SwiftUI UI variant: Sources/Flayer/UISwiftUI (requires a full Xcode toolchain; excluded from the SwiftPM build on Command Line Tools machines).")
+                SettingsUI.hint("Independent project; not affiliated with, endorsed by or sponsored by any media-player project, streaming service, platform or company.")
             ])
         ]
     }

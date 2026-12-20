@@ -5,9 +5,14 @@ let package = Package(
     name: "Flayer",
     platforms: [.macOS("15.0")],
     products: [
-        .executable(name: "Flayer", targets: ["Flayer"])
+        .executable(name: "Flayer", targets: ["Flayer"]),
+        .library(name: "FlayerDomainRules", targets: ["FlayerDomainRules"])
     ],
     targets: [
+        .target(
+            name: "FlayerDomainRules",
+            path: "Sources/FlayerDomainRules"
+        ),
         .target(
             name: "CFlayerMPV",
             path: "Sources/CFlayerMPV",
@@ -19,10 +24,14 @@ let package = Package(
                 publicHeadersPath: "include", linkerSettings: [.linkedLibrary("curl")]),
         .executableTarget(
             name: "Flayer",
-            dependencies: ["CFlayerMPV", "CVodPublicHTTP"],
+            dependencies: ["FlayerDomainRules", "CFlayerMPV", "CVodPublicHTTP"],
             path: "Sources/Flayer",
-            exclude: ["UISwiftUI"],
             resources: [.copy("Resources")]
+        ),
+        .testTarget(
+            name: "FlayerDomainRulesTests",
+            dependencies: ["FlayerDomainRules"],
+            path: "Tests/FlayerDomainRulesTests"
         ),
         .testTarget(
             name: "FlayerTests",

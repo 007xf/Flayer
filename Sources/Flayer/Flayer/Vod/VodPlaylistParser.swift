@@ -44,7 +44,7 @@ public enum VodPlaylistParser {
     public static let episodeSeparator = "#"
     public static let fieldSeparator = "$"
 
-    public static let directPlayExtensions: Set<String> = ["m3u8", "mp4", "mkv", "flv", "ts"]
+    public static let directPlayExtensions: Set<String> = ["m3u8", "m3u", "mp4", "mkv", "flv", "ts", "mov", "webm", "m4v"]
     private static let webPageExtensions: Set<String> = ["html", "htm", "shtml", "xhtml", "php", "asp", "aspx", "jsp"]
 
     /// Parses index-aligned `vod_play_from` and `vod_play_url` into playable lines.
@@ -111,7 +111,10 @@ public enum VodPlaylistParser {
 
     /// Whether `url` is a well-formed http(s) URL that looks directly playable by libmpv rather than a web player page.
     public static func isDirectlyPlayable(_ url: URL, lineName: String = "") -> Bool {
-        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard url.absoluteString.utf8.count <= 16_384,
+              let decoded = url.absoluteString.removingPercentEncoding, !decoded.contains("\\"),
+              !decoded.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil,
@@ -125,11 +128,20 @@ public enum VodPlaylistParser {
         if directPlayExtensions.contains(ext) {
             return true
         }
-        // Some HLS endpoints omit `.m3u8` on a line explicitly tagged as m3u8 (e.g. `hls_m3u8`).
-        if lineName.lowercased().contains("m3u8") {
+        // Hints are meaningful only for extensionless routes, never disguised image/web URLs.
+        guard ext.isEmpty else { return false }
+        let markers: Set<String> = ["hls", "m3u8"]
+        if lineName.utf8.count <= 128,
+           lineName.lowercased().components(separatedBy: .alphanumerics.inverted).contains(where: markers.contains) {
             return true
         }
-        return false
+        let segments = parts.percentEncodedPath.split(separator: "/")
+        if segments.count <= 32, segments.contains(where: { markers.contains($0.lowercased()) }) { return true }
+        guard (parts.percentEncodedQuery?.utf8.count ?? 0) <= 2048 else { return false }
+        let items = parts.queryItems ?? []
+        return items.count <= 16 && items.contains { item in
+            ["type", "format"].contains(item.name.lowercased()) && markers.contains(item.value?.lowercased() ?? "")
+        }
     }
 
     /// Strips HTML tags and decodes common HTML entities in `vod_content` to plain text.

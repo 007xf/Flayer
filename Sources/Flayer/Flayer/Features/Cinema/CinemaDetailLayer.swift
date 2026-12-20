@@ -468,7 +468,7 @@ struct CinemaDetailLive: View {
             CinemaDetailBody(session: session, data: data, art: art, titleFixture: titleFixture, focusMoreRequest: focusMoreRequest.value, actions: actions)
                 .id(data.title.id)
             HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky, page: page, selectPage: selectPage,
-                       openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
+                       openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
                 .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
         }
     }

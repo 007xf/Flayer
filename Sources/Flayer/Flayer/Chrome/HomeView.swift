@@ -215,7 +215,8 @@ struct HomeView: View {
             } else {
                 scroller(model: model, layout: layout, height: height)
                 HomeTopRow(compact: layout.compactTopRow, scrolled: scrolled.value || snapshot?.homeScrolled == true, page: page,
-                           selectPage: { select($0) }, openPalette: { session.ui.overlay = .palette },
+                           selectPage: { select($0) }, openSearch: { session.ui.overlay = .mediaSearch },
+                           openPalette: { session.ui.overlay = .palette },
                            openAction: { $0.run(session: session) })
                     .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolled.value)
             }

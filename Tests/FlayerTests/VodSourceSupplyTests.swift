@@ -46,6 +46,65 @@ struct VodSourceSupplyTests {
         let restored = try JSONDecoder().decode(VodSource.self, from: JSONEncoder().encode(other))
         #expect(restored == other)
     }
+    @Test func genericJSONContainersAreDeterministicAndCommentsNeverChangeQuotedData() throws {
+        let input = #"""
+        {
+            // The serializer leaves section notes and trailing commas.
+            "api_site": {
+                "second": {"api":"https://two.example.invalid/provide/vod/from/publichd/at/json/"},
+                "first": {
+                    "name":"Literal \"//\" and /* in a string */,]",
+                    "api":"https://one.example.invalid/inc/apijson.php?ac=list&at=json",
+                }, /* not a row */
+            },
+        }
+        """#
+        let payload = Data([0xef, 0xbb, 0xbf]) + Data(input.utf8)
+        let report = try VodTVBoxImport.parse(payload)
+        #expect(report.skipped.isEmpty)
+        #expect(report.accepted.map(\.name) == [#"Literal "//" and /* in a string */,]"#, "second"])
+        #expect(report.accepted.map(\.apiEndpointURL.absoluteString) == [
+            "https://one.example.invalid/inc/apijson.php?at=json",
+            "https://two.example.invalid/provide/vod/from/publichd/at/json/",
+        ])
+        for key in ["apiSites", "sources"] {
+            let rows = ["z": ["api": "https://z.example.invalid/api/provide/vod"],
+                        "a": ["api": "https://a.example.invalid/provide/vod/at/json"]]
+            #expect(try VodTVBoxImport.parse(data([key: rows])).accepted.map(\.name) == ["a", "z"])
+        }
+        let row = ["api": "https://one.example.invalid/provide/vod"]
+        #expect(try VodTVBoxImport.parse(data([row])).accepted.count == 1)
+        #expect(throws: VodSupplyError.tooManySources) {
+            let oversized = Dictionary(uniqueKeysWithValues: (0...VodTVBoxImport.siteLimit).map { ("s\($0)", row) })
+            _ = try VodTVBoxImport.parse(data(["sources": oversized]))
+        }
+        for malformed in ["[/*", "[,]", "[{},,]", "[{api:'x'}]", "[];run()", "[tr/* split */ue]", "[\"unterminated]"] {
+            #expect(throws: VodSupplyError.invalidConfig) { _ = try VodTVBoxImport.parse(Data(malformed.utf8)) }
+        }
+    }
+
+    @Test func onlyDeclarativeEndpointsSurviveTheNewShapes() throws {
+        let origin = "https://source.example.invalid"
+        let api = origin + "/api.php/provide/vod/from/publichd/at/json"
+        let rows: [[String: Any]] = [
+            ["type": 1, "api": api + "?ac=detail&at=json", "playUrl": "https://unused.example.invalid/parser/"],
+            ["api": api, "type": NSNull()], ["api": api, "type": true], ["api": api, "type": "one"],
+            ["api": api, "headers": ["X-Fixture": "unused"]], ["api": api, "playUrl": "not-direct"],
+            ["api": origin + "/home"], ["api": origin + "/provide/vod/from/a.b"],
+            ["api": api + "?ac=other"], ["api": api + "?at=xml"], ["api": api + "?extra=1"],
+            ["api": api + "?at=json&at=json"], ["api": api + "?token=placeholder"],
+            ["api": "http://127.0.0.1/provide/vod"], ["type": 3, "api": api],
+        ]
+        let report = try VodTVBoxImport.parse(data(rows))
+        let only = try #require(report.accepted.first)
+        #expect(report.accepted.count == 1 && only.publicNetworkOnly)
+        #expect(only.apiEndpointURL.absoluteString == api + "?at=json")
+        #expect(report.skipped.map(\.index) == Array(1..<rows.count))
+        #expect(report.skipped.prefix(3).allSatisfy { $0.reason == .malformed })
+        #expect(!String(decoding: try JSONEncoder().encode(only), as: UTF8.self).contains("unused.example.invalid"))
+        #expect(try JSONDecoder().decode(VodSource.self, from: JSONEncoder().encode(only)) == only)
+    }
+
     @Test func zyfunSchemaAndRedactedRoundtripProperty() throws {
         // Independent, redacted instances of documented zyfun.site and TVBox.sites, not an upstream source list.
         for count in 1...35 {

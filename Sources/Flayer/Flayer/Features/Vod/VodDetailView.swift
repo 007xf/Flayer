@@ -12,6 +12,12 @@ enum VodDetailWatchSelection {
 struct VodDetailActions {
     /// A button of the card: the episode and where to start.
     var play: (VodPlayAction) -> Void = { _ in }
+    /// Explicit fallback playback when every line failed pre-probing.
+    var forcePlay: (VodPlayAction) -> Void = { _ in }
+    /// Force-refresh line probing for this title (clears cached failures).
+    var reprobe: () -> Void = {}
+    /// Search other enabled sources not yet on this detail card.
+    var findMoreSources: () -> Void = {}
     /// An episode button.
     var playEpisode: (Int) -> Void = { _ in }
     /// A line row; nil is the 自动 row.
@@ -180,7 +186,7 @@ struct VodDetailLayer: View {
                           reasons: VodLineReasonRules.model(for: data))
                 .id(data.title.titleKey)
             HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky, page: page, selectPage: selectPage,
-                       openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
+                       openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
                 .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
         }
     }
@@ -188,6 +194,9 @@ struct VodDetailLayer: View {
     private func liveActions(store: VodStore, title: VodTitle, scope: VodPanSouScope?) -> VodDetailActions {
         var actions = VodDetailActions()
         actions.play = { VodDetailPlayback.play($0, title: title, session: session) }
+        actions.forcePlay = { VodDetailPlayback.forcePlay($0, title: title, session: session) }
+        actions.reprobe = { store.probeLines(for: title, forceRefresh: true) }
+        actions.findMoreSources = { store.findMoreSources(for: title) }
         actions.playEpisode = { number in
             let currentWatch = VodDetailWatchSelection.summary(watch: watch.value, watchTitleKey: watchTitleKey.value, for: title.titleKey)
             VodDetailPlayback.play(VodPlayAction(title: "", episode: number, startTime: VodDetailRules.startTime(episode: number, watch: currentWatch)),
@@ -299,6 +308,12 @@ enum VodDetailPlayback {
         session.open(FlayerOpenRequest(source: .url(source.url), startTime: action.startTime))
     }
 
+    /// Explicit fallback when every line failed pre-probing: lets the player attempt playback directly.
+    @MainActor static func forcePlay(_ action: VodPlayAction, title: VodTitle, session: FlayerSession) {
+        guard let source = session.vod.playbackSourceAllowingUnverified(for: title, episode: action.episode > 0 ? action.episode : nil) else { return }
+        session.open(FlayerOpenRequest(source: .url(source.url), startTime: action.startTime))
+    }
+
     /// Hand-picks a line (nil: back to the automatic choice). While the title plays, the store reopens it at its position.
     @MainActor static func selectLine(_ selection: VodLineSelection?, title: VodTitle, session: FlayerSession) {
         session.vod.switchLine(selection, for: title)
@@ -308,11 +323,15 @@ enum VodDetailPlayback {
 extension VodStore {
     /// The data the detail layer and the panel over the video draw for `title`.
     func detailData(for title: VodTitle, watch: VodTitleWatchSummary) -> VodDetailData {
-        VodDetailData(title: title, isLoadingDetail: isLoadingDetail && selectedTitle?.titleKey == title.titleKey,
-                      detailFailures: selectedTitle?.titleKey == title.titleKey ? detailFailures : [],
-                      isProbing: isProbingLines && selectedTitle?.titleKey == title.titleKey, isSwitching: isSwitchingLine,
-                      probes: probeResultsByTitleKey[title.titleKey] ?? [:], manual: manualSelections[title.titleKey],
-                      chosen: chosenLine(for: title), watch: watch, origin: rememberedOrigin)
+        let present = Set(title.offers.map(\.source.id))
+        let others = enabledSources.filter { !present.contains($0.id) }.count
+        return VodDetailData(title: title, isLoadingDetail: isLoadingDetail && selectedTitle?.titleKey == title.titleKey,
+                             detailFailures: selectedTitle?.titleKey == title.titleKey ? detailFailures : [],
+                             isProbing: isProbingLines && selectedTitle?.titleKey == title.titleKey, isSwitching: isSwitchingLine,
+                             probes: probeResultsByTitleKey[title.titleKey] ?? [:], manual: manualSelections[title.titleKey],
+                             chosen: chosenLine(for: title), watch: watch, origin: rememberedOrigin,
+                             isFindingMoreSources: isFindingMoreSources && selectedTitle?.titleKey == title.titleKey,
+                             otherEnabledSourceCount: others)
     }
 }
 
@@ -598,6 +617,17 @@ struct VodDetailCard: View {
                 VodFollowStatusLine(model: follow).padding(.top, VodDetailRules.followStatusGap)
             }
             VodUsingLineView(using: using).padding(.top, VodDetailRules.usingLineTopGap(after: data.follow))
+            if VodDetailRules.canFallbackPlay(data) {
+                HStack(spacing: FlayerSpace.sm) {
+                    FlayerCapsuleButton(title: FL("仍尝试播放"), symbol: "play.fill", style: .onImageSecondary, isEnabled: true) {
+                        actions.forcePlay(buttons.primary)
+                    }
+                    FlayerCapsuleButton(title: FL("重新测速"), symbol: "arrow.clockwise", style: .onImageSecondary, isEnabled: true) {
+                        actions.reprobe()
+                    }
+                }
+                .padding(.top, FlayerSpace.sm)
+            }
         }
         .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
         .padding(.trailing, data.inCinema == nil ? 0 : FlayerMetrics.vodCardCornerReserve)
@@ -762,6 +792,18 @@ struct VodLinesSection: View {
                     } else if section.canCollapse {
                         FlayerRow(title: FL("收起"), symbol: "chevron.up", action: toggle)
                             .focused($focusedRow, equals: Self.toggleRowID)
+                    }
+                    if VodDetailRules.canFindMoreSources(data) {
+                        FlayerRow(
+                            title: data.isFindingMoreSources
+                                ? FL("正在其他源中查找…")
+                                : FL("从其他 \(data.otherEnabledSourceCount) 个源查找线路"),
+                            symbol: "magnifyingglass",
+                            action: actions.findMoreSources
+                        ) {
+                            if data.isFindingMoreSources { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                        }
+                        .disabled(data.isFindingMoreSources)
                     }
                 }
             }

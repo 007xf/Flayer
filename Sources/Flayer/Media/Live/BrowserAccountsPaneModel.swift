@@ -35,6 +35,21 @@ enum BrowserAccountRowState: Equatable {
     }
 }
 
+/// Preference backing seam for `BrowserAccountsPaneModel`, decoupling Media/Live from app-layer preference stores.
+@MainActor
+protocol BrowserAccountsPreferencesStore: AnyObject {
+    var browserAccountsSetting: GoogleBrowserLoginSetting { get }
+    var googleBrowserLogin: GoogleBrowserLoginSetting { get }
+    var browserAccountLastRead: BrowserAccountsReadRecord? { get }
+    var youtubeBrowserReadPaused: Bool { get }
+
+    func disableBrowserAccounts()
+    func confirmBrowserAccountsConsent(browserName: String, noticeVersion: Int)
+    func setBrowserAccountsBrowserName(_ name: String)
+    func setYouTubeBrowserReadPaused(_ paused: Bool)
+    func recordBrowserAccountsRead(_ record: BrowserAccountsReadRecord)
+}
+
 /// The shared browser controls and the account rows use the same sign-in state for their text and actions.
 @MainActor
 @Observable
@@ -96,12 +111,13 @@ final class BrowserAccountsPaneModel {
         FL("请在所选浏览器中退出 YouTube。Flayer 已停止为 YouTube 读取浏览器登录状态。")
     }
 
-    @ObservationIgnored private let preferences: FlayerPreferencesStore
+    @ObservationIgnored private let preferences: any BrowserAccountsPreferencesStore
     @ObservationIgnored private let youTube: YouTubeBrowserAccountModel
     @ObservationIgnored private let defaultBrowser: @MainActor () -> YtDlpBrowser?
     @ObservationIgnored private let importBrowser: @MainActor (YtDlpBrowser) async throws -> BrowserCookieImportReport
     @ObservationIgnored private let ownSignIn: @MainActor (LoginPlatform) async -> AccountSignIn
     @ObservationIgnored private let clearOwnStore: @MainActor (String) async -> Void
+    @ObservationIgnored private let onAccountsChanged: @MainActor () -> Void
     @ObservationIgnored private var refreshGeneration = 0
     private var ownStates: [String: AccountSignIn] = [:]
     private var readTask: Task<Void, Never>?
@@ -110,24 +126,19 @@ final class BrowserAccountsPaneModel {
     private(set) var isSigningOut = false
     private(set) var needsConsent = false
 
-    convenience init(preferences: FlayerPreferencesStore, sessions: LiveBrowserSessionStore) {
-        self.init(preferences: preferences, youTube: .shared, defaultBrowser: { DefaultBrowser.currentBrowser() },
-                  importBrowser: { try await BrowserCookieImport().read(browser: $0, into: sessions) },
-                  ownSignIn: { await sessions.signInState(for: $0) },
-                  clearOwnStore: { await sessions.signOut(platformID: $0) })
-    }
-
-    init(preferences: FlayerPreferencesStore, youTube: YouTubeBrowserAccountModel,
+    init(preferences: any BrowserAccountsPreferencesStore, youTube: YouTubeBrowserAccountModel,
          defaultBrowser: @escaping @MainActor () -> YtDlpBrowser?,
          importBrowser: @escaping @MainActor (YtDlpBrowser) async throws -> BrowserCookieImportReport,
          ownSignIn: @escaping @MainActor (LoginPlatform) async -> AccountSignIn,
-         clearOwnStore: @escaping @MainActor (String) async -> Void) {
+         clearOwnStore: @escaping @MainActor (String) async -> Void,
+         onAccountsChanged: @escaping @MainActor () -> Void) {
         self.preferences = preferences
         self.youTube = youTube
         self.defaultBrowser = defaultBrowser
         self.importBrowser = importBrowser
         self.ownSignIn = ownSignIn
         self.clearOwnStore = clearOwnStore
+        self.onAccountsChanged = onAccountsChanged
     }
 
     var rows: [Row] {
@@ -140,24 +151,24 @@ final class BrowserAccountsPaneModel {
         }
     }
 
-    var chosenBrowser: YtDlpBrowser? { preferences.value.browserAccountsSetting.chosen }
+    var chosenBrowser: YtDlpBrowser? { preferences.browserAccountsSetting.chosen }
     var effectiveBrowser: YtDlpBrowser? { chosenBrowser ?? defaultBrowser() }
     var isEnabled: Bool {
-        let setting = preferences.value.browserAccountsSetting
+        let setting = preferences.browserAccountsSetting
         return setting.enabled && setting.isConfirmed
     }
     var isReading: Bool { readTask != nil }
     var canRead: Bool { isEnabled && effectiveBrowser != nil && !isReading && !isSigningOut }
-    var lastReadAt: Date? { preferences.value.browserAccountLastRead?.readAt }
-    var lastReadBrowser: YtDlpBrowser? { preferences.value.browserAccountLastRead?.browser }
-    var lastReadResults: [String: BrowserCookieImportPlatformResult] { preferences.value.browserAccountLastRead?.platforms ?? [:] }
+    var lastReadAt: Date? { preferences.browserAccountLastRead?.readAt }
+    var lastReadBrowser: YtDlpBrowser? { preferences.browserAccountLastRead?.browser }
+    var lastReadResults: [String: BrowserCookieImportPlatformResult] { preferences.browserAccountLastRead?.platforms ?? [:] }
     /// Set after a successful read when the browser had cookies Flayer could not decrypt. The read still imported the rest.
     var readWarning: String? { readHadDecryptionWarning ? BrowserCookieReadFailure.decryptionFailed.message : nil }
-    var youtubeIsPaused: Bool { preferences.value.youtubeBrowserReadPaused }
+    var youtubeIsPaused: Bool { preferences.youtubeBrowserReadPaused }
 
     var sectionState: SectionState {
         if isReading { return .reading }
-        if needsConsent || (preferences.value.browserAccountsSetting.enabled && !isEnabled) { return .consentRequired }
+        if needsConsent || (preferences.browserAccountsSetting.enabled && !isEnabled) { return .consentRequired }
         guard isEnabled else { return .off }
         guard effectiveBrowser != nil else { return .browserUnavailable }
         if let failure = readFailure ?? youtubeCheckFailure { return .failed(failure) }
@@ -189,7 +200,7 @@ final class BrowserAccountsPaneModel {
             readTask?.cancel()
             readFailure = nil
             readHadDecryptionWarning = false
-            preferences.value.googleBrowserLoginEnabled = false
+            preferences.disableBrowserAccounts()
             updateYouTubeChoice()
         }
     }
@@ -198,11 +209,10 @@ final class BrowserAccountsPaneModel {
     @discardableResult
     func confirmConsent(browser: YtDlpBrowser?) -> Bool {
         guard needsConsent, (browser ?? defaultBrowser()) != nil else { return false }
-        var next = preferences.value
-        next.googleBrowserName = browser?.rawValue ?? ""
-        next.googleBrowserNoticeVersion = GoogleBrowserLoginSetting.currentNoticeVersion
-        next.googleBrowserLoginEnabled = true
-        preferences.value = next
+        preferences.confirmBrowserAccountsConsent(
+            browserName: browser?.rawValue ?? "",
+            noticeVersion: GoogleBrowserLoginSetting.currentNoticeVersion
+        )
         needsConsent = false
         readFailure = nil
         updateYouTubeChoice()
@@ -216,7 +226,7 @@ final class BrowserAccountsPaneModel {
         readTask?.cancel()
         readFailure = nil
         readHadDecryptionWarning = false
-        preferences.value.googleBrowserName = browser?.rawValue ?? ""
+        preferences.setBrowserAccountsBrowserName(browser?.rawValue ?? "")
         updateYouTubeChoice()
     }
 
@@ -246,7 +256,7 @@ final class BrowserAccountsPaneModel {
         refreshGeneration &+= 1
         defer { isSigningOut = false }
         if platform.usesGoogleSignIn {
-            preferences.value.youtubeBrowserReadPaused = true
+            preferences.setYouTubeBrowserReadPaused(true)
             updateYouTubeChoice()
         }
         await clearOwnStore(platformID)
@@ -267,7 +277,7 @@ final class BrowserAccountsPaneModel {
     }
 
     private func updateYouTubeChoice() {
-        let setting = preferences.value.googleBrowserLogin
+        let setting = preferences.googleBrowserLogin
         youTube.update(setting: setting, defaultBrowser: setting.enabled && setting.isConfirmed && setting.chosen == nil ? defaultBrowser() : nil)
     }
 
@@ -276,19 +286,16 @@ final class BrowserAccountsPaneModel {
             let report = try await importBrowser(browser)
             try Task.checkCancellation()
             guard isEnabled, effectiveBrowser == browser else { return }
-            var next = preferences.value
-            next.browserAccountLastRead = .init(browser: browser, readAt: report.readAt, platforms: report.platforms)
             // Pressing Read is an explicit request to resume the YouTube check, regardless of the cookie-name signal.
-            next.youtubeBrowserReadPaused = false
-            preferences.value = next
+            preferences.recordBrowserAccountsRead(.init(browser: browser, readAt: report.readAt, platforms: report.platforms))
             readHadDecryptionWarning = report.hasDecryptionWarning
             var importedAny = false
             for (id, result) in report.platforms {
                 if case .imported(_, let state) = result { ownStates[id] = state; importedAny = true }
             }
             // The login window posts this after a sign-in; other open Accounts views refresh on it.
-            if importedAny { FlayerAccountsFlow.notifyChanged() }
-            youTube.update(setting: preferences.value.googleBrowserLogin, defaultBrowser: browser)
+            if importedAny { onAccountsChanged() }
+            youTube.update(setting: preferences.googleBrowserLogin, defaultBrowser: browser)
             youTube.noteBrowserImport(hasYouTubeCookies: report.hasYouTubeCookies)
             await youTube.check()
         } catch is CancellationError {

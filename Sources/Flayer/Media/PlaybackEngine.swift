@@ -1,8 +1,8 @@
 import Foundation
 import AVFoundation
 import Combine
+import CoreGraphics
 import CoreMedia
-import AppKit
 
 public enum PlaybackState: Equatable {
     case idle

@@ -582,7 +582,7 @@ final class FlayerPreferencesStore {
     @ObservationIgnored private var savedCloudReferences = false
     /// Last error from applying a media-time setting (shown in the settings window).
     private(set) var lastApplyError: String?
-    @ObservationIgnored private weak var session: FlayerSession?
+    @ObservationIgnored private(set) weak var session: FlayerSession?
     @ObservationIgnored var vodBossCommand: VodBossCommand?
     @ObservationIgnored private(set) var vodNetworkRevision: UInt64 = 0
     @ObservationIgnored var vodPanSouOwner: VodPanSouOwner?
@@ -645,51 +645,22 @@ final class FlayerPreferencesStore {
         self.publishesApplicationPreferences = publishesApplicationPreferences
         self.mediaServerTokens = mediaServerTokens
         self.endMediaServerSession = endMediaServerSession
-        // Tighten a legacy owner's existing regular file without following a link or replacing data.
-        let priorFD = open(fileURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        if priorFD >= 0 {
-            var entry = stat()
-            if fstat(priorFD, &entry) == 0, entry.st_mode & S_IFMT == S_IFREG, entry.st_uid == geteuid(), entry.st_nlink == 1,
-               entry.st_mode & 0o077 != 0 { _ = fchmod(priorFD, 0o600) }
-            close(priorFD)
-        }
-        if let data = try? Data(contentsOf: fileURL), let decoded = try? JSONDecoder().decode(FlayerPreferences.self, from: data) {
-            value = decoded
-        } else {
-            value = FlayerPreferences()
-        }
+        value = FlayerPreferencesPersistence.load(at: fileURL)
     }
 
     private func save() {
         if isApplicationStore { OnlineArtworkSwitch.shared.isOn = value.onlinePosterMatching }
         do {
-            try write(value)
+            try FlayerPreferencesPersistence.write(value, to: storageURL)
         } catch {
             lastApplyError = FL("无法保存设置：\(error.localizedDescription)")
         }
     }
 
-    /// Atomic same-directory replacement; data is never present in a world-readable staging file.
-    private static func writePrivate(_ data: Data, to destination: URL) throws {
-        let staging = destination.deletingLastPathComponent().appendingPathComponent(".flayer-prefs-" + UUID().uuidString)
-        let fd = open(staging.path, O_WRONLY | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { unlink(staging.path) }
-        let out = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        try out.write(contentsOf: data)
-        try out.close()
-        guard rename(staging.path, destination.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    }
-
-    private func write(_ preferences: FlayerPreferences) throws {
-        try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Self.writePrivate(try encoded(preferences), to: storageURL)
-    }
-
     /// A feed, its ownership, and its installed entries must become durable together.
     func commitVodSupply(_ next: FlayerPreferences) throws {
         guard next != value else { return }
-        do { try write(next) } catch { throw VodSupplyError.storage }
+        do { try FlayerPreferencesPersistence.write(next, to: storageURL) } catch { throw VodSupplyError.storage }
         savedCloudReferences = true
         defer { savedCloudReferences = false }
         value = next
@@ -700,7 +671,7 @@ final class FlayerPreferencesStore {
         var updated = value
         updated.cloudAccounts = CloudAccountReference.sanitized(accounts)
         guard updated != value else { return }
-        try write(updated)
+        try FlayerPreferencesPersistence.write(updated, to: storageURL)
         savedCloudReferences = true
         defer { savedCloudReferences = false }
         value = updated
@@ -717,17 +688,11 @@ final class FlayerPreferencesStore {
             var updated = value
             updated.cloudDeveloper = settings
             guard updated != value else { return }
-            try write(updated)
+            try FlayerPreferencesPersistence.write(updated, to: storageURL)
             savedCloudReferences = true
             defer { savedCloudReferences = false }
             value = updated
         }
-    }
-
-    private func encoded(_ preferences: FlayerPreferences) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(preferences)
     }
 
     func rememberLinkHost(_ host: String) {
@@ -1073,61 +1038,7 @@ final class FlayerPreferencesStore {
         }
     }
 
-    /// Captures values the player changed outside the settings window (volume, inspector audio/subtitle edits).
-    func captureRuntimeState() {
-        guard let session else { return }
-        var p = value
-        if p.rememberVolume { p.lastVolume = session.model.volume }
-        p.audio = session.controller.currentAudioSettings
-        p.subtitleStyle = session.model.subtitleStyle
-        value = p
-    }
-
-    // MARK: Import / export / reset
-
-    func export(to url: URL) throws {
-        // The stack can change from the inspector, menus or the chain editor; export what is in use
-        // (a custom chain has no preset id and exports as none).
-        var exported = value
-        exported.audio.outputDeviceUID = nil
-        if let video = session?.controller.commandRuntime?.videoService?.preferences {
-            let stack = video.preShadersEnabled ? video.preShaders : []
-            exported.shaderPresetID = stack.isEmpty ? nil : MPVShaderLibrary.presets.first { $0.shaderIDs == stack }?.id
-        }
-        let data = try encoded(exported)
-        guard var portable = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw CocoaError(.coderInvalidValue)
-        }
-        for key in FlayerPreferences.nonportableKeys { portable.removeValue(forKey: key) }
-        try Self.writePrivate(try JSONSerialization.data(withJSONObject: portable, options: [.prettyPrinted, .sortedKeys]), to: url)
-    }
-
-    func importFile(_ url: URL) throws {
-        let data = try Data(contentsOf: url)
-        guard var incoming = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let local = try JSONSerialization.jsonObject(with: encoded(value)) as? [String: Any] else {
-            throw CocoaError(.coderInvalidValue)
-        }
-        // Never let data-only preferences replace a binding, a local path or a grant.
-        // A missing field also retains current state instead of resetting accounts.
-        for key in FlayerPreferences.nonportableKeys { incoming[key] = local[key] }
-        let merged = try JSONSerialization.data(withJSONObject: incoming)
-        var imported = try JSONDecoder().decode(FlayerPreferences.self, from: merged)
-        // A file can switch VOD off, but cannot stand in for local opt-in.
-        if !value.vodEnabled { imported.vodEnabled = false }
-        imported.audio.outputDeviceUID = value.audio.outputDeviceUID
-        replace(with: imported)
-    }
-
-    func reset() {
-        var fresh = FlayerPreferences()
-        fresh.appUpdateLastCheck = value.appUpdateLastCheck
-        fresh.appUpdateLastAnnouncedVersion = value.appUpdateLastAnnouncedVersion
-        fresh.pictureEffects.migrated = true        // defaults are authoritative: smart selection
-        replace(with: fresh)
-    }
-
-    private func replace(with preferences: FlayerPreferences) {
+    func replace(with preferences: FlayerPreferences) {
         let old = value
         var preferences = preferences
         if !preferences.pictureEffects.migrated {

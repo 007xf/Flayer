@@ -1,0 +1,69 @@
+{
+  "schema": "flayer-arch-budget/v1",
+  "status": "uncalibrated",
+  "calibration": "Static architecture boundary maxima below are calibrated to verified post-Phase-4 metrics (refactor/080-arch-phases @ 8067fc61). Runtime performance probes remain uncalibrated until repeated bench-flayer.py reports on a documented machine/toolchain are reviewed and approved; set status to calibrated with host, runs, workloads, and numeric maxima before using --enforce-budget on bench reports.",
+  "max_reverse_layer_edge_total": 12,
+  "max_reverse_edges": {
+    "Artwork": {
+      "DriveTitleDetailSource": 0,
+      "FlayerPreferencesStore": 0,
+      "FlayerSnapshotMode": 0
+    },
+    "Core": {
+      "FlayerPreferences": 0,
+      "FlayerPreferencesStore": 0,
+      "PlaybackCoordinator": 9,
+      "VodPlayerError": 0
+    },
+    "DriveBrowser": {
+      "FlayerHomeService": 0,
+      "FlayerPreferences": 0,
+      "FlayerPreferencesStore": 0
+    },
+    "Library": {
+      "FlayerHomeService": 0,
+      "FlayerSession": 0,
+      "FlayerUITestEnvironment": 0
+    },
+    "Media": {
+      "FlayerPreferences": 0,
+      "FlayerPreferencesStore": 0,
+      "FlayerSession": 1,
+      "VodURLCodec": 2
+    }
+  },
+  "max_non_ui_appkit_total": 13,
+  "max_excluded_uiswiftui_files": 0,
+  "max_bidirectional_cycle_count": 51,
+  "required_pure_targets": [
+    "FlayerDomainRules"
+  ],
+  "host": null,
+  "runs": null,
+  "probes": {
+    "backend_capabilities": {
+      "workload": null,
+      "maximum": {
+        "p50_ms": null,
+        "p95_ms": null,
+        "peak_rss_bytes": null
+      }
+    },
+    "media_title_parser": {
+      "workload": null,
+      "maximum": {
+        "p50_ms": null,
+        "p95_ms": null,
+        "peak_rss_bytes": null
+      }
+    },
+    "domain_rules": {
+      "workload": null,
+      "maximum": {
+        "p50_ms": null,
+        "p95_ms": null,
+        "peak_rss_bytes": null
+      }
+    }
+  }
+}

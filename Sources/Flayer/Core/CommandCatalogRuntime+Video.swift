@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 /// "video." catalog actions. Mapping data: the catalog action maps (development files, not part of the public source).
@@ -57,7 +56,7 @@ extension CommandCatalogRuntime {
             case "folder":
                 let folder = shaderFolderOverride ?? MPVShaderLibrary.userRoot
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                NSWorkspace.shared.open(folder)
+                FlayerPlatformActions.openURL(folder)
                 return true
             default: return false
             }

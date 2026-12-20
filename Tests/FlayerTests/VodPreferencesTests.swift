@@ -100,6 +100,36 @@ struct VodPreferencesTests {
         #expect(VodSource.addressKey(ipv6WithPort.baseURL) == "http://[::1]:8080")
     }
 
+    @Test func manualDirectJSONEndpointsArePreservedAndDecodedWithTheSameRestrictions() throws {
+        let host = "https://archive.example.invalid"
+        for path in ["/inc/apijson.php", "/api/provide/vod/", "/provide/vod/from/publichd/at/json/"] {
+            let original = try VodSource(address: host + path + "?ac=videolist&at=json")
+            #expect(original.apiEndpointURL.absoluteString == host + path + "?at=json")
+            #expect(original.origin == .manual && !original.publicNetworkOnly)
+            let restored = try JSONDecoder().decode(VodSource.self, from: JSONEncoder().encode(original))
+            #expect(restored == original)
+            let request = try #require(VodCMSClient.searchURL(for: restored, query: "fixture"))
+            let items = URLComponents(url: request, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            #expect(items.filter { $0.name == "at" }.map(\.value) == ["json"])
+            #expect(items.filter { $0.name == "ac" }.map(\.value) == ["videolist"])
+        }
+        let marker = try VodSource(address: host + "/api.php/provide/vod/at/json/")
+        #expect(marker.apiEndpointURL.path == "/api.php/provide/vod" || marker.apiEndpointURL.path == "/api.php/provide/vod/")
+        #expect(marker.fixedAPIQuery == [URLQueryItem(name: "at", value: "json")])
+        #expect(try JSONDecoder().decode(VodSource.self, from: JSONEncoder().encode(marker)) == marker)
+        let manual = try VodSource(address: host + "/inc/apijson.php")
+        var row = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(manual)) as? [String: Any])
+        for bad in [host + "/unknown", "https://elsewhere.example.invalid/inc/apijson.php",
+                    host + "/inc/apijson.php?token=placeholder", host + "/inc/apijson.php?at=xml",
+                    host + "/inc/apijson.php?ac=delete", host + "/inc/apijson.php?custom=yes"] {
+            row["importedEndpoint"] = bad
+            #expect(throws: FlayerError.self) {
+                _ = try JSONDecoder().decode(VodSource.self, from: JSONSerialization.data(withJSONObject: row))
+            }
+        }
+        #expect(throws: FlayerError.self) { _ = try VodSource(address: host + "/api.php/provide/vod?custom=yes") }
+    }
+
     @Test(arguments: [
         "",
         "   ",
