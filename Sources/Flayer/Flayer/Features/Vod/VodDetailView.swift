@@ -325,13 +325,17 @@ extension VodStore {
     func detailData(for title: VodTitle, watch: VodTitleWatchSummary) -> VodDetailData {
         let present = Set(title.offers.map(\.source.id))
         let others = enabledSources.filter { !present.contains($0.id) }.count
-        return VodDetailData(title: title, isLoadingDetail: isLoadingDetail && selectedTitle?.titleKey == title.titleKey,
+        var data = VodDetailData(title: title, isLoadingDetail: isLoadingDetail && selectedTitle?.titleKey == title.titleKey,
                              detailFailures: selectedTitle?.titleKey == title.titleKey ? detailFailures : [],
                              isProbing: isProbingLines && selectedTitle?.titleKey == title.titleKey, isSwitching: isSwitchingLine,
                              probes: probeResultsByTitleKey[title.titleKey] ?? [:], manual: manualSelections[title.titleKey],
                              chosen: chosenLine(for: title), watch: watch, origin: rememberedOrigin,
                              isFindingMoreSources: isFindingMoreSources && selectedTitle?.titleKey == title.titleKey,
                              otherEnabledSourceCount: others)
+        if VodDetailRules.hasNoPlayableLine(data) {
+            data.fallbackAvailable = canOfferUnverifiedPlayback(for: title, episode: VodDetailRules.buttons(data).primary.episode)
+        }
+        return data
     }
 }
 

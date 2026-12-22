@@ -1,6 +1,6 @@
 import Foundation
 
-/// Verbatim copy of the Flayer 0.6.1 (`1169f64`) `MediaTitleParser` path, used exclusively for audio
+/// Verbatim copy of the Flayer 0.6.1 `MediaTitleParser` path, used exclusively for audio
 /// extensions so audio files keep their exact 0.6.1 output byte for byte (S1, N4).
 enum MediaTitleParserAudio061 {
     // MARK: Public entry points

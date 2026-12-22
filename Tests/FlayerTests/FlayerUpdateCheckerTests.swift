@@ -65,6 +65,92 @@ struct FlayerUpdateCheckerTests {
         #expect(await script.calls.count == 3)
     }
 
+    @Test func ignoresSourceArchiveReleasesWithoutAnnouncementOrError() async {
+        let ignoredTags = [
+            "v0.7.2-sources",
+            "0.7.2-SOURCES",
+            "v0.7.2-sources+build",
+        ]
+        var responses: [Result<FlayerUpdateChecker.Response, BoundedHTTPTransfer.TransferError>] = []
+        for tag in ignoredTags {
+            let tagPage = "https://github.com/007xf/Flayer/releases/tag/\(tag)"
+            responses.append(.success(Self.release(tag: tag, page: tagPage)))
+            responses.append(.success(Self.release(tag: tag, page: tagPage)))
+        }
+        let resourcesPage = "https://github.com/007xf/Flayer/releases/tag/v0.7.2-resources"
+        let ordinaryPage = "https://github.com/007xf/Flayer/releases/tag/v0.7.2"
+        responses.append(.success(Self.release(tag: "v0.7.2-resources", page: resourcesPage)))
+        responses.append(.success(Self.release(tag: "v0.7.2", page: ordinaryPage)))
+        responses.append(.success(Self.release(tag: "v0.7.2", page: ordinaryPage)))
+
+        let script = Script(responses)
+        let harness = Harness()
+        let checker = harness.checker(runningVersion: "0.7.1") { try await script.send($0, maximumBytes: $1) }
+        var expectedChecks = 0
+
+        for tag in ignoredTags {
+            expectedChecks += 1
+            #expect(await checker.checkManually() == .upToDate, "manual check ignores \(tag)")
+            #expect(checker.pendingAutomaticNotice == nil)
+            #expect(checker.takeAutomaticNotice() == nil)
+            #expect(harness.schedule.lastAnnouncedVersion == nil)
+            #expect(harness.announcements.isEmpty)
+            #expect(harness.checks.count == expectedChecks)
+            #expect(harness.schedule.lastCheck == harness.now)
+
+            harness.now += FlayerUpdateChecker.automaticInterval
+            expectedChecks += 1
+            #expect(await checker.checkAutomaticallyIfDue() == .upToDate, "automatic check ignores \(tag)")
+            #expect(checker.pendingAutomaticNotice == nil)
+            #expect(checker.takeAutomaticNotice() == nil)
+            #expect(harness.schedule.lastAnnouncedVersion == nil)
+            #expect(harness.announcements.isEmpty)
+            #expect(harness.checks.count == expectedChecks)
+            #expect(harness.schedule.lastCheck == harness.now)
+
+            harness.now += FlayerUpdateChecker.automaticInterval
+        }
+
+        // A newer tag that merely contains similar letters (`-resources`) is still announced.
+        expectedChecks += 1
+        let resourcesResult = await checker.checkAutomaticallyIfDue()
+        if case .newerAvailable(let release) = resourcesResult {
+            #expect(release.version == "0.7.2-resources")
+        } else {
+            Issue.record("expected v0.7.2-resources to be announced as newer, got \(String(describing: resourcesResult))")
+        }
+        #expect(checker.pendingAutomaticNotice?.version == "0.7.2-resources")
+        #expect(checker.takeAutomaticNotice()?.version == "0.7.2-resources")
+        #expect(harness.schedule.lastAnnouncedVersion == "0.7.2-resources")
+        #expect(harness.announcements == ["0.7.2-resources"])
+        #expect(harness.checks.count == expectedChecks)
+
+        // An ordinary newer release is still announced automatically and returned manually.
+        harness.now += FlayerUpdateChecker.automaticInterval
+        expectedChecks += 1
+        let ordinaryAutoResult = await checker.checkAutomaticallyIfDue()
+        if case .newerAvailable(let release) = ordinaryAutoResult {
+            #expect(release.version == "0.7.2")
+        } else {
+            Issue.record("expected v0.7.2 to be announced as newer, got \(String(describing: ordinaryAutoResult))")
+        }
+        #expect(checker.pendingAutomaticNotice?.version == "0.7.2")
+        #expect(checker.takeAutomaticNotice()?.version == "0.7.2")
+        #expect(harness.schedule.lastAnnouncedVersion == "0.7.2")
+        #expect(harness.announcements == ["0.7.2-resources", "0.7.2"])
+        #expect(harness.checks.count == expectedChecks)
+
+        expectedChecks += 1
+        let ordinaryManualResult = await checker.checkManually()
+        if case .newerAvailable(let release) = ordinaryManualResult {
+            #expect(release.version == "0.7.2")
+        } else {
+            Issue.record("expected manual check to return v0.7.2, got \(String(describing: ordinaryManualResult))")
+        }
+        #expect(harness.checks.count == expectedChecks)
+        #expect(await script.calls.count == expectedChecks)
+    }
+
     @Test func rejectsMalformedAndOversizedBodies() async {
         let oversized = Data(repeating: 32, count: FlayerUpdateChecker.maximumResponseBytes + 1)
         let script = Script([

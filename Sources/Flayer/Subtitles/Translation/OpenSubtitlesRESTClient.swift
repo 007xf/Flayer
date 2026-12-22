@@ -1,6 +1,54 @@
 import Foundation
 import os
 
+/// A subtitle request describes the film, never its transport, catalogue paths or accounts.
+struct OpenSubtitleSearchMetadata: Equatable, Sendable {
+    var title: String
+    var year: Int?
+    var season: Int?
+    var episode: Int?
+
+    static func parsed(_ name: String?, for url: URL) -> Self? {
+        guard let name else { return nil }
+        guard name.utf8.count <= 512 else { return nil }
+        if let address = URLComponents(string: name), address.scheme != nil, address.host != nil { return nil }
+        let separators = CharacterSet(charactersIn: "/\\@?#=%").union(.controlCharacters).union(.whitespacesAndNewlines)
+        let leaf = name.components(separatedBy: separators).filter { !$0.isEmpty }.joined(separator: " ")
+        guard !leaf.isEmpty else { return nil }
+        if let host = url.host, !host.isEmpty,
+           leaf.caseInsensitiveCompare(host) == .orderedSame || (host.contains(".") && leaf.localizedCaseInsensitiveContains(host)) { return nil }
+        if let user = url.user, !user.isEmpty, leaf.caseInsensitiveCompare(user) == .orderedSame { return nil }
+        let parsed = MediaTitleParser.parse(name: leaf)
+        guard !parsed.title.isEmpty else { return nil }
+        return Self(title: String(parsed.title.prefix(120)), year: parsed.year, season: parsed.season, episode: parsed.episode)
+    }
+
+    static func forSource(_ title: String?, url: URL) -> Self? {
+        let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        let leaf = encodedPath.flatMap { path in
+            path.hasSuffix("/") ? nil : path.split(separator: "/").last.flatMap { String($0).removingPercentEncoding }
+        }
+        let file = leaf.flatMap { candidate -> Self? in
+            guard !candidate.contains("/"), !candidate.contains("\\"), SubtitleLocator.isVideoFile(URL(fileURLWithPath: candidate)) else { return nil }
+            return parsed(candidate, for: url)
+        }
+        // MediaSource uses the address leaf as its default display name, even for an opaque identifier.
+        guard let title, title != url.absoluteString, title != url.lastPathComponent, title != leaf,
+              title != url.query, title != url.fragment,
+              var item = parsed(title, for: url) else { return file }
+        if let file, item.title.caseInsensitiveCompare(file.title) == .orderedSame {
+            item.year = item.year ?? file.year
+            item.season = item.season ?? file.season
+            item.episode = item.episode ?? file.episode
+        }
+        return item
+    }
+
+    static func isLocal(_ url: URL) -> Bool {
+        url.isFileURL && ((url.host ?? "").isEmpty || url.host?.lowercased() == "localhost")
+    }
+}
+
 public struct OpenSubtitlesRESTConfiguration: Sendable {
     public var endpoint: URL
     public var apiKeyAccount: String
@@ -8,7 +56,7 @@ public struct OpenSubtitlesRESTConfiguration: Sendable {
     public var userAgent: String
     public init(endpoint: URL = URL(string: "https://api.opensubtitles.com/api/v1")!,
                 apiKeyAccount: String = "opensubtitles.apiKey", tokenAccount: String? = "opensubtitles.token",
-                userAgent: String = "Flayer v0.2.0") {
+                userAgent: String = SubtitleOnlineService.defaultUserAgent) {
         self.endpoint = endpoint; self.apiKeyAccount = apiKeyAccount
         self.tokenAccount = tokenAccount; self.userAgent = userAgent
     }
@@ -345,13 +393,26 @@ public final class OpenSubtitlesRESTClient {
     }
 
     public func search(mediaURL: URL, languages: [String] = []) async throws -> [OnlineSubtitleHit] {
+        try await search(mediaURL: mediaURL, languages: languages, metadata: nil)
+    }
+
+    func search(mediaURL: URL, languages: [String], metadata: OpenSubtitleSearchMetadata?) async throws -> [OnlineSubtitleHit] {
         try Task.checkCancellation()
         let filter = try SubtitleSearchLanguages(languages)
-        let hash = try SubtitleOnlineService.openSubtitlesHash(for: mediaURL).hash
         var components = URLComponents(url: configuration.endpoint.appendingPathComponent("subtitles"), resolvingAgainstBaseURL: false)!
-        var parameters = [URLQueryItem(name: "moviehash", value: hash)]
-        // A file whose fingerprint is unknown still finds subtitles by title; hash matches sort first.
-        if let query = Self.titleQuery(for: mediaURL) { parameters.append(.init(name: "query", value: query)) }
+        var parameters: [URLQueryItem] = []
+        if OpenSubtitleSearchMetadata.isLocal(mediaURL) {
+            if let fingerprint = try? SubtitleOnlineService.openSubtitlesHash(for: mediaURL) {
+                parameters.append(.init(name: "moviehash", value: fingerprint.hash))
+            }
+            if let query = Self.titleQuery(for: mediaURL) { parameters.append(.init(name: "query", value: query)) }
+        } else if let item = metadata ?? OpenSubtitleSearchMetadata.forSource(nil, url: mediaURL) {
+            parameters.append(.init(name: "query", value: item.title))
+            if let n = item.year { parameters.append(.init(name: "year", value: String(n))) }
+            if let n = item.season { parameters.append(.init(name: "season_number", value: String(n))) }
+            if let n = item.episode { parameters.append(.init(name: "episode_number", value: String(n))) }
+        }
+        guard !parameters.isEmpty else { throw SubtitleOnlineError.noResults }
         if let parameter = filter.parameter { parameters.append(.init(name: "languages", value: parameter)) }
         components.queryItems = parameters.sorted { $0.name < $1.name }
         let data = try await requestJSON(components.url!, method: "GET")

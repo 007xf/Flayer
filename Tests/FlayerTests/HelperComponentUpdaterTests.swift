@@ -94,7 +94,7 @@ struct HelperComponentUpdaterTests {
         let api = try #require(requests.first { $0.url?.host == "api.github.com" })
         #expect(api.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
         #expect(api.value(forHTTPHeaderField: "X-GitHub-Api-Version") == "2022-11-28")
-        #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "User-Agent") == "Flayer/0.2" })
+        #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "User-Agent") == "Flayer/\(AppInfo.version)" })
         #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && $0.value(forHTTPHeaderField: "Cookie") == nil })
         #expect(requests.contains { $0.url?.host == "release-assets.githubusercontent.com" }, "The allowlisted redirect was followed")
         await #expect(throws: HelperUpdateError.upToDate) { try await env.updater().install(HelperComponentCatalog.ytDLP) }

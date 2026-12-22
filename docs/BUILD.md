@@ -9,7 +9,7 @@
   release. Every Mach-O file in the bundle (the executable, libmpv, the libraries, `ffmpeg`, `ffprobe` and `whisper-cli`, and the
   programs inside the two helper applications) is arm64 with a minimum system version of at most 15.0; the packaging
   script checks that and sets `LSMinimumSystemVersion` and `minimumMacOS` in the dependency manifest to the claimed value.
-- **What was tested:** the application was run and tested on macOS 27.2 only (Apple Silicon). Support for macOS 15 and 26
+- **What was tested:** the application was run and tested on macOS 27.3 only (Apple Silicon). Support for macOS 15 and 26
   rests on build settings and static checks (see "Static check for older systems" below), not on having run it there.
   No older system can be started on the build machine. On macOS before 26 the interface uses standard material
   backgrounds instead of the newer glass material; Apple's on-device translation needs macOS 15.
@@ -121,6 +121,13 @@ python3 scripts/package-flayer.py --edition public --runtime-prefix <prefix> --m
 
 # 5. the disk image
 scripts/make-dmg.sh --app <pkg>/Flayer.app --output <dist>
+
+# 6. publish on GitHub: the binary release (`v<version>`) is the latest release; the separate
+#    corresponding-source archive release (`v<version>-sources`, see docs/SOURCES.md) must be
+#    created as not-latest so `/releases/latest` stays on the binary release. If a `-sources`
+#    release is published as latest by mistake, installed copies report "up to date" until a
+#    binary release is latest again:
+#      gh release create "v<version>-sources" <source-archives...> --latest=false
 ```
 
 The prefix is made in two stages because the FFmpeg build needs the other libraries inside the prefix it will live in, and the
@@ -609,7 +616,7 @@ What the second check does **not** prove:
 
 - Swift symbols. About four fifths of the Flayer executable's imports are Swift mangled names, which have no header and
   are skipped. Swift API availability rests entirely on the compiler enforcing it at the deployment target (15.0 for the
-  executable; the target given to the Swift files of libmpv) against the 27.2 SDK of the build machine. It was not checked
+  executable; the target given to the Swift files of libmpv) against the 27.3 SDK of the build machine. It was not checked
   independently, because no older SDK is available.
 - Objective-C methods and selectors (resolved at run time), and C++ symbols.
 - Symbols that no header declares, or that a header declares without an availability annotation (the report counts them as
@@ -622,9 +629,9 @@ What the second check does **not** prove:
   The helpers' files are arm64 and declare a minimum of 11.0 (the PyPI wheels and the PyInstaller bootloader) or 15.0 (the CPython
   and the OpenSSL that `scripts/build-helper-python.py` builds: libpython, its extension modules, libssl, libcrypto; the script checks
   that every file of its result declares at most the target); nothing shows that they, or the other components, load or run
-  below macOS 27.2.
+  below macOS 27.3.
 - Behaviour and appearance on an older system, or the presence of a framework on an older system. The check uses the SDK of
-  the build machine (27.2), not a macOS 15 SDK, which is not available here.
+  the build machine (27.3), not a macOS 15 SDK, which is not available here.
 
 One system dependency of the bottles is recorded rather than checked: `libfreetype` links `/usr/lib/libhvf.dylib`. That
 library is present on the systems the bottles were built on (macOS 15); this was not checked on a real system.

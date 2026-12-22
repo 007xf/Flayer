@@ -92,11 +92,21 @@ struct OnlinePosterMatchingSection: View {
     static let tvmazeLine = "TV metadata and images from TVmaze.com (CC BY-SA)"
     static let bangumiLine = "Anime data from Bangumi (bgm.tv)"
 
+    static func matchingChoice(_ store: FlayerPreferencesStore) -> Binding<Bool> {
+        Binding(get: { store.value.onlinePosterMatching }, set: { store.setOnlinePosterMatching($0) })
+    }
+
     var body: some View {
         Group {
-            Toggle(FL("在线匹配海报"), isOn: $store.value.onlinePosterMatching)
+            Toggle(FL("在线匹配海报"), isOn: Self.matchingChoice(store))
             SettingsNote(text: FL("开启后，已播放视频、在“NAS 与媒体库”中浏览的文件夹以及在其中打开详情页的视频清理后的标题（取自文件名、文件夹名或 NFO，其中的人名也会发送）会发送给下列服务以查找海报和剧照；不会发送路径、未处理的文件名或账户信息。"))
             SettingsNote(text: FL("打开详情页时，还会向 TMDB 请求简介、演职员表和分集列表（发送 TMDB 编号、季数和界面语言），并从 image.tmdb.org 下载图片；简介与演职员表会在本地缓存 7 天。"))
+            if store.value.persistHistory && store.showsOnlinePosterNotice {
+                FlayerInlineNotice(text: TitleDetailText.noticeUnanswered, actions: [
+                    FlayerNoticeAction(title: FL("知道了")) { store.keepOnlinePosterMatching() },
+                    FlayerNoticeAction(title: FL("关闭联网匹配")) { store.turnOffOnlinePosterMatching() },
+                ])
+            }
             if let note = VodSettingsHelpTexts.cinemaOnlineArtworkNote(store.value) { SettingsNote(text: note) }
             service(name: "Bangumi", address: "https://bgm.tv", line: Self.bangumiLine)
             service(name: "TVmaze", address: "https://www.tvmaze.com", line: Self.tvmazeLine)

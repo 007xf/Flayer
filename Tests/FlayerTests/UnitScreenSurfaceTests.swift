@@ -32,7 +32,7 @@ struct UnitSurfaceRig {
             : nil
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = history
-        preferences.value.onlinePosterMatching = online
+        preferences.setOnlinePosterMatching(online)
         let home = FlayerHomeService(library: library, preferences: preferences, online: service,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      discoverer: TitleDetailFolderDiscoverer(cacheLifetime: 0), isPassive: false)
@@ -471,7 +471,7 @@ struct UnitScreenSurfaceTests {
         let online = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: preferences, online: online,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      discoverer: discoverer, isPassive: false)
@@ -559,7 +559,7 @@ struct UnitScreenSurfaceTests {
         }, cacheLifetime: 60)
         let migPrefs = FlayerPreferencesStore(fileURL: migRoot.appendingPathComponent("prefs.json"))
         migPrefs.value.persistHistory = true
-        migPrefs.value.onlinePosterMatching = false
+        migPrefs.setOnlinePosterMatching(false)
         let migHome = FlayerHomeService(library: migLibrary, preferences: migPrefs, online: nil,
                                         builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                         discoverer: migDiscoverer, isPassive: false)

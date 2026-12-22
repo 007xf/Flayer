@@ -423,6 +423,11 @@ struct CinemaHeroItem: Identifiable, Codable, Equatable, Sendable {
     var title: CinemaTitle
 }
 
+/// Transient browsing state only. Unlike stored media filters this deliberately has no Codable conformance.
+enum CinemaShelfScope: Equatable, Sendable {
+    case continueWatching, creatorPicks, vodPicks
+}
+
 enum CinemaShelfKind: Codable, Equatable, Sendable {
     case continueWatching, myList, recentlyAdded, movies, series, anime, collections
     case creatorPicks, vodPicks, unwatched, other

@@ -1187,7 +1187,7 @@ struct FolderContext062Tests {
         )
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
 
         let home = FlayerHomeService(
             library: library,
@@ -1564,7 +1564,7 @@ struct FolderContext062Tests {
         let store = try #require(library.artworkStore)
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
 
         let home = FlayerHomeService(
             library: library,
@@ -1744,7 +1744,7 @@ struct FolderContext062Tests {
         )
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: prefs, online: online,
                                      builder: HomeModelBuilder(fileExists: { _ in true }), isPassive: false,
                                      probeDuration: { _ in 1440 })
@@ -2816,7 +2816,7 @@ struct FolderContext062Tests {
         // and writes `unit_role = "film"` onto the shared cache row (without re-searching online!).
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let homeService = FlayerHomeService(
             library: library, preferences: prefs, online: online,
             builder: builder, isPassive: false,
@@ -3385,7 +3385,7 @@ struct FolderContext062Tests {
 
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
         let home = FlayerHomeService(
             library: library, preferences: prefs, online: nil,
             builder: HomeModelBuilder(fileExists: { _ in true }), isPassive: false
@@ -4315,7 +4315,7 @@ struct FolderContext062Tests {
         let store = try #require(library.artworkStore)
         let prefs = FlayerPreferencesStore(fileURL: dir.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
 
         let home = FlayerHomeService(
             library: library, preferences: prefs, online: nil,
@@ -4335,7 +4335,7 @@ struct FolderContext062Tests {
         #expect(!wroteHomeOff)
         #expect(store.onlineMatch(forKey: "时轨之门静默星图的计算", kind: "film") == nil)
 
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let wroteHomeOn = await home.titleDetail.persistKnownUnitRoles([homeRec])
         #expect(wroteHomeOn)
         #expect(store.onlineMatch(forKey: "时轨之门静默星图的计算", kind: "film")?.unitRole == "film")

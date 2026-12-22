@@ -26,14 +26,15 @@ enum DriveSidecarDiscovery {
     static func find(_ source: MediaSource, using drives: any RemoteDriveResolving,
                      languages: [String], interfaceLanguage: String = FlayerL10n.current.rawValue,
                      excluding: Set<URL> = [],
-                     hostScheduler: RemoteCacheHostScheduler? = nil) async -> [DiscoveredSubtitle] {
+                     hostScheduler: RemoteCacheHostScheduler? = nil,
+                     sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async -> [DiscoveredSubtitle] {
         guard source.driveID != nil, !Task.isCancelled else { return [] }
         let listing: RemoteDriveSidecarListing?
         if let scheduled = drives as? any RemoteDriveSidecarScheduling {
-            listing = try? await scheduled.siblingSidecars(of: source, hostScheduler: hostScheduler)
+            listing = try? await scheduled.siblingSidecars(of: source, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
         } else if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: source.url) {
             listing = try? await {
-                let permit = try await hostScheduler.acquire(host: host, priority: .background)
+                let permit = try await hostScheduler.acquireSidecar(host: host, scope: sidecarScope)
                 defer { permit.release() }
                 return try await drives.siblingSidecars(of: source)
             }()
@@ -67,9 +68,9 @@ enum DriveSidecarDiscovery {
             let url: URL
             do {
                 if let scheduled = drives as? any RemoteDriveSidecarScheduling {
-                    url = try await scheduled.downloadSubtitle(entry, for: source, hostScheduler: hostScheduler)
+                    url = try await scheduled.downloadSubtitle(entry, for: source, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
                 } else if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: entry.url) {
-                    let permit = try await hostScheduler.acquire(host: host, priority: .background)
+                    let permit = try await hostScheduler.acquireSidecar(host: host, scope: sidecarScope)
                     defer { permit.release() }
                     url = try await drives.downloadSubtitle(entry, for: source)
                 } else {

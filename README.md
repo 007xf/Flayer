@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.7.1. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
+Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.7.2. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
 
 <img src="docs/images/en/player.png" width="820" alt="The Flayer playback window in the dark appearance">
 
@@ -14,7 +14,7 @@ Flayer is a video player for macOS on Apple Silicon, written in Swift with Swift
 - Subtitles: many formats, styling, a second subtitle, retiming, online search, translation with three kinds of services, and speech-to-subtitle recognition that runs on your Mac.
 - A home screen with Continue Watching and a poster wall, and a title page with overview, cast, episodes and file details.
 - Network drives: SMB shares, Jellyfin and Emby servers, WebDAV servers (including PikPak), OneDrive and Google Drive with your own OAuth client ID, and Quark Drive through [QuarkFS](https://github.com/007xf/QuarkFS).
-- Online video, off by default: search and play sources that you add yourself (MacCMS JSON/XML endpoints or a TVBox configuration), browse all-media discovery charts (or switch to anime-only mode), follow series, and skip intros, outros and ad segments. Flayer comes with no sources.
+- Online video, off by default: search and play sources that you add yourself (MacCMS v10 JSON endpoints or a TVBox configuration), browse all-media discovery charts (or switch to anime-only mode), follow series, and skip intros, outros and ad segments. Flayer comes with no sources.
 - Local library tools, off by default: Private Cinema, a file organizer, smart playlists, intro and outro detection, offline episodes from a WebDAV server, and aligning subtitles to speech.
 - Live rooms on 34 platforms and danmaku for five of them, plus web videos from pages that yt-dlp understands.
 - Unified media search (`>` switches inline to the command palette), configurable keyboard shortcuts ([docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md)), a command line and `flayer://` links.
@@ -50,7 +50,7 @@ The pictures below are rendered from invented sample data. They do not show anyo
 
 Get the disk image from the [Releases](../../releases/latest) page, open it and drag Flayer into Applications.
 
-The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.3 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits-of-070) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
+The released app needs macOS 15.0 or later on Apple Silicon. Intel Macs are not supported. The application was run and tested on macOS 27.3 only; support for macOS 15 and 26 rests on build settings and static checks, not on having run it there (see the [known limits](docs/USER_GUIDE.md#known-limits) and [Install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail)).
 
 The app is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. To open it:
 
@@ -77,7 +77,7 @@ Flayer contains no analytics or crash-reporting code and sends no usage statisti
 
 - Automatic update checks go to `api.github.com` at most once per 7 days; they can be switched off in Settings › General › Flayer Updates.
 - The weekly check for helper components (yt-dlp, deno, Streamlink) is off by default.
-- Online posters and details are on by default, with a notice the first time: the cleaned title of a video (not the path or the unprocessed file name) goes to Bangumi, TVmaze and TMDB. Switch it off in Settings › General › Privacy › Find Posters Online.
+- Online posters and details: the Find Posters Online switch is on by default, but no request is sent until you answer the current first-time notice ("Got it" or "Turn off online matching") — including after a new notice version or when the settings file is missing or damaged — and nothing is matched while play history is off. Once active, the cleaned title of a video (not the path or the unprocessed file name) goes to Bangumi, TVmaze and TMDB. Switch it off in Settings › General › Privacy › Find Posters Online.
 - Subtitle search, dandanplay danmaku and model downloads contact their services only when you use them. Subtitle translation with DeepLX or an OpenAI-compatible API sends subtitle text to the address you enter, and opening its settings or pressing Test Connection also contacts that address.
 - Speech recognition runs on your Mac. Whisper models are downloaded only after you agree in a dialog.
 - Opening a live room, web video or address contacts that platform, site or host. Sign-in from the browser is off by default and sits behind a risk notice.
@@ -102,6 +102,6 @@ Files written by others keep their own licences and are listed with their author
 
 ## More documentation
 
-- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits of 0.7.0](docs/USER_GUIDE.md#known-limits-of-070), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
+- [User guide](docs/USER_GUIDE.md): [features in detail](docs/USER_GUIDE.md#features-in-detail), [privacy and network use](docs/USER_GUIDE.md#privacy-and-network-use), [known limits](docs/USER_GUIDE.md#known-limits), [install and build in detail](docs/USER_GUIDE.md#install-and-build-in-detail), [disclaimer in full](docs/USER_GUIDE.md#disclaimer-in-full), [licences in detail](docs/USER_GUIDE.md#licences-in-detail)
 - [Keyboard shortcuts](docs/KEYBOARD_SHORTCUTS.md)
 - [Picture effects](docs/PICTURE_EFFECTS.md)

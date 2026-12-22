@@ -208,7 +208,10 @@ enum VodTVBoxImport {
     }
     /// Accept only data containers we know; never follow extra config links or evaluate script values.
     private static func sourceRows(_ object: Any) throws -> [Any] {
-        if let rows = object as? [Any] { return rows }
+        if let rows = object as? [Any] {
+            guard !rows.isEmpty else { throw VodSupplyError.invalidConfig }
+            return rows
+        }
         guard let root = object as? [String:Any] else { throw VodSupplyError.invalidConfig }
         for key in ["sites", "site", "api_site", "apiSites", "sources"] {
             guard let value = root[key] else { continue }

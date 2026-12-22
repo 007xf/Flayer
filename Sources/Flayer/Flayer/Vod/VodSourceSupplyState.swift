@@ -42,6 +42,13 @@ public enum VodHealthCause: String, Codable, Sendable {
         }
     }
 }
+enum VodPlaybackFault: String, Codable, Sendable { case openFailure, stall }
+
+struct VodPlaybackHealth: Equatable, Codable, Sendable {
+    let cause: VodPlaybackFault
+    let count: Int
+}
+
 public struct VodSourceHealth: Equatable, Codable, Sendable {
     public private(set) var successes = 0, failures = 0, consecutiveFailures = 0
     public private(set) var lastFailure: VodHealthCause?
@@ -49,6 +56,8 @@ public struct VodSourceHealth: Equatable, Codable, Sendable {
     public private(set) var lastFailureAt: Date?
     public private(set) var cooldownLevel = 0
     public private(set) var retryAt: Date?
+    /// Separate from the catalogue API counters and cooldown; absent in legacy preferences.
+    private(set) var playback: VodPlaybackHealth?
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -59,6 +68,9 @@ public struct VodSourceHealth: Equatable, Codable, Sendable {
         lastFailureAt = try? c.decode(Date.self, forKey: .lastFailureAt)
         cooldownLevel = count(.cooldownLevel,limit:3)
         if cooldownLevel > 0 { retryAt = try? c.decode(Date.self,forKey:.retryAt) }
+        if let value = try? c.decode(VodPlaybackHealth.self, forKey: .playback), value.count > 0 {
+            playback = .init(cause: value.cause, count: min(value.count, 1_000_000))
+        }
     }
     public var successRate: Double? {
         let n = Double(successes) + Double(failures)
@@ -66,6 +78,11 @@ public struct VodSourceHealth: Equatable, Codable, Sendable {
     }
     /// Unknown sources start neutral; shrink small samples toward neutral.
     var rankPercent: Int { Int((100 * (Double(successes)+2)/(Double(successes)+Double(failures)+4)).rounded()) }
+    mutating func recordPlayback(_ cause: VodPlaybackFault?) {
+        if let cause { playback = .init(cause: cause, count: min((playback?.count ?? 0) + 1, 1_000_000)) }
+        else { playback = nil }
+    }
+
     mutating func record(_ error: VodHealthCause?, at now: Date) {
         // A late result from an older request must never shorten or escalate a live cooldown.
         guard retryAt.map({ $0 <= now }) ?? true else { return }

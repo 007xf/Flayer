@@ -1,5 +1,6 @@
 /// Localized hints and labels shared by title and season detail screens.
 enum TitleDetailText {
+    static var noticeUnanswered: String { FL("尚未确认首次提示，在线匹配还未开始。") }
     static var matchingOff: String { FL("在线匹配已关闭") }
     static var noMatch: String { FL("未找到匹配的 TMDB 资料") }
     static var unavailable: String { FL("暂时无法获取 TMDB 资料") }

@@ -126,6 +126,9 @@ public final class VodStore {
     @ObservationIgnored var supplyTask: Task<Void, Never>?
     @ObservationIgnored var supplyEpoch: UInt64 = 0
     @ObservationIgnored var refreshingFeedIDs = Set<UUID>()
+    @ObservationIgnored var playbackHealthEpisode: (titleKey: String, number: Int)?
+    @ObservationIgnored var playbackFaultSources = Set<UUID>()
+    @ObservationIgnored var playbackHasRoute: () -> Bool = VodPlaybackRoute.available
     var testingHealthIDs = Set<UUID>()
     private var draftProbes: [UUID: UUID] = [:]
     /// Additional detail for failed saved-policy tests; never stores a URL or request data.
@@ -1095,7 +1098,7 @@ public final class VodStore {
 
         let targetKey = input.titleKey
         let targetParsed = VodNormalizedTitle.parse(input.title)
-        let targetYear = input.year.flatMap { (1900...2100).contains($0) ? $0 : nil }
+        let targetDatedKey = VodCatalog.datedMergeKey(parsed: targetParsed, year: input.year)
         let order = live.map(\.id)
         let catalog = self.supplyCatalogSnapshot
         let options = self.supplyOptions
@@ -1111,17 +1114,24 @@ public final class VodStore {
             guard !Task.isCancelled, self.findMoreSourcesGeneration == gen, self.isEnabled,
                   var current = self.selectedTitle, current.titleKey == targetKey else { return }
             self.recordSearchHealth(outcome, attempted: others)
-            let knownOffers = Set(current.offers.map(\.id))
-            let matchedOffers = outcome.titles.flatMap(\.offers).filter { offer in
-                guard !knownOffers.contains(offer.id) else { return false }
+            var seen = Set(current.offers.map(\.id))
+            let matching = outcome.titles.flatMap(\.offers).filter { offer in
                 let parsed = VodNormalizedTitle.parse(offer.title)
-                guard !parsed.normalizedTitle.isEmpty,
-                      parsed.normalizedTitle == targetParsed.normalizedTitle,
-                      parsed.season == targetParsed.season else { return false }
-                if let targetYear, let offerYear = offer.year, (1900...2100).contains(offerYear) {
-                    return abs(offerYear - targetYear) <= 1
-                }
-                return true
+                return !parsed.normalizedTitle.isEmpty &&
+                    parsed.normalizedTitle == targetParsed.normalizedTitle && parsed.season == targetParsed.season &&
+                    seen.insert(offer.id).inserted
+            }
+            let attachedSources = Set(current.offers.map(\.source.id))
+            let bySource = Dictionary(grouping: matching, by: { $0.source.id })
+            let matchedOffers: [VodOffer] = others.compactMap { source in
+                guard !attachedSources.contains(source.id), let candidates = bySource[source.id] else { return nil }
+                if let targetDatedKey, let exact = candidates.first(where: {
+                    VodCatalog.datedMergeKey(parsed: targetParsed, year: $0.year) == targetDatedKey
+                }) { return exact }
+                // A missing year can fill a gap only for a unique same-title/season offer at this source.
+                guard candidates.count == 1, let only = candidates.first,
+                      targetDatedKey == nil || VodCatalog.datedMergeKey(parsed: targetParsed, year: only.year) == nil else { return nil }
+                return only
             }
             guard !matchedOffers.isEmpty else { return }
             current.offers = (current.offers + matchedOffers).sorted {
@@ -1142,7 +1152,7 @@ public final class VodStore {
         rememberedOrigin?.sourceID == record.sourceID && selectedTitle?.titleKey == record.titleKey
     }
 
-    /// Probes every play line of `title` concurrently (5 s each, 30-minute in-memory cache).
+    /// Probes every play line of `title` concurrently using `VodProbe.defaultPerLineTimeout` (30-minute in-memory cache).
     @discardableResult
     public func probeLines(for input: VodTitle, forceRefresh: Bool = false) -> Task<Void, Never> {
         guard isEnabled else { return Task {} }
@@ -1372,6 +1382,21 @@ public final class VodStore {
         return VodFollowCatalog.uniqueEpisode(logical, in: line, season: season)?.number
     }
 
+    private func unverifiedLine(in title: VodTitle, episode: Int) -> VodLineSelection? {
+        let lines = allLineSelections(in: title)
+        if let manual = manualSelections[title.titleKey], lines.contains(manual),
+           findEpisode(in: title, selection: manual, episodeNumber: episode) != nil { return manual }
+        return lines.first { findEpisode(in: title, selection: $0, episodeNumber: episode) != nil }
+    }
+
+    /// The detail button reads the same source, endpoint and episode gates as playback, without saving an item.
+    func canOfferUnverifiedPlayback(for input: VodTitle, episode: Int) -> Bool {
+        guard isEnabled else { return false }
+        let title = configuredTitle(input)
+        let requested = input.isFilm && title.isFilm ? 0 : max(1, episode)
+        return unverifiedLine(in: title, episode: requested) != nil
+    }
+
     private func playbackSource(for input: VodTitle, episode: Int?, line: VodLineSelection?, continuingSeries: Bool,
                                 byFollowLabel: Bool = false, allowUnverifiedFallback: Bool = false) -> MediaSource? {
         // The model shown by the front end may predate removal, disabling, or reuse of a UUID with another origin.
@@ -1384,16 +1409,8 @@ public final class VodStore {
            followPosition(requested, in: title, on: manual) == nil { return nil }
         let automatic = line == nil
             ? decisions(for: title, episode: requested, honorManual: true, byFollowLabel: byFollowLabel).first(where: { $0.eligible }) : nil
-        let unverifiedFallback: VodLineSelection? = {
-            guard allowUnverifiedFallback, !byFollowLabel, line == nil, automatic == nil else { return nil }
-            let all = allLineSelections(in: title)
-            if let manual = manualSelections[title.titleKey],
-               all.contains(manual),
-               findEpisode(in: title, selection: manual, episodeNumber: requested) != nil {
-                return manual
-            }
-            return all.first { findEpisode(in: title, selection: $0, episodeNumber: requested) != nil }
-        }()
+        let unverifiedFallback = allowUnverifiedFallback && !byFollowLabel && line == nil && automatic == nil
+            ? unverifiedLine(in: title, episode: requested) : nil
         guard let effectiveLine = line ?? automatic?.line ?? unverifiedFallback,
               allLineSelections(in: title).contains(effectiveLine) else { return nil }
         let episodeNumber: Int

@@ -1326,7 +1326,7 @@ struct TitleDetailPageModelTests {
         let online = OnlineArtworkService(transport: transport, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
                                           isSwitchOn: { true }, isolated: false, minimumInterval: 0)
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.persistHistory = true
 
         let home = FlayerHomeService(
@@ -1400,7 +1400,7 @@ struct TitleDetailPageModelTests {
         let onlineOnly = OnlineArtworkService(transport: transportOnly, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
                                               isSwitchOn: { true }, isolated: false, minimumInterval: 0)
         let prefsOnly = FlayerPreferencesStore(fileURL: rigOnly.root.appendingPathComponent("prefs.json"))
-        prefsOnly.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefsOnly)
         prefsOnly.value.persistHistory = true
         let homeOnly = FlayerHomeService(
             library: rigOnly.library, preferences: prefsOnly, online: onlineOnly,
@@ -1439,7 +1439,7 @@ struct TitleDetailPageModelTests {
         let onlineNoS0 = OnlineArtworkService(transport: transportNoS0, clock: FakeArtworkClock(), keys: .fake(saved: OnlineFixtures.key),
                                               isSwitchOn: { true }, isolated: false, minimumInterval: 0)
         let prefsNoS0 = FlayerPreferencesStore(fileURL: rigNoS0.root.appendingPathComponent("prefs.json"))
-        prefsNoS0.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefsNoS0)
         prefsNoS0.value.persistHistory = true
         let homeNoS0 = FlayerHomeService(
             library: rigNoS0.library, preferences: prefsNoS0, online: onlineNoS0,

@@ -677,6 +677,10 @@ struct LibrarySettingsPane: View {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         switch session.home.clearPlayHistory() {
         case .databaseUnavailable, .transactionFailed: note.value = FL("播放记录未清除，请重试。")
+        case .offlineIndexUnreadable(let failures):
+            note.value = failures.isEmpty
+                ? FL("播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目。")
+                : FL("播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目；部分缓存未清除。")
         case .partial: note.value = FL("播放记录已清除，但部分缓存未清除，请重试。")
         case .committed: note.value = FL("播放记录已清除，已请求清理后台缓存。")
         }

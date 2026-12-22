@@ -121,8 +121,10 @@ extension PlaybackCoordinator {
                     return RemoteCacheUpstream(url: fresh.url, headers: RemoteCacheRouting.requestHeaders(fresh),
                                                proxy: freshProxy, authorize: authorize)
                 }
+                // Even with a helper-side VFS cache, cache-only hover and offline seek need the
+                // byte store's own verified coverage. A helper version cannot attest to its bytes.
                 main = RemoteCacheDescriptor(identity: identity, upstream: upstream, refresh: refresh, options: options,
-                                             fileExtension: fileExtension)
+                                             fileExtension: fileExtension, isQuarkFSDrive: resolvedDriveID == "quarkfs")
             }
         } else if resolved.audioURL == nil {
             let probeDeadline = remoteCacheMetadataDeadline
@@ -144,8 +146,8 @@ extension PlaybackCoordinator {
             remoteCacheFetcher = mainFetcher
             remoteCacheFetcherGeneration = token
             if persistent, remoteCacheHistoryRecording,
-               let bitrate = knownBitrateEstimate(for: stable, fileBytes: main.identity.totalLength),
-               let initialReadAhead = RemotePlaybackReadAhead(bitrateBitsPerSecond: bitrate) {
+               let initialReadAhead = RemotePlaybackReadAhead.initial(persistent: main.options.persistent,
+                   totalLength: main.identity.totalLength, knownBitrate: knownBitrateEstimate(for: stable, fileBytes: main.identity.totalLength)) {
                 lastAppliedReadAhead = initialReadAhead
                 await enqueueReadAhead(initialReadAhead, for: mainFetcher).value
             } else {
@@ -355,10 +357,19 @@ extension PlaybackCoordinator {
     }
 
     /// The registration an audio extraction of source reads through, when it is the current item's file.
-    func transcriptionCacheRoute(for source: MediaSource, expectedGeneration: UInt64? = nil) -> RemoteCacheRelayRoute? {
+    func transcriptionCacheRoute(for source: MediaSource, expectedGeneration: UInt64? = nil) async -> RemoteCacheRelayRoute? {
         guard let route = remoteCacheRoute, route.generation == generation else { return nil }
         if let expectedGeneration, route.generation != expectedGeneration { return nil }
         guard var descriptor = source.audioURL == nil ? route.main : route.audio else { return nil }
+        // The explicit playback transcription job supplies its generation. No background caller or
+        // separate rendition can borrow the adopted main registration's origin budget.
+        if expectedGeneration == route.generation, source.audioURL == nil, descriptor.isExclusivePlayer,
+           let origin = RemoteCacheHostScheduler.originKey(for: source.url),
+           origin == RemoteCacheHostScheduler.originKey(for: descriptor.upstream.url) {
+            descriptor.transcriptionScope = await route.cache.transcriptionScope(for: route.source.url)
+            guard !Task.isCancelled, generation == route.generation,
+                  remoteCacheRoute?.source.url == route.source.url else { return nil }
+        }
         descriptor.options = RemoteCacheOptions(cacheOnly: false, priority: .background,
                                                 persistent: route.persistent && configuration.persistHistory)
         return RemoteCacheRelayRoute(cache: route.cache, descriptor: descriptor)

@@ -487,7 +487,7 @@ struct UnitScopeHomeTests {
         let service = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: preferences, online: service,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      discoverer: TitleDetailFolderDiscoverer(cacheLifetime: 0), isPassive: false)
@@ -547,7 +547,7 @@ struct UnitScopeHomeTests {
             return try db.query("SELECT * FROM online_match_cache ORDER BY title_key, kind")
         }
 
-        // Literal 0.6.2 (4f69eff) HomeLibraryReader SQL statement copied whole (including c_unit_roles subquery over online_match_cache).
+        // Literal 0.6.2 HomeLibraryReader SQL statement copied whole (including c_unit_roles subquery over online_match_cache).
         func read062HomeRows() throws -> [[String: SQLiteValue]] {
             let db = try SQLiteDatabase(path: r.library.databaseURL.path, readOnly: true)
             defer { db.close() }
@@ -608,7 +608,7 @@ struct UnitScopeHomeTests {
                 "winner key must not change after tile-wide user image")
         #expect(Set(foldedAfterImage.mediaIDs) == [id1, id2])
 
-        // 2. Literal 0.6.2 (4f69eff) full Home SQL read: identical before and after except the image columns themselves (c_unit_roles unchanged!).
+        // 2. Literal 0.6.2 full Home SQL read: identical before and after except the image columns themselves (c_unit_roles unchanged!).
         let legacyAfter = try read062HomeRows()
         #expect(legacyAfter.count == legacyBefore.count)
         let imageColumns: Set<String> = [
@@ -953,7 +953,7 @@ struct UnitScopeHomeTests {
         let online = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: preferences, online: online,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      isPassive: false)
@@ -1023,7 +1023,7 @@ struct UnitScopeHomeTests {
         let online = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: preferences, online: online,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      isPassive: false)

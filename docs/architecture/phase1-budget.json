@@ -1,7 +1,7 @@
 {
   "schema": "flayer-arch-budget/v1",
   "status": "uncalibrated",
-  "calibration": "Static architecture boundary maxima below are calibrated to verified post-Phase-4 metrics (refactor/080-arch-phases @ 8067fc61). Runtime performance probes remain uncalibrated until repeated bench-flayer.py reports on a documented machine/toolchain are reviewed and approved; set status to calibrated with host, runs, workloads, and numeric maxima before using --enforce-budget on bench reports.",
+  "calibration": "Static architecture boundary maxima below are calibrated to verified post-Phase-4 metrics measured on the development source tree after the 0.7.0 release and before 0.7.1 (whose version string still read 0.7.0; the architecture refactor shipped in 0.7.1). Runtime performance probes remain uncalibrated until repeated bench-flayer.py reports on a documented machine/toolchain are reviewed and approved; set status to calibrated with host, runs, workloads, and numeric maxima before using --enforce-budget on bench reports.",
   "max_reverse_layer_edge_total": 12,
   "max_reverse_edges": {
     "Artwork": {

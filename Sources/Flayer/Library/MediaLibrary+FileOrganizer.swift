@@ -24,7 +24,9 @@ extension MediaLibrary {
             register = { [weak self] in
                 guard let self else { throw LocalFileOrganizer.Failure.unauthorized }
                 let registered = try self.registerOrganizerRoot(sink)
-                return self.organizerBinding(sink.registered(as: registered.id), recursive: recursive)
+                var binding = self.organizerBinding(sink.registered(as: registered.id), recursive: recursive)
+                binding.rollback = { [weak self] in try self?.rollbackOrganizerRoot(registered) }
+                return binding
             }
         } else {
             register = nil

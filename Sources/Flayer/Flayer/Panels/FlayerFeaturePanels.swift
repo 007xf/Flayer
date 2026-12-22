@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 /// Small utility windows opened from menus, the inspector and settings › 扩展.
@@ -338,14 +339,35 @@ final class OnlineSubtitleState: ObservableObject {
     }
 
     private func target(_ session: FlayerSession) -> Target? {
-        guard let media = LocalMediaTarget.current(session) else { return nil }
-        return Target(url: media.url, generation: media.generation, cacheGeneration: FlayerSubtitleCaches.application.downloadGeneration)
+        let player = session.controller
+        guard player.item.stage == .loading || player.item.stage == .ready, let original = player.originalSource else { return nil }
+        return Target(url: original.url, generation: player.generation, cacheGeneration: FlayerSubtitleCaches.application.downloadGeneration)
+    }
+
+    func currentTitle(_ session: FlayerSession) -> String? {
+        guard let media = target(session) else { return nil }
+        if OpenSubtitleSearchMetadata.isLocal(media.url) { return media.url.lastPathComponent }
+        return OpenSubtitleSearchMetadata.forSource(session.controller.originalSource?.title, url: media.url)?.title
+            ?? FL("当前媒体")
     }
 
     func search(_ session: FlayerSession) {
-        guard let media = target(session) else { message = FL("请先播放一个本地视频文件"); return }
+        guard let media = target(session) else { message = FL("请先播放一个媒体项目"); return }
+        let metadata: OpenSubtitleSearchMetadata?
+        if VodURLCodec.decode(media.url) != nil {
+            let cached = session.hasVodLoaded ? session.vod : nil
+            let store = cached?.itemStore ?? VodItemStore(databaseURL: session.controller.library.databaseURL, readOnly: true)
+            metadata = store.subtitleQuery(for: media.url, playingTitle: cached?.playingTitle)
+        } else {
+            metadata = OpenSubtitleSearchMetadata.forSource(session.controller.originalSource?.title, url: media.url)
+        }
+        guard metadata != nil || OpenSubtitleSearchMetadata.isLocal(media.url) else {
+            cancelSearch(silently: true); cancelDownload(silently: true)
+            message = FL("当前媒体没有可用于搜索字幕的片名。")
+            return
+        }
         search(for: media, current: { self.target(session) }, using: { url, codes in
-            try await self.client().search(mediaURL: url, languages: codes)
+            try await self.client().search(mediaURL: url, languages: codes, metadata: metadata)
         })
     }
 
@@ -396,7 +418,15 @@ final class OnlineSubtitleState: ObservableObject {
     }
 
     static func cacheFileName(_ target: Target, hit: OnlineSubtitleHit) -> String {
-        let base = target.url.deletingPathExtension().lastPathComponent + "." + hit.language
+        let stem: String
+        if OpenSubtitleSearchMetadata.isLocal(target.url) {
+            stem = target.url.deletingPathExtension().lastPathComponent
+        } else {
+            // VOD targets carry their stable identity, never the transient playback address.
+            let digest = SHA256.hash(data: Data(target.url.absoluteString.utf8)).prefix(12)
+            stem = "subtitle-" + digest.map { String(format: "%02x", $0) }.joined()
+        }
+        let base = stem + "." + hit.language
         let ext = hit.format.isEmpty ? "srt" : hit.format.lowercased()
         return WebDAVClient.safeFileName(base + "." + ext)
     }
@@ -519,7 +549,7 @@ struct FlayerOnlineSubtitlePanel: View {
                 }
             }
             Section(FL("搜索")) {
-                LabeledContent(FL("当前文件"), value: state.currentFileOverride ?? currentLocalMedia(session)?.lastPathComponent ?? FL("未播放本地文件"))
+                LabeledContent(FL("当前文件"), value: state.currentFileOverride ?? state.currentTitle(session) ?? FL("未播放媒体"))
                 scriptChoiceRow
                     .disabled(state.searching)
                     .accessibilityElement(children: .contain)

@@ -86,7 +86,7 @@ enum CinemaDetailRules {
     /// The poster's online lookup is possible: cinema (with its master switch), its online enrichment, the history and the online
     /// poster matching are all on.
     static func lookupAllowed(_ preferences: FlayerPreferences) -> Bool {
-        preferences.allowsLocal(.cinema) && preferences.cinema.onlineEnrichment && preferences.persistHistory && preferences.onlinePosterMatching
+        preferences.allowsLocal(.cinema) && preferences.cinema.onlineEnrichment && preferences.persistHistory && preferences.allowsOnlinePosterMatching
     }
 
     static func sourceLine(_ origin: CinemaArtworkOrigin?) -> String? {
@@ -385,6 +385,39 @@ extension CinemaDetailRules {
     }
 }
 
+extension CinemaArtwork {
+    @MainActor static func live(_ service: CinemaArtworkService) -> Self {
+        Self(start: { service.start(for: $0) }, updates: { service.updates(for: $0, includeBackdrop: $1) })
+    }
+}
+
+/// The mounted detail keeps these controls across an artwork refresh. A new title starts a fresh detail session.
+struct CinemaDetailUpdates: ViewModifier {
+    let title: CinemaTitle
+    let artwork: CinemaArtwork
+    let art: FlayerLocal<HomeArt>
+    let sticky: FlayerLocal<Bool>
+    let request: FlayerLocal<CinemaLookupRequest?>
+    let failure: FlayerLocal<String?>
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: title.id, initial: true) { _, _ in
+                sticky.value = false
+                request.value = nil
+                failure.value = nil
+            }
+            .task(id: title.id) {
+                art.value = artwork.start(title).art
+                for await frame in artwork.updates(title, true) {
+                    if Task.isCancelled { break }
+                    withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { art.value = frame }
+                }
+            }
+    }
+}
+
 // MARK: - The live layer
 
 /// The detail layer of the cinema (spec 2): over the page while `cinema.selectedTitle` is set. It draws the column's top row itself (back
@@ -416,16 +449,8 @@ struct CinemaDetailLive: View {
         if let title = cinema.selectedTitle, let detail = cinema.selectedDetail {
             let data = makeData(cinema, title: title, detail: detail)
             frame(data: data, art: art.value, showsSticky: sticky.value, titleFixture: nil, actions: actions(cinema, title: title, detail: detail))
-                .task(id: title.id) {
-                    sticky.value = false
-                    request.value = nil
-                    failure.value = nil
-                    art.value = cinema.artwork.start(for: title).art
-                    for await update in cinema.artwork.updates(for: title, includeBackdrop: true) {
-                        if Task.isCancelled { break }
-                        withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { art.value = update }
-                    }
-                }
+                .modifier(CinemaDetailUpdates(title: title, artwork: .live(cinema.artwork), art: art,
+                                              sticky: sticky, request: request, failure: failure))
                 .task(id: request.value) { await followRequest(cinema, title: title) }
                 .onChange(of: session.creatorOn) { _, on in
                     // The creator switch went off under an open creator item: the layer has nothing to show.
@@ -763,7 +788,7 @@ struct CinemaFileSections: View {
         LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
             TitleDetailSections(model: model, session: session, innerWidth: innerWidth, compact: compact)
         }
-        .task(id: TitleDetailScreen.loadKey(for: home, posters: posters, preferences: session.cinemaPreferences)) { await model.run() }
+        .modifier(TitleDetailScreen.LoadTask(model: model, title: home, posters: posters, preferences: session.cinemaPreferences))
         .onDisappear { model.stop() }
     }
 }

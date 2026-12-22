@@ -46,16 +46,27 @@ struct TitleDetailScreen: View {
         var key: String
         var language: String
         var matching: Bool
+        var awaitingAnswer: Bool
         var history: Bool
         var decision: Int
     }
 
     static func loadKey(for title: HomeTitle, posters: FlayerPosterStore, preferences: FlayerPreferences) -> LoadKey {
-        LoadKey(key: title.key, language: FlayerL10n.current.rawValue, matching: preferences.onlinePosterMatching,
-                history: preferences.persistHistory, decision: posters.decisions[title.key] ?? 0)
+        LoadKey(key: title.key, language: FlayerL10n.current.rawValue, matching: preferences.allowsOnlinePosterMatching,
+                awaitingAnswer: preferences.awaitsOnlinePosterAnswer, history: preferences.persistHistory, decision: posters.decisions[title.key] ?? 0)
     }
 
-    private var loadKey: LoadKey { Self.loadKey(for: title, posters: posters, preferences: home.preferences.value) }
+    /// The same keyed load for the open library and Cinema file pages.
+    struct LoadTask: ViewModifier {
+        let model: TitleDetailModel
+        let title: HomeTitle
+        @ObservedObject var posters: FlayerPosterStore
+        let preferences: FlayerPreferences
+
+        func body(content: Content) -> some View {
+            content.task(id: TitleDetailScreen.loadKey(for: title, posters: posters, preferences: preferences)) { await model.run() }
+        }
+    }
 
     private var cardPresentation: TitleDetailCard.GroupPresentation? {
         guard model.drive == nil else { return nil }
@@ -96,7 +107,7 @@ struct TitleDetailScreen: View {
             topRow
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: loadKey) { await model.run() }
+        .modifier(LoadTask(model: model, title: title, posters: posters, preferences: home.preferences.value))
         .onReceive(model.$local) { page in
             guard snapshot == nil, !model.isFixture else { return }
             session.rememberOfflineSeries(page)
@@ -636,6 +647,15 @@ struct TitleDetailCardView: View {
             TitleDetailSkeletonBars().transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
         case .overview(let text):
             TitleDetailOverview(text: text, expanded: expanded, toggle: toggleExpanded).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+        case .hint(let hint) where hint.offersKeepOn && model.drive == nil:
+            if let toolsSession {
+                FlayerInlineNotice(text: hint.text + " " + FlayerOnlinePosterNotice.text, actions: [
+                    FlayerNoticeAction(title: FL("知道了")) { Task { await toolsSession.home.turnOnOnlineMatching() } },
+                    FlayerNoticeAction(title: FL("关闭联网匹配")) { toolsSession.home.turnOffOnlineMatching() },
+                ])
+            } else {
+                Text(hint.text).flayerFont(.callout)
+            }
         case .hint(let hint):
             HStack(spacing: FlayerSpace.gap) {
                 Image(systemName: "info.circle").font(.flayerGlyph(13)).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)

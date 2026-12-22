@@ -56,7 +56,7 @@ public enum SubtitleOnlineError: LocalizedError {
 /// OpenSubtitles REST compatibility entry points + legacy local translation clients.
 public enum SubtitleOnlineService {
     public static let openSubtitlesEndpoint = "https://api.opensubtitles.com/api/v1"
-    public static let defaultUserAgent = "Flayer v0.2.0"
+    public static let defaultUserAgent = "Flayer v\(AppInfo.version)"
     private static let sessions = LegacySubtitleHTTPSessions()
     /// Classic UI preference. A change replaces only the public HTTPS session. Local
     /// or plain-HTTP translation must never send private subtitle text to a proxy.
@@ -95,7 +95,7 @@ public enum SubtitleOnlineService {
     public static func searchOpenSubtitles(mediaURL: URL,
                                            userAgent: String = SubtitleOnlineService.defaultUserAgent,
                                            languages: [String] = []) async throws -> [OnlineSubtitleHit] {
-        let agent = userAgent == "TemporaryUserAgent" ? "Flayer v0.2.0" : userAgent
+        let agent = userAgent == "TemporaryUserAgent" ? defaultUserAgent : userAgent
         return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).search(mediaURL: mediaURL, languages: languages)
     }
 
@@ -108,7 +108,7 @@ public enum SubtitleOnlineService {
 
     @MainActor public static func download(_ hit: OnlineSubtitleHit,
                                 userAgent: String = SubtitleOnlineService.defaultUserAgent) async throws -> Data {
-        let agent = userAgent == "TemporaryUserAgent" ? "Flayer v0.2.0" : userAgent
+        let agent = userAgent == "TemporaryUserAgent" ? defaultUserAgent : userAgent
         return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).download(hit)
     }
 

@@ -523,6 +523,7 @@ final class FlayerSession {
             }
             defer { self.syncDrivePicturePolicy() }
             let generation = self.controller.generation &+ (request.appendToPlaylist ? 0 : 1)
+            if continuingVodLine { self.vodStallWatcher?.ignoreReopenFailure(generation: generation) }
             do {
                 try await self.controller.open(request, attachingSubtitles: subtitles, selecting: selectingSubtitles, languages: subtitleLanguages)
                 // The library may not know the duration yet: never resume into the last seconds.
@@ -535,7 +536,10 @@ final class FlayerSession {
             } catch is CancellationError {
             } catch let error as FlayerError {
                 // A newer session.open cancelled this one: its failure is no longer about what is on screen.
-                if error.category != .cancelled, !Task.isCancelled, self.controller.generation == generation { self.report(error) }
+                if error.category != .cancelled, !Task.isCancelled, self.controller.generation == generation {
+                    self.vodStallWatcher?.reportOpenFailure(session: self, error: error)
+                    self.report(error)
+                }
             } catch {
                 if !Task.isCancelled, self.controller.generation == generation {
                     self.report(FlayerError(category: .internalError, message: error.localizedDescription))

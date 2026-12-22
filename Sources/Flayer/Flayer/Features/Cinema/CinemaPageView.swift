@@ -96,7 +96,7 @@ struct CinemaPageLive: View {
             allTitles: cinema.snapshot.allTitles, filteredTitles: cinema.filteredTitles, hero: cinema.heroCandidates, shelves: cinema.shelves,
             scanningCount: cinema.scanningSourceIDs.count,
             state: CinemaFilterState(filter: cinema.filter, sourceFilterID: cinema.sourceFilterID, myListOnly: cinema.myListOnly,
-                                     unwatchedOnly: cinema.unwatchedOnly),
+                                     unwatchedOnly: cinema.unwatchedOnly, shelfScope: cinema.shelfScope),
             displayMode: cinema.displayMode, fullBrowse: page.fullBrowse != nil, isNarrow: layout.innerWidth < FlayerMetrics.cinemaNarrowBreakpoint,
             openingTitleID: page.openingTitleID, heroIndex: page.heroIndex, historyOn: session.historyOn, creatorOn: session.creatorOn,
             organizerOn: session.organizerOn, organizerText: session.organizerOn ? session.organizerRecovery.noticeText : nil,
@@ -118,6 +118,9 @@ struct CinemaPageLive: View {
                 cinema.start()
                 markLoaded(cinema, page: page)
                 if let id = page.focusedTitleID { restore.value = CinemaFocusRestore(titleID: id, serial: 1) }
+            }
+            .onChange(of: session.creatorOn, initial: true) { _, on in
+                if !on, cinema.shelfScope == .creatorPicks { cinema.setShelfScope(nil) }
             }
             .onChange(of: cinema.isLoading) { markLoaded(cinema, page: page) }
             .onChange(of: cinema.lastError) { markLoaded(cinema, page: page) }
@@ -197,10 +200,12 @@ struct CinemaPageLive: View {
             page.showsGridForJump = false
         }
         a.jump = { jump in
+            if jump == .scope(.creatorPicks), !session.creatorOn { return }
             let current = CinemaFilterState(filter: cinema.filter, sourceFilterID: cinema.sourceFilterID, myListOnly: cinema.myListOnly,
-                                            unwatchedOnly: cinema.unwatchedOnly)
+                                            unwatchedOnly: cinema.unwatchedOnly, shelfScope: cinema.shelfScope)
             let result = CinemaPageRules.apply(jump, to: current)
             let next = result.state
+            cinema.setShelfScope(next.shelfScope)
             if next.filter != cinema.filter { cinema.filter = next.filter }
             if next.sourceFilterID != cinema.sourceFilterID { cinema.sourceFilterID = next.sourceFilterID }
             if next.myListOnly != cinema.myListOnly { cinema.myListOnly = next.myListOnly }

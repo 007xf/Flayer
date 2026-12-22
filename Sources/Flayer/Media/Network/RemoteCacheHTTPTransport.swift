@@ -172,6 +172,8 @@ struct RemoteCacheHTTPExchange: Sendable {
     // Set by dispatch only on an authenticated 401 from the permitted origin.
     // The fetcher invokes it only before its single normal renewal + replay.
     var recoverUnauthorizedRequest: (@Sendable () async throws -> Void)? = nil
+    // A raw transcription request has no Run to retain its cooperative preemption handle.
+    var retainedTranscriptionHandle: RemoteCacheRequestHandle? = nil
     // Set only for the actual first-hop authenticated GET, never for redirects or a bare status.
     var quarkFSReadRefused = false
     // Set only for a verified first-hop playback GET. Never carry an origin's trust over a redirect.
@@ -236,9 +238,9 @@ struct RemoteCacheHTTPTransport: Sendable {
         return nil
     }
 
-    func registerPlayer(_ reader: UUID, at url: URL) {
+    func registerPlayer(_ reader: UUID, at url: URL, exclusive: Bool = false) {
         if case .live(let pool) = sender, let origin = RemoteCacheHostScheduler.originKey(for: url) {
-            pool.scheduler.register(reader, host: origin)
+            pool.scheduler.register(reader, host: origin, exclusive: exclusive)
         }
     }
 
@@ -340,7 +342,8 @@ struct RemoteCacheHTTPTransport: Sendable {
     func open(_ upstream: RemoteCacheUpstream, method: String, range: String?,
               priority: RemoteCachePriority = .player, playerReader: UUID? = nil,
               firstByteToken: UUID? = nil,
-              requestHandle: RemoteCacheRequestHandle? = nil) async throws -> RemoteCacheHTTPExchange {
+              requestHandle: RemoteCacheRequestHandle? = nil,
+              transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope? = nil) async throws -> RemoteCacheHTTPExchange {
         guard let components = URLComponents(url: upstream.url, resolvingAgainstBaseURL: true),
               let origin = Self.cleanURL(components) else { throw RemoteCacheFetchError.nonNetwork }
         let fields = try Self.originHeaders(upstream.headers, components: components)
@@ -352,7 +355,7 @@ struct RemoteCacheHTTPTransport: Sendable {
             let target = current
             let exchange = try await dispatch(to: target, proxy: upstream.proxy, priority: priority,
                                               playerReader: playerReader, firstByteToken: firstByteToken,
-                                              requestHandle: requestHandle,
+                                              requestHandle: requestHandle, transcriptionScope: transcriptionScope,
                                               quarkFSReadScope: hop == 0 && priority == .player ? upstream.authorize?.quarkFSReadScope : nil,
                                               onUnauthorized: Self.sameOrigin(origin, target) ? upstream.authorize?.onUnauthorized : nil) {
                 try Task.checkCancellation()
@@ -405,6 +408,7 @@ struct RemoteCacheHTTPTransport: Sendable {
     private func dispatch(to target: URL, proxy: RemoteCacheUpstream.Proxy, priority: RemoteCachePriority,
                           playerReader: UUID?, firstByteToken: UUID?,
                           requestHandle: RemoteCacheRequestHandle?,
+                          transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?,
                           quarkFSReadScope: QuarkFSBridge.ReadScope?,
                           onUnauthorized: RemoteCacheUpstream.Authorizer.Recovery?,
                           makeRequest: () throws -> URLRequest) async throws -> RemoteCacheHTTPExchange {
@@ -413,14 +417,15 @@ struct RemoteCacheHTTPTransport: Sendable {
         switch sender {
         case .live(let pool):
             guard let origin = RemoteCacheHostScheduler.originKey(for: target) else { throw RemoteCacheFetchError.nonNetwork }
-            let permit = try await pool.scheduler.acquire(
-                host: origin,
-                priority: priority,
-                playerReader: playerReader,
-                firstByteToken: firstByteToken,
-                preemptionKind: requestHandle?.kind,
-                onPreempt: requestHandle.map { handle in { @Sendable in handle.preempt() } }
-            )
+            let onPreempt: (@Sendable () -> Void)? = requestHandle.map { handle in { @Sendable in handle.preempt() } }
+            let permit: RemoteCacheHostScheduler.Permit
+            if priority == .background, let transcriptionScope {
+                permit = try await pool.scheduler.acquireTranscription(host: origin, scope: transcriptionScope, onPreempt: onPreempt)
+            } else {
+                permit = try await pool.scheduler.acquire(host: origin, priority: priority, playerReader: playerReader,
+                                                          firstByteToken: firstByteToken, preemptionKind: requestHandle?.kind,
+                                                          onPreempt: onPreempt)
+            }
             if let requestHandle, !requestHandle.attach(permit: permit) {
                 throw CancellationError()
             }
@@ -438,6 +443,7 @@ struct RemoteCacheHTTPTransport: Sendable {
         }
         do {
             var exchange = try await send()
+            if transcriptionScope != nil { exchange.retainedTranscriptionHandle = requestHandle }
             if exchange.response.statusCode == 403, let quarkFSReadScope,
                exchange.response.url == target, QuarkFSBridge.readRefusal(for: request, status: 403) != nil,
                quarkFSReadScope(target) {

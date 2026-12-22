@@ -159,7 +159,8 @@ import Testing
         #expect(CinemaPageRules.jump(for: .collections) == .category(.collection))
         #expect(CinemaPageRules.jump(for: .genre(id: "g", name: "G")) == .genre(CinemaGenre("g")))
         #expect(CinemaPageRules.jump(for: .source(id: "s1", name: "n", kind: .localFolder)) == .source("s1"))
-        for kind in [CinemaShelfKind.continueWatching, .creatorPicks, .vodPicks, .other] { #expect(CinemaPageRules.jump(for: kind) == nil) }
+        for kind in [CinemaShelfKind.continueWatching, .creatorPicks, .vodPicks] { #expect(CinemaPageRules.jump(for: kind) != nil) }
+        #expect(CinemaPageRules.jump(for: .other) == nil)
     }
 
     @Test func showAllNeedsAJumpAndMoreTitlesThanTheRowShows() {
@@ -167,7 +168,7 @@ import Testing
         #expect(CinemaPageRules.showsAll(shelf, visibleCount: 2))
         #expect(!CinemaPageRules.showsAll(shelf, visibleCount: 3))
         let picks = CinemaShelf(id: "vodPicks", title: "v", titles: [title(gate), title(ring), title(sky)], kind: .vodPicks)
-        #expect(!CinemaPageRules.showsAll(picks, visibleCount: 1))
+        #expect(CinemaPageRules.showsAll(picks, visibleCount: 1))
     }
 
     @Test func aJumpSetsItsFilterAndRecentlyAddedOnlyOpensTheGrid() {

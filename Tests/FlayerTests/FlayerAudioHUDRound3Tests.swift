@@ -473,7 +473,7 @@ import Testing
         // The widened CJK ranges (jamo, radicals, 々 〇 〻, supplementary-plane Han) apply outside Simplified Chinese only.
         for scalar in ["々", "〇", "〻", "𠮷", "⺀"] {
             let character = Character(scalar)
-            #expect(!FlayerFit.isCJK(character, language: .zhHans), "zh-Hans keeps its 71bfd96 range: \(scalar)")
+            #expect(!FlayerFit.isCJK(character, language: .zhHans), "zh-Hans keeps its original baseline range: \(scalar)")
             #expect(FlayerFit.isCJK(character, language: .ja), "ja uses the widened range: \(scalar)")
         }
         for character in ["中", "あ", "ア", "한", "，"] { #expect(FlayerFit.isCJK(Character(character), language: .zhHans)) }

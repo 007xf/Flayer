@@ -88,10 +88,13 @@ public struct WebDAVClient: Sendable {
         try await list(folder, browsing: false, hostScheduler: nil)
     }
 
-    func list(_ folder: URL, browsing: Bool = false, passiveRetry: Bool = false, hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [NetworkShareEntry] {
+    func list(_ folder: URL, browsing: Bool = false, passiveRetry: Bool = false,
+              hostScheduler: RemoteCacheHostScheduler? = nil,
+              sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> [NetworkShareEntry] {
         guard Self.isInside(folder, base: baseURL) else { throw Self.outside() }
         let folder = Self.directoryURL(folder)
-        let rows = try await properties(at: folder, depth: "1", context: .folder, browsing: browsing, passiveRetry: passiveRetry, hostScheduler: hostScheduler)
+        let rows = try await properties(at: folder, depth: "1", context: .folder, browsing: browsing, passiveRetry: passiveRetry,
+                                        hostScheduler: hostScheduler, sidecarScope: sidecarScope)
         var entries: [NetworkShareEntry] = []
         var outside = 0, inside = 0
         let parent = Self.pathComponents(folder)
@@ -138,7 +141,8 @@ public struct WebDAVClient: Sendable {
 
     private func properties(at url: URL, depth: String, context: StatusContext,
                             browsing: Bool = false, passiveRetry: Bool = false,
-                            hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> [WebDAVMultistatusRow] {
+                            hostScheduler: RemoteCacheHostScheduler? = nil,
+                            sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> [WebDAVMultistatusRow] {
         var request = URLRequest(url: url)
         request.httpMethod = "PROPFIND"
         request.setValue(depth, forHTTPHeaderField: "Depth")
@@ -149,7 +153,7 @@ public struct WebDAVClient: Sendable {
         let response = try await requestWithRetry(&budget, response: {
             ($0.http.statusCode, $0.http.value(forHTTPHeaderField: "Retry-After"))
         }) { attemptTimeout in
-            try await withHostPermit(for: url, scheduler: hostScheduler) {
+            try await withHostPermit(for: url, scheduler: hostScheduler, sidecarScope: sidecarScope) {
                 try await run(request, limit: Self.listingLimit, attemptTimeout: attemptTimeout)
             }
         }
@@ -189,7 +193,8 @@ public struct WebDAVClient: Sendable {
     }
 
     func download(_ file: URL, maxBytes: Int = WebDAVClient.subtitleLimit,
-                  hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {
+                  hostScheduler: RemoteCacheHostScheduler?,
+                  sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> URL {
         guard Self.isInside(file, base: baseURL) else { throw Self.outside() }
         let folder = downloadDirectory().appendingPathComponent(UUID().uuidString, isDirectory: true)
         do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
@@ -198,10 +203,11 @@ public struct WebDAVClient: Sendable {
         do {
             // The same resolve step as playback: a redirect to a CDN is followed to its signed URL, and the
             // header goes only to URLs of this server (the authorization closure answers nil for others).
-            let resolvedURL = try await resolve(file, retryBudget: nil, bodyFailure: nil, hostScheduler: hostScheduler).url
+            let resolvedURL = try await resolve(file, retryBudget: nil, bodyFailure: nil,
+                                                hostScheduler: hostScheduler, sidecarScope: sidecarScope).url
             var request = URLRequest(url: resolvedURL)
             request.httpMethod = "GET"
-            let response = try await withHostPermit(for: resolvedURL, scheduler: hostScheduler) {
+            let response = try await withHostPermit(for: resolvedURL, scheduler: hostScheduler, sidecarScope: sidecarScope) {
                 try await run(request, limit: min(max(1, maxBytes), Self.subtitleLimit), destination: destination)
             }
             guard (200...299).contains(response.http.statusCode) else {
@@ -253,14 +259,15 @@ public struct WebDAVClient: Sendable {
 
     private func resolve(_ url: URL, retryBudget: WebDAVRetryPolicy.Budget?,
                          bodyFailure: (@Sendable () -> DriveFileBodyFailure)?,
-                         hostScheduler: RemoteCacheHostScheduler? = nil) async throws -> Resolution {
+                         hostScheduler: RemoteCacheHostScheduler? = nil,
+                         sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> Resolution {
         guard Self.isInside(url, base: baseURL) else { throw Self.outside() }
         var budget = retryBudget
         var current = url
         for hop in 0...3 {
             let hopURL = current
             let result = try await requestWithRetry(&budget, response: { ($0.status, $0.retryAfter) }) { attemptTimeout in
-                try await withHostPermit(for: hopURL, scheduler: hostScheduler) {
+                try await withHostPermit(for: hopURL, scheduler: hostScheduler, sidecarScope: sidecarScope) {
                     try await probe(hopURL, firstHop: hop == 0, attemptTimeout: attemptTimeout, bodyFailure: bodyFailure)
                 }
             }
@@ -447,11 +454,11 @@ public struct WebDAVClient: Sendable {
     // MARK: Transport
 
     private func withHostPermit<T>(for url: URL, scheduler: RemoteCacheHostScheduler?,
-                                   _ body: () async throws -> T) async throws -> T {
+                                   sidecarScope: RemoteCacheHostScheduler.SidecarScope?, _ body: () async throws -> T) async throws -> T {
         guard let scheduler, let host = RemoteCacheHostScheduler.originKey(for: url) else {
             return try await body()
         }
-        let permit = try await scheduler.acquire(host: host, priority: .background)
+        let permit = try await scheduler.acquireSidecar(host: host, scope: sidecarScope)
         defer { permit.release() }
         return try await body()
     }

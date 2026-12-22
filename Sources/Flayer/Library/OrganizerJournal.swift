@@ -30,6 +30,7 @@ struct OrganizerRecord: Codable, Sendable {
 /// file descriptors are checked again for every operation. No media contents are ever journaled.
 struct OrganizerJournal {
     let parent: URL
+    var syncNewDirectory: @Sendable (OrganizerFS.FD) throws -> Void = { try OrganizerFS.sync($0) }
     static let name = "FlayerOrganizer-v1"
     static let limit = 2 * 1024 * 1024
 
@@ -140,7 +141,7 @@ struct OrganizerJournal {
         return rec
     }
 
-    func write(_ rec: OrganizerRecord, dir: OrganizerFS.FD, new: Bool = false) throws {
+    func write(_ rec: OrganizerRecord, dir: OrganizerFS.FD, new: Bool = false, didPublish: () -> Void = {}) throws {
         let live = try active(rec.root, dir: dir)
         if let live, live.id != rec.id {
             if live.phase == .applied || live.phase == .undone { try archive(live, dir: dir) }
@@ -171,7 +172,8 @@ struct OrganizerJournal {
         try OrganizerFS.sync(f)
         let flags = UInt32(RENAME_NOFOLLOW_ANY) | (requireEmpty ? UInt32(RENAME_EXCL) : 0)
         guard renameatx_np(dir.value, tmp, dir.value, final, flags) == 0 else { throw OrganizerFS.error(errno) }
-        try OrganizerFS.sync(dir)
+        didPublish() // The live name is visible even if the next directory sync fails.
+        if new { try syncNewDirectory(dir) } else { try OrganizerFS.sync(dir) }
         if rec.phase == .applied || rec.phase == .undone { try archive(rec, dir: dir) }
     }
 }

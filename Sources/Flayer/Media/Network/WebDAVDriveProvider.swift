@@ -257,9 +257,10 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
         try await downloadSubtitle(entry, hostScheduler: nil)
     }
 
-    func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {
+    func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?,
+                          sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> URL {
         try await ready()
-        return try await client.download(entry.url, hostScheduler: hostScheduler)
+        return try await client.download(entry.url, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
     }
 
     public func cachedVersion(of source: MediaSource) -> RemoteDriveVersion? {
@@ -296,14 +297,15 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
         try await siblingSidecars(of: source, hostScheduler: nil)
     }
 
-    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing {
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                         sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> RemoteDriveSidecarListing {
         guard owns(source.url) else { return RemoteDriveSidecarListing() }
         let parent = source.url.deletingLastPathComponent()
         guard owns(parent) else { return RemoteDriveSidecarListing() }
         try await ready()
         let client = self.client
         let parentPath = WebDAVClient.pathComponents(parent)
-        let entries = try await client.list(parent, hostScheduler: hostScheduler).filter {
+        let entries = try await client.list(parent, hostScheduler: hostScheduler, sidecarScope: sidecarScope).filter {
             WebDAVClient.pathComponents($0.url).dropLast() == parentPath[...]
         }
         var seenVideos = Set<URL>()
@@ -318,7 +320,7 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
         for folder in companions where listedFolders.insert(folder.url).inserted {
             try Task.checkCancellation()
             do {
-                let children = try await client.list(folder.url, hostScheduler: hostScheduler)
+                let children = try await client.list(folder.url, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
                 let path = WebDAVClient.pathComponents(folder.url)
                 subtitles += children.filter {
                     $0.kind == .subtitle && WebDAVClient.pathComponents($0.url).dropLast() == path[...]

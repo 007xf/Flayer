@@ -80,6 +80,7 @@ enum CinemaPosterRule {
 /// What "显示全部" on a shelf sets (spec 1.4.4).
 enum CinemaShelfJump: Equatable {
     case myList, unwatched, recentlyAdded
+    case scope(CinemaShelfScope)
     case category(CinemaMediaCategory)
     case genre(CinemaGenre)
     case source(String)
@@ -91,8 +92,9 @@ struct CinemaFilterState: Equatable {
     var sourceFilterID: String?
     var myListOnly = false
     var unwatchedOnly = false
+    var shelfScope: CinemaShelfScope?
 
-    /// How many of the six filters are on (the sort order is not a filter).
+    /// Six filter controls, plus the optional scope entered from a shelf. Sort is not a filter.
     var activeCount: Int {
         var count = 0
         if !filter.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { count += 1 }
@@ -101,6 +103,7 @@ struct CinemaFilterState: Equatable {
         if sourceFilterID != nil { count += 1 }
         if myListOnly { count += 1 }
         if unwatchedOnly { count += 1 }
+        if shelfScope != nil { count += 1 }
         return count
     }
 
@@ -228,7 +231,15 @@ enum CinemaPageRules {
     }
 
     /// The backend's own title for 点播精选 breaks the glossary; the page says 影视精选.
-    static func shelfTitle(_ shelf: CinemaShelf) -> String { shelf.kind == .vodPicks ? FL("影视精选") : shelf.title }
+    static func scopeTitle(_ scope: CinemaShelfScope) -> String {
+        switch scope {
+        case .continueWatching: FL("继续观看")
+        case .creatorPicks: FL("创作者精选")
+        case .vodPicks: FL("影视精选")
+        }
+    }
+
+    static func shelfTitle(_ shelf: CinemaShelf) -> String { shelf.kind == .vodPicks ? scopeTitle(.vodPicks) : shelf.title }
 
     /// The VoiceOver hint of a poster follows the click rule of the surface.
     static func posterHint(on surface: CinemaPosterRule.Surface) -> String {
@@ -239,26 +250,27 @@ enum CinemaPageRules {
 
     enum Summary: Equatable {
         case counts(titles: Int, sources: Int)
-        case filtered(shown: Int, total: Int)
+        case filtered(shown: Int, total: Int, scope: CinemaShelfScope? = nil)
 
         var text: String {
             switch self {
             case .counts(let titles, let sources):
-                sources > 0 ? FL("\(titles) 部影片 · \(sources) 个来源") : FL("\(titles) 部影片")
-            case .filtered(let shown, let total):
-                FL("显示 \(shown) 部，共 \(total) 部")
+                return sources > 0 ? FL("\(titles) 部影片 · \(sources) 个来源") : FL("\(titles) 部影片")
+            case .filtered(let shown, let total, let scope):
+                let count = FL("显示 \(shown) 部，共 \(total) 部")
+                return [scope.map(CinemaPageRules.scopeTitle), count].compactMap { $0 }.joined(separator: " · ")
             }
         }
     }
 
     /// The "shown of total" line belongs to the six filters and the search word (spec 1.2.1); a sort alone leaves the counts.
     static func summary(total: Int, shown: Int, sourceCount: Int, state: CinemaFilterState) -> Summary {
-        state.hasFilter ? .filtered(shown: shown, total: total) : .counts(titles: total, sources: sourceCount)
+        state.hasFilter ? .filtered(shown: shown, total: total, scope: state.shelfScope) : .counts(titles: total, sources: sourceCount)
     }
 
     // MARK: Jumps from a shelf
 
-    static func jump(for kind: CinemaShelfKind) -> CinemaShelfJump? {
+    static func jump(for kind: CinemaShelfKind, creatorOn: Bool = true) -> CinemaShelfJump? {
         switch kind {
         case .myList: .myList
         case .unwatched: .unwatched
@@ -269,7 +281,10 @@ enum CinemaPageRules {
         case .collections: .category(.collection)
         case .genre(let id, _): .genre(CinemaGenre(id))
         case .source(let id, _, _): .source(id)
-        case .continueWatching, .creatorPicks, .vodPicks, .other: nil
+        case .continueWatching: .scope(.continueWatching)
+        case .creatorPicks: creatorOn ? .scope(.creatorPicks) : nil
+        case .vodPicks: .scope(.vodPicks)
+        case .other: nil
         }
     }
 
@@ -291,6 +306,9 @@ enum CinemaPageRules {
         var next = state
         var opensGrid = false
         switch jump {
+        case .scope(let scope):
+            next.shelfScope = scope
+            if scope == .continueWatching { next.filter.sortOrder = .recentlyPlayed }
         case .myList: next.myListOnly = true
         case .unwatched: next.unwatchedOnly = true
         case .recentlyAdded: next.filter.sortOrder = .recentlyAdded; opensGrid = true
@@ -497,16 +515,20 @@ struct CinemaPageData: Equatable {
     var showsGridMode: Bool { displayMode == .posterWall }
 
     static func make(_ input: CinemaPageInput) -> CinemaPageData {
+        var state = input.state
+        if !input.creatorOn, state.shelfScope == .creatorPicks { state.shelfScope = nil }
         let all = CinemaPageRules.visible(input.allTitles, creatorOn: input.creatorOn)
         let matches = CinemaPageRules.visible(input.filteredTitles, creatorOn: input.creatorOn)
-        let grid = CinemaPageRules.showsGrid(mode: input.displayMode, fullBrowse: input.fullBrowse, state: input.state, jumped: input.jumpedToGrid)
+        let grid = CinemaPageRules.showsGrid(mode: input.displayMode, fullBrowse: input.fullBrowse, state: state, jumped: input.jumpedToGrid)
         let phase = CinemaPageRules.phase(
             hasLoadedOnce: input.hasLoadedOnce, lastError: input.lastError, sourceCount: input.sources.count, titleCount: all.count,
             scanningCount: input.scanningCount, allSourcesOffline: !input.sources.isEmpty && input.sources.allSatisfy { !$0.isOnline },
             showsGrid: grid, matchCount: matches.count)
         let hero = CinemaPageRules.visibleHero(input.hero, creatorOn: input.creatorOn)
+        var seenShelves = Set<String>()
         let rawShelves = grid ? [] : CinemaPageRules.visibleShelves(input.shelves, creatorOn: input.creatorOn)
-        let shelfTotalCounts = Dictionary(uniqueKeysWithValues: rawShelves.map { ($0.id, $0.titles.count) })
+            .filter { seenShelves.insert($0.id).inserted }
+        let shelfTotalCounts = Dictionary(rawShelves.map { ($0.id, $0.titles.count) }, uniquingKeysWith: { first, _ in first })
         let shelves = rawShelves.map { shelf in
             shelf.titles.count > CinemaPageRules.shelfCarouselLimit
                 ? CinemaShelf(id: shelf.id, title: shelf.title, titles: Array(shelf.titles.prefix(CinemaPageRules.shelfCarouselLimit)), kind: shelf.kind)
@@ -518,9 +540,9 @@ struct CinemaPageData: Equatable {
             hero: hero, heroIndex: hero.isEmpty ? 0 : min(max(input.heroIndex, 0), hero.count - 1),
             shelves: shelves, shelfTotalCounts: shelfTotalCounts,
             gridTitles: grid ? matches : [], totalCount: all.count, sourceCount: input.sources.count,
-            summary: CinemaPageRules.summary(total: all.count, shown: matches.count, sourceCount: input.sources.count, state: input.state),
-            state: input.state,
-            filterMenu: CinemaPageRules.filterMenu(titles: all, sources: input.sources, state: input.state, narrow: input.isNarrow),
+            summary: CinemaPageRules.summary(total: all.count, shown: matches.count, sourceCount: input.sources.count, state: state),
+            state: state,
+            filterMenu: CinemaPageRules.filterMenu(titles: all, sources: input.sources, state: state, narrow: input.isNarrow),
             sources: input.sources, scanningCount: input.scanningCount,
             notices: CinemaPageRules.notices(phase: phase, lastError: input.lastError, organizerOn: input.organizerOn,
                                              organizerText: input.organizerText, sources: input.sources, hasTitles: !all.isEmpty,

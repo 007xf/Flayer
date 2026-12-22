@@ -10,4 +10,4 @@
 | 渲染与传统外壳替代前需要什么证据 | [ADR-004](adr/ADR-004-opengl-to-metal-and-classic-shell-roadmap.md) |
 | 谁能写、怎样验证、怎样交接未测部分 | [贡献者入口](../AGENTS.md)、[ADR-005](adr/ADR-005-test-tiering-and-ai-agent-workflow.md)、[可靠性清单](verification/reliability-checklist.md) |
 
-这些 ADR 以 `10fce1f4` 为审计基线，明确区分已有行为、采用的约束和带前置条件的路线图；不是给旧版界面分工的 API 草案。后续变更以其提交中的实际清单、代码及验证记录为准。
+这些 ADR 以 0.7.0 发布后、0.7.1 之前的开发源码树（当时版本号仍为 0.7.0，相关重构于 0.7.1 发布）为基线，明确区分已有行为、采用的约束和带前置条件的路线图；不是给旧版界面分工的 API 草案。后续变更以其提交中的实际清单、代码及验证记录为准。

@@ -87,6 +87,7 @@ struct FlayerHomeServiceTests {
     @Test func withHistoryOffNothingIsIdentifiedOrFetchedAndWithItOnTheTitleIsIdentifiedAndAsked() async throws {
         let off = try rig()
         defer { finish(off) }
+        OnlinePosterConsentFixture.accept(off.preferences)
         try off.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         off.preferences.value.persistHistory = false
         let hidden = await titles(off)
@@ -99,6 +100,7 @@ struct FlayerHomeServiceTests {
 
         let on = try rig()
         defer { finish(on) }
+        OnlinePosterConsentFixture.accept(on.preferences)
         try on.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let shown = await titles(on)
         let watching = UpdateCollector(on.service.posters, shown[0])
@@ -111,7 +113,7 @@ struct FlayerHomeServiceTests {
         let r = try rig()
         defer { finish(r) }
         try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
-        r.preferences.value.onlinePosterMatching = false
+        r.preferences.setOnlinePosterMatching(false)
         let all = await titles(r)
         #expect(r.service.onlineMatchingIsOn == false && !r.service.posters.onlineActive)
         let collector = UpdateCollector(r.service.posters, all[0])
@@ -128,14 +130,25 @@ struct FlayerHomeServiceTests {
     @Test func theFirstTimeNoticeIsShownUntilOneOfItsTwoActionsIsTaken() async throws {
         #expect(FlayerPreferences().onlinePosterMatching == true && FlayerPreferences().onlinePosterNoticeDismissed == false && !FlayerPreferences().onlinePosterNoticeAcknowledged, "on by default, notice pending")
         // 知道了
-        let keep = try rig()
+        var consentCatalog = FakeArtworkTransport.Router()
+        consentCatalog.tmdbMovies = [OnlineFixtures.tmdbMovie(id: 502, title: "时轨之门", date: "2020-06-05", poster: "/consent.jpg")]
+        let keep = try rig(router: consentCatalog)
         defer { finish(keep) }
-        // Legacy v1 dismissal flag alone does not hide the v2 notice, and library matching of played videos keeps working.
+        // Legacy dismissal is not a current answer. The visible switch stays on; no query may leave the service.
         keep.preferences.value.onlinePosterNoticeDismissed = true
         keep.preferences.value.onlinePosterNoticeVersion = 0
-        #expect(keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn && keep.service.posters.onlineActive)
+        keep.service.applyPreferences()
+        await keep.service.settled()
+        #expect(OnlinePosterMatchingSection.matchingChoice(keep.preferences).wrappedValue)
+        #expect(keep.service.showsOnlineNotice && !keep.service.onlineMatchingIsOn && !keep.service.posters.onlineActive)
+        let pending = await keep.service.searchCandidates(title: "时轨之门", year: 2020, kind: .film)
+        #expect(pending.state == .matchingOff && pending.candidates.isEmpty && keep.transport.count == 0)
         keep.service.keepOnlineMatching()
-        #expect(!keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn)
+        await keep.service.settled()
+        #expect(!keep.service.showsOnlineNotice && keep.service.onlineMatchingIsOn && keep.service.posters.onlineActive)
+        let accepted = await keep.service.searchCandidates(title: "时轨之门", year: 2020, kind: .film)
+        #expect(accepted.state == .searched && accepted.candidates.contains { $0.providerID == "502" })
+        #expect(keep.transport.count > 0)
         let keptStored = FlayerPreferencesStore(fileURL: keep.preferencesFile).value
         #expect(keptStored.onlinePosterNoticeDismissed && keptStored.onlinePosterNoticeAcknowledged, "the answer is stored")
         // 关闭联网匹配
@@ -161,6 +174,7 @@ struct FlayerHomeServiceTests {
     @Test func aRunWithoutOnlineServicesInstallsNoProviderAndMakesNoRequest() async throws {
         let isolated = try rig(isolated: true)
         defer { finish(isolated) }
+        OnlinePosterConsentFixture.accept(isolated.preferences)
         try isolated.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let all = await titles(isolated)
         let isolatedCanAsk = await isolated.resolver.canAskOnline
@@ -173,6 +187,7 @@ struct FlayerHomeServiceTests {
 
         let none = try rig(noOnline: true)
         defer { finish(none) }
+        OnlinePosterConsentFixture.accept(none.preferences)
         _ = await titles(none)
         let noneCanAsk = await none.resolver.canAskOnline, noneEnabled = await none.resolver.onlineEnabled
         #expect(!none.service.posters.onlineActive && !noneCanAsk && !noneEnabled)
@@ -182,6 +197,7 @@ struct FlayerHomeServiceTests {
     @Test func thePreferencesAreFollowedWhileTheServiceRuns() async throws {
         let r = try rig()
         defer { finish(r) }
+        OnlinePosterConsentFixture.accept(r.preferences)
         r.service.start()
         #expect(r.service.posters.recordsHistory)
         r.preferences.value.persistHistory = false
@@ -380,6 +396,7 @@ struct FlayerHomeServiceTests {
     @Test func chosenImagesAreValidatedStoredLockTheTitleAndCanBeRestored() async throws {
         let r = try rig()
         defer { finish(r) }
+        OnlinePosterConsentFixture.accept(r.preferences)
         try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let title = try #require(await titles(r).first)
         let collector = UpdateCollector(r.service.posters, title)
@@ -412,6 +429,7 @@ struct FlayerHomeServiceTests {
     @Test func aChosenMatchChangesTheTitlePageLoadKeyAndAFailedChoiceDoesNot() async throws {
         let r = try rig()
         defer { finish(r) }
+        OnlinePosterConsentFixture.accept(r.preferences)
         try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let title = try #require(await titles(r).first)
         let preferences = r.service.preferences.value
@@ -432,6 +450,7 @@ struct FlayerHomeServiceTests {
     @Test func theMatchDialogSearchesChoosesAndLocksAndSaysSoWhenMatchingIsOff() async throws {
         let r = try rig()
         defer { finish(r) }
+        OnlinePosterConsentFixture.accept(r.preferences)
         try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let title = try #require(await titles(r).first)
 
@@ -478,6 +497,7 @@ struct FlayerHomeServiceTests {
     @Test func withHistoryOffTheMatchDialogAsksNothingAndStoresNothing() async throws {
         let r = try rig()
         defer { finish(r) }
+        OnlinePosterConsentFixture.accept(r.preferences)
         try r.library.insert("Quiet Salt (2020).mkv", daysAgo: 1, position: 600)
         let title = try #require(await titles(r).first)
         let found = await r.service.searchCandidates(title: "Quiet Salt", year: 2020, kind: .film)

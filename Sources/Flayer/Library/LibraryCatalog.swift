@@ -52,6 +52,25 @@ public struct LibraryWallPage: Sendable {
     public let next: LibraryWallCursor?
 }
 
+/// One live attempt may undo only its own row, never one explicitly confirmed by another window.
+@MainActor final class OrganizerRootClaim {
+    private static let current = NSMapTable<NSString, OrganizerRootClaim>.strongToWeakObjects()
+    let folder: LibraryFolder
+    var id: Int64 { folder.id }
+    private let key: NSString
+    private static func key(_ database: URL, _ id: Int64) -> NSString {
+        (database.standardizedFileURL.resolvingSymlinksInPath().path + "/\(id)") as NSString
+    }
+    init(_ folder: LibraryFolder, database: URL) {
+        self.folder = folder
+        self.key = Self.key(database, folder.id)
+        Self.current.setObject(self, forKey: key)
+    }
+    var isProvisional: Bool { Self.current.object(forKey: key) === self }
+    func release() { if isProvisional { Self.current.removeObject(forKey: key) } }
+    static func confirm(_ id: Int64, database: URL) { current.removeObject(forKey: key(database, id)) }
+}
+
 extension MediaLibrary {
     static let catalogSchema = """
         CREATE TABLE IF NOT EXISTS library_catalog_root (
@@ -104,10 +123,26 @@ extension MediaLibrary {
 
     /// The organizer has checked the local directory identity and scope. If some
     /// other window registered it meanwhile, do not convert or widen that grant.
-    func registerOrganizerRoot(_ preview: OrganizerLibraryIndex) throws -> LibraryFolder {
+    func registerOrganizerRoot(_ preview: OrganizerLibraryIndex) throws -> OrganizerRootClaim {
         try Self.requireCatalogDirectoryScope(preview.root)
         guard let parts = CatalogDisk.components(preview.root), !parts.isEmpty else { throw LibraryCatalogError.invalidRoot }
-        return try storeCatalogFolder(preview.root, kind: .local, recursive: true, preview: preview)
+        let folder = try storeCatalogFolder(preview.root, kind: .local, recursive: true, preview: preview)
+        return OrganizerRootClaim(folder, database: databaseURL)
+    }
+
+    /// Only for an organizer registration created by this attempt before it could journal a move.
+    func rollbackOrganizerRoot(_ claim: OrganizerRootClaim) throws {
+        guard claim.isProvisional else { return }
+        let folder = claim.folder
+        guard let db = database else { throw LibraryCatalogError.databaseUnavailable }
+        try db.transaction {
+            guard try db.scalarInt("SELECT f.id FROM folders f JOIN library_catalog_root r ON r.folder_id=f.id WHERE f.id=? AND f.path=? AND r.kind=?",
+                                   [.integer(folder.id), .text(folder.url.standardizedFileURL.path), .text(LibraryCatalogRootKind.local.rawValue)]) == folder.id else { return }
+            try db.run("DELETE FROM library_catalog_root WHERE folder_id=?", [.integer(folder.id)])
+            try db.run("DELETE FROM folders WHERE id=?", [.integer(folder.id)])
+        }
+        claim.release()
+        refreshFolders()
     }
 
     private func storeCatalogFolder(_ url: URL, kind: LibraryCatalogRootKind, recursive: Bool,
@@ -135,6 +170,7 @@ extension MediaLibrary {
                 """, [.integer(id), .text(kind.rawValue)])
             return id
         }
+        if preview == nil { OrganizerRootClaim.confirm(id, database: databaseURL) }
         refreshFolders()
         guard let result = folders.first(where: { $0.id == id }) else { throw LibraryCatalogError.databaseUnavailable }
         return result

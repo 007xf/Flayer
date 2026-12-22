@@ -32,8 +32,15 @@ public enum VodFeature: String, Codable, CaseIterable, Sendable {
   }
 }
 
+/// Raw and public builds have no edition default. The master switch always remains authoritative.
+func vodEditionDefaults(infoDictionary: [String: Any]?) -> Set<VodFeature> {
+  (infoDictionary?["FlayerEdition"] as? String) == "full" ? [.hlsEdits] : []
+}
+
 struct VodFeatureSelection: Codable, Equatable, Sendable {
   private var flags: Set<VodFeature> = []
+  var editionDefaults: Set<VodFeature> = [] // Runtime only; never encoded.
+  var nonempty: Self? { flags.isEmpty ? nil : self }
   init() {}
   init(from decoder: Decoder) throws {
     let container = try decoder.singleValueContainer()
@@ -63,7 +70,9 @@ extension FlayerPreferences {
     case .includeAdultResults: return !o.hideAdult
     case .categoryBrowse: return o.browsingEnabled
     case .streamSearch: return o.streamSearchResults
-    default: return vodFeatures.contains(f)
+    default:
+      if vodFeaturesDeclined?.contains(f) == true { return false }
+      return vodFeatures.contains(f) || vodFeatures.editionDefaults.contains(f)
     }
   }
   func allowsVod(_ f: VodFeature) -> Bool {
@@ -79,7 +88,11 @@ extension FlayerPreferences {
     case .includeAdultResults: vodSupply.options.hideAdult = !b
     case .categoryBrowse: vodSupply.options.browsingEnabled = b
     case .streamSearch: vodSupply.options.streamSearchResults = b
-    default: vodFeatures.set(f, to: b)
+    default:
+      vodFeatures.set(f, to: b)
+      var declined = vodFeaturesDeclined ?? .init()
+      declined.set(f, to: !b)
+      vodFeaturesDeclined = declined.nonempty
     }
   }
 }

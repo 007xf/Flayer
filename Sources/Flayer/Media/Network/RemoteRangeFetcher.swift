@@ -28,11 +28,20 @@ struct RemotePlaybackReadAhead: Sendable, Equatable {
         self.maximumBytes = maximumBytes
     }
 
+    /// Set the existing sequential run's horizon, not a second speculative range request.
+    static func initial(persistent: Bool, totalLength: Int64?, knownBitrate: Double?) -> Self? {
+        guard persistent else { return nil }
+        if let knownBitrate, let measured = Self(bitrateBitsPerSecond: knownBitrate) { return measured }
+        guard let totalLength, totalLength >= 2 * 1024 * 1024 * 1024 else { return nil }
+        return Self(bitrateBitsPerSecond: 40_000_000, targetSeconds: 30)
+    }
+
     /// Once clamped, a changing decoder bitrate often describes the same horizon. For estimates
     /// taken from the live stream, tolerate 5% jitter around the last applied horizon; an actual
     /// size/duration estimate is exact and should not be throttled.
     func needsAutomaticUpdate(after old: Self?, approximate: Bool) -> Bool {
         guard let old else { return true }
+        if targetSeconds != old.targetSeconds { return true } // Always replace a startup seed with a measurement.
         let bytes = targetBytes, previous = old.targetBytes
         if bytes == previous { return false }
         return !approximate || max(bytes, previous) - min(bytes, previous) > previous / 20
@@ -107,6 +116,7 @@ actor RemoteRangeFetcher {
         let refresh: Refresh?
         let priority: RemoteCachePriority
         let cacheOnly: Bool
+        let transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?
         let lease: RemoteByteStore.Lease?
         let contentTypeHint: String?
         let acknowledgeDelivery: Bool
@@ -140,6 +150,7 @@ actor RemoteRangeFetcher {
     private final class Run {
         let id = UUID()
         let priority: RemoteCachePriority
+        let transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?
         let persistent: Bool
         let start: Int64
         let total: Int64
@@ -202,6 +213,7 @@ actor RemoteRangeFetcher {
             self.primaryOwner = owner
             self.owners = [owner]
             self.priority = reader.priority
+            self.transcriptionScope = reader.transcriptionScope
             self.persistent = reader.lease != nil
             self.registrationID = reader.registrationID
             self.upstream = reader.upstream
@@ -311,9 +323,19 @@ actor RemoteRangeFetcher {
     private let retryRecoveryBytes: Int64
     private let sleep: Sleeper
     private let timerSleep: Sleeper
-    private let pacingHighWater: Int64
-    private let pacingLowWater: Int64
-    private let maxQueuedWriteBytes: Int64
+    struct Pacing: Equatable, Sendable {
+        let highWater: Int64
+        let lowWater: Int64
+        let writeQueue: Int64
+        static let quarkFS = Self(highWater: 64 << 20, lowWater: 32 << 20, writeQueue: 32 << 20)
+    }
+    private(set) var pacing: Pacing
+    private var pacingHighWater: Int64 { pacing.highWater }
+    private var pacingLowWater: Int64 { pacing.lowWater }
+    private var maxQueuedWriteBytes: Int64 { pacing.writeQueue }
+
+    // A cache-only registration may have created this shared fetcher before the player arrived.
+    func useQuarkFSPlaybackPacing() { pacing = .quarkFS }
     private var readAhead: RemotePlaybackReadAhead?
     /// True from a refused store write (full, read-only, free-space floor, history off) until the next one that lands: while it holds, bytes
     /// that were not stored cannot be read back, so the look-ahead trigger stays at the legacy window.
@@ -381,9 +403,9 @@ actor RemoteRangeFetcher {
         self.retryRecoveryBytes = max(1, retryRecoveryBytes)
         self.sleep = sleep
         self.timerSleep = timerSleep
-        self.pacingHighWater = max(1, pacingHighWater)
-        self.pacingLowWater = max(0, min(pacingLowWater, max(1, pacingHighWater)))
-        self.maxQueuedWriteBytes = max(1, maxQueuedWriteBytes)
+        self.pacing = Pacing(highWater: max(1, pacingHighWater),
+                             lowWater: max(0, min(pacingLowWater, max(1, pacingHighWater))),
+                             writeQueue: max(1, maxQueuedWriteBytes))
         self.readAhead = readAhead
     }
 
@@ -411,13 +433,18 @@ actor RemoteRangeFetcher {
     func beginReader(upstream: RemoteCacheUpstream, refresh: Refresh? = nil,
                      priority: RemoteCachePriority = .player, persistent: Bool = true,
                      cacheOnly: Bool = false, contentTypeHint: String? = nil,
-                     acknowledgeDelivery: Bool = false, registrationID: UUID? = nil) async -> UUID {
+                     acknowledgeDelivery: Bool = false, registrationID: UUID? = nil,
+                     exclusivePlayer: Bool = false,
+                     transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope? = nil) async -> UUID {
         let id = UUID()
         let lease = identity.isCacheable && persistent && !invalidated ? await store.pin(identity) : nil
         readers[id] = Reader(upstream: upstream, refresh: refresh, priority: priority, cacheOnly: cacheOnly,
-                             lease: lease, contentTypeHint: contentTypeHint,
+                             transcriptionScope: transcriptionScope, lease: lease, contentTypeHint: contentTypeHint,
                              acknowledgeDelivery: acknowledgeDelivery, registrationID: registrationID)
-        if priority == .player && !cacheOnly { transport.registerPlayer(id, at: upstream.url) }
+        if priority == .player && !cacheOnly {
+            let exclusive = exclusivePlayer || upstream.authorize?.quarkFSReadScope != nil
+            transport.registerPlayer(id, at: upstream.url, exclusive: exclusive)
+        }
         return id
     }
 
@@ -799,7 +826,7 @@ actor RemoteRangeFetcher {
             }
             // M3: if an existing run already holds range.lowerBound in memory with headers ready,
             // attach immediately without waiting on the store actor.
-            if let readyRun = bestMemoryRun(at: range.lowerBound, for: reader.priority) {
+            if let readyRun = bestMemoryRun(at: range.lowerBound, for: reader.priority, transcriptionScope: reader.transcriptionScope) {
                 if reader.priority == .player {
                     preemptCompetingPlayerRuns(for: id, at: range.lowerBound, excluding: readyRun.id)
                 }
@@ -1037,7 +1064,7 @@ actor RemoteRangeFetcher {
             }
 
             // M3: prefer another run's already-buffered memory before touching the store actor.
-            if !reader.cacheOnly, let memoryRun = bestMemoryRun(at: offset, for: reader.priority) {
+            if !reader.cacheOnly, let memoryRun = bestMemoryRun(at: offset, for: reader.priority, transcriptionScope: reader.transcriptionScope) {
                 if let existingID = readers[id]?.run, existingID != memoryRun.id, let existing = runs[existingID] {
                     detach(id, from: existing, preserveGrace: false)
                 }
@@ -1062,14 +1089,16 @@ actor RemoteRangeFetcher {
                 }
                 if !reader.cacheOnly {
                     if writes[block.lowerBound] != nil { continue }
-                    if runs.values.contains(where: { canTakeOver($0, at: offset, for: reader.priority) }) {
+                    if runs.values.contains(where: { canTakeOver($0, at: offset, for: reader.priority,
+                                                                   transcriptionScope: reader.transcriptionScope) }) {
                         if let existingID = readers[id]?.run, let existing = runs[existingID] {
                             detach(id, from: existing, preserveGrace: false)
                         }
                         _ = attachOrStartRun(for: id, at: offset, total: total)
                         continue
                     }
-                    if competingRun(for: block, excludingRun: nil, priority: reader.priority) {
+                    if competingRun(for: block, excludingRun: nil, priority: reader.priority,
+                                    transcriptionScope: reader.transcriptionScope) {
                         try await wait(after: observed)
                         continue
                     }
@@ -1114,7 +1143,8 @@ actor RemoteRangeFetcher {
         let anchor = lowWater > pacingLowWater ? reader.handed : reader.cursor
         guard stretchEnd - anchor <= lowWater else { return }
         let block = alignedBlock(stretchEnd, total: total)
-        if writes[block.lowerBound] != nil || competingRun(for: block, excludingRun: nil, priority: reader.priority) {
+        if writes[block.lowerBound] != nil || competingRun(for: block, excludingRun: nil, priority: reader.priority,
+                                                           transcriptionScope: reader.transcriptionScope) {
             return
         }
         // Look-ahead run behind an already-delivering cached stretch: does not represent a cold
@@ -1145,8 +1175,9 @@ actor RemoteRangeFetcher {
         return max(Self.minTakeoverDistance, min(Self.maxTakeoverDistance, twoSeconds))
     }
 
-    private func canTakeOver(_ run: Run, at offset: Int64, for priority: RemoteCachePriority) -> Bool {
-        guard run.priority == priority,
+    private func canTakeOver(_ run: Run, at offset: Int64, for priority: RemoteCachePriority,
+                             transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope? = nil) -> Bool {
+        guard run.priority == priority, run.transcriptionScope == transcriptionScope,
               run.fallback == nil,
               run.failure == nil,
               (!run.finished || offset < run.position),
@@ -1156,9 +1187,11 @@ actor RemoteRangeFetcher {
         return ahead <= takeoverLimit(for: run)
     }
 
-    private func bestMemoryRun(at offset: Int64, for priority: RemoteCachePriority) -> Run? {
+    private func bestMemoryRun(at offset: Int64, for priority: RemoteCachePriority,
+                               transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?) -> Run? {
         runs.values.filter { run in
-            run.headers != nil && offset < run.position && canTakeOver(run, at: offset, for: priority)
+            run.headers != nil && offset < run.position &&
+                canTakeOver(run, at: offset, for: priority, transcriptionScope: transcriptionScope)
         }.min(by: { lhs, rhs in
             if lhs.finished != rhs.finished { return !lhs.finished }
             return abs(lhs.position - offset) < abs(rhs.position - offset)
@@ -1365,7 +1398,9 @@ actor RemoteRangeFetcher {
     private func attachOrStartRun(for id: UUID, at offset: Int64, total: Int64,
                                   markAwaitingFirstByte: Bool = true) -> Run {
         guard let reader = readers[id] else { preconditionFailure("Reader missing when starting run") }
-        let candidates = runs.values.filter { canTakeOver($0, at: offset, for: reader.priority) }
+        let candidates = runs.values.filter {
+            canTakeOver($0, at: offset, for: reader.priority, transcriptionScope: reader.transcriptionScope)
+        }
         if let existing = candidates.min(by: { lhs, rhs in
             let lhsLive = !lhs.finished
             let rhsLive = !rhs.finished
@@ -1520,11 +1555,14 @@ actor RemoteRangeFetcher {
         return run.owners.compactMap { readers[$0]?.lease }.first
     }
 
-    private func competingRun(for block: Range<Int64>, excludingRun runID: UUID?, priority: RemoteCachePriority? = nil) -> Bool {
+    private func competingRun(for block: Range<Int64>, excludingRun runID: UUID?, priority: RemoteCachePriority,
+                              transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?) -> Bool {
         runs.values.contains { other in
             guard other.id != runID, !other.finished, !other.isSuspended,
                   other.claimedBlock == block.lowerBound else { return false }
-            if let priority, other.priority.rawValue < priority.rawValue { return false }
+            if other.priority.rawValue < priority.rawValue { return false }
+            // Parked ordinary background runs cannot make a playback-owned extraction wait forever.
+            if other.priority == .background && other.transcriptionScope != transcriptionScope { return false }
             // Only wait for a run that will persist the block to the store.
             return other.canStore || (other.headers == nil && runLease(for: other) != nil)
         }
@@ -1903,7 +1941,8 @@ actor RemoteRangeFetcher {
                     if let lease = runLease(for: run),
                        await fastHasBlock(at: start, lease: lease) ||
                         writes[startBlock.lowerBound] != nil ||
-                        competingRun(for: startBlock, excludingRun: run.id, priority: run.priority) {
+                        competingRun(for: startBlock, excludingRun: run.id, priority: run.priority,
+                                     transcriptionScope: run.transcriptionScope) {
                         if invalidated { throw RemoteCacheFetchError.changed }
                         run.limit = start
                         return
@@ -2210,7 +2249,8 @@ actor RemoteRangeFetcher {
                 if let lease = runLease(for: run) {
                     if await fastHasBlock(at: run.position, lease: lease) ||
                         writes[block.lowerBound] != nil ||
-                        competingRun(for: block, excludingRun: run.id, priority: run.priority) {
+                        competingRun(for: block, excludingRun: run.id, priority: run.priority,
+                                     transcriptionScope: run.transcriptionScope) {
                         if invalidated { throw RemoteCacheFetchError.changed }
                         run.limit = run.position
                         return true
@@ -2424,18 +2464,19 @@ actor RemoteRangeFetcher {
         return try await openWithRefresh(original: original, refresh: refresh, method: method, range: range,
                                          priority: run.priority, registrationID: run.registrationID,
                                          playerReader: playerReader, firstByteToken: firstByteToken,
-                                         requestHandle: requestHandle, runID: run.id)
+                                         requestHandle: requestHandle, runID: run.id, transcriptionScope: run.transcriptionScope)
     }
 
     private func upstream(_ id: UUID, method: String, range: String?) async throws -> RemoteCacheHTTPExchange {
         guard let reader = readers[id] else { throw CancellationError() }
         let playerReader = reader.priority == .player ? id : nil
+        let handle = reader.transcriptionScope.map { _ in RemoteCacheRequestHandle(kind: .background) }
         notePlayerAwaitingFirstByte(priority: reader.priority, registrationID: reader.registrationID)
         do {
             return try await openWithRefresh(original: reader.upstream, refresh: reader.refresh, method: method, range: range,
                                              priority: reader.priority, registrationID: reader.registrationID,
                                              playerReader: playerReader, firstByteToken: nil,
-                                             requestHandle: nil, runID: nil).0
+                                             requestHandle: handle, runID: nil, transcriptionScope: reader.transcriptionScope).0
         } catch let error as RemoteCacheFetchError {
             if !Task.isCancelled, readers[id] != nil {
                 if error == .endedEarly {
@@ -2455,7 +2496,7 @@ actor RemoteRangeFetcher {
                                  priority: RemoteCachePriority, registrationID: UUID?, playerReader: UUID?,
                                  firstByteToken: UUID?,
                                  requestHandle: RemoteCacheRequestHandle?,
-                                 runID: UUID?) async throws -> (RemoteCacheHTTPExchange, RemoteCacheUpstream) {
+                                 runID: UUID?, transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope?) async throws -> (RemoteCacheHTTPExchange, RemoteCacheUpstream) {
         // Only the active player registration can retain a verified refusal. Never retain
         // requests or credentials; a later open of the same file has a different registration.
         let readRegistration = priority == .player && method == "GET" ? registrationID : nil
@@ -2486,7 +2527,8 @@ actor RemoteRangeFetcher {
         let attempted = previous?.result ?? original
         let exchange = try await transport.open(attempted, method: method, range: range,
                                                 priority: priority, playerReader: playerReader,
-                                                firstByteToken: firstByteToken, requestHandle: requestHandle)
+                                                firstByteToken: firstByteToken, requestHandle: requestHandle,
+                                                transcriptionScope: transcriptionScope)
         try checkRead(exchange)
         guard [401, 403, 410].contains(exchange.response.statusCode), let refresh else {
             return (exchange, attempted)
@@ -2523,7 +2565,8 @@ actor RemoteRangeFetcher {
         do {
             let refreshedExchange = try await transport.open(fresh, method: method, range: range,
                                                              priority: priority, playerReader: playerReader,
-                                                             firstByteToken: firstByteToken, requestHandle: requestHandle)
+                                                             firstByteToken: firstByteToken, requestHandle: requestHandle,
+                                                             transcriptionScope: transcriptionScope)
             try checkRead(refreshedExchange)
             return (refreshedExchange, fresh)
         } catch is CancellationError {

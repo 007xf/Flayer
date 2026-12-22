@@ -106,7 +106,7 @@ enum FlayerFit {
     }
 
     /// Whether `character` is CJK for line-break measuring. The widened ranges (Hangul jamo, radicals, 々 〇 〻, supplementary-plane
-    /// Han) apply outside Simplified Chinese only; Simplified Chinese keeps exactly its range at 71bfd96.
+    /// Han) apply outside Simplified Chinese only; Simplified Chinese keeps its original baseline range.
     static func isCJK(_ character: Character, language: FlayerL10n.Language = FlayerL10n.current) -> Bool {
         let widened = language != .zhHans
         return character.unicodeScalars.contains { scalar in

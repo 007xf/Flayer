@@ -29,7 +29,7 @@ extension FlayerSession {
             allowsOnlineEnrichment: { [weak self] in
                 guard let self else { return false }
                 let prefs = (self.attachedPreferences ?? .shared).value
-                return prefs.persistHistory && prefs.onlinePosterMatching && prefs.cinema.onlineEnrichment
+                return prefs.persistHistory && prefs.allowsOnlinePosterMatching && prefs.cinema.onlineEnrichment
             },
             artworkDirectories: library.artworkDirectories
         )

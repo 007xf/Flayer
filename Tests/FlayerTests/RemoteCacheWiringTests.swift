@@ -1255,9 +1255,11 @@ struct RemoteCacheWiringTests {
             let secondGeneration = h.c.generation
             #expect(firstGeneration != secondGeneration)
             let media = MediaSource(url: h.base.appendingPathComponent("drive/film.mkv"), kind: .url)
-            #expect(h.c.transcriptionCacheRoute(for: media, expectedGeneration: firstGeneration) == nil,
+            let stale = await h.c.transcriptionCacheRoute(for: media, expectedGeneration: firstGeneration)
+            #expect(stale == nil,
                     "A stale transcription must never borrow the newly opened item's cache route")
-            let current = try #require(h.c.transcriptionCacheRoute(for: media, expectedGeneration: secondGeneration))
+            let currentRoute = await h.c.transcriptionCacheRoute(for: media, expectedGeneration: secondGeneration)
+            let current = try #require(currentRoute)
             #expect(current.descriptor.options.priority == .background)
             #expect(current.descriptor.identity == h.c.remoteCacheRoute?.identity)
             await h.closeAndRelease()

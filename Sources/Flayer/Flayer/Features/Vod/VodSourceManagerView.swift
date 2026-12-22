@@ -110,12 +110,16 @@ struct VodSourceMarker<Checkbox: View>: View {
     }
 }
 
-/// The first child is the host including its origin. Only it may shrink. A partial set of badges
-/// beside it is not a candidate: reserve their natural widths and wrap the whole set below instead.
+private struct VodFlexibleHealthBadgeKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+/// Give the host its own line before wrapping badges. Only a health mark wider than a whole
+/// line is allowed to elide its tail; the pause and fault marks wrap independently.
 struct VodSourceDetailLayout: Layout {
     static var hostTruncation: Text.TruncationMode { .tail }
 
-    static func frames(_ sizes: [CGSize], available: CGFloat) -> [CGRect] {
+    static func frames(_ sizes: [CGSize], available: CGFloat, flexibleBadges: Set<Int> = []) -> [CGRect] {
         guard let host = sizes.first else { return [] }
         let gap = FlayerSpace.sm
         let badges = sizes.dropFirst().map(\.width)
@@ -133,7 +137,7 @@ struct VodSourceDetailLayout: Layout {
             var x: CGFloat = 0
             for index in line {
                 var size = sizes[index]
-                if index == 0 { size.width = min(size.width, max(0, available)) }
+                if index == 0 || flexibleBadges.contains(index) { size.width = min(size.width, max(0, available)) }
                 frames.append(CGRect(origin: CGPoint(x: x, y: y + (height - size.height) / 2), size: size))
                 x += size.width + gap
             }
@@ -142,14 +146,19 @@ struct VodSourceDetailLayout: Layout {
         return frames
     }
 
+    private func frames(for subviews: Subviews, width: CGFloat) -> [CGRect] {
+        Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, available: width,
+                    flexibleBadges: Set(subviews.indices.filter { subviews[$0][VodFlexibleHealthBadgeKey.self] }))
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let frames = Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, available: proposal.width ?? .infinity)
-        // Even a minimum-width probe must reserve the widest indivisible badge.
+        let frames = frames(for: subviews, width: proposal.width ?? .infinity)
+        // Even a minimum-width probe still reserves indivisible badges.
         return CGSize(width: frames.map(\.maxX).max() ?? 0, height: frames.map(\.maxY).max() ?? 0)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let frames = Self.frames(subviews.map { $0.sizeThatFits(.unspecified) }, available: bounds.width)
+        let frames = frames(for: subviews, width: bounds.width)
         for (view, frame) in zip(subviews, frames) {
             view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                        anchor: .topLeading, proposal: ProposedViewSize(frame.size))
@@ -384,7 +393,7 @@ struct VodSourceManagerSections: View {
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(1).truncationMode(VodSourceDetailLayout.hostTruncation)
                     .flayerFullText(host)
-                ForEach(Array(row.badges.enumerated()), id: \.offset) { _, badge in badgeView(badge, now: date) }
+                ForEach(Array(Self.displayBadges(for: row).enumerated()), id: \.offset) { _, badge in badgeView(badge, now: date) }
             }
             .fixedSize(horizontal: false, vertical: true)
             .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: row.health)
@@ -397,6 +406,16 @@ struct VodSourceManagerSections: View {
         }
     }
 
+    /// Keep the row's two semantic slots and existing VoiceOver grouping. A pause and its independent
+    /// playback cause draw as two ordinary marks so the flow can wrap between them, not inside either.
+    static func displayBadges(for row: VodSourceRow) -> [VodSourceRowBadge] {
+        row.badges.flatMap { badge -> [VodSourceRowBadge] in
+            guard case .health(let model) = badge, case .autoPaused = model.state, let fault = model.playback
+            else { return [badge] }
+            return [.health(.init(state: model.state)), .health(.init(state: .playbackOnly, playback: fault))]
+        }
+    }
+
     /// The explanation of an automatic pause, whichever line the badge sits on; empty for a source that is not paused.
     static func pauseHint(_ row: VodSourceRow) -> String {
         for case .health(let model) in row.badges { if let help = VodSourceHealthRules.help(model) { return help } }
@@ -405,7 +424,9 @@ struct VodSourceManagerSections: View {
 
     @ViewBuilder private func badgeView(_ badge: VodSourceRowBadge, now date: Date) -> some View {
         switch badge {
-        case .health(let model): VodSourceHealthBadge(model: model, now: date)
+        case .health(let model):
+            VodSourceHealthBadge(model: model, now: date, fitsSourceRow: true)
+                .layoutValue(key: VodFlexibleHealthBadgeKey.self, value: true)
         case .network(let active):
             FlayerBadge(text: active ? FL("网络设置", context: "badge") : FL("网络设置未生效"), tone: active ? .neutral : .warning, symbol: "network")
         case .adult: FlayerBadge(text: FL("成人"))

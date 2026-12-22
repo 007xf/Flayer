@@ -4,7 +4,7 @@
 
 ## 基线与候选方案
 
-本次审计固定在提交 `10fce1f4`。`Package.swift` 声明 macOS 15、一个 Swift 可执行目标 `Flayer`、两个 C 目标和依赖可执行目标的 `FlayerTests`。`UISwiftUI` 被排除，资源从可执行目标的 `Resources` 复制。目录不是独立模块。下表中的 `FlayerDomainRules` 是相对这个提交的提案；后续应以相应提交的清单、构建和测试为准。
+本次审计以 0.7.0 发布后、0.7.1 之前的开发源码树（当时版本号仍为 0.7.0，相关重构于 0.7.1 发布）为基线。`Package.swift` 声明 macOS 15、一个 Swift 可执行目标 `Flayer`、两个 C 目标和依赖可执行目标的 `FlayerTests`。`UISwiftUI` 被排除，资源从可执行目标的 `Resources` 复制。目录不是独立模块。下表中的 `FlayerDomainRules` 是相对该基线的提案；后续应以相应提交的清单、构建和测试为准。
 
 | 选项 | 优点 | 代价与结论 |
 |---|---|---|

@@ -538,7 +538,7 @@ struct SeriesFilmDetailTests {
 
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
 
         let transport = FilmSearchStubTransport { _ in (404, Data()) }
         let clock = FakeArtworkClock()
@@ -824,7 +824,7 @@ struct SeriesFilmDetailTests {
         }
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
         let transport = FilmSearchStubTransport { _ in (404, Data()) }
         let online = OnlineArtworkService(
             transport: transport,
@@ -1062,7 +1062,7 @@ struct SeriesFilmDetailTests {
         let (epID, epURL) = try rig.insert("S01E01.mkv", daysAgo: 1, duration: 1440, folder: s1.path)
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
 
         let transport = FilmSearchStubTransport { _ in (404, Data()) }
         let switchLock = NSLock()
@@ -1095,7 +1095,7 @@ struct SeriesFilmDetailTests {
         modelOff.stop()
 
         // 2. Matching on, but no TMDB match stored → marks season 0 complete without spinning forever.
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         switchLock.withLock { matchingSwitch = true }
         let modelNoMatch = TitleDetailModel(title: seriesTitle, home: home)
         await modelNoMatch.run()
@@ -1251,7 +1251,7 @@ struct SeriesFilmDetailTests {
 
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let transport = FilmSearchStubTransport { _ in (200, Data("{\"results\":[]}".utf8)) }
         let online = OnlineArtworkService(
             transport: transport,
@@ -1353,6 +1353,7 @@ struct SeriesFilmDetailTests {
         defer { rig.finish() }
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         let tracker = ConcurrencyTracker()
+        prefs.keepOnlinePosterMatching()
         prefs.value.persistHistory = false
         let homeOff = FlayerHomeService(
             library: rig.library, preferences: prefs, online: nil,
@@ -1460,7 +1461,7 @@ struct SeriesFilmDetailTests {
         }
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let online = OnlineArtworkService(
             transport: transport,
             clock: FakeArtworkClock(),
@@ -1635,7 +1636,7 @@ struct SeriesFilmDetailTests {
         }
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let online = OnlineArtworkService(
             transport: transport,
             clock: FakeArtworkClock(),
@@ -1721,7 +1722,7 @@ struct SeriesFilmDetailTests {
 
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
         let home = FlayerHomeService(library: rig.library, preferences: prefs, online: nil,
                                      builder: HomeModelBuilder(fileExists: { _ in true }), isPassive: false)
         defer { home.model.reader.close() }

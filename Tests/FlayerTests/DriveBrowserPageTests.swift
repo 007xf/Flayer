@@ -2241,6 +2241,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         let service = LiveDrivePictureService(
             lookup: nil, frameCache: DriveFrameCache(directory: dir.appendingPathComponent("frames")),
             meteredMonitor: StaticDriveMeteredPathMonitor(isMetered: false),
+            allowAutomaticQuarkFSRemoteSampling: true,
             remoteReader: { source, _, _ in
                 calls.withLock { $0 += 1 }
                 if source.url.lastPathComponent == kept.name { await gate.enter(kept.name) }

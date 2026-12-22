@@ -92,6 +92,9 @@ extension VodLinePlayback {
             let shown = VodLineMenuRules.osd(outcome)
             session.ui.showOSD(shown.text, symbol: shown.symbol)
         }
+        if accepted, session.controller.userWantsPlayback, let current {
+            store.recordPlaybackFault(for: url, sourceID: current.sourceID, cause: .stall)
+        }
         return accepted
     }
 }
@@ -126,6 +129,63 @@ struct VodStallEligibility {
     private var tracker = VodStallTracker()
     private var state = VodStallEligibility()
     private var tried = Set<VodLineSelection>()
+    private var suppressedGeneration: UInt64?
+    func ignoreReopenFailure(generation: UInt64) { suppressedGeneration = generation }
+
+    /// Only a terminal open/resolve outcome, never a transient player error or a seek/pause.
+    /// The requested stable item remains available even when a failed open cleared model.media.
+    func reportOpenFailure(session: FlayerSession, error: FlayerError) {
+        let c = session.controller
+        guard c.item.stage == .failed, c.userWantsPlayback, c.generation != suppressedGeneration,
+              [FlayerError.Category.network, .timeout, .decoderFailure, .unsupportedFormat].contains(error.category),
+              case .url(let url)? = c.lastOpenRequest?.source, VodURLCodec.decode(url) != nil,
+              let row = session.vod.storedItem(for: url) else { return }
+        session.vod.recordPlaybackFault(for: url, sourceID: row.sourceID, cause: .openFailure)
+    }
+
+    private struct PlaybackConfirmation: Equatable {
+        let url: URL
+        let sourceID: UUID
+        let generation: UInt64
+        let progress: UInt64
+    }
+    private var waitingForProgress: PlaybackConfirmation?
+
+    /// Only arm this one-shot observation for an actual VOD source with a playback fault.
+    /// A seek's projected playing phase alone must not clear a fault; the coordinator's
+    /// progress revision advances only for consecutive forward transport samples.
+    private func observeRecovery(session: FlayerSession, url: URL?) {
+        guard let url, session.model.phase == .playing, session.controller.userWantsPlayback,
+              !session.controller.hasOpenInFlight, !session.vod.isSwitchingLine,
+              session.vod.supplyOptions.healthEnabled,
+              let sourceID = session.vod.storedItem(for: url)?.sourceID,
+              session.vod.sourceHealth[sourceID]?.playback != nil else { waitingForProgress = nil; return }
+        let confirmation = PlaybackConfirmation(url: url, sourceID: sourceID, generation: session.controller.generation,
+                                               progress: session.controller.playbackProgressRevision)
+        if let previous = waitingForProgress, previous.url == url, previous.sourceID == sourceID,
+           previous.generation == confirmation.generation {
+            if previous.progress != confirmation.progress {
+                waitingForProgress = nil
+                session.vod.confirmedPlayback(sourceID: sourceID)
+            }
+            return
+        }
+        waitingForProgress = confirmation
+        armProgress(session: session, confirmation: confirmation)
+    }
+
+    private func armProgress(session: FlayerSession, confirmation: PlaybackConfirmation) {
+        withObservationTracking { _ = session.model.position } onChange: { [weak self, weak session] in
+            Task { @MainActor in
+                guard let self, let session, self.waitingForProgress == confirmation else { return }
+                if session.controller.playbackProgressRevision == confirmation.progress {
+                    self.armProgress(session: session, confirmation: confirmation)
+                } else {
+                    self.observeRecovery(session: session, url: session.model.media?.sourceURL)
+                }
+            }
+        }
+    }
 
     func start(session: FlayerSession) {
         observeGates(session: session)
@@ -165,6 +225,8 @@ struct VodStallEligibility {
         let store = session.vod
         let raw = session.model.media?.sourceURL
         let path = store.isEnabled && VodLineMenuRules.isVodPlayback(url: raw) ? raw : nil
+        if case .failed(let e) = session.model.phase, !store.isSwitchingLine { reportOpenFailure(session: session, error: e) }
+        observeRecovery(session: session, url: path)
         // During a controlled reopen the model can transiently have no media. Keep the tried
         // set across that gap, but never carry it to a different stable episode.
         if store.isSwitchingLine && path == nil { stopTimer(); return }

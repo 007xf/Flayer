@@ -154,11 +154,25 @@ def find_resource_bundle(path):
     return None
 
 
+def app_edition_issue(app_dir, edition):
+    """Check only runtime identity in the written plist; resource-bundle-only verification is unchanged."""
+    try:
+        with (app_dir / 'Contents' / 'Info.plist').open('rb') as stream:
+            info = plistlib.load(stream)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return 'cannot read FlayerEdition from Contents/Info.plist'
+    if not isinstance(info, dict) or info.get('FlayerEdition') != edition:
+        return 'Contents/Info.plist FlayerEdition does not match ' + edition
+    return None
+
+
 if a.verify_edition:
     target, edition = pathlib.Path(a.verify_edition[0]), a.verify_edition[1]
     bundle_dir = find_resource_bundle(target)
     if bundle_dir is None: sys.exit('No Flayer_Flayer.bundle found under ' + str(target))
     issues = check_edition(bundle_dir, edition)
+    if target.suffix == '.app' and (issue := app_edition_issue(target, edition)):
+        issues.append(issue)
     metadata_key_state = 'absent'
     for resources_candidate in [target / 'Contents' / 'Resources', bundle_dir.parent]:
         try:
@@ -871,6 +885,7 @@ imported_media_types = [
     ('app.flayer.playlist.xspf', 'XSPF 播放列表', ['xspf'], 'public.playlist'),
 ]
 info = {'CFBundleName': 'Flayer', 'CFBundleDisplayName': 'Flayer', 'CFBundleIdentifier': 'app.flayer.Flayer', 'CFBundleExecutable': 'Flayer',
+        'FlayerEdition': a.edition,
         'CFBundleIconFile': 'Flayer.icns', 'CFBundleDevelopmentRegion': 'en', 'CFBundleLocalizations': flayer_l10n.bundle_localizations(root / flayer_l10n.TABLE_DIRECTORY),
         'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': app_version, 'CFBundleVersion': app_build, 'LSMinimumSystemVersion': minimum_system,
         'NSHumanReadableCopyright': app_copyright,
@@ -897,6 +912,7 @@ info = {'CFBundleName': 'Flayer', 'CFBundleDisplayName': 'Flayer', 'CFBundleIden
         # Security; every other connection keeps the default rules.
         'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True}}
 with (app / 'Contents' / 'Info.plist').open('wb') as f: plistlib.dump(info, f)
+if issue := app_edition_issue(app, a.edition): sys.exit(issue)
 # Localizations: Chinese source strings are the keys (Sources/Flayer/Core/FlayerL10n.swift).
 # One <code>.lproj per language, built from Sources/Flayer/Resources/Localization/<code>.json (scripts/flayer_l10n.py);
 # zh-Hans.lproj only declares the source language.

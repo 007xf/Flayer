@@ -328,13 +328,18 @@ struct Phase0ArchitectureCharacterizationTests {
         #expect(store.value.autoplay == true)
         #expect(store.value.persistHistory == true)
         #expect(store.value.vodEnabled == false)
-        #expect(FlayerPreferencesStore.storedOnlinePosterMatching(at: file) == true)
+        #expect(store.value.onlinePosterMatching && !store.value.allowsOnlinePosterMatching)
+        #expect(!FlayerPreferencesStore.storedOnlinePosterMatching(at: file))
 
         // Subsequent save atomically replaces the corrupt file with valid JSON.
         store.value.seekStepLong = 45.0
         let recovered = makePreferencesStore(at: file)
         #expect(recovered.value.seekStepLong == 45.0)
         #expect(recovered.value.autoplay == true)
+        #expect(recovered.value.onlinePosterMatching && !recovered.value.allowsOnlinePosterMatching)
+        #expect(!FlayerPreferencesStore.storedOnlinePosterMatching(at: file), "a repaired file is not a consent response")
+        OnlinePosterConsentFixture.accept(recovered)
+        #expect(FlayerPreferencesStore.storedOnlinePosterMatching(at: file))
     }
 
     @Test func preferencesStoreOfflineWebDAVGrantAndRevokeLifecycle() throws {

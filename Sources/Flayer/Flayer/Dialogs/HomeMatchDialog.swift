@@ -38,7 +38,15 @@ struct HomeMatchScope: Equatable {
 @MainActor
 final class HomeMatchModel: ObservableObject {
     enum Phase: Equatable {
-        case idle, searching, results, empty, matchingOff, historyOff, noServices, failed
+        case idle, searching, results, empty, matchingOff, noticeUnanswered, historyOff, noServices, failed
+
+        var matchingNoticeTitle: String? {
+            switch self {
+            case .matchingOff: TitleDetailText.matchingOff
+            case .noticeUnanswered: TitleDetailText.noticeUnanswered
+            default: nil
+            }
+        }
     }
 
     /// What the dialog needs from the outside.
@@ -47,12 +55,13 @@ final class HomeMatchModel: ObservableObject {
         var poster: (ArtworkSearchCandidate) async -> NSImage?
         var choose: (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
         var turnOnMatching: () async -> Void
+        var awaitsPosterAnswer: () -> Bool = { false }
 
         @MainActor static func live(home: FlayerHomeService, title: HomeTitle) -> Backend {
             Backend(search: { text, year, kind in await home.searchCandidates(title: text, year: year, kind: kind) },
                     poster: { await home.candidatePoster($0, pixelWidth: FlayerMetrics.posterPixelWidth / 2) },
                     choose: { await home.choose($0, for: title) },
-                    turnOnMatching: { await home.turnOnOnlineMatching() })
+                    turnOnMatching: { await home.turnOnOnlineMatching() }, awaitsPosterAnswer: { home.showsOnlineNotice })
         }
     }
 
@@ -121,6 +130,8 @@ final class HomeMatchModel: ObservableObject {
     /// Whether `candidate` is the anchor's own entry of a season-scoped dialog.
     func isAnchor(_ candidate: ArtworkSearchCandidate) -> Bool { scope?.anchor.id == candidate.id }
 
+    var showsNoticeWithSuggestions: Bool { phase == .results && backend.awaitsPosterAnswer() }
+
     var canSearch: Bool { !titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && phase != .searching }
 
     /// Asks the services about the edited title and kind. A newer search makes an older answer obsolete.
@@ -137,7 +148,7 @@ final class HomeMatchModel: ObservableObject {
         failedServices = answer.failedServices
         switch answer.state {
         case .matchingOff:
-            phase = suggestedCandidates.isEmpty ? .matchingOff : .results
+            phase = suggestedCandidates.isEmpty ? (backend.awaitsPosterAnswer() ? .noticeUnanswered : .matchingOff) : .results
         case .historyOff:
             phase = .historyOff
         case .noServices:
@@ -215,7 +226,7 @@ struct HomeMatchDialog: View {
             search: { text, y, kind in await home.searchCandidates(title: text, year: y, kind: kind) },
             poster: { await home.candidatePoster($0, pixelWidth: FlayerMetrics.posterPixelWidth / 2) },
             choose: onChoose,
-            turnOnMatching: { await home.turnOnOnlineMatching() }
+            turnOnMatching: { await home.turnOnOnlineMatching() }, awaitsPosterAnswer: { home.showsOnlineNotice }
         )
         let model = HomeMatchModel(title: initialTitle, year: year, kind: .film, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
@@ -236,7 +247,7 @@ struct HomeMatchDialog: View {
             search: { text, y, kind in await home.searchCandidates(title: text, year: y, kind: kind) },
             poster: { await home.candidatePoster($0, pixelWidth: FlayerMetrics.posterPixelWidth / 2) },
             choose: onChoose,
-            turnOnMatching: { await home.turnOnOnlineMatching() }
+            turnOnMatching: { await home.turnOnOnlineMatching() }, awaitsPosterAnswer: { home.showsOnlineNotice }
         )
         let model = HomeMatchModel(title: initialTitle, year: year, kind: .series, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
@@ -272,7 +283,7 @@ struct HomeMatchDialog: View {
                 let choice = Self.choice(of: picked, in: scope)
                 return await onChoose(choice.candidate, choice.isAnchor)
             },
-            turnOnMatching: { await home.turnOnOnlineMatching() }
+            turnOnMatching: { await home.turnOnOnlineMatching() }, awaitsPosterAnswer: { home.showsOnlineNotice }
         )
         let model = HomeMatchModel(title: context.initialQuery, year: nil, kind: .series, phase: .idle, scope: scope, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
@@ -288,8 +299,13 @@ struct HomeMatchDialog: View {
                 if let line = model.scope?.line { scopeLine(line) }
             }
             searchRows
-            results
-                .frame(height: FlayerMetrics.matchListHeight)
+            Group {
+                if model.phase == .noticeUnanswered || model.showsNoticeWithSuggestions {
+                    pendingResults
+                } else {
+                    results.frame(height: FlayerMetrics.matchListHeight)
+                }
+            }
                 .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
                 .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
             footer
@@ -390,11 +406,34 @@ struct HomeMatchDialog: View {
         case .historyOff:
             note(symbol: "clock.badge.xmark", title: FL("记录播放历史已关闭"),
                  detail: FL("海报匹配需要记录播放历史。在设置里打开后再来。"))
+        case .noticeUnanswered:
+            pendingResults
         case .matchingOff:
-            noticeWithAnchor(symbol: "icloud.slash", title: FL("在线匹配已关闭"),
+            noticeWithAnchor(symbol: "icloud.slash", title: model.phase.matchingNoticeTitle ?? TitleDetailText.matchingOff,
                              detail: FL("开启后，Flayer 会把已播放视频、在“NAS 与媒体库”中浏览的文件夹以及在其中打开详情页的视频的标题发给 Bangumi、TVmaze 和 TMDB 来查找海报和剧照，不发送文件路径。"),
                              actionTitle: FL("开启在线匹配")) { Task { await model.turnOnMatching() } }
         }
+    }
+
+    /// Keep the disclosure and its action outside the scrollable candidate list. The dialog may grow
+    /// to the translated text's actual height; neither the season anchor nor stored results can crop it.
+    private var pendingResults: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.md) {
+            if model.phase == .noticeUnanswered, let anchor = model.scope?.anchor { row(anchor) }
+            Text(TitleDetailText.noticeUnanswered).flayerFont(.cardTitle)
+                .foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
+            Text(FlayerOnlinePosterNotice.text).flayerFont(.surfaceBody)
+                .foregroundStyle(FlayerPalette.textSecondary).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+            FlayerPillButton(title: FL("知道了"), style: .prominent) { Task { await model.turnOnMatching() } }
+            if model.showsNoticeWithSuggestions {
+                FlayerScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: FlayerSpace.xxs) { ForEach(model.candidates) { candidate in row(candidate) } }
+                }
+                .frame(height: min(FlayerMetrics.matchListHeight, CGFloat(model.candidates.count) * (FlayerMetrics.matchRowHeight + FlayerSpace.xxs)))
+            }
+        }
+        .padding(FlayerSpace.md)
+        .frame(maxWidth: .infinity, minHeight: FlayerMetrics.matchListHeight, alignment: .topLeading)
     }
 
     /// A state without results: the notice alone, or in a season-scoped dialog the anchor's own row above it (the unit can always go

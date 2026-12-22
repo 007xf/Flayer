@@ -13,7 +13,8 @@ import Foundation
 ///
 /// While any `.player` reader is registered on an origin, `.background` requests for that origin
 /// are capped at `backgroundLimitWithPlayer` (1) in flight and `.player` waiters are always
-/// served ahead of `.background` waiters. When the last `.player` reader unregisters, waiting
+/// served ahead of `.background` waiters. An exclusive player parks all new background work and
+/// asks active cooperative background requests to cancel. When the last `.player` reader unregisters, waiting
 /// `.background` requests wake and regain the full `connectionLimit` lanes.
 final class RemoteCacheHostScheduler: @unchecked Sendable {
     static let connectionLimit = 3
@@ -67,17 +68,35 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
         deinit { release() }
     }
 
+    /// Created only from the adopted playback route. Does not extend to a different scheduler or redirect origin.
+    struct SidecarScope: Sendable {
+        let scheduler: RemoteCacheHostScheduler
+        let origin: String
+    }
+
+    struct TranscriptionScope: Sendable, Equatable {
+        let scheduler: RemoteCacheHostScheduler
+        let origin: String
+        let parentReader: UUID
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.scheduler === rhs.scheduler && lhs.origin == rhs.origin && lhs.parentReader == rhs.parentReader
+        }
+    }
+
+    // Sidecars and explicitly requested transcription share the same single playback auxiliary lane.
+    private enum Lane: Sendable { case player, playbackAuxiliary, background }
+
     private final class PendingAcquire: @unchecked Sendable {
         let id = UUID()
-        let priority: RemoteCachePriority
+        let parentReader: UUID?
         let preemptionKind: PreemptionKind
         let onPreempt: (@Sendable () -> Void)?
         var cancelled = false
         var continuation: CheckedContinuation<Permit, Error>?
 
-        init(priority: RemoteCachePriority, preemptionKind: PreemptionKind,
-             onPreempt: (@Sendable () -> Void)?) {
-            self.priority = priority
+        init(parentReader: UUID?, preemptionKind: PreemptionKind, onPreempt: (@Sendable () -> Void)?) {
+            self.parentReader = parentReader
             self.preemptionKind = preemptionKind
             self.onPreempt = onPreempt
         }
@@ -86,7 +105,8 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
     private struct ActivePermit {
         let id: UUID
         let sequence: UInt64
-        let priority: RemoteCachePriority
+        let lane: Lane
+        let parentReader: UUID?
         var kind: PreemptionKind
         var onPreempt: (@Sendable () -> Void)?
         var preempting = false
@@ -94,17 +114,32 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
 
     private struct HostState {
         var players: Set<UUID> = []
+        var exclusivePlayers: Set<UUID> = []
+        var admitsBackground: Bool {
+            admitsAfterPlayer && exclusivePlayers.isEmpty && withinSharedBackgroundLimit
+        }
+        var admitsPlaybackSidecar: Bool {
+            admitsAfterPlayer && inFlightSidecar == 0 && (!exclusivePlayers.isEmpty || withinSharedBackgroundLimit)
+        }
+        private var admitsAfterPlayer: Bool {
+            playerWaiters.isEmpty && waitingForFirstByte.isEmpty && inFlightTotal < RemoteCacheHostScheduler.connectionLimit
+        }
+        private var withinSharedBackgroundLimit: Bool {
+            players.isEmpty || inFlightBackground + inFlightSidecar < RemoteCacheHostScheduler.backgroundLimitWithPlayer
+        }
         var waitingForFirstByte: Set<UUID> = []
         var activePermits: [UUID: ActivePermit] = [:]
         var inFlightTotal = 0
         var inFlightBackground = 0
+        var inFlightSidecar = 0
         var playerWaiters: [PendingAcquire] = []
+        var sidecarWaiters: [PendingAcquire] = []
         var backgroundWaiters: [PendingAcquire] = []
 
         var isEmpty: Bool {
             players.isEmpty && waitingForFirstByte.isEmpty && activePermits.isEmpty
-                && inFlightTotal == 0 && inFlightBackground == 0
-                && playerWaiters.isEmpty && backgroundWaiters.isEmpty
+                && inFlightTotal == 0 && inFlightBackground == 0 && inFlightSidecar == 0
+                && playerWaiters.isEmpty && sidecarWaiters.isEmpty && backgroundWaiters.isEmpty
         }
     }
 
@@ -112,6 +147,7 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
     private var nextSequence: UInt64 = 0
     private var hosts: [String: HostState] = [:]
     private var playerHosts: [UUID: Set<String>] = [:]
+    private var exclusiveReaders: Set<UUID> = []
     private var firstByteHosts: [UUID: Set<String>] = [:]
     private var playerObservers: [UUID: @Sendable (Bool) -> Void] = [:]
     private var originPlayerObservers: [UUID: (origin: String, handler: @Sendable () -> Void)] = [:]
@@ -119,7 +155,7 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
     func waiterCount(for host: String) -> Int {
         lock.withLock {
             guard let state = hosts[host] else { return 0 }
-            return state.playerWaiters.count + state.backgroundWaiters.count
+            return state.playerWaiters.count + state.sidecarWaiters.count + state.backgroundWaiters.count
         }
     }
 
@@ -185,7 +221,7 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
         lock.withLock { _ = originPlayerObservers.removeValue(forKey: id) }
     }
 
-    func register(_ reader: UUID, host: String) {
+    func register(_ reader: UUID, host: String, exclusive: Bool = false) {
         let (notify, originHandlers): ((Bool, [@Sendable (Bool) -> Void])?, [@Sendable () -> Void]) = lock.withLock {
             let wasActive = !playerHosts.isEmpty
             playerHosts[reader, default: []].insert(host)
@@ -193,8 +229,14 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
             let nowActive = !playerHosts.isEmpty
             let global: (Bool, [@Sendable (Bool) -> Void])? =
                 (wasActive != nowActive && !playerObservers.isEmpty) ? (nowActive, Array(playerObservers.values)) : nil
-            let perOrigin = originPlayerObservers.values.compactMap { $0.origin == host ? $0.handler : nil }
-            return (global, perOrigin)
+            if exclusive { exclusiveReaders.insert(reader) }
+            var handlers = originPlayerObservers.values.compactMap { $0.origin == host ? $0.handler : nil }
+            if exclusiveReaders.contains(reader) {
+                for origin in playerHosts[reader] ?? [] {
+                    handlers += trackExclusiveLocked(reader, host: origin)
+                }
+            }
+            return (global, handlers)
         }
         // Pre-empt in-flight picture chunks on `host` first so lanes free immediately (R2-S2).
         for handler in originHandlers { handler() }
@@ -204,13 +246,29 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
     }
 
     func unregister(_ reader: UUID) {
-        let (woken, notify): ([(CheckedContinuation<Permit, Error>, Permit)], (Bool, [@Sendable (Bool) -> Void])?) = lock.withLock {
+        let (woken, cancelled, preempt, notify): ([(CheckedContinuation<Permit, Error>, Permit)],
+            [CheckedContinuation<Permit, Error>], [@Sendable () -> Void], (Bool, [@Sendable (Bool) -> Void])?) = lock.withLock {
             let wasActive = !playerHosts.isEmpty
-            guard let registeredHosts = playerHosts.removeValue(forKey: reader) else { return ([], nil) }
+            guard let registeredHosts = playerHosts.removeValue(forKey: reader) else { return ([], [], [], nil) }
+            exclusiveReaders.remove(reader)
             var resumed: [(CheckedContinuation<Permit, Error>, Permit)] = []
+            var cancelled: [CheckedContinuation<Permit, Error>] = []
+            var preempt: [@Sendable () -> Void] = []
             for host in registeredHosts {
                 guard var state = hosts[host] else { continue }
                 state.players.remove(reader)
+                state.exclusivePlayers.remove(reader)
+                state.sidecarWaiters.removeAll { waiter in
+                    guard waiter.parentReader == reader else { return false }
+                    if let continuation = waiter.continuation { cancelled.append(continuation) }
+                    waiter.continuation = nil
+                    return true
+                }
+                for entry in state.activePermits.values where entry.parentReader == reader && !entry.preempting {
+                    guard let handler = entry.onPreempt else { continue }
+                    state.activePermits[entry.id]?.preempting = true
+                    preempt.append(handler)
+                }
                 resumed.append(contentsOf: drainLocked(host: host, state: &state))
                 if state.isEmpty { hosts.removeValue(forKey: host) }
                 else { hosts[host] = state }
@@ -218,8 +276,10 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
             let nowActive = !playerHosts.isEmpty
             let observerUpdate: (Bool, [@Sendable (Bool) -> Void])? =
                 (wasActive != nowActive && !playerObservers.isEmpty) ? (nowActive, Array(playerObservers.values)) : nil
-            return (resumed, observerUpdate)
+            return (resumed, cancelled, preempt, observerUpdate)
         }
+        for handler in preempt { handler() }
+        for continuation in cancelled { continuation.resume(throwing: CancellationError()) }
         for (continuation, permit) in woken {
             continuation.resume(returning: permit)
         }
@@ -231,9 +291,31 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
     func acquire(host: String, priority: RemoteCachePriority, playerReader: UUID? = nil,
                  firstByteToken: UUID? = nil, preemptionKind: PreemptionKind? = nil,
                  onPreempt: (@Sendable () -> Void)? = nil) async throws -> Permit {
+        try await acquire(host: host, lane: priority == .player ? .player : .background, playerReader: playerReader,
+                          firstByteToken: firstByteToken,
+                          preemptionKind: preemptionKind ?? (priority == .player ? .activePlayer : .background), onPreempt: onPreempt)
+    }
+
+    /// Subtitle lookup and transfer for the current item use one control slot, after playback, within the same total cap.
+    func acquireSidecar(host: String, scope: SidecarScope?) async throws -> Permit {
+        let current = scope?.scheduler === self && scope?.origin == host
+        return try await acquire(host: host, lane: current ? .playbackAuxiliary : .background, playerReader: nil,
+                                 firstByteToken: nil, preemptionKind: .background, onPreempt: nil)
+    }
+
+    func acquireTranscription(host: String, scope: TranscriptionScope,
+                              onPreempt: (@Sendable () -> Void)?) async throws -> Permit {
+        let current = scope.scheduler === self && scope.origin == host
+        return try await acquire(host: host, lane: current ? .playbackAuxiliary : .background, playerReader: nil,
+                                 firstByteToken: nil, preemptionKind: .background, onPreempt: onPreempt,
+                                 parentReader: current ? scope.parentReader : nil)
+    }
+
+    private func acquire(host: String, lane: Lane, playerReader: UUID?, firstByteToken: UUID?,
+                         preemptionKind: PreemptionKind, onPreempt: (@Sendable () -> Void)?,
+                         parentReader: UUID? = nil) async throws -> Permit {
         try Task.checkCancellation()
-        let effectiveKind = preemptionKind ?? (priority == .player ? .activePlayer : .background)
-        let pending = PendingAcquire(priority: priority, preemptionKind: effectiveKind, onPreempt: onPreempt)
+        let pending = PendingAcquire(parentReader: parentReader, preemptionKind: preemptionKind, onPreempt: onPreempt)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 enum Decision { case granted(Permit), cancelled, parked }
@@ -242,13 +324,14 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
                     var originHandlers: [@Sendable () -> Void] = []
                     // Track redirected hosts of an active player reader so background fetchers on
                     // the delivery host also yield immediately while the player is registered.
-                    if priority == .player, let reader = playerReader, playerHosts[reader] != nil {
+                    if lane == .player, let reader = playerReader, playerHosts[reader] != nil {
                         if playerHosts[reader]?.insert(host).inserted == true {
                             hosts[host, default: HostState()].players.insert(reader)
                             originHandlers = originPlayerObservers.values.compactMap { $0.origin == host ? $0.handler : nil }
+                            if exclusiveReaders.contains(reader) { originHandlers += trackExclusiveLocked(reader, host: host) }
                         }
                     }
-                    if priority == .player, let token = firstByteToken, firstByteHosts[token] != nil {
+                    if lane == .player, let token = firstByteToken, firstByteHosts[token] != nil {
                         if firstByteHosts[token]?.insert(host).inserted == true {
                             hosts[host, default: HostState()].waitingForFirstByte.insert(token)
                         }
@@ -256,17 +339,22 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
                     if pending.cancelled || Task.isCancelled {
                         return (.cancelled, originHandlers, [])
                     }
-                    if let permit = tryGrantLocked(host: host, priority: priority, kind: effectiveKind, onPreempt: onPreempt) {
+                    if let parentReader, hosts[host]?.exclusivePlayers.contains(parentReader) != true {
+                        return (.cancelled, originHandlers, [])
+                    }
+                    if let permit = tryGrantLocked(host: host, lane: lane, kind: preemptionKind, onPreempt: onPreempt,
+                                                   parentReader: parentReader) {
                         return (.granted(permit), originHandlers, [])
                     }
                     pending.continuation = continuation
                     var state = hosts[host, default: HostState()]
                     var evictions: [@Sendable () -> Void] = []
-                    if priority == .player {
+                    switch lane {
+                    case .player:
                         state.playerWaiters.append(pending)
                         evictions = selectPreemptionsForPlayerWaitersLocked(state: &state)
-                    } else {
-                        state.backgroundWaiters.append(pending)
+                    case .playbackAuxiliary: state.sidecarWaiters.append(pending)
+                    case .background: state.backgroundWaiters.append(pending)
                     }
                     hosts[host] = state
                     return (.parked, originHandlers, evictions)
@@ -289,11 +377,12 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
                 pending.continuation = nil
                 var resumed: [(CheckedContinuation<Permit, Error>, Permit)] = []
                 if var state = hosts[host] {
-                    if priority == .player {
+                    switch lane {
+                    case .player:
                         state.playerWaiters.removeAll { $0.id == pending.id }
                         resumed = drainLocked(host: host, state: &state)
-                    } else {
-                        state.backgroundWaiters.removeAll { $0.id == pending.id }
+                    case .playbackAuxiliary: state.sidecarWaiters.removeAll { $0.id == pending.id }
+                    case .background: state.backgroundWaiters.removeAll { $0.id == pending.id }
                     }
                     if state.isEmpty { hosts.removeValue(forKey: host) }
                     else { hosts[host] = state }
@@ -307,38 +396,35 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
         }
     }
 
-    private func tryGrantLocked(host: String, priority: RemoteCachePriority,
-                                kind: PreemptionKind, onPreempt: (@Sendable () -> Void)?) -> Permit? {
+    private func tryGrantLocked(host: String, lane: Lane, kind: PreemptionKind,
+                                onPreempt: (@Sendable () -> Void)?, parentReader: UUID?) -> Permit? {
         var state = hosts[host, default: HostState()]
-        switch priority {
+        switch lane {
         case .player:
             guard state.inFlightTotal < Self.connectionLimit else { return nil }
-            let permit = registerPermitLocked(host: host, state: &state, priority: .player, kind: kind, onPreempt: onPreempt)
-            hosts[host] = state
-            return permit
+        case .playbackAuxiliary:
+            guard state.admitsPlaybackSidecar else { return nil }
         case .background:
-            guard state.playerWaiters.isEmpty,
-                  state.waitingForFirstByte.isEmpty,
-                  state.inFlightTotal < Self.connectionLimit,
-                  state.players.isEmpty || state.inFlightBackground < Self.backgroundLimitWithPlayer else {
-                return nil
-            }
-            let permit = registerPermitLocked(host: host, state: &state, priority: .background, kind: kind, onPreempt: onPreempt)
-            hosts[host] = state
-            return permit
+            guard state.admitsBackground else { return nil }
         }
+        let permit = registerPermitLocked(host: host, state: &state, lane: lane, kind: kind, onPreempt: onPreempt,
+                                          parentReader: parentReader)
+        hosts[host] = state
+        return permit
     }
 
-    private func registerPermitLocked(host: String, state: inout HostState, priority: RemoteCachePriority,
-                                      kind: PreemptionKind, onPreempt: (@Sendable () -> Void)?) -> Permit {
+    private func registerPermitLocked(host: String, state: inout HostState, lane: Lane,
+                                      kind: PreemptionKind, onPreempt: (@Sendable () -> Void)?,
+                                      parentReader: UUID? = nil) -> Permit {
         let permitID = UUID()
         nextSequence &+= 1
         state.inFlightTotal += 1
-        if priority == .background { state.inFlightBackground += 1 }
-        state.activePermits[permitID] = ActivePermit(id: permitID, sequence: nextSequence, priority: priority,
-                                                     kind: kind, onPreempt: onPreempt)
+        if lane == .background { state.inFlightBackground += 1 }
+        if lane == .playbackAuxiliary { state.inFlightSidecar += 1 }
+        state.activePermits[permitID] = ActivePermit(id: permitID, sequence: nextSequence, lane: lane,
+                                                     parentReader: parentReader, kind: kind, onPreempt: onPreempt)
         return Permit(onRelease: { [weak self] in
-            self?.releasePermit(host: host, permitID: permitID, priority: priority)
+            self?.releasePermit(host: host, permitID: permitID)
         }, onUpdate: { [weak self] newKind, newOnPreempt in
             self?.updatePermitPreemption(host: host, permitID: permitID, kind: newKind, onPreempt: newOnPreempt)
         })
@@ -351,11 +437,31 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
             entry.kind = kind
             entry.onPreempt = onPreempt
             state.activePermits[permitID] = entry
-            let handlers = selectPreemptionsForPlayerWaitersLocked(state: &state)
+            var handlers = selectExclusiveBackgroundPreemptionsLocked(state: &state)
+            handlers += selectPreemptionsForPlayerWaitersLocked(state: &state)
             hosts[host] = state
             return handlers
         }
         for handler in evictions { handler() }
+    }
+
+    private func trackExclusiveLocked(_ reader: UUID, host: String) -> [@Sendable () -> Void] {
+        guard var state = hosts[host], state.exclusivePlayers.insert(reader).inserted else { return [] }
+        let handlers = selectExclusiveBackgroundPreemptionsLocked(state: &state)
+        hosts[host] = state
+        return handlers
+    }
+
+    /// Select under the lock, cancel outside it. A permit stays counted until its owner releases it.
+    private func selectExclusiveBackgroundPreemptionsLocked(state: inout HostState) -> [@Sendable () -> Void] {
+        guard !state.exclusivePlayers.isEmpty else { return [] }
+        var handlers: [@Sendable () -> Void] = []
+        for entry in state.activePermits.values where entry.lane == .background && !entry.preempting {
+            guard let handler = entry.onPreempt else { continue }
+            state.activePermits[entry.id]?.preempting = true
+            handlers.append(handler)
+        }
+        return handlers
     }
 
     /// Selects enough lowest-priority preemptable permits to satisfy queued player waiters.
@@ -383,14 +489,12 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
         return handlers
     }
 
-    private func releasePermit(host: String, permitID: UUID, priority: RemoteCachePriority) {
+    private func releasePermit(host: String, permitID: UUID) {
         let woken: [(CheckedContinuation<Permit, Error>, Permit)] = lock.withLock {
-            guard var state = hosts[host] else { return [] }
-            state.activePermits.removeValue(forKey: permitID)
-            state.inFlightTotal = max(0, state.inFlightTotal - 1)
-            if priority == .background {
-                state.inFlightBackground = max(0, state.inFlightBackground - 1)
-            }
+            guard var state = hosts[host], let permit = state.activePermits.removeValue(forKey: permitID) else { return [] }
+            state.inFlightTotal -= 1
+            if permit.lane == .background { state.inFlightBackground -= 1 }
+            if permit.lane == .playbackAuxiliary { state.inFlightSidecar -= 1 }
             let resumed = drainLocked(host: host, state: &state)
             if state.isEmpty { hosts.removeValue(forKey: host) }
             else { hosts[host] = state }
@@ -407,19 +511,24 @@ final class RemoteCacheHostScheduler: @unchecked Sendable {
             let waiter = state.playerWaiters.removeFirst()
             guard let continuation = waiter.continuation else { continue }
             waiter.continuation = nil
-            let permit = registerPermitLocked(host: host, state: &state, priority: .player,
+            let permit = registerPermitLocked(host: host, state: &state, lane: .player,
                                               kind: waiter.preemptionKind, onPreempt: waiter.onPreempt)
             resumed.append((continuation, permit))
         }
-        while state.playerWaiters.isEmpty,
-              state.waitingForFirstByte.isEmpty,
-              state.inFlightTotal < Self.connectionLimit,
-              state.players.isEmpty || state.inFlightBackground < Self.backgroundLimitWithPlayer,
-              !state.backgroundWaiters.isEmpty {
+        while state.admitsPlaybackSidecar, !state.sidecarWaiters.isEmpty {
+            let waiter = state.sidecarWaiters.removeFirst()
+            guard let continuation = waiter.continuation else { continue }
+            waiter.continuation = nil
+            let permit = registerPermitLocked(host: host, state: &state, lane: .playbackAuxiliary,
+                                              kind: waiter.preemptionKind, onPreempt: waiter.onPreempt,
+                                              parentReader: waiter.parentReader)
+            resumed.append((continuation, permit))
+        }
+        while state.admitsBackground, !state.backgroundWaiters.isEmpty {
             let waiter = state.backgroundWaiters.removeFirst()
             guard let continuation = waiter.continuation else { continue }
             waiter.continuation = nil
-            let permit = registerPermitLocked(host: host, state: &state, priority: .background,
+            let permit = registerPermitLocked(host: host, state: &state, lane: .background,
                                               kind: waiter.preemptionKind, onPreempt: waiter.onPreempt)
             resumed.append((continuation, permit))
         }

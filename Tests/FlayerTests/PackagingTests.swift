@@ -97,17 +97,17 @@ struct PackagingTests {
             let text = try String(contentsOf: Self.root.appendingPathComponent(readme), encoding: .utf8)
             #expect(text.contains("macOS 15.0 or later"), "\(readme)")
             #expect(text.contains("macOS 15.0 及以上"), "\(readme)")
-            #expect(text.contains("macOS 27.2"), "\(readme) must say where the application was run")
+            #expect(text.contains("macOS 27.3"), "\(readme) must say where the application was run")
             #expect(!text.contains("needs macOS 27.2 or later"), "\(readme)")
         }
         // The public edition's README.md and README.zh-CN.md (the export puts them at its root; package-flayer.py looks for the English
         // phrase in README.md and the Chinese phrase in README.zh-CN.md, each document in its own language).
         let english = try String(contentsOf: Self.root.appendingPathComponent(inFullTree ? "scripts/public-export-stubs/README.md" : "README.md"), encoding: .utf8)
         let chinese = try String(contentsOf: Self.root.appendingPathComponent(inFullTree ? "scripts/public-export-stubs/README.zh-CN.md" : "README.zh-CN.md"), encoding: .utf8)
-        #expect(english.contains("macOS 15.0 or later") && english.contains("macOS 27.2"))
+        #expect(english.contains("macOS 15.0 or later") && english.contains("macOS 27.3"))
         #expect(!english.contains("及以上"), "the English document carries no Chinese sentence")
         #expect(!english.contains("needs macOS 27.2 or later"))
-        #expect(chinese.contains("macOS 15.0 及以上") && chinese.contains("macOS 27.2") && !chinese.contains("需要 macOS 27.2"))
+        #expect(chinese.contains("macOS 15.0 及以上") && chinese.contains("macOS 27.3") && !chinese.contains("需要 macOS 27.3"))
         // Every picture the two documents name exists; the English one names only docs/images/en, the Chinese one only docs/images/zh-Hans.
         let pattern = try NSRegularExpression(pattern: "docs/images/[A-Za-z0-9_./-]+")
         for (name, text, language, other) in [("README.md", english, "en", "zh-Hans"), ("README.zh-CN.md", chinese, "zh-Hans", "en")] {

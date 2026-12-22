@@ -15,7 +15,7 @@ import Testing
 //    removes it. Runs at launch and when history is switched on."
 //
 // Everything here is store level on a temporary database, with no transport; the one resolver test and the service tests
-// use fakes only. The 0.6.2 queries are the texts of commit 4f69eff.
+// use fakes only. The 0.6.2 queries match the 0.6.2 release reader.
 
 private let anchor = "晴空物语|2009"
 private let unitTwo = "晴空物语|2009#s2"
@@ -565,7 +565,7 @@ struct Migration070ScopesTests {
 
     // MARK: 0.6.2 compatibility
 
-    /// The 0.6.2 Home query (`git show 4f69eff:Sources/Flayer/Library/HomeLibraryReader.swift`), the content and matched-title
+    /// The 0.6.2 Home query (from `Sources/Flayer/Library/HomeLibraryReader.swift` in 0.6.2), the content and matched-title
     /// field groups on; the optional placement and unit-role groups are left out.
     private static let home062 = """
         SELECT m.id AS id, m.path AS path, m.title AS title, m.duration AS duration, m.last_played AS last_played,
@@ -580,7 +580,7 @@ struct Migration070ScopesTests {
         ORDER BY m.last_played DESC, m.id DESC LIMIT ?
         """
 
-    /// The 0.6.2 detail query (`git show 4f69eff:Sources/Flayer/Library/TitleDetailLocalReader.swift`, `rows(ids:keys:)`).
+    /// The 0.6.2 detail query (from `Sources/Flayer/Library/TitleDetailLocalReader.swift`, `rows(ids:keys:)`, in 0.6.2).
     private static let detail062 = """
         WITH home_files AS (SELECT id, folder_id FROM media WHERE id IN (%IDS%)),
              title_files AS (
@@ -748,7 +748,7 @@ struct Migration070ScopesTests {
 
     // MARK: S1 / R10: 0.6.2 downgrade writes after migration
 
-    /// Literal 0.6.2 `ArtworkStore.upsert` SQL (`git show 4f69eff:Sources/Flayer/Artwork/ArtworkStore.swift:1585-1605`):
+    /// Literal 0.6.2 `ArtworkStore.upsert` SQL (from `Sources/Flayer/Artwork/ArtworkStore.swift` in 0.6.2):
     /// updates every 0.6.2 column (including `source_stamp`) and leaves additive 0.7.0 `rescoped_to` untouched.
     private static let upsert062SQL = """
         INSERT INTO artwork (
@@ -1115,7 +1115,7 @@ struct Migration070ScopesTests {
         #expect(r.store.migrate070Scopes(persistHistory: true).isEmpty)
         #expect(parses.count == 0, "R3/S7: examined non-qualifying rows must incur 0 parses on subsequent launches")
 
-        // A later 0.6.2 lock (literal 4f69eff upsert SQL) on both rows still reads as the user's effective lock.
+        // A later 0.6.2 lock (literal 0.6.2 upsert SQL) on both rows still reads as the user's effective lock.
         let later = now + 3_600
         let writer = try SQLiteDatabase(path: r.library.databaseURL.path)
         for (key, pid, title, year) in [(datedKey, "4099", "星环战记 终章", 2016), (undatedKey, "4098", "灯塔的约定 特别篇", 2017)] {

@@ -2,6 +2,7 @@ import AppKit
 
 enum TitleDetailUnavailableReason: Equatable, Sendable {
     case matchingOff
+    case noticeUnanswered
     case historyOff
     case isolated
     case noMatch
@@ -22,6 +23,7 @@ enum TitleDetailEnrichment<Value: Equatable & Sendable>: Equatable, Sendable {
     var message: String? {
         switch self {
         case .none(.matchingOff): return TitleDetailText.matchingOff
+        case .none(.noticeUnanswered): return TitleDetailText.noticeUnanswered
         case .none(.historyOff): return FL("记录播放历史已关闭")
         case .none(.isolated), .unavailable: return TitleDetailText.unavailable
         case .none(.noMatch): return TitleDetailText.noMatch
@@ -67,6 +69,7 @@ final class FlayerTitleDetailService {
     private let store: ArtworkStore?
     private let posters: FlayerPosterStore
     private let online: OnlineArtworkService?
+    private let awaitingPosterAnswer: @MainActor () -> Bool
     private let allowsMatching: @MainActor () -> Bool
     private let recordsHistory: @MainActor () -> Bool
     private let now: @Sendable () -> Date
@@ -148,7 +151,7 @@ final class FlayerTitleDetailService {
     init(reader: TitleDetailLocalReader, discoverer: TitleDetailFolderDiscoverer? = nil, store: ArtworkStore?,
          posters: FlayerPosterStore, online: OnlineArtworkService?,
          allowsMatching: @escaping @MainActor () -> Bool, recordsHistory: @escaping @MainActor () -> Bool,
-         isPassive: Bool, now: @escaping @Sendable () -> Date = { Date() },
+         awaitingPosterAnswer: @escaping @MainActor () -> Bool = { false }, isPassive: Bool, now: @escaping @Sendable () -> Date = { Date() },
          drives: any RemoteDriveResolving = RemoteDriveRegistry.live,
          probeDuration: (@Sendable (URL) async -> Double?)? = nil,
          growthCheck: MediaLibrary.LocalFileGrowthCheck? = nil) {
@@ -157,6 +160,7 @@ final class FlayerTitleDetailService {
         self.store = store
         self.posters = posters
         self.online = online
+        self.awaitingPosterAnswer = awaitingPosterAnswer
         self.allowsMatching = allowsMatching
         self.recordsHistory = recordsHistory
         self.isPassive = isPassive
@@ -1145,7 +1149,10 @@ final class FlayerTitleDetailService {
     }
 
     private var unavailableReason: TitleDetailUnavailableReason? {
-        guard allowsMatching() else { return .matchingOff }
+        guard allowsMatching() else {
+            guard awaitingPosterAnswer() else { return .matchingOff }
+            return recordsHistory() ? .noticeUnanswered : .historyOff
+        }
         guard recordsHistory() else { return .historyOff }
         guard !isPassive, let online, !online.isolated else { return .isolated }
         return online.isEnabled ? nil : .matchingOff

@@ -90,7 +90,7 @@ struct CloudRenameIdentityTests {
         #expect(try db.scalarInt("SELECT COUNT(*) FROM history WHERE media_id = ?", [.integer(id)]) == 2)
         #expect(try db.query("SELECT path FROM history ORDER BY id DESC LIMIT 1").first?["path"]?.stringValue == renamed.url.absoluteString)
         #expect(try db.scalarInt("SELECT play_count FROM media WHERE id = ?", [.integer(id)]) == 2)
-        // Literal 0.6.2 queries (baseline commit 4f69eff): the previous binary still finds the
+        // Literal 0.6.2 queries (0.6.2 baseline): the previous binary still finds the
         // named URL and its annotations after the new binary plays a renamed file.
         #expect(try db.query("SELECT resume_position FROM media WHERE path = ? LIMIT 1",
                              [.text(original.url.absoluteString)]).first?["resume_position"]?.doubleValue == 73)

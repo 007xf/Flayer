@@ -223,9 +223,20 @@ struct VodFeatureSettingsTests {
     }
 
     @Test func enrichmentWarningFollowsTheTwoGeneralSwitches() {
-        var p = everything()
+        let unanswered = everything()
+        #expect(unanswered.onlinePosterMatching && !unanswered.allowsOnlinePosterMatching)
+        var p = OnlinePosterConsentFixture.accepting(unanswered)
         for history in [false, true] {
             for online in [false, true] {
+                var pending = unanswered
+                pending.persistHistory = history
+                pending.onlinePosterMatching = online
+                let warning = Rules.enrichmentWarning(pending)
+                #expect(warning != nil)
+                #expect(VodSettingsHelpTexts.cinemaOnlineArtworkNote(pending) == FL("影院在线补全时，也会把来源里影片清理后的片名发送给“在线匹配海报”所列的服务，不发送路径或未处理的文件名。"))
+                if history && online {
+                    #expect(warning == FL("确认在线匹配海报提示后，才会发送片名。"))
+                }
                 p.persistHistory = history
                 p.onlinePosterMatching = online
                 #expect((Rules.enrichmentWarning(p) == nil) == (history && online))

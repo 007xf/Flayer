@@ -15,7 +15,7 @@ enum CinemaCatalogBuilder {
         let folded = foldCollections(titles, preferences: input.preferences)
         let all = filtered(folded, by: filter)
         let recent = filter.sortOrder == .recentlyAdded ? all : ordered(all, by: .recentlyAdded)
-        let live = ordered(recent.filter { $0.isAvailable && inProgress($0) }, by: .recentlyPlayed)
+        let live = ordered(recent.filter { matches($0, scope: .continueWatching) }, by: .recentlyPlayed)
 
         var hero: [CinemaHeroItem] = []
         var seen = Set<String>()
@@ -35,12 +35,22 @@ enum CinemaCatalogBuilder {
                                   shelves: shelves(recent, live: live, sources: sources), allTitles: all)
     }
 
+    /// Used for both the uncapped shelf and its poster-wall filter; entry-level predicates also admit mixed titles.
+    static func matches(_ title: CinemaTitle, scope: CinemaShelfScope) -> Bool {
+        switch scope {
+        case .continueWatching: title.isAvailable && inProgress(title)
+        case .creatorPicks: title.entries.contains { $0.creator != nil }
+        case .vodPicks: title.entries.contains { $0.vod != nil }
+        }
+    }
+
     /// Re-filter a complete snapshot without querying the database, resolving sources,
     /// or parsing filenames again.
-    static func filtered(_ titles: [CinemaTitle], by filter: CinemaFilter) -> [CinemaTitle] {
+    static func filtered(_ titles: [CinemaTitle], by filter: CinemaFilter, shelfScope: CinemaShelfScope? = nil) -> [CinemaTitle] {
         let terms = CinemaCategorizer.searchTerms(filter.query)
         let genre = filter.genre.map(CinemaCategorizer.genreKey)
         let result = titles.filter { title in
+            if let shelfScope, !matches(title, scope: shelfScope) { return false }
             if let category = filter.category, category != title.category { return false }
             if let genre, !title.genres.contains(where: { CinemaCategorizer.genreKey($0) == genre }) { return false }
             return CinemaCategorizer.matches(title, terms: terms)
@@ -334,8 +344,8 @@ enum CinemaCatalogBuilder {
         append("series", FL("剧集", context: "series"), titles.filter { $0.category == .series })
         append("anime", FL("动漫"), titles.filter { $0.category == .anime })
         append("collections", FL("合集"), titles.filter { $0.category == .collection })
-        append("creatorPicks", FL("创作者精选"), titles.filter { $0.entries.contains { $0.creator != nil } })
-        append("vodPicks", FL("点播精选"), titles.filter { $0.entries.contains { $0.vod != nil } })
+        append("creatorPicks", FL("创作者精选"), titles.filter { matches($0, scope: .creatorPicks) })
+        append("vodPicks", FL("点播精选"), titles.filter { matches($0, scope: .vodPicks) })
         append("unwatched", FL("未观看"), titles.filter { title in
             title.lastPlayedAt == nil && !title.entries.contains { progress($0) != nil }
         })

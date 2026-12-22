@@ -849,7 +849,7 @@ struct FlayerRound3LaneTTests {
         coordinator.library.close()
     }
 
-    /// The live row exactly as `71bfd96` built it (no preference, no extra sibling): the reference for Simplified Chinese.
+    /// The live row as originally built before the non-zh-Hans layout changes (no preference, no extra sibling): the reference for Simplified Chinese.
     private struct ReferenceLiveRow71bfd96: View {
         let session: FlayerSession
         var body: some View {

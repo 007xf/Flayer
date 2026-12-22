@@ -32,7 +32,7 @@ struct WebVideoDetailTests {
         let online = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
 
         var openedRequests: [FlayerOpenRequest] = []
         let home = FlayerHomeService(

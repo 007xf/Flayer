@@ -1035,7 +1035,7 @@ struct CinemaServiceIntegrationTests {
         prefs.value.vodEnabled = true
         prefs.value.cinemaEnabled = true
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.cinema.onlineEnrichment = true
         let url = try #require(URL(string: "https://images.invalid/held.png"))
         try rig.store.addManualEntry(.vod(.init(titleKey: "held", title: "晴空物语", isFilm: true, posterURL: url)))

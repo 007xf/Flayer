@@ -5,6 +5,7 @@ enum HomeActionError: Error, Equatable {
     case posterStoreUnavailable
     case unusableImage
     case matchingOff
+    case noticeUnanswered
     case historyOff
     case noPicture
     case saveFailed
@@ -13,7 +14,8 @@ enum HomeActionError: Error, Equatable {
         switch self {
         case .posterStoreUnavailable, .saveFailed: return FL("无法保存这张海报")
         case .unusableImage: return FL("这个文件不是可用的图片（支持 JPEG、PNG 和 WebP，不超过 8 MB）")
-        case .matchingOff: return FL("在线匹配已关闭")
+        case .matchingOff: return TitleDetailText.matchingOff
+        case .noticeUnanswered: return TitleDetailText.noticeUnanswered
         case .historyOff: return FL("记录播放历史已关闭")
         case .noPicture: return FL("无法取得这张海报")
         }
@@ -66,6 +68,7 @@ final class FlayerHomeService {
     /// The 0.7.0 scope migration run for a history switch from off to on (the launch run is part of `migrationTask`).
     private var scopesMigrationTask: Task<Void, Never>?
     private var applying: Task<Void, Never>?
+    private var preferenceGeneration: UInt64 = 0
     private var preferenceTask: Task<Void, Never>?
     private var lastRecordsHistory = true
     /// Running tile-play queue widening task (kept so a new tile play cancels it and tests can await it).
@@ -121,8 +124,9 @@ final class FlayerHomeService {
             }
         )
         self.titleDetail = FlayerTitleDetailService(reader: detailReader, discoverer: detailDiscoverer, store: artworkStore, posters: posters, online: online,
-                                                   allowsMatching: { preferences.value.onlinePosterMatching },
-                                                   recordsHistory: { preferences.value.persistHistory }, isPassive: isPassive,
+                                                   allowsMatching: { preferences.value.allowsOnlinePosterMatching },
+                                                   recordsHistory: { preferences.value.persistHistory },
+                                                   awaitingPosterAnswer: { preferences.showsOnlinePosterNotice }, isPassive: isPassive,
                                                    drives: drives, probeDuration: probeDuration, growthCheck: growthCheck)
         self.opener = opener
         self.queueWidener = queueWidener
@@ -201,7 +205,7 @@ final class FlayerHomeService {
         preferenceTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let store = self?.applyPreferencesReturningStore() else { return }
-                await FlayerObservation.nextChange { _ = store.value.persistHistory; _ = store.value.onlinePosterMatching; _ = store.value.driveFrameReading }
+                await FlayerObservation.nextChange { _ = store.value.persistHistory; _ = store.value.allowsOnlinePosterMatching; _ = store.value.driveFrameReading }
             }
         }
         configurationObserver = NotificationCenter.default.addObserver(forName: OnlinePosterSettingsModel.changedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -217,19 +221,17 @@ final class FlayerHomeService {
         let turnedHistoryOn = recordsHistory && !lastRecordsHistory
         if !recordsHistory && lastRecordsHistory { titleDetail.discardDurationProbes() }
         lastRecordsHistory = recordsHistory
-        let matching = preferences.value.onlinePosterMatching
+        let matching = preferences.value.allowsOnlinePosterMatching
         let frameReading = preferences.value.driveFrameReading
         library.artworkStore?.setFrameWorkEnabled(recordsHistory)
         if !recordsHistory { library.cancelPlaybackMetadataProbes() }
         posters.recordsHistory = recordsHistory
         let active = online?.isolated == false && matching && recordsHistory
-        if posters.onlineActive != active {
-            posters.onlineActive = active
-            if active {
-                posters.onlineConfigurationChanged()
-                titleDetail.onlineConfigurationChanged()
-            }
-        }
+        preferenceGeneration &+= 1
+        let generation = preferenceGeneration
+        // Revocations take effect at once. Publish a grant only once the resolver can
+        // actually serve it: neither Home nor a Cinema tile may remember an unsent request as a miss.
+        if !active { posters.onlineActive = false }
         // 0.7.0 scope migration (decision §3): once at launch (inside `start()`, before Home builds) and once on every switch of
         // the history from off to on. Never while the history is off. A switch before `start()` is covered by the launch run.
         if turnedHistoryOn, started, let artworkStore = library.artworkStore, let token = artworkStore.frameWorkToken {
@@ -249,11 +251,16 @@ final class FlayerHomeService {
         }
         guard let resolver else { return }
         let previous = applying
-        applying = Task { [online] in
+        applying = Task { @MainActor [weak self, online] in
             await previous?.value
             await resolver.setRecordsHistory(recordsHistory)
             await resolver.setDriveFrameReading(frameReading)
             if let online { await resolver.applyOnline(online, switchOn: matching) } else { await resolver.setProviders([]); await resolver.setOnlineEnabled(false) }
+            guard let self, generation == self.preferenceGeneration, active, !self.posters.onlineActive,
+                  self.preferences.value.persistHistory, self.preferences.value.allowsOnlinePosterMatching else { return }
+            self.posters.onlineActive = true
+            self.posters.onlineConfigurationChanged()
+            self.titleDetail.onlineConfigurationChanged()
         }
     }
 
@@ -308,13 +315,13 @@ final class FlayerHomeService {
     }
 
     /// Whether online poster matching is on (the match dialog says it is off and offers the switch when it is not).
-    var onlineMatchingIsOn: Bool { preferences.value.onlinePosterMatching }
+    var onlineMatchingIsOn: Bool { preferences.value.allowsOnlinePosterMatching }
 
     /// The first-time notice is shown until one of its two actions is taken.
     var showsOnlineNotice: Bool { preferences.showsOnlinePosterNotice }
 
     /// 知道了: matching stays on and the notice does not come back.
-    func keepOnlineMatching() { preferences.keepOnlinePosterMatching() }
+    func keepOnlineMatching() { preferences.keepOnlinePosterMatching(); applyPreferences() }
 
     /// 关闭联网匹配: matching goes off at once (no request from now on) and the notice does not come back.
     func turnOffOnlineMatching() {
@@ -325,9 +332,7 @@ final class FlayerHomeService {
     /// The switch the match dialog offers while matching is off. The user decided explicitly, so the first-time notice is not needed.
     /// Returns once the resolver has the switch, so a search made right after finds matching on.
     func turnOnOnlineMatching() async {
-        preferences.value.onlinePosterMatching = true
-        preferences.value.onlinePosterNoticeVersion = FlayerPreferences.currentOnlinePosterNoticeVersion
-        preferences.value.onlinePosterNoticeDismissed = true
+        preferences.keepOnlinePosterMatching()
         applyPreferences()
         await settled()
     }
@@ -338,11 +343,11 @@ final class FlayerHomeService {
     /// the home screen is empty afterwards. Favorites and bookmarks stay.
     @discardableResult
     func clearPlayHistory() -> MediaLibrary.HistoryClearResult {
+        let result = library.clearHistory(translationCacheDirectory: translationCacheDirectory())
+        guard result.didCommit else { return result }
         queueWideningTask?.cancel()
         queueWideningTask = nil
         artworkPlaybackCaptureInvalidator()
-        let result = library.clearHistory(translationCacheDirectory: translationCacheDirectory())
-        guard result.didCommit else { return result }
         classicRecentURLsClearer()
         playlistAutosaveClearer()
         thumbnailCacheClearer()
@@ -556,7 +561,7 @@ final class FlayerHomeService {
     private func mapChoiceError(_ error: Error) -> HomeActionError {
         if let choiceError = error as? ArtworkChoiceError {
             switch choiceError {
-            case .matchingOff: return .matchingOff
+            case .matchingOff: return showsOnlineNotice ? .noticeUnanswered : .matchingOff
             case .historyOff: return .historyOff
             case .noPicture, .unusablePicture: return .noPicture
             case .storeFailed: return .saveFailed

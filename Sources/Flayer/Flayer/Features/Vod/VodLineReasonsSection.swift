@@ -134,7 +134,7 @@ enum VodLineReasonRules {
     static func model(for data: VodDetailData, episode: Int? = nil) -> VodLineReasonsModel? {
         guard let decisions = data.reasons else { return nil }
         return model(decisions, title: data.title, sourceNames: data.reasonSourceNames, episode: episode ?? self.episode(data),
-                     thresholds: data.thresholds, isProbing: data.isProbing, healthIDs: Set(data.sourceHealth.keys))
+                     thresholds: data.thresholds, isProbing: data.isProbing, healthIDs: Set(data.sourceHealth.compactMap { $0.value.successRate == nil ? nil : $0.key }))
     }
 
     @MainActor static func fill(_ data: inout VodDetailData, store: VodStore, episode: Int?) {

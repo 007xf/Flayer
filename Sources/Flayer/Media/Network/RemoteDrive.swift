@@ -277,13 +277,17 @@ public struct RemoteDriveGroup: Hashable, Sendable {
 /// Internal scheduling hooks so post-open sidecar discovery shares the byte cache's per-origin
 /// background permit budget without altering Drive Browser listings or any other caller.
 protocol RemoteDriveSidecarScheduling: Sendable {
-    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing
-    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                         sidecarScope: RemoteCacheHostScheduler.SidecarScope?) async throws -> RemoteDriveSidecarListing
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                          sidecarScope: RemoteCacheHostScheduler.SidecarScope?) async throws -> URL
 }
 
 protocol RemoteDriveProviderSidecarScheduling: Sendable {
-    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing
-    func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                         sidecarScope: RemoteCacheHostScheduler.SidecarScope?) async throws -> RemoteDriveSidecarListing
+    func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?,
+                          sidecarScope: RemoteCacheHostScheduler.SidecarScope?) async throws -> URL
 }
 
 /// Opt-in hook for providers whose media API can reject a token before its locally known expiry.
@@ -456,13 +460,14 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
         try await siblingSidecars(of: source, hostScheduler: nil)
     }
 
-    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> RemoteDriveSidecarListing {
+    func siblingSidecars(of source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                         sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> RemoteDriveSidecarListing {
         guard let provider = owner(of: source.url) else { return RemoteDriveSidecarListing() }
         if let scheduled = provider as? any RemoteDriveProviderSidecarScheduling {
-            return try await scheduled.siblingSidecars(of: source, hostScheduler: hostScheduler)
+            return try await scheduled.siblingSidecars(of: source, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
         }
         if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: source.url) {
-            let permit = try await hostScheduler.acquire(host: host, priority: .background)
+            let permit = try await hostScheduler.acquireSidecar(host: host, scope: sidecarScope)
             defer { permit.release() }
             return try await provider.siblingSidecars(of: source)
         }
@@ -488,15 +493,16 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
         return await provider.resolveIfReady(source)
     }
 
-    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?) async throws -> URL {
+    func downloadSubtitle(_ entry: NetworkShareEntry, for source: MediaSource, hostScheduler: RemoteCacheHostScheduler?,
+                          sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> URL {
         guard entry.kind == .subtitle, let provider = owner(of: source.url), provider.owns(entry.url) else {
             throw URLError(.resourceUnavailable)
         }
         if let scheduled = provider as? any RemoteDriveProviderSidecarScheduling {
-            return try await scheduled.downloadSubtitle(entry, hostScheduler: hostScheduler)
+            return try await scheduled.downloadSubtitle(entry, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
         }
         if let hostScheduler, let host = RemoteCacheHostScheduler.originKey(for: entry.url) {
-            let permit = try await hostScheduler.acquire(host: host, priority: .background)
+            let permit = try await hostScheduler.acquireSidecar(host: host, scope: sidecarScope)
             defer { permit.release() }
             return try await provider.downloadSubtitle(entry)
         }

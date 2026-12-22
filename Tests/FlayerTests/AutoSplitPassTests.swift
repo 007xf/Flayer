@@ -501,7 +501,7 @@ struct AutoSplitPassTests {
         let online = OnlineArtworkService.fake(transport: transport, clock: clock, keys: .fake(saved: OnlineFixtures.key))
         let preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"))
         preferences.value.persistHistory = true
-        preferences.value.onlinePosterMatching = true
+        preferences.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: library, preferences: preferences, online: online,
                                      builder: HomeModelBuilder(fileExists: { _ in true }, acceptsRemote: { _ in false }),
                                      discoverer: TitleDetailFolderDiscoverer(cacheLifetime: 60), isPassive: false)

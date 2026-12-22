@@ -1,6 +1,6 @@
 # ADR-004：渲染与 Classic 是两项独立的有条件替换
 
-**状态：路线图，不是已交付功能或弃用公告。** 在提交 `10fce1f4`，`CFlayerMPV` 链接 OpenGL；`FlayerMPV.c` 建立 mpv 的 OpenGL render context，`Media/MPV/MPVRenderSurface.swift` 以 `CAOpenGLLayer` / CGL 呈现。仓库里的 Metal 特效目录、运行时依赖或着色器文件，均不能证明默认最终输出已用 Metal/libplacebo。
+**状态：路线图，不是已交付功能或弃用公告。** 在 0.7.0 发布后、0.7.1 之前的开发源码树（当时版本号仍为 0.7.0，相关重构于 0.7.1 发布）中，`CFlayerMPV` 链接 OpenGL；`FlayerMPV.c` 建立 mpv 的 OpenGL render context，`Media/MPV/MPVRenderSurface.swift` 以 `CAOpenGLLayer` / CGL 呈现。仓库里的 Metal 特效目录、运行时依赖或着色器文件，均不能证明默认最终输出已用 Metal/libplacebo。
 
 ### 渲染路径
 

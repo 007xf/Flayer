@@ -4985,7 +4985,15 @@
   "加密流，需实际播放确认": "Flux chiffré ; vérifié au démarrage de la lecture",
   "已扫 %@ 目录 · %@ 影片": "%@ dossiers · %@ titres analysés",
   "待播放验证": "À vérifier en lecture",
-  "正在扫描（已查 %@ 目录 · %@ 影片）": "Analyse en cours (%@ dossiers · %@ titres)"
+  "正在扫描（已查 %@ 目录 · %@ 影片）": "Analyse en cours (%@ dossiers · %@ titres)",
+  "播放卡顿": "Lecture bloquée",
+  "尚未确认首次提示，在线匹配还未开始。": "L’association en ligne n’a pas commencé : l’avis initial n’a pas encore été confirmé.",
+  "当前媒体没有可用于搜索字幕的片名。": "Ce média n’a pas de titre permettant de rechercher des sous-titres.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目。": "L’historique de lecture a été effacé. L’index hors ligne n’a pas pu être lu. Les éléments susceptibles d’avoir une copie hors ligne ont été conservés.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目；部分缓存未清除。": "L’historique de lecture a été effacé. L’index hors ligne n’a pas pu être lu. Les éléments susceptibles d’avoir une copie hors ligne ont été conservés. Certains caches n’ont pas été effacés.",
+  "未播放媒体": "Aucun média en cours de lecture",
+  "确认在线匹配海报提示后，才会发送片名。": "Les titres ne sont envoyés qu’après votre accord pour la recherche d’affiches en ligne.",
+  "请先播放一个媒体项目": "Lancez d’abord la lecture d’un média."
  },
  "catalog": {
   "打开文件...": "Ouvrir des fichiers…",

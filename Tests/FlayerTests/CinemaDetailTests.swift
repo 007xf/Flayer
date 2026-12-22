@@ -87,6 +87,9 @@ import Testing
         var prefs = FlayerPreferences()
         prefs.vodEnabled = true; prefs.cinemaEnabled = true
         prefs.cinema.onlineEnrichment = true; prefs.persistHistory = true; prefs.onlinePosterMatching = true
+        #expect(prefs.onlinePosterMatching && !prefs.allowsOnlinePosterMatching)
+        #expect(!CinemaDetailRules.lookupAllowed(prefs))
+        prefs = OnlinePosterConsentFixture.accepting(prefs)
         #expect(CinemaDetailRules.lookupAllowed(prefs))
         var a = prefs; a.cinema.onlineEnrichment = false
         var b = prefs; b.persistHistory = false

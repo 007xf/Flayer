@@ -29,6 +29,9 @@ struct FlayerReleaseVersion: Comparable, Sendable {
     /// The version without build metadata, which never affects precedence.
     var withoutBuildMetadata: String { String(display.split(separator: "+", maxSplits: 1).first ?? "") }
 
+    /// True for corresponding-source archive tags (`v<version>-sources`), which are not app updates.
+    var isSourceArchive: Bool { withoutBuildMetadata.lowercased().hasSuffix("-sources") }
+
     static func == (lhs: Self, rhs: Self) -> Bool { !(lhs < rhs) && !(rhs < lhs) }
 
     static func < (lhs: Self, rhs: Self) -> Bool {
@@ -249,6 +252,7 @@ final class FlayerUpdateChecker {
                 return .couldNotCheck(.rateLimited)
             case 200:
                 let release = try parse(response.data)
+                guard !release.parsedVersion.isSourceArchive else { return .upToDate }
                 return runningVersion < release.parsedVersion ? .newerAvailable(release) : .upToDate
             default: return .couldNotCheck(.repositoryUnavailable)
             }

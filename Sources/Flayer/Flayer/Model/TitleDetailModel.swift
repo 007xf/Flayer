@@ -1578,7 +1578,7 @@ final class TitleDetailModel: ObservableObject {
         if let drive {
             guard drive.allowsOnlineLookup() else { return }
         } else if let home {
-            guard home.preferences.value.onlinePosterMatching else { return }
+            guard home.preferences.value.allowsOnlinePosterMatching else { return }
         } else {
             return
         }
@@ -2087,7 +2087,7 @@ final class TitleDetailModel: ObservableObject {
         filteredCandidates: [TMDBMovieCandidate]
     ) {
         guard fixture == nil, drive == nil, historyOn, let home,
-              home.preferences.value.onlinePosterMatching else { return }
+              home.preferences.value.allowsOnlinePosterMatching else { return }
         let hasCandidates = !filteredCandidates.isEmpty
         let hasSeason0 = !(seasonData[0]?.episodes.isEmpty ?? true)
         guard hasCandidates || hasSeason0 else { return }
@@ -3212,7 +3212,7 @@ final class TitleDetailModel: ObservableObject {
             completedSeasonLoads.insert(0)
             return
         }
-        if !home.preferences.value.onlinePosterMatching || !historyOn {
+        if !home.preferences.value.allowsOnlinePosterMatching || !historyOn {
             completedSeasonLoads.insert(0)
             return
         }

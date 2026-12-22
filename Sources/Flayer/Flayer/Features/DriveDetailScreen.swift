@@ -104,12 +104,12 @@ struct DriveDetailScreen: View {
         var language: String
         var matching: Bool
         var history: Bool
-        var noticeAcknowledged: Bool
+        var awaitingAnswer: Bool
     }
 
     private var loadKey: LoadKey {
-        LoadKey(language: FlayerL10n.current.rawValue, matching: store.value.onlinePosterMatching,
-                history: store.value.persistHistory, noticeAcknowledged: store.value.onlinePosterNoticeAcknowledged)
+        LoadKey(language: FlayerL10n.current.rawValue, matching: store.value.allowsOnlinePosterMatching,
+                history: store.value.persistHistory, awaitingAnswer: store.value.awaitsOnlinePosterAnswer)
     }
 
     var body: some View {

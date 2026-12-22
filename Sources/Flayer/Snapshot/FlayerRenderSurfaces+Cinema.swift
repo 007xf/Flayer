@@ -16,6 +16,12 @@ extension FlayerRenderSurfaces {
             return built
         },
         .init(name: "cinema-shelves", group: "cinema", size: CGSize(width: 1180, height: 3080)) { env in cinemaStage(env, cinemaInput(withCreator: true)) },
+        .init(name: "cinema-shelves-overflow", group: "cinema", size: CGSize(width: 1180, height: 1010)) { env in
+            cinemaStage(env, cinemaOverflowInput(scoped: false))
+        },
+        .init(name: "cinema-wall-shelf-scope", group: "cinema", size: CGSize(width: 1180, height: 900)) { env in
+            cinemaStage(env, cinemaOverflowInput(scoped: true))
+        },
         .init(name: "cinema-shelves-narrow-640", group: "cinema", size: CGSize(width: 640, height: 900)) { env in cinemaStage(env, cinemaInput()) },
         .init(name: "cinema-wall", group: "cinema", size: CGSize(width: 1180, height: 900)) { env in
             var input = cinemaInput(mode: .posterWall, count: 24)
@@ -264,6 +270,26 @@ extension FlayerRenderSurfaces {
         if withCreator { input.shelves.append(CinemaShelf(id: "creatorPicks", title: FL("创作者精选"), titles: [creator], kind: .creatorPicks)) }
         input.displayMode = mode
         input.fullBrowse = fullBrowse
+        return input
+    }
+
+    /// The same synthetic catalog before and after the real Continue Watching shelf jump.
+    private static func cinemaOverflowInput(scoped: Bool) -> CinemaPageInput {
+        var entries: [CinemaEntry] = (0..<60).map { i in
+            let name = "\(cinemaNames[i % cinemaNames.count]) \(i + 1)"
+            let id = "overflow-\(i)"
+            let snapshot = CinemaVODSnapshot(titleKey: id, title: name, isFilm: true)
+            return CinemaEntry(id: id, title: name, isFilm: true, vod: snapshot, addedAt: cinemaNow.addingTimeInterval(Double(i)),
+                               watchProgress: 0.4, lastPlayedAt: cinemaNow.addingTimeInterval(Double(-i)))
+        }
+        entries.append(CinemaEntry(id: "not-in-scope", title: cinemaNames[0], isFilm: true, addedAt: cinemaNow))
+        let snapshot = CinemaCatalogBuilder.build(CinemaCatalogInput(entries: entries))
+        var input = CinemaPageInput(hasLoadedOnce: true, allTitles: snapshot.allTitles, filteredTitles: snapshot.allTitles,
+                                    shelves: snapshot.shelves.filter { $0.kind == .continueWatching || $0.kind == .vodPicks })
+        if scoped, let jump = CinemaPageRules.jump(for: .continueWatching) {
+            input.state = CinemaPageRules.apply(jump, to: input.state).state
+            input.filteredTitles = CinemaCatalogBuilder.filtered(snapshot.allTitles, by: input.state.filter, shelfScope: input.state.shelfScope)
+        }
         return input
     }
 

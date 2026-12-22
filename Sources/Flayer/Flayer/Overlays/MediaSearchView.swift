@@ -32,39 +32,61 @@ enum MediaSearchRules {
     /// Scores a candidate title against `query` using case/width/diacritic folding plus Latin pinyin & initials.
     /// Returns `nil` when any whitespace-separated search term fails to match.
     static func matchScore(query: String, title: String, extraFields: [String] = []) -> Int? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return 0 }
-        let terms = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let terms = terms(for: query)
         guard !terms.isEmpty else { return 0 }
+        return score(terms: terms, keys: Keys(title: title, extras: extraFields))
+    }
 
-        let foldedTitle = FlayerL10n.searchKey(title)
-        let titleLatin = latin(title)
-        let titlePinyin = titleLatin.replacingOccurrences(of: " ", with: "")
-        let titleInitials = titleLatin.split(separator: " ").compactMap(\.first).map(String.init).joined()
-        let extraCombined = extraFields.filter { !$0.isEmpty }.joined(separator: " ")
-        let foldedExtra = extraCombined.isEmpty ? "" : FlayerL10n.searchKey(extraCombined)
-        let extraPinyin = extraCombined.isEmpty ? "" : latin(extraCombined).replacingOccurrences(of: " ", with: "")
+    struct Term {
+        let key: String
+        let lower: String
+    }
 
+    static func terms(for query: String) -> [Term] {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace).map {
+            Term(key: FlayerL10n.searchKey(String($0)), lower: $0.lowercased())
+        }
+    }
+
+    struct Keys: Equatable {
+        let foldedTitle: String
+        let pinyin: String
+        let initials: String
+        let foldedExtras: String
+        let extraPinyin: String
+
+        init(title: String, extras: [String]) {
+            foldedTitle = FlayerL10n.searchKey(title)
+            let latin = MediaSearchRules.latin(title)
+            pinyin = latin.replacingOccurrences(of: " ", with: "")
+            initials = latin.split(separator: " ").compactMap(\.first).map(String.init).joined()
+            let extra = extras.filter { !$0.isEmpty }.joined(separator: " ")
+            foldedExtras = extra.isEmpty ? "" : FlayerL10n.searchKey(extra)
+            extraPinyin = extra.isEmpty ? "" : MediaSearchRules.latin(extra).replacingOccurrences(of: " ", with: "")
+        }
+    }
+
+    static func score(terms: [Term], keys: Keys) -> Int? {
         var score = 0
         for term in terms {
-            let key = FlayerL10n.searchKey(term)
-            let lower = term.lowercased()
-            if foldedTitle.hasPrefix(key) {
-                score += 30
-            } else if foldedTitle.contains(key) {
-                score += 20
-            } else if titleInitials.hasPrefix(lower) || titlePinyin.hasPrefix(lower) {
-                score += 15
-            } else if titlePinyin.contains(lower) || titleInitials.contains(lower) {
-                score += 12
-            } else if (!foldedExtra.isEmpty && foldedExtra.contains(key))
-                        || (!extraPinyin.isEmpty && extraPinyin.contains(lower)) {
-                score += 5
-            } else {
-                return nil
-            }
+            if keys.foldedTitle.hasPrefix(term.key) { score += 30 }
+            else if keys.foldedTitle.contains(term.key) { score += 20 }
+            else if keys.initials.hasPrefix(term.lower) || keys.pinyin.hasPrefix(term.lower) { score += 15 }
+            else if keys.pinyin.contains(term.lower) || keys.initials.contains(term.lower) { score += 12 }
+            else if (!keys.foldedExtras.isEmpty && keys.foldedExtras.contains(term.key)) ||
+                    (!keys.extraPinyin.isEmpty && keys.extraPinyin.contains(term.lower)) { score += 5 }
+            else { return nil }
         }
         return score
+    }
+
+    /// A cancelled search retains its last text but its idle, empty results no longer answer it.
+    static func searched(query: String, lastSubmitted: String, phase: VodStore.SearchPhase, resultsEmpty: Bool) -> Bool {
+        query == lastSubmitted && !(phase == .idle && resultsEmpty)
+    }
+
+    static func firstRowIndices(_ ids: [String]) -> [String: Int] {
+        Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// Decides what pressing Return does in Media Mode:
@@ -77,7 +99,9 @@ enum MediaSearchRules {
         navigated: Bool,
         hasSelection: Bool,
         vodCanSearch: Bool,
-        lastOnlineQuery: String
+        lastOnlineQuery: String,
+        onlinePhase: VodStore.SearchPhase = .loaded,
+        onlineResultsEmpty: Bool = true
     ) -> ReturnAction {
         switch query {
         case .command:
@@ -85,7 +109,7 @@ enum MediaSearchRules {
         case .empty:
             return hasSelection ? .activateSelected : .none
         case .media(let text):
-            if !navigated, vodCanSearch, lastOnlineQuery != text {
+            if !navigated, vodCanSearch, !searched(query: text, lastSubmitted: lastOnlineQuery, phase: onlinePhase, resultsEmpty: onlineResultsEmpty) {
                 return .searchOnline(text)
             }
             return hasSelection ? .activateSelected : .none
@@ -112,7 +136,8 @@ enum MediaSearchRules {
     }
 }
 
-private final class MediaSearchState: ObservableObject {
+@MainActor private final class MediaSearchState: ObservableObject {
+    let localIndex = MediaSearchIndex()
     @Published var query = ""
     @Published var selection = 0
     @Published var navigated = false
@@ -163,6 +188,8 @@ struct MediaSearchView: View {
         var vodLoadedEmpty = false
         var vodCanSearch = false
         var vodLastQuery = ""
+        var vodPhase: VodStore.SearchPhase = .idle
+        var vodResultsEmpty = true
 
         var allRows: [MediaRow] { cinema + library + vod }
         var titleCount: Int {
@@ -211,7 +238,8 @@ struct MediaSearchView: View {
 
     private func vodNeedsSearch(parsed: MediaSearchQuery, sections: MediaSections) -> Bool {
         guard case .media(let text) = parsed else { return false }
-        return sections.vodCanSearch && sections.vodLastQuery != text
+        return sections.vodCanSearch && !MediaSearchRules.searched(query: text, lastSubmitted: sections.vodLastQuery,
+                                                                 phase: sections.vodPhase, resultsEmpty: sections.vodResultsEmpty)
     }
 
     // MARK: - Search row
@@ -279,7 +307,7 @@ struct MediaSearchView: View {
                         .font(.flayerGlyph(FlayerGlyph.sm, weight: .regular))
                         .foregroundStyle(FlayerPalette.textTertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(FlayerPlainButtonStyle(focusShape: .circle)).focusEffectDisabled()
                 .help(FL("清空搜索"))
                 .accessibilityLabel(FL("清空搜索"))
             }
@@ -318,39 +346,14 @@ struct MediaSearchView: View {
             return result
 
         case .media(let query):
-            if !cinemaTitles.isEmpty {
-                let scored: [(title: CinemaTitle, score: Int)] = cinemaTitles.compactMap { title in
-                    var extra = title.genres.map(\.rawValue) + title.tags + title.badges
-                    if let year = title.year { extra.append(String(year)) }
-                    extra.append(MediaSearchRules.cinemaCategoryLabel(title.customCategory ?? title.category))
-                    guard let score = MediaSearchRules.matchScore(query: query, title: title.title, extraFields: extra) else { return nil }
-                    return (title, score)
-                }
-                .sorted { lhs, rhs in
-                    if lhs.score != rhs.score { return lhs.score > rhs.score }
-                    return (lhs.title.lastPlayedAt ?? lhs.title.addedAt) > (rhs.title.lastPlayedAt ?? rhs.title.addedAt)
-                }
-                result.cinema = scored.prefix(MediaSearchRules.maxPerSection).map {
-                    MediaRow(id: "cinema:\($0.title.id)", kind: .cinema($0.title))
-                }
+            let ranked = state.localIndex.results(for: query, cinema: cinemaTitles, home: homeTitles, language: FlayerL10n.current)
+            result.cinema = ranked.cinema.map {
+                let title = cinemaTitles[$0]
+                return MediaRow(id: "cinema:\(title.id)", kind: .cinema(title))
             }
-
-            if !homeTitles.isEmpty {
-                let scored: [(title: HomeTitle, score: Int)] = homeTitles.compactMap { title in
-                    var extra = [title.captionText]
-                    if let year = title.year { extra.append(String(year)) }
-                    if let col = title.collectionName { extra.append(col) }
-                    extra.append(contentsOf: title.memberFilms.map(\.title.displayTitle))
-                    guard let score = MediaSearchRules.matchScore(query: query, title: title.displayTitle, extraFields: extra) else { return nil }
-                    return (title, score)
-                }
-                .sorted { lhs, rhs in
-                    if lhs.score != rhs.score { return lhs.score > rhs.score }
-                    return lhs.title.lastPlayed > rhs.title.lastPlayed
-                }
-                result.library = scored.prefix(MediaSearchRules.maxPerSection).map {
-                    MediaRow(id: "home:\($0.title.key)", kind: .home($0.title))
-                }
+            result.library = ranked.home.map {
+                let title = homeTitles[$0]
+                return MediaRow(id: "home:\(title.key)", kind: .home(title))
             }
 
             if vodEnabled {
@@ -358,9 +361,12 @@ struct MediaSearchView: View {
                 let enabledCount = store.enabledSources.count
                 result.vodCanSearch = enabledCount > 0
                 result.vodLastQuery = store.lastSubmittedQuery
+                result.vodPhase = store.searchPhase
+                result.vodResultsEmpty = store.results.isEmpty
                 if enabledCount == 0 {
                     result.vod = [MediaRow(id: "vod:sources", kind: .openVodSources)]
-                } else if store.lastSubmittedQuery == query {
+                } else if MediaSearchRules.searched(query: query, lastSubmitted: result.vodLastQuery,
+                                                   phase: result.vodPhase, resultsEmpty: result.vodResultsEmpty) {
                     result.vodSearching = store.searchPhase == .searching
                     result.vodSearchingCount = store.searchingSourceCount
                     let hits = Array(store.results.prefix(MediaSearchRules.maxPerSection))
@@ -385,7 +391,7 @@ struct MediaSearchView: View {
 
     private func mediaResultList(parsed: MediaSearchQuery, sections: MediaSections) -> some View {
         let allRows = sections.allRows
-        let indexByID = Dictionary(uniqueKeysWithValues: allRows.enumerated().map { ($0.element.id, $0.offset) })
+        let indexByID = MediaSearchRules.firstRowIndices(allRows.map(\.id))
         return ScrollViewReader { proxy in
             FlayerScrollView {
                 VStack(alignment: .leading, spacing: FlayerSpace.sm) {
@@ -623,7 +629,7 @@ struct MediaSearchView: View {
                     }
                     .foregroundStyle(FlayerPalette.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
                 .help(FL("切换到命令面板"))
             }
         }
@@ -661,7 +667,8 @@ struct MediaSearchView: View {
             navigated: state.navigated,
             hasSelection: allRows.indices.contains(state.selection),
             vodCanSearch: sections.vodCanSearch,
-            lastOnlineQuery: sections.vodLastQuery
+            lastOnlineQuery: sections.vodLastQuery,
+            onlinePhase: sections.vodPhase, onlineResultsEmpty: sections.vodResultsEmpty
         )
         switch action {
         case .searchOnline(let text):

@@ -43,6 +43,10 @@ extension FlayerPreferencesStore {
         var imported = try JSONDecoder().decode(FlayerPreferences.self, from: merged)
         // A file can switch VOD off, but cannot stand in for local opt-in.
         if !value.vodEnabled { imported.vodEnabled = false }
+        imported.cinema.autoRefreshOnOpen = value.cinema.autoRefreshOnOpen
+        imported.onlinePosterMatching = value.onlinePosterMatching && imported.onlinePosterMatching
+        imported.appUpdateWeeklyCheck = value.appUpdateWeeklyCheck && imported.appUpdateWeeklyCheck
+        imported.cinema.onlineEnrichment = value.cinema.onlineEnrichment && imported.cinema.onlineEnrichment
         imported.audio.outputDeviceUID = value.audio.outputDeviceUID
         replace(with: imported)
     }

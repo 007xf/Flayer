@@ -821,7 +821,7 @@ struct MediaTitleParserTests {
         #expect(withEpisodeWord.title == "Show" && withEpisodeWord.season == 0 && withEpisodeWord.fractionalEpisode == "2.4" && withEpisodeWord.kind == .special)
     }
 
-    /// Pins parser output for standard "good" layouts and plain local folders against 0.6.1 (`1169f64`) expectations (D1 constraint, S8).
+    /// Pins parser output for standard "good" layouts and plain local folders against 0.6.1 expectations (D1 constraint, S8).
     @Test func goodLayoutRegressionPinBeforeContextChanges() {
         struct Case {
             let path: String
@@ -839,7 +839,7 @@ struct MediaTitleParserTests {
             Case(path: "/Volumes/Media/TV/Show/Season 1/01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
             Case(path: "Show/Season 1/01.mkv", title: "Show", year: nil, season: 1, episode: 1, kind: .episode, key: "show"),
             Case(path: "Show (2011)/Show - 01.mkv", title: "Show", year: 2011, season: nil, episode: 1, kind: .episode, key: "show|2011"),
-            // D1.3 + D1.5: opaque `01.mkv` inside a dated titled folder takes the folder title (`1169f64` produced `"01"`).
+            // D1.3 + D1.5: opaque `01.mkv` inside a dated titled folder takes the folder title (Flayer 0.6.1 produced `"01"`).
             Case(path: "Show (2011)/01.mkv", title: "Show", year: 2011, season: nil, episode: nil, kind: .movie, key: "show|2011"),
             Case(path: "Show/Specials/01.mkv", title: "Show", year: nil, season: 0, episode: 1, kind: .special, key: "show"),
             Case(path: "Show/Specials/Show S00E01.mkv", title: "Show", year: nil, season: 0, episode: 1, kind: .special, key: "show"),
@@ -875,7 +875,7 @@ struct MediaTitleParserTests {
         #expect(SeriesFilmRules.isGenericContainerFolderName("Show"))
         #expect(SeriesFilmRules.candidateSeasonParentRoot(forEpisodeURL: URL(fileURLWithPath: "/private/fixture/Show/Season 1/Show S01E01.mkv")) == nil)
 
-        // S1: audio files keep the exact 0.6.1 (1169f64) output (bare episode + two-level parent logic; no 0.6.2 folder titling).
+        // S1: audio files keep the exact 0.6.1 output (bare episode + two-level parent logic; no 0.6.2 folder titling).
         for ext in ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus"] {
             let inSeason = MediaTitleParser.parse(path: "Show/Season 1/01.\(ext)", maxYear: 2027)
             #expect(inSeason.title == "Show" && inSeason.year == nil && inSeason.season == 1 && inSeason.episode == 1 && inSeason.kind == .episode && inSeason.titleKey == "show",
@@ -907,7 +907,7 @@ struct MediaTitleParserTests {
         }
     }
 
-    /// N4: audio files route through a verbatim copy of the `1169f64` leaf & context parser so even bracketed
+    /// N4: audio files route through a verbatim copy of the Flayer 0.6.1 leaf & context parser so even bracketed
     /// track names and unit-subfolder tracks match 0.6.1 byte for byte.
     @Test func audioFilesKeepExact061OutputByteForByte() {
         // Leading numeric bracket inside non-season folder (`专辑/【01】【晨雾小调】.mp3`): 0.6.1 ignores `[01]` as

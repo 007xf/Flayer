@@ -15,8 +15,9 @@ public final class MediaLibrary: ObservableObject {
     /// promise that asynchronous, best-effort thumbnail/remote cache retirement has finished.
     public enum HistoryClearResult: Equatable, Sendable {
         case databaseUnavailable, transactionFailed, committed, partial(cacheFailures: [String])
+        case offlineIndexUnreadable(cacheFailures: [String])
         public var didCommit: Bool {
-            switch self { case .committed, .partial: return true; default: return false }
+            switch self { case .committed, .partial, .offlineIndexUnreadable: return true; default: return false }
         }
     }
     public enum ScanOutcome: Equatable, Sendable { case completed, cancelled, failed }
@@ -979,14 +980,23 @@ public final class MediaLibrary: ObservableObject {
             lastError = "Library database unavailable"
             return .databaseUnavailable
         }
-        historyRevision &+= 1
-        cancelPlaybackMetadataProbes()
+        let copies = try? OfflineEpisodeDisk.storedIdentities(beside: databaseURL)
         do {
-            let copies = try OfflineEpisodeDisk.storedIdentities(beside: databaseURL)
             try database.transaction {
-                let rows = try offlineRows(for: copies + offlineTransfers.values.flatMap { $0 })
+                let rows = try offlineRows(for: (copies ?? []) + offlineTransfers.values.flatMap { $0 })
+                var retainedIDs = Set(rows.keys.map(\.mediaID))
+                if copies == nil {
+                    // We cannot check the store's locators. Keep only rows eligible to be personal-file originals.
+                    for row in try database.query("SELECT id,path FROM media WHERE id > 0 AND (path LIKE 'https://%' OR path LIKE 'http://%')") {
+                        guard let id = row["id"]?.intValue, let path = row["path"]?.stringValue,
+                              let url = URL(string: path), !url.hasDirectoryPath,
+                              OfflinePersonalFileSource.clean(url), !WebDAVClient.hasEncodedSeparatorOrDot(url),
+                              OfflinePersonalFileSource.mediaExtensions.contains(url.pathExtension.lowercased()) else { continue }
+                        retainedIDs.insert(id)
+                    }
+                }
                 // Only database Int64 primary keys enter the predicate, never paths or catalog text.
-                let ids = Set(rows.keys.map(\.mediaID)).map { String($0) }.joined(separator: ",")
+                let ids = retainedIDs.map { String($0) }.joined(separator: ",")
                 let keep = Self.retainedWithoutPlayback + (ids.isEmpty ? "" : " OR media.id IN (\(ids))")
                 try database.run("DELETE FROM history")
                 try SeriesTrackStore.clear(database)
@@ -1020,6 +1030,9 @@ public final class MediaLibrary: ObservableObject {
             lastError = error.localizedDescription
             return .transactionFailed
         }
+        // This actor does not suspend across the transaction; fence probes only once it commits.
+        historyRevision &+= 1
+        cancelPlaybackMetadataProbes()
         var failures: [String] = []
         func clear(_ label: String, _ work: () throws -> Void) {
             do { try work() } catch { failures.append(label) }
@@ -1060,6 +1073,7 @@ public final class MediaLibrary: ObservableObject {
         items = recentItems   // the default list is the recent list: no stale rows after a clear
         notifyWatchStateChanged()
         lastError = failures.isEmpty ? nil : "Cache cleanup incomplete: " + failures.joined(separator: ", ")
+        if copies == nil { return .offlineIndexUnreadable(cacheFailures: failures) }
         return failures.isEmpty ? .committed : .partial(cacheFailures: failures)
     }
 

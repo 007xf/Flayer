@@ -617,6 +617,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     /// flushes can check live policy without retaining `self` (F4).
     private let persistHistoryFlag: OSAllocatedUnfairLock<Bool>
     private let meteredMonitor: any DriveMeteredPathMonitoring
+    private let allowAutomaticQuarkFSRemoteSampling: Bool
     private let remoteReader: SizedRemoteFrameReader
     private let customCachedBytesReader: CachedBytesFrameReader?
     private let cachedBytesSampler: CachedBytesSampler
@@ -649,6 +650,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
          policyBox: DriveLivePolicyBox? = nil,
          driveCoordinator: RemoteDrivePictureCoordinator? = nil,
          meteredMonitor: any DriveMeteredPathMonitoring = SystemDriveMeteredPathMonitor(),
+         allowAutomaticQuarkFSRemoteSampling: Bool = false,
          remoteReader: RemoteFrameReader? = nil,
          sizedRemoteReader: SizedRemoteFrameReader? = nil,
          cachedBytesReader: CachedBytesFrameReader? = nil,
@@ -680,6 +682,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         self.driveCoordinator = driveCoordinator ?? RemoteDrivePictureCoordinator(clock: clock, sleep: sleep)
         self.persistHistoryFlag = OSAllocatedUnfairLock(initialState: initialPolicy.persistHistory)
         self.meteredMonitor = meteredMonitor
+        self.allowAutomaticQuarkFSRemoteSampling = allowAutomaticQuarkFSRemoteSampling
         self.tools = tools
         if let sizedRemoteReader {
             self.remoteReader = sizedRemoteReader
@@ -1780,6 +1783,16 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                                               epoch: UInt64, releasePreStage: Bool) async {
         if shouldAbortBeforeFrameRead(entryKey: entryKey, epoch: epoch) {
             dropStage(entryKey: entryKey, epoch: epoch, releasePreStage: releasePreStage)
+            return
+        }
+
+        // QuarkFS browsing may use artwork and bytes already cached, but opening the video just
+        // for a tile competes with playback. Do not queue a read or remember the placeholder:
+        // a later visit may find artwork or coverage that wasn't available on this visit.
+        if request.identity.source.driveID == "quarkfs" && !allowAutomaticQuarkFSRemoteSampling {
+            let enabled = lock.withLock { state.policy.readsFrames(from: request.identity.source) }
+            finishStage(entryKey: entryKey, result: .generated(enabled ? .notRead : .frameReadingOff),
+                        storeInMemory: false, epoch: epoch, releasePreStage: releasePreStage)
             return
         }
 

@@ -174,7 +174,7 @@ final class CinemaArtworkService {
         guard !isPassive, posters.observedRecordsHistory, allowsOnlineEnrichment() else { return false }
         // A refreshed URL may differ from the curated snapshot. Never infer permission
         // from URL equality: direct VOD requests always require their owner to be enabled.
-        let vod = title.map { homeKeys[$0.id] == nil && $0.entries.contains { $0.vod != nil } } ?? false
+        let vod = title.map { homeKey(for: $0) == nil && $0.entries.contains { $0.vod != nil } } ?? false
         return ownerAllowsLookup(vod, startingRequest)
     }
 
@@ -259,6 +259,40 @@ final class CinemaArtworkService {
             exposure: HomeBackdrop.artExposure(forGain: graded.gain),
             source: url.isFileURL ? .user : .online
         )
+    }
+
+    /// A displayed wall, hero or detail keeps its subscription until the view leaves. A denied
+    /// single read can finish without an image; that is not a terminal outcome for a mounted title.
+    /// Updates at an explicit pixel width remain finite reads with the existing semantics.
+    func updates(for title: CinemaTitle, includeBackdrop: Bool) -> AsyncStream<HomeArt> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let observation = Task { @MainActor [weak self] in
+                guard let self else { continuation.finish(); return }
+                var lastPermission: Bool?
+                var reader: Task<Void, Never>?
+                defer { reader?.cancel(); continuation.finish() }
+                while !Task.isCancelled {
+                    let allowed = self.allowsLookup(for: title)
+                    if allowed != lastPermission {
+                        let initial = lastPermission == nil
+                        lastPermission = allowed
+                        reader?.cancel()
+                        // A revocation must not replace an already displayed poster or launch a request.
+                        if initial || allowed {
+                            let frames = self.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth, includeBackdrop: includeBackdrop)
+                            reader = Task { @MainActor in
+                                for await frame in frames {
+                                    guard !Task.isCancelled, self.allowsLookup(for: title) == allowed else { break }
+                                    continuation.yield(frame)
+                                }
+                            }
+                        }
+                    }
+                    await FlayerObservation.nextChange { _ = self.allowsLookup(for: title) }
+                }
+            }
+            continuation.onTermination = { _ in observation.cancel() }
+        }
     }
 
     /// Streams artwork updates (and optional graded `HomeBackdrop` for the Netflix/Apple TV hero wash)

@@ -625,7 +625,7 @@ struct BackendRequestsCinemaLibraryTests {
         let title = CinemaTitle(id: "test", title: vod.title, category: .movie, entries: [.vod(vod)], posterURL: url)
         art.register(title)
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.cinema.onlineEnrichment = true
         prefs.value.vodEnabled = false
         #expect(service.onlineLookupState(for: title.id) == .disabled)
@@ -661,7 +661,7 @@ struct BackendRequestsCinemaLibraryTests {
         let prefs = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"),
                                            mediaServerTokens: MemoryMediaServerTokenStore())
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.cinema.onlineEnrichment = true
         prefs.value.vodEnabled = true
         let owner = FlayerPreferencesStore(fileURL: root.appendingPathComponent("vod.json"),
@@ -819,7 +819,7 @@ struct BackendRequestsCinemaLibraryTests {
         let prefs = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"),
                                            mediaServerTokens: MemoryMediaServerTokenStore())
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.cinema.onlineEnrichment = true
         prefs.value.vodEnabled = true
         let vod = VodStore(preferences: { prefs }, library: library, automaticSourceMaintenance: false)
@@ -943,7 +943,7 @@ struct BackendRequestsCinemaLibraryTests {
         let prefs = FlayerPreferencesStore(fileURL: root.appendingPathComponent("prefs.json"),
                                            mediaServerTokens: MemoryMediaServerTokenStore())
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        OnlinePosterConsentFixture.accept(prefs)
         prefs.value.cinema.onlineEnrichment = true
         // Creator lookup state must not depend on the VOD master switch.
         prefs.value.vodEnabled = false

@@ -179,6 +179,10 @@ Projects consulted as references for behaviour, interface or protocols. Flayer's
 - **DLX / DeepLX** - OwO Network - <https://github.com/OwO-Network/DLX> - MIT - the JSON API shape of the user-supplied translation endpoint.
 - **Dandanplay Open API documentation** - the dandanplay service - <https://doc.dandanplay.com/open/> - match, search and comment requests, the signature scheme.
 - **OpenSubtitles API documentation** - OpenSubtitles - <https://opensubtitles.tawk.help/article/getting-started> - REST search and download.
+- **LibreTV** - LibreSpark - <https://github.com/LibreSpark/LibreTV> - AGPL-3.0-or-later - behaviour of multi-source MacCMS search and title aggregation, source health and cooldown, TVBox/source-list subscription format, HLS playback/ad-filtering/skip-point behaviour, and discovery charts (consulted as a reference only; no code, artwork or wording taken).
+- **LunaTV (MoonTV)** - MoonTechLab (MoonTV & Contributors) - <https://github.com/MoonTechLab/LunaTV> - CC BY-NC-SA 4.0 - multi-source VOD search aggregation, title-detail presentation, and HLS ad-skipping ideas (consulted as a reference only; no code, artwork or wording taken).
+- **zyfun** - Hiram-Wong - <https://github.com/Hiram-Wong/zyfun> - AGPL-3.0 - desktop VOD source management, MacCMS and TVBox configuration compatibility, multi-source search, and boss-key interaction ideas (consulted as a reference only; no code, artwork or wording taken).
+- **Peach** - The Peach contributors (peach-mitao) - <https://github.com/peach-mitao/peach> - AGPL-3.0-or-later - local-first media library and Private Cinema curation, creator follows and update feeds, and NFO/metadata handling ideas (consulted as a reference only; no code, artwork or wording taken).
 
 ## Services and protocols
 

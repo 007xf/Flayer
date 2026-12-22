@@ -17,6 +17,13 @@ struct RemoteCacheDescriptor: Sendable {
     var isManifest = false
     /// The original media extension, without a dot, for a delivery URL with an opaque path.
     var fileExtension: String? = nil
+    /// Set only by drive resolution, never by inspecting a URL or a header.
+    var isQuarkFSDrive = false
+    var transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope? = nil
+
+    var isExclusivePlayer: Bool {
+        options.priority == .player && !options.cacheOnly && (isQuarkFSDrive || upstream.authorize?.quarkFSReadScope != nil)
+    }
 }
 
 struct RemoteCacheProgress: Sendable, Equatable {
@@ -87,6 +94,7 @@ actor RemoteCacheProxy {
 
     deinit {
         server.unregisterOnDeinit(Array(registrations.keys))
+        for entry in registrations.values where entry.descriptor.isExclusivePlayer { transport.unregisterPlayer(entry.id) }
         for group in observers.values {
             for continuation in group.continuations.values { continuation.finish() }
         }
@@ -131,6 +139,11 @@ actor RemoteCacheProxy {
         }
         guard let url else { return nil }
         registrations[url] = entry
+        if descriptor.isExclusivePlayer {
+            // Hold the origin between HTTP reads, including while paused on already-buffered data.
+            transport.registerPlayer(entry.id, at: upstream, exclusive: true)
+            await fetcher.useQuarkFSPlaybackPacing()
+        }
         if Task.isCancelled {
             await unregister(url)
             return nil
@@ -142,6 +155,7 @@ actor RemoteCacheProxy {
         guard let registration = registrations[url], retiring.insert(url).inserted else { return }
         await server.unregister(url)
         await registration.fetcher.unregister(registration.id)
+        if registration.descriptor.isExclusivePlayer { transport.unregisterPlayer(registration.id) }
         registrations[url] = nil
         retiring.remove(url)
         discardUnusedFetcher(registration.descriptor.identity.key)
@@ -151,6 +165,13 @@ actor RemoteCacheProxy {
 
     /// Returns the exact fetcher serving an active loopback registration URL, if still registered.
     func fetcher(for url: URL) -> RemoteRangeFetcher? { registrations[url]?.fetcher }
+
+    func transcriptionScope(for url: URL) -> RemoteCacheHostScheduler.TranscriptionScope? {
+        guard let entry = registrations[url], !retiring.contains(url), entry.descriptor.isExclusivePlayer,
+              let scheduler = transport.hostScheduler,
+              let origin = RemoteCacheHostScheduler.originKey(for: entry.descriptor.upstream.url) else { return nil }
+        return .init(scheduler: scheduler, origin: origin, parentReader: entry.id)
+    }
 
     func bodyEndedEarly(for url: URL) async -> Bool {
         guard let registration = registrations[url] else { return false }
@@ -268,12 +289,14 @@ actor RemoteCacheProxy {
     }
 
     private static func begin(_ entry: Registration, priority: RemoteCachePriority,
-                              acknowledgeDelivery: Bool = false) async -> UUID {
+                              acknowledgeDelivery: Bool = false,
+                              transcriptionScope: RemoteCacheHostScheduler.TranscriptionScope? = nil) async -> UUID {
         let descriptor = entry.descriptor
         return await entry.fetcher.beginReader(upstream: descriptor.upstream, refresh: descriptor.refresh,
             priority: priority, persistent: descriptor.options.persistent, cacheOnly: descriptor.options.cacheOnly,
             contentTypeHint: descriptor.contentType, acknowledgeDelivery: acknowledgeDelivery,
-            registrationID: entry.id)
+            registrationID: entry.id, exclusivePlayer: descriptor.isExclusivePlayer,
+            transcriptionScope: !descriptor.options.cacheOnly && priority == .background ? transcriptionScope : nil)
     }
 
     private static func serve(_ request: RemoteCacheHTTPServer.Request, on connection: NWConnection,
@@ -295,7 +318,8 @@ actor RemoteCacheProxy {
         }
 
         let fetcher = entry.fetcher
-        let reader = await begin(entry, priority: entry.descriptor.options.priority, acknowledgeDelivery: true)
+        let reader = await begin(entry, priority: entry.descriptor.options.priority, acknowledgeDelivery: true,
+                                 transcriptionScope: entry.descriptor.transcriptionScope)
         // Publish only the newest observation, asynchronously, never in the byte delivery critical path.
         let pulses = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         var sampler: Task<Void, Never>?

@@ -5,7 +5,7 @@ others, and which libraries and programs a packaged Flayer application contains.
 every release built from it. The exact versions of the components inside a given release are recorded in that release's
 dependency manifest (`Contents/Resources/01 Dependency manifest.json` inside the application) and in its release notes;
 the lists below name components and licences, not versions. The released application needs macOS 15.0 or later on Apple
-Silicon (it was run and tested on macOS 27.2 only; see [docs/BUILD.md](docs/BUILD.md)).
+Silicon (it was run and tested on macOS 27.3 only; see [docs/BUILD.md](docs/BUILD.md)).
 
 Acknowledgements of the people and projects Flayer owes its existence to are in [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
 Where the source code of a binary release can be obtained is in [docs/SOURCES.md](docs/SOURCES.md).

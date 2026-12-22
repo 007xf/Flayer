@@ -229,7 +229,10 @@ enum VodFeatureSettingsRules {
     }
 
     static func enrichmentWarning(_ p: FlayerPreferences) -> String? {
-        p.persistHistory && p.onlinePosterMatching ? nil : FL("需要同时开启“通用”设置里的“记录播放历史与媒体库”和“在线匹配海报”，这一项才会生效。")
+        if p.persistHistory && p.onlinePosterMatching && !p.allowsOnlinePosterMatching {
+            return FL("确认在线匹配海报提示后，才会发送片名。")
+        }
+        return p.persistHistory && p.allowsOnlinePosterMatching ? nil : FL("需要同时开启“通用”设置里的“记录播放历史与媒体库”和“在线匹配海报”，这一项才会生效。")
     }
 
     static func offlineText(_ summary: (usedBytes: Int, episodeCount: Int)?) -> String? {
@@ -259,7 +262,8 @@ enum VodSettingsHelpTexts {
     }
 
     static func cinemaOnlineArtworkNote(_ p: FlayerPreferences) -> String? {
-        p.allowsLocal(.cinema) && p.cinema.onlineEnrichment ? FL("影院在线补全时，也会把来源里影片清理后的片名发送给“在线匹配海报”所列的服务，不发送路径或未处理的文件名。") : nil
+        guard p.allowsLocal(.cinema), p.cinema.onlineEnrichment else { return nil }
+        return FL("影院在线补全时，也会把来源里影片清理后的片名发送给“在线匹配海报”所列的服务，不发送路径或未处理的文件名。")
     }
 }
 

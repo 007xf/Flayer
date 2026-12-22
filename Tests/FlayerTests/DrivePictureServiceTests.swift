@@ -585,6 +585,7 @@ struct DrivePictureServiceTests {
         let source = remoteRequest(driveID: "quarkfs", name: "same.mkv")
         let calls = OSAllocatedUnfairLock(initialState: UInt8(0))
         let service = LiveDrivePictureService(lookup: nil, frameCache: fc, meteredMonitor: StaticDriveMeteredPathMonitor(),
+            allowAutomaticQuarkFSRemoteSampling: true,
             remoteReader: { _, _, _ in
                 let n = calls.withLock { value in value += 1; return value }
                 if n == 1 {
@@ -3227,6 +3228,7 @@ struct DrivePictureServiceTests {
         let service = LiveDrivePictureService(
             lookup: nil, frameCache: frameCache, remoteCache: nil, hostScheduler: nil,
             meteredMonitor: StaticDriveMeteredPathMonitor(),
+            allowAutomaticQuarkFSRemoteSampling: true,
             remoteReader: { _, _, _ in
                 let attempt: Int = stateLock.withLock { attempts += 1; return attempts }
                 if attempt == 1 {

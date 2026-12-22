@@ -76,6 +76,7 @@ struct FlayerPreferences: Codable, Equatable {
     /// Version of the online poster matching notice the user answered (0 = never, or legacy v1 only).
     var onlinePosterNoticeVersion = 0
     var onlinePosterNoticeAcknowledged: Bool { onlinePosterNoticeVersion >= Self.currentOnlinePosterNoticeVersion }
+    var allowsOnlinePosterMatching: Bool { onlinePosterMatching && onlinePosterNoticeAcknowledged }
     /// Flayer's own launch/activation update check, independent of the helper checker.
     var appUpdateWeeklyCheck = true
     var appUpdateLastCheck: Date?
@@ -153,6 +154,7 @@ struct FlayerPreferences: Codable, Equatable {
     var vodSources: [VodSource] = []
     var vodSupply = VodSupplyState()
     var vodFeatures = VodFeatureSelection()
+    var vodFeaturesDeclined: VodFeatureSelection?
     var vodSourcePolicies = VodNetworkPolicyTable()
     var vodBossShortcut: VodBossShortcut?
     var vodPanSouEndpoint: VodPanSouEndpoint?
@@ -311,6 +313,7 @@ struct FlayerPreferences: Codable, Equatable {
         episodePatternsEnabled = v(.episodePatternsEnabled, defaults.episodePatternsEnabled)
         vodSupply = v(.vodSupply, defaults.vodSupply)
         vodFeatures = v(.vodFeatures, defaults.vodFeatures)
+        vodFeaturesDeclined = v(.vodFeaturesDeclined, VodFeatureSelection()).nonempty
         if c.contains(.vodSourcePolicies) {
             vodSourcePolicies = (try? c.decode(VodNetworkPolicyTable.self, forKey: .vodSourcePolicies)) ?? .unreadable
         }
@@ -399,9 +402,9 @@ struct FlayerPreferences: Codable, Equatable {
             "httpProxy", "iccProfilePath", "smbShares", "webDAVServers", "mediaServers", "mediaServerDeviceID",
             "offlineWebDAVGrants",
             "driveFrameReading", "handoffLocalWatchFolder", "handoffCloudWatchFolder", "handoffApplicationBundleID",
-            "handoffSkipConfirmation", "vodSources", "vodSupply", "vodFeatures", "vodSourcePolicies", "vodBossShortcut", "vodPanSouEndpoint",
+            "handoffSkipConfirmation", "vodSources", "vodSupply", "vodFeatures", "vodFeaturesDeclined", "vodSourcePolicies", "vodBossShortcut", "vodPanSouEndpoint",
             "cinemaEnabled", "fileOrganizerEnabled", "subtitleSyncEnabled", "smartPlaylistsEnabled", "offlinePrefetchEnabled", "episodePatternsEnabled",
-            "rememberedLinkHosts", "appUpdateLastCheck", "appUpdateLastAnnouncedVersion",
+            "rememberedLinkHosts", "componentUpdateWeeklyCheck", "appUpdateLastCheck", "appUpdateLastAnnouncedVersion",
             "onlinePosterNoticeVersion", "onlinePosterNoticeDismissed"
         ])
     }
@@ -521,7 +524,8 @@ struct LossyDecodable<Value: Decodable>: Decodable {
 @Observable
 final class FlayerPreferencesStore {
     @TaskLocal static var scopedStore: FlayerPreferencesStore? = nil
-    private static let applicationStore = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL, publishesApplicationPreferences: true)
+    private static let applicationStore = FlayerPreferencesStore(fileURL: FlayerPreferencesStore.fileURL, publishesApplicationPreferences: true,
+                                                             defaultVodFeatures: vodEditionDefaults(infoDictionary: Bundle.main.infoDictionary))
     /// The store of the `--render-ui` process while it renders; `shared` answers it outside the task-local scope too.
     private static var processWideStore: FlayerPreferencesStore?
     static var shared: FlayerPreferencesStore { scopedStore ?? processWideStore ?? applicationStore }
@@ -617,6 +621,7 @@ final class FlayerPreferencesStore {
     @ObservationIgnored private var mediaTask: Task<Void, Never>?
     @ObservationIgnored private var driveFrameCleanupTasks: [Task<Void, Never>] = []
     /// The file this store reads and writes: `fileURL` for the app, a temporary file in tests.
+    @ObservationIgnored private let defaultVodFeatures: Set<VodFeature>
     @ObservationIgnored private let storageURL: URL
     @ObservationIgnored private let publishesApplicationPreferences: Bool
     @ObservationIgnored private let mediaServerTokens: any MediaServerTokenStoring
@@ -626,10 +631,10 @@ final class FlayerPreferencesStore {
     @ObservationIgnored var drivePictureCoordinator: RemoteDrivePictureCoordinator?
 
     /// The stored value of "online poster matching", read straight from the file so the process-wide switch is right
-    /// from its first use, before any store exists. Missing or unreadable means the default (on).
+    /// from its first use, before any store exists. Missing or unreadable means there is no current answer.
     nonisolated static func storedOnlinePosterMatching(at url: URL = fileURL) -> Bool {
-        guard let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode(FlayerPreferences.self, from: data) else { return true }
-        return decoded.onlinePosterMatching
+        guard let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode(FlayerPreferences.self, from: data) else { return false }
+        return decoded.allowsOnlinePosterMatching
     }
 
     nonisolated static var fileURL: URL {
@@ -640,16 +645,19 @@ final class FlayerPreferencesStore {
     /// The app uses `shared`; tests make a store on a temporary file.
     init(fileURL: URL, mediaServerTokens: any MediaServerTokenStoring = MediaServerKeychainStore(),
          endMediaServerSession: @escaping MediaServerSessionEnding = FlayerPreferencesStore.defaultEndMediaServerSession,
-         publishesApplicationPreferences: Bool = false) {
+         publishesApplicationPreferences: Bool = false, defaultVodFeatures: Set<VodFeature> = []) {
+        self.defaultVodFeatures = defaultVodFeatures
         storageURL = fileURL
         self.publishesApplicationPreferences = publishesApplicationPreferences
         self.mediaServerTokens = mediaServerTokens
         self.endMediaServerSession = endMediaServerSession
-        value = FlayerPreferencesPersistence.load(at: fileURL)
+        var loaded = FlayerPreferencesPersistence.load(at: fileURL)
+        loaded.vodFeatures.editionDefaults = defaultVodFeatures
+        value = loaded
     }
 
     private func save() {
-        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = value.onlinePosterMatching }
+        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = value.allowsOnlinePosterMatching }
         do {
             try FlayerPreferencesPersistence.write(value, to: storageURL)
         } catch {
@@ -724,7 +732,7 @@ final class FlayerPreferencesStore {
             session.attachCloudAccounts(to: self)
         }
         startFollowLaunch(for: session)
-        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = p.onlinePosterMatching }
+        if isApplicationStore { OnlineArtworkSwitch.shared.isOn = p.allowsOnlinePosterMatching }
         c.configuration.defaultEngine = p.engine
         c.configuration.hardwareDecoding = p.hardwareDecoding
         c.configuration.videoQuality = p.qualityPreset
@@ -1041,6 +1049,7 @@ final class FlayerPreferencesStore {
     func replace(with preferences: FlayerPreferences) {
         let old = value
         var preferences = preferences
+        preferences.vodFeatures.editionDefaults = defaultVodFeatures
         if !preferences.pictureEffects.migrated {
             // A file from before smart selection: its remembered preset is the pre-scaling chain the user had set up
             // (applying the file replaces that chain with the preset, or clears it). The post-scaling chain is left

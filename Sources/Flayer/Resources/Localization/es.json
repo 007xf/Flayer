@@ -4985,7 +4985,15 @@
   "加密流，需实际播放确认": "Flujo cifrado; se verificará al reproducir",
   "已扫 %@ 目录 · %@ 影片": "%@ carpetas · %@ títulos escaneados",
   "待播放验证": "Pendiente de reproducir",
-  "正在扫描（已查 %@ 目录 · %@ 影片）": "Escaneando (%@ carpetas · %@ títulos)"
+  "正在扫描（已查 %@ 目录 · %@ 影片）": "Escaneando (%@ carpetas · %@ títulos)",
+  "播放卡顿": "Reproducción interrumpida",
+  "尚未确认首次提示，在线匹配还未开始。": "La búsqueda en línea aún no ha comenzado porque no se ha confirmado el aviso inicial.",
+  "当前媒体没有可用于搜索字幕的片名。": "Este archivo no tiene un título con el que buscar subtítulos.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目。": "Se borró el historial de reproducción. No se pudo leer el índice sin conexión, así que se conservaron los elementos que podrían tener una copia sin conexión.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目；部分缓存未清除。": "Se borró el historial de reproducción. No se pudo leer el índice sin conexión, así que se conservaron los elementos que podrían tener una copia sin conexión. Algunas cachés no se borraron.",
+  "未播放媒体": "No se está reproduciendo ningún medio",
+  "确认在线匹配海报提示后，才会发送片名。": "Los títulos solo se envían cuando confirmas el aviso de búsqueda de pósters en línea.",
+  "请先播放一个媒体项目": "Reproduce un archivo multimedia primero."
  },
  "catalog": {
   "打开文件...": "Abrir archivos…",

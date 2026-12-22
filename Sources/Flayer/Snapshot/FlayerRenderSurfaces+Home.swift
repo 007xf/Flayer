@@ -165,6 +165,15 @@ extension FlayerRenderSurfaces {
         .init(name: "match-dialog-results", group: "home") { env in
             dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.results), autoSearch: false) { _ in } }
         },
+        .init(name: "match-dialog-notice-unanswered", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.pending(), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-notice-unanswered-season", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.pending(season: true), autoSearch: false) { _ in } }
+        },
+        .init(name: "match-dialog-notice-unanswered-results", group: "home") { env in
+            dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.pending(stored: true), autoSearch: false) { _ in } }
+        },
         .init(name: "match-dialog-off", group: "home") { env in
             dialog(env, width: HomeMatchDialog.width) { HomeMatchDialog(model: HomeMatchFixture.model(.matchingOff), autoSearch: false) { _ in } }
         },
@@ -188,6 +197,21 @@ enum HomeMatchFixture {
         ("Night Shift", 2021, .tmdb, .series), ("Night Shift: Origins", 2023, .tmdb, .series), (FlayerRenderSampleText.pick("夜班医生", latin: "Night Ward"), 2021, .bangumi, .series),  // l10n-ignore
         ("Night Shift (Special)", 2019, .tvmaze, .series), ("The Night Shift Files", 2016, .tvmaze, .series),
     ] }
+
+    static func pending(season: Bool = false, stored: Bool = false) -> HomeMatchModel {
+        let name = "晴空物语" // l10n-ignore
+        let candidate = ArtworkSearchCandidate(service: .tmdb, providerID: "731", title: name, year: 2021, kind: .series,
+                                               posterURL: URL(fileURLWithPath: "/fixture/sky.png"))
+        let scope = season ? HomeMatchScope(folderName: "S02", fileCount: 3, season: 2, anchor: candidate) : nil
+        let backend = HomeMatchModel.Backend(search: { _, _, _ in ArtworkCandidateSearch(state: .searched, candidates: [], failedServices: []) },
+                                             poster: { _ in nil }, choose: { _ in .success(()) }, turnOnMatching: {}, awaitsPosterAnswer: { true })
+        var images: [String: NSImage] = [:]
+        if let cg = GeneratedPosterRenderer.render(GeneratedPosterContent(title: name), width: 120) {
+            images[candidate.id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+        return HomeMatchModel(title: name, year: 2021, kind: .series, phase: stored ? .results : .noticeUnanswered,
+                              images: images, suggestedCandidates: stored ? [candidate] : [], scope: scope, backend: backend)
+    }
 
     static func model(_ phase: HomeMatchModel.Phase) -> HomeMatchModel {
         let rows = candidateRows

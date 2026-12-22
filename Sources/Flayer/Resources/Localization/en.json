@@ -4985,6 +4985,14 @@
   "加密流，需实际播放确认": "Encrypted stream; verified when playback starts",
   "已扫 %@ 目录 · %@ 影片": "%@ folders · %@ titles scanned",
   "待播放验证": "Needs Playback Check",
-  "正在扫描（已查 %@ 目录 · %@ 影片）": "Scanning (%@ folders · %@ titles)"
+  "正在扫描（已查 %@ 目录 · %@ 影片）": "Scanning (%@ folders · %@ titles)",
+  "播放卡顿": "Playback stalled",
+  "尚未确认首次提示，在线匹配还未开始。": "Online matching hasn’t started because the first-time notice hasn’t been confirmed.",
+  "当前媒体没有可用于搜索字幕的片名。": "This media has no title to search for subtitles.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目。": "Playback history was cleared. The offline index could not be read, so items that might have offline copies were kept.",
+  "播放记录已清除。离线索引无法读取，已保留可能有离线副本的条目；部分缓存未清除。": "Playback history was cleared. The offline index could not be read, so items that might have offline copies were kept. Some caches were not cleared.",
+  "未播放媒体": "No media is playing",
+  "确认在线匹配海报提示后，才会发送片名。": "Titles are sent only after you confirm the online poster matching notice.",
+  "请先播放一个媒体项目": "Start playing a media item first."
  }
 }

@@ -72,7 +72,7 @@ private actor CollectionTestTransport: ArtworkTransport {
 @Suite("Film collections (0.7.0 section 5)", .serialized)
 struct FilmCollectionTests {
 
-    // Full, all-optional-columns 0.6.2 query; frozen fixture from the 4f69eff reader.
+    // Full, all-optional-columns 0.6.2 query; frozen fixture from the 0.6.2 reader.
     private static let home062SQL = """
                 SELECT m.id AS id, m.path AS path, m.title AS title, m.duration AS duration, m.last_played AS last_played,
                        m.resume_position AS resume_position, m.watched AS watched,
@@ -972,7 +972,7 @@ struct FilmCollectionTests {
 
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs-actions.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = false
+        prefs.setOnlinePosterMatching(false)
         let home = FlayerHomeService(library: rig.library, preferences: prefs, online: rig.online, isPassive: true, opener: { _ in })
         await home.settled()
         await home.model.refreshAndWait()
@@ -1061,7 +1061,7 @@ struct FilmCollectionTests {
 
         let prefs = FlayerPreferencesStore(fileURL: rig.root.appendingPathComponent("prefs-detail.json"))
         prefs.value.persistHistory = true
-        prefs.value.onlinePosterMatching = true
+        prefs.keepOnlinePosterMatching()
         let home = FlayerHomeService(library: rig.library, preferences: prefs, online: rig.online, isPassive: false, opener: { _ in })
         await home.settled()
         await home.model.refreshAndWait()

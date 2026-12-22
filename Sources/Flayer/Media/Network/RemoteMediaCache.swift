@@ -58,6 +58,10 @@ actor RemoteMediaCache {
 
     func fetcher(for url: URL) async -> RemoteRangeFetcher? { await proxy.fetcher(for: url) }
 
+    func transcriptionScope(for url: URL) async -> RemoteCacheHostScheduler.TranscriptionScope? {
+        await proxy.transcriptionScope(for: url)
+    }
+
     func bodyEndedEarly(for url: URL) async -> Bool { await proxy.bodyEndedEarly(for: url) }
 
     func upstreamNetworkFailure(for url: URL) async -> RemoteCacheFetchError? {

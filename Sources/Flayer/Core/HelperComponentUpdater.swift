@@ -334,6 +334,7 @@ public struct HelperComponentStatus: Sendable {
 public actor HelperComponentUpdater {
     public static let shared = HelperComponentUpdater()
     public static let maximumDownloadBytes = 256 * 1024 * 1024
+    public static let userAgent = "Flayer/\(AppInfo.version)"
 
     public nonisolated let paths: HelperComponentPaths
     private let endpoints: HelperUpdateEndpoints
@@ -356,7 +357,7 @@ public actor HelperComponentUpdater {
         var request = URLRequest(url: endpoints.latestRelease(descriptor.repository))
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("Flayer/0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         let response = try await transfer(request, maximumBytes: 2 * 1024 * 1024, redirects: .sameOrigin(maximum: 3), timeout: 30)
         let status = response.http.statusCode
         if (200...299).contains(status) { return try HelperRelease.parse(response.data) }
@@ -606,7 +607,7 @@ public actor HelperComponentUpdater {
               asset.size > 0, asset.size <= maximumBytes else { throw HelperUpdateError.downloadRejected }
         var request = URLRequest(url: asset.url)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        request.setValue("Flayer/0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         let response = try await transfer(request, maximumBytes: asset.size, redirects: .httpsHosts(endpoints.downloadHosts, maximum: 5),
                                           destination: destination, timeout: 60)
         guard (200...299).contains(response.http.statusCode) else { throw HelperUpdateError.releaseUnavailable(response.http.statusCode) }

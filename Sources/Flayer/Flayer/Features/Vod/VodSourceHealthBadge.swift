@@ -5,9 +5,11 @@ struct VodSourceHealthModel: Equatable {
     enum State: Equatable {
         case record(percent: Int, consecutiveFailures: Int, lastFailure: VodHealthCause?, lastFailureAt: Date?)
         case autoPaused(retryAt: Date, probing: Bool, consecutiveFailures: Int, lastFailure: VodHealthCause?, lastFailureAt: Date?)
+        case playbackOnly
     }
 
     var state: State
+    var playback: VodPlaybackFault? = nil
 
     /// nil when there is nothing to show: no record yet and the source is not paused.
     /// `probing` is whether the source is in `VodStore.probingSourceIDs`; the date of the last failure comes from the record (D5).
@@ -16,11 +18,14 @@ struct VodSourceHealthModel: Equatable {
         let lastFailureAt = h.lastFailureAt
         if let retryAt = h.retryAt {
             return .init(state: .autoPaused(retryAt: retryAt, probing: probing, consecutiveFailures: h.consecutiveFailures,
-                                            lastFailure: h.lastFailure, lastFailureAt: lastFailureAt))
+                                            lastFailure: h.lastFailure, lastFailureAt: lastFailureAt), playback: h.playback?.cause)
         }
-        guard let rate = h.successRate else { return nil }
+        guard let rate = h.successRate else {
+            guard let playback = h.playback else { return nil }
+            return .init(state: .playbackOnly, playback: playback.cause)
+        }
         return .init(state: .record(percent: Int((rate * 100).rounded()), consecutiveFailures: h.consecutiveFailures,
-                                    lastFailure: h.lastFailure, lastFailureAt: lastFailureAt))
+                                    lastFailure: h.lastFailure, lastFailureAt: lastFailureAt), playback: h.playback?.cause)
     }
 }
 
@@ -36,26 +41,37 @@ extension VodSourceHealthModel {
 /// player's line panel use them alike: nothing here names the manager).
 enum VodSourceHealthRules {
     /// The text in the mark.
-    static func badgeText(_ model: VodSourceHealthModel, now: Date) -> String {
-        switch model.state {
-        case .record(let percent, _, _, _):
-            return FL("成功率 \(percent)%")
-        case .autoPaused(let retryAt, let probing, _, _, _):
-            if probing { return FL("已自动停用 · 正在重试…") }
-            if retryAt.timeIntervalSince(now) < 60 { return FL("已自动停用 · 即将重试") }
-            return FL("已自动停用 · \(verbatim: relative(retryAt.timeIntervalSince(now)))重试")
+    private static func playbackText(_ cause: VodPlaybackFault) -> String {
+        switch cause {
+        case .openFailure: return FL("播放失败")
+        case .stall: return FL("播放卡顿")
         }
+    }
+
+    static func badgeText(_ model: VodSourceHealthModel, now: Date) -> String {
+        let text: String
+        switch model.state {
+        case .playbackOnly: return model.playback.map(playbackText) ?? ""
+        case .record(let percent, _, _, _): text = FL("成功率 \(percent)%")
+        case .autoPaused(let retryAt, let probing, _, _, _):
+            if probing { text = FL("已自动停用 · 正在重试…") }
+            else if retryAt.timeIntervalSince(now) < 60 { text = FL("已自动停用 · 即将重试") }
+            else { text = FL("已自动停用 · \(verbatim: relative(retryAt.timeIntervalSince(now)))重试") }
+        }
+        return [text, model.playback.map(playbackText)].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func tone(_ model: VodSourceHealthModel) -> FlayerBadge.Tone {
         switch model.state {
-        case .record(_, let failures, _, _): return failures == 0 ? .neutral : .warning
+        case .playbackOnly: return .warning
+        case .record(_, let failures, _, _): return failures == 0 && model.playback == nil ? .neutral : .warning
         case .autoPaused: return .warning
         }
     }
 
     static func symbol(_ model: VodSourceHealthModel) -> String {
         switch model.state {
+        case .playbackOnly: return "exclamationmark.circle"
         case .record: return "waveform.path.ecg"
         case .autoPaused: return "pause.circle"
         }
@@ -66,6 +82,7 @@ enum VodSourceHealthRules {
     static func detailLine(_ model: VodSourceHealthModel, now: Date) -> String? {
         let failures: Int, cause: VodHealthCause?, at: Date?
         switch model.state {
+        case .playbackOnly: return nil
         case .record(_, let n, let c, let t): failures = n; cause = c; at = t
         case .autoPaused(_, _, let n, let c, let t): failures = n; cause = c; at = t
         }
@@ -79,11 +96,13 @@ enum VodSourceHealthRules {
     /// What VoiceOver reads.
     static func spoken(_ model: VodSourceHealthModel, now: Date) -> String {
         switch model.state {
-        case .record: return badgeText(model, now: now)
+        case .record, .playbackOnly: return badgeText(model, now: now)
         case .autoPaused(let retryAt, let probing, _, _, _):
-            if probing { return FL("已自动停用，正在重试") }
-            if retryAt.timeIntervalSince(now) < 60 { return FL("已自动停用，即将重试") }
-            return FL("已自动停用，\(verbatim: relative(retryAt.timeIntervalSince(now)))重试")
+            let paused: String
+            if probing { paused = FL("已自动停用，正在重试") }
+            else if retryAt.timeIntervalSince(now) < 60 { paused = FL("已自动停用，即将重试") }
+            else { paused = FL("已自动停用，\(verbatim: relative(retryAt.timeIntervalSince(now)))重试") }
+            return [paused, model.playback.map(playbackText)].compactMap { $0 }.joined(separator: FL("，"))
         }
     }
 
@@ -162,6 +181,7 @@ enum VodSourceHealthRules {
         guard let model else { return false }
         if badgeNeedsClock(model) { return true }
         switch model.state {
+        case .playbackOnly: return false
         case .record(_, let failures, let cause, let at), .autoPaused(_, _, let failures, let cause, let at):
             return failures >= 1 && cause != nil && at != nil
         }
@@ -231,6 +251,7 @@ struct VodMinuteClockSchedule: TimelineSchedule {
 struct VodSourceHealthBadge: View {
     let model: VodSourceHealthModel
     var now: Date? = nil
+    var fitsSourceRow = false
 
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
@@ -246,12 +267,30 @@ struct VodSourceHealthBadge: View {
     }
 
     private func mark(now: Date) -> some View {
-        FlayerBadge(text: VodSourceHealthRules.badgeText(model, now: now), tone: VodSourceHealthRules.tone(model),
-                    symbol: VodSourceHealthRules.symbol(model))
-            .help(VodSourceHealthRules.help(model) ?? "")
-            .accessibilityLabel(VodSourceHealthRules.spoken(model, now: now))
-            .accessibilityHint(VodSourceHealthRules.help(model) ?? "")
-            .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: model)
+        let text = VodSourceHealthRules.badgeText(model, now: now)
+        let symbol = VodSourceHealthRules.symbol(model)
+        let hint = VodSourceHealthRules.help(model)
+        let tone = VodSourceHealthRules.tone(model)
+        let full = FlayerBadge(text: text, tone: tone, symbol: symbol)
+        // Unconstrained marks always choose the original badge. Keep one view tree as health changes.
+        return ViewThatFits(in: fitsSourceRow ? .horizontal : []) {
+            full
+            // Only used after a single mark has been given the whole row and still cannot fit.
+            HStack(spacing: FlayerSpace.xxs) {
+                Image(systemName: symbol).flayerFont(size: FlayerMetrics.badgeGlyph, weight: .bold)
+                    .fixedSize()
+                Text(verbatim: text).flayerFont(.micro).tracking(0.3).lineLimit(1).truncationMode(.tail)
+            }
+            .padding(.horizontal, FlayerSpace.gap).padding(.vertical, FlayerSpace.xxs)
+            .frame(minHeight: FlayerMetrics.badgeHeight)
+            .foregroundStyle(tone == .neutral ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warningText))
+            .background(Capsule().fill(tone == .neutral ? AnyShapeStyle(FlayerPalette.fillSubtle) : AnyShapeStyle(FlayerPalette.warning.opacity(FlayerBadge.tintFillOpacity))))
+            .overlay(Capsule().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.hairlineWidth))
+        }
+        .help(fitsSourceRow ? [text, hint].compactMap { $0 }.joined(separator: "\n") : hint ?? "")
+        .accessibilityLabel(VodSourceHealthRules.spoken(model, now: now))
+        .accessibilityHint(hint ?? "")
+        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: model)
     }
 }
 

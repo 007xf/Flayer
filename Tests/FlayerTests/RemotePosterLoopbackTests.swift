@@ -1165,7 +1165,7 @@ struct RemotePosterLoopbackTests {
     func legacyChooseRemoteMixedTimeoutThen500PreservesPrePackageReason() async throws {
         // reads:F1: legacy poster-wall reads must not carry sticky `.timedOut` across ranges:
         // when the 12 % chunk times out at 3 s and the 45 % chunk answers HTTP 500, the outcome
-        // keeps the later 500 failure reason ("drive byte range unavailable") just like 6f888fe,
+        // keeps the later 500 failure reason ("drive byte range unavailable") just like the pre-refactor behaviour,
         // NOT "drive sample timed out" (which would change ArtworkFramePolicy's retry class).
         let folder = try ArtworkTestSupport.scratchFolder("t26-legacy-mixed-500")
         defer { try? FileManager.default.removeItem(at: folder) }

@@ -5123,13 +5123,23 @@ extension PlaybackCoordinator {
         let selection = openingSubtitleSelection?.revision
         let languages = configuration.preferredSubtitleLanguages
         let interfaceLanguage = FlayerL10n.current.rawValue
+        // Only the current exclusive route can claim the bounded sidecar lane on its origin.
+        let scheduler = remoteCache?.hostScheduler
+        let sidecarScope: RemoteCacheHostScheduler.SidecarScope?
+        if let scheduler, let route = remoteCacheRoute, route.generation == token, route.main.isExclusivePlayer,
+           route.cache.hostScheduler === scheduler, let origin = RemoteCacheHostScheduler.originKey(for: route.main.upstream.url) {
+            sidecarScope = .init(scheduler: scheduler, origin: origin)
+        } else {
+            sidecarScope = nil
+        }
         // This task is created only after the engine has started, and the open never awaits it.
         discoveredSubtitlesTask = Task { [weak self] in
             guard let self else { return }
             async let sidecars = searchesDrive ? DriveSidecarDiscovery.find(source, using: self.drives, languages: languages,
                                                                            interfaceLanguage: interfaceLanguage,
                                                                            excluding: existingKeys,
-                                                                           hostScheduler: self.remoteCache?.hostScheduler) : []
+                                                                           hostScheduler: scheduler,
+                                                                           sidecarScope: sidecarScope) : []
             let cached = await self.automaticTranscript(for: input, history: history, preference: preference)
             var selectedCache = false
             if self.generation == token, !Task.isCancelled, let cached,

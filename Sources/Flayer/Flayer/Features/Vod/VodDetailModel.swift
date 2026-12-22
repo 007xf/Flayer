@@ -46,6 +46,8 @@ struct VodDetailData: Equatable {
     var isFindingMoreSources = false
     /// Number of enabled sources not yet represented on `title.offers`.
     var otherEnabledSourceCount = 0
+    /// Live availability; detached previews only carry their supplied lines.
+    var fallbackAvailable: Bool? = nil
 }
 
 enum VodDetailKind: Equatable {
@@ -273,7 +275,7 @@ enum VodDetailRules {
     /// True when the title actually has parsed stream lines, but every line failed pre-probing:
     /// offers explicit "Try playing anyway" and "Re-probe" recovery instead of dead-locking playback.
     static func canFallbackPlay(_ data: VodDetailData) -> Bool {
-        hasNoPlayableLine(data) && !allSelections(data.title).isEmpty
+        hasNoPlayableLine(data) && (data.fallbackAvailable ?? !allSelections(data.title).isEmpty)
     }
 
     /// True when the user has additional enabled sources not yet attached to this title.

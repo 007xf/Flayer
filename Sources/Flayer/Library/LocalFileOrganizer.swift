@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Non-UI, folder-scoped organizer. A preview has no filesystem side effects and is not
 /// permission to write. The presentation layer must show the exact entries and call the
@@ -71,9 +72,11 @@ public actor LocalFileOrganizer {
     struct Registration: Sendable {
         let authorized: @MainActor @Sendable () -> Bool
         let index: @Sendable (OrganizerRecord, OrganizerIndexPass) throws -> Void
+        var rollback: (@MainActor @Sendable () throws -> Void)? = nil
     }
     typealias Register = @MainActor @Sendable () throws -> Registration
     private var registerOnRun: Register?
+    private var provisionalAfterFailedRollback: Registration?
     private var authorized: @MainActor @Sendable () -> Bool
     private let eligible: @Sendable (String) -> Bool
     private let scope: (@Sendable ([String]) throws -> Void)?
@@ -90,6 +93,7 @@ public actor LocalFileOrganizer {
          eligible: @escaping @Sendable (String) -> Bool = { _ in true },
          scope: (@Sendable ([String]) throws -> Void)? = nil,
          registerOnRun: Register? = nil,
+         syncNewJournalDirectory: @escaping @Sendable (OrganizerFS.FD) throws -> Void = { try OrganizerFS.sync($0) },
          clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          afterMove: (@Sendable (Int) throws -> Void)? = nil,
          index: (@Sendable (OrganizerRecord, OrganizerIndexPass) throws -> Void)? = nil,
@@ -99,7 +103,7 @@ public actor LocalFileOrganizer {
         let a = OrganizerFS.canonicalKey(path), b = OrganizerFS.canonicalKey(statePath)
         guard a != b, !a.hasPrefix(b + "/"), !b.hasPrefix(a + "/") else { throw Failure.unsafeRoot }
         self.rootURL = root; self.rootKey = try OrganizerFS.localRoot(root).1
-        self.store = .init(parent: stateParent); self.authorized = authorized
+        self.store = .init(parent: stateParent, syncNewDirectory: syncNewJournalDirectory); self.authorized = authorized
         self.scope = scope
         self.registerOnRun = registerOnRun
         self.eligible = eligible; self.clock = clock; self.afterMove = afterMove; self.index = index; self.didFinish = didFinish
@@ -204,58 +208,82 @@ public actor LocalFileOrganizer {
         guard let p = pending[ticket.previewID], p.token == ticket.nonce else { throw Failure.invalidConfirmation }
         pending[ticket.previewID] = nil // consume even if checking now fails; never replay after a partial failure
         guard clock() < p.expires else { throw Failure.expired }
+        let binding: Registration?
         if let registerOnRun {
             _ = try root()
             try checkScope(p.record.receipt.entries)
-            let binding = try await registerOnRun()
-            authorized = binding.authorized
-            index = binding.index
-            self.registerOnRun = nil
-        }
-        guard await authorized() else { throw Failure.unauthorized }
-        guard clock() < p.expires else { throw Failure.expired }
-        var record = p.record
-        // Registration may change after preview/confirmation. Reject before creating even the journal/Trash.
-        try checkScope(record.receipt.entries)
-        let result = try store.withLock(create: true) { dir in
+            if let provisional = provisionalAfterFailedRollback {
+                provisionalAfterFailedRollback = nil
+                if await provisional.authorized() { binding = provisional }
+                else { binding = try await registerOnRun() }
+            } else { binding = try await registerOnRun() }
+        } else { binding = nil }
+        let access = binding?.authorized ?? authorized, preflightIndex = binding?.index ?? index
+        let result: Receipt
+        var journaled = false
+        do {
+            guard await access() else { throw Failure.unauthorized }
             guard clock() < p.expires else { throw Failure.expired }
-            let f = try root()
-            if let id = try store.outstanding(rootKey, dir: dir) { throw Failure.recoveryRequired(id) }
-            if record.action == .trash {
-                let quarantine = try OrganizerFS.privateDirectory(f, OrganizerFS.trash, create: true)
-                try OrganizerFS.sync(f)
-                let key = OrganizerFS.Key(try OrganizerFS.info(quarantine))
-                for i in record.steps.indices {
-                    if let old = record.steps[i].toParent, old != key { throw Failure.changed }
-                    record.steps[i].toParent = key
+            var record = p.record
+            // Registration may change after preview/confirmation. Reject before creating even the journal/Trash.
+            try checkScope(record.receipt.entries)
+            result = try store.withLock(create: true) { dir in
+                guard clock() < p.expires else { throw Failure.expired }
+                let f = try root()
+                if let id = try store.outstanding(rootKey, dir: dir) { throw Failure.recoveryRequired(id) }
+                if record.action == .trash {
+                    let quarantine = try OrganizerFS.privateDirectory(f, OrganizerFS.trash, create: true)
+                    try OrganizerFS.sync(f)
+                    let key = OrganizerFS.Key(try OrganizerFS.info(quarantine))
+                    for i in record.steps.indices {
+                        if let old = record.steps[i].toParent, old != key { throw Failure.changed }
+                        record.steps[i].toParent = key
+                    }
                 }
-            }
-            if let plan = record.directoryPlan {
-                let checked = try OrganizerDirectoryPlan.preview(record.steps.map(\.to), root: f, key: rootKey)
-                guard checked?.entries == plan.entries else { throw Failure.changed }
-            }
-            for step in record.steps {
-                if step.toParent == nil {
-                    let (parent, leaf) = try OrganizerFS.parent(step.from, root: f, key: rootKey)
-                    guard OrganizerFS.Key(try OrganizerFS.info(parent)) == step.fromParent,
-                          try OrganizerFS.stamp(parent, leaf, device: rootKey.device) == step.file else { throw Failure.changed }
-                } else {
-                    guard try position(step, root: f) == .original else { throw Failure.changed }
-                }
-            }
-            try index?(record, .preflight)
-            try store.write(record, dir: dir, new: true) // durable intent before touching the first media file
-            do {
                 if let plan = record.directoryPlan {
-                    try plan.install(&record, root: f, journal: store, dir: dir)
-                    for step in record.steps { guard try position(step, root: f) == .original else { throw Failure.changed } }
+                    let checked = try OrganizerDirectoryPlan.preview(record.steps.map(\.to), root: f, key: rootKey)
+                    guard checked?.entries == plan.entries else { throw Failure.changed }
                 }
-                for (i, step) in record.steps.enumerated() {
-                    try OrganizerFS.move(step, backwards: false, root: f, key: rootKey)
-                    try afterMove?(i + 1)
+                for step in record.steps {
+                    if step.toParent == nil {
+                        let (parent, leaf) = try OrganizerFS.parent(step.from, root: f, key: rootKey)
+                        guard OrganizerFS.Key(try OrganizerFS.info(parent)) == step.fromParent,
+                              try OrganizerFS.stamp(parent, leaf, device: rootKey.device) == step.file else { throw Failure.changed }
+                    } else {
+                        guard try position(step, root: f) == .original else { throw Failure.changed }
+                    }
                 }
-            } catch { throw Failure.recoveryRequired(record.id) }
-            return try finish(&record, applying: true, dir: dir)
+                try preflightIndex?(record, .preflight)
+                try store.write(record, dir: dir, new: true) {
+                    // Recovery needs the binding from the moment the journal has its live name.
+                    journaled = true
+                    if let binding {
+                        authorized = binding.authorized
+                        index = binding.index
+                        registerOnRun = nil
+                    }
+                }
+                do {
+                    if let plan = record.directoryPlan {
+                        try plan.install(&record, root: f, journal: store, dir: dir)
+                        for step in record.steps { guard try position(step, root: f) == .original else { throw Failure.changed } }
+                    }
+                    for (i, step) in record.steps.enumerated() {
+                        try OrganizerFS.move(step, backwards: false, root: f, key: rootKey)
+                        try afterMove?(i + 1)
+                    }
+                } catch { throw Failure.recoveryRequired(record.id) }
+                return try finish(&record, applying: true, dir: dir)
+            }
+        } catch let primary {
+            if !journaled, let binding, let rollback = binding.rollback {
+                do { try await rollback() }
+                catch {
+                    provisionalAfterFailedRollback = binding
+                    Log.library.error("Organizer provisional registration rollback failed: \(MediaLibrary.safeErrorSummary(error), privacy: .public)")
+                }
+            }
+            throw primary
         }
         await didFinish?(result); return result
     }

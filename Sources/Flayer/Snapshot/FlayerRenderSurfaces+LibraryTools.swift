@@ -122,6 +122,13 @@ extension FlayerRenderSurfaces {
     }
 
     static let libraryToolsTitlePage: [FlayerRenderSurface] = [
+        .init(name: "title-detail-notice-unanswered", group: "home", size: CGSize(width: 1180, height: 720)) { env in
+            homeStage(env, .many, detail: DetailRequest(pick: FlayerRenderDetail.pick(.film), make: { title in
+                var fixture = FlayerRenderDetail.fixture(.film, title: title)
+                fixture.enrichment = TitleDetailEnrichment<TMDBTitleDetails>.none(.noticeUnanswered)
+                return fixture
+            }))
+        },
         moreButtonSurface("title-detail-more-button", size: CGSize(width: 1180, height: 720),
                           note: "A local series page with three episodes known to have no chapters: the round more button follows the play buttons of the card."),
         moreButtonSurface("title-detail-more-button-narrow", size: CGSize(width: 640, height: 720),

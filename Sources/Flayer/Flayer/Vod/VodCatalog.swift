@@ -579,12 +579,15 @@ public struct VodCatalog: Sendable {
         return result
     }
 
+    static func datedMergeKey(parsed: VodNormalizedTitle, year: Int?) -> String? {
+        guard let year, (1900...2100).contains(year), !parsed.normalizedTitle.isEmpty else { return nil }
+        let tag = parsed.season.map { "s\($0)" } ?? "s0"
+        return "m:\(parsed.normalizedTitle)|\(tag)|\(year)"
+    }
+
     public static func mergeKey(parsed: VodNormalizedTitle, year: Int?, sourceID: UUID, vodID: String) -> String {
-        if let year, (1900...2100).contains(year), !parsed.normalizedTitle.isEmpty {
-            let seasonTag = parsed.season.map { "s\($0)" } ?? "s0"
-            return "m:\(parsed.normalizedTitle)|\(seasonTag)|\(year)"
-        }
-        // Missing or invalid year on either side never merges.
+        if let key = datedMergeKey(parsed: parsed, year: year) { return key }
+        // Missing or invalid year remains a source-scoped card.
         return "u:\(sourceID.uuidString):\(vodID)"
     }
 

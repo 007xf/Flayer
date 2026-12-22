@@ -306,6 +306,7 @@ enum TitleDetailCard {
         var text: String
         /// The inline 匹配海报… / 匹配… button follows the text.
         var offersMatch = false
+        var offersKeepOn = false
         /// Custom label for the inline match button (defaults to `FL("匹配海报…")`).
         var matchButtonTitle: String? = nil
     }
@@ -327,6 +328,7 @@ enum TitleDetailCard {
         case .unavailable: return .hint(Hint(text: TitleDetailText.unavailable))
         case .none(.noMatch): return .hint(Hint(text: TitleDetailText.noMatch, offersMatch: true))
         case .none(.matchingOff): return .hint(Hint(text: TitleDetailText.matchingOff))
+        case .none(.noticeUnanswered): return .hint(Hint(text: TitleDetailText.noticeUnanswered, offersKeepOn: true))
         case .none(.historyOff), .none(.isolated): return .hint(Hint(text: state.message ?? TitleDetailText.unavailable))
         }
     }
@@ -684,14 +686,8 @@ enum TitleDetailCard {
                 if let text = nonEmpty(relTMDB?.overview) {
                     return .overview(text)
                 }
-                switch relEnrichment {
-                case .loading?:
-                    return .skeleton
-                case .unavailable?, .none(_)?:
-                    return .hint(Hint(text: TitleDetailText.unavailable, offersMatch: false))
-                case .ready?, nil:
-                    return .none
-                }
+                guard let relEnrichment else { return .none }
+                return overviewArea(relEnrichment)
             }()
             let distinctSeasons = Set(group.episodes.compactMap(\.season).filter { $0 > 0 })
             let multiSeason = distinctSeasons.count > 1

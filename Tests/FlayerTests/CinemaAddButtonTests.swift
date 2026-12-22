@@ -141,7 +141,7 @@ import Testing
         preferences.persistHistory = true
         preferences.onlinePosterMatching = true
         preferences.cinema.onlineEnrichment = true
-        return preferences
+        return OnlinePosterConsentFixture.accepting(preferences)
     }
 
     /// Which entry points exist under these preferences, by the rules every one of them calls.

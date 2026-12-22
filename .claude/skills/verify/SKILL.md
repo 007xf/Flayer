@@ -309,7 +309,7 @@ python3 -I scripts/compare-runtimes.py --old <旧运行时> --new <新运行时>
 ```
 Verified: build; FlayerLocalizationTests passed; script tests passed; smoke (version, media, capabilities, inspect, refusal) ok
 Verified: build; full suite passed except processTimeoutAndCancellation (pending table; passed alone, load 2.1); render-UI test ok; smoke --gui ok; before/after render differs only in inspector-*; looked at inspector-* in de/ru/pt-BR/ja
-Verified: build; AudioEffectPolicyTests passed; smoke ok; pre-existing on 949c9a5: everyChineseLiteralIsLocalized
+Verified: build; AudioEffectPolicyTests passed; smoke ok; pre-existing on baseline: everyChineseLiteralIsLocalized
 Verified: script tests passed; notices and sources --check ok; app not launched (documents only)
 Verified: smoke (version, media, capabilities, inspect, refusal) ok; window step not run (no graphical session)
 Verified: none (comment only)

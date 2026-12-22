@@ -1,4 +1,27 @@
 import Foundation
+import SystemConfiguration
+
+/// Ask the kernel whether either default route is usable; no DNS, requests or background service.
+enum VodPlaybackRoute {
+    static func available() -> Bool {
+        func reachable<A>(_ address: inout A) -> Bool {
+            withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { pointer in
+                    guard let ref = SCNetworkReachabilityCreateWithAddress(nil, pointer) else { return false }
+                    var flags = SCNetworkReachabilityFlags()
+                    return SCNetworkReachabilityGetFlags(ref, &flags) &&
+                        flags.contains(.reachable) && !flags.contains(.connectionRequired)
+                }
+            }
+        }
+        var v4 = sockaddr_in()
+        v4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); v4.sin_family = sa_family_t(AF_INET)
+        var v6 = sockaddr_in6()
+        v6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size); v6.sin6_family = sa_family_t(AF_INET6)
+        return reachable(&v4) || reachable(&v6)
+    }
+}
+
 
 /// The stored flag may itself have been inferred on import, rather than explicitly set.
 public enum VodSourceHiddenReason: Equatable, Sendable {
@@ -221,16 +244,43 @@ extension VodStore {
         let failed = Dictionary(result.failures.map { ($0.source.id, VodHealthCause($0.error)) }, uniquingKeysWith: { a,_ in a })
         recordSupplyHealth(attempted.filter { result.page <= min(supplyOptions.maxPages,$0.maximumSearchPages ?? 20) }.map { ($0.id,failed[$0.id]) })
     }
-    func recordSupplyHealth(_ outcomes: [(UUID,VodHealthCause?)], now: Date = Date()) {
-        guard isEnabled && supplyOptions.healthEnabled, !outcomes.isEmpty else { return }
+    func recordPlaybackFault(for url: URL, sourceID: UUID, cause: VodPlaybackFault) {
+        guard isEnabled, supplyOptions.healthEnabled, let id = VodURLCodec.decode(url) else { return }
+        let sameEpisode = playbackHealthEpisode?.titleKey == id.titleKey && playbackHealthEpisode?.number == id.episodeNumber
+        guard !(sameEpisode && playbackFaultSources.contains(sourceID)),
+              sources.contains(where: { $0.id == sourceID && $0.enabled && sourceVisible($0) }), playbackHasRoute() else { return }
+        // An offline attempt must not change the tracked stretch: it can be recorded once the route returns.
+        if !sameEpisode {
+            playbackHealthEpisode = (id.titleKey, id.episodeNumber)
+            playbackFaultSources.removeAll()
+        }
+        playbackFaultSources.insert(sourceID)
+        recordSupplyHealth([], playback: (sourceID, cause))
+    }
+
+    func confirmedPlayback(sourceID: UUID) {
+        guard sourceHealth[sourceID]?.playback != nil else { return }
+        playbackFaultSources.remove(sourceID)
+        recordSupplyHealth([], playback: (sourceID, nil))
+    }
+
+    func recordSupplyHealth(_ outcomes: [(UUID,VodHealthCause?)], now: Date = Date(), playback: (UUID, VodPlaybackFault?)? = nil) {
+        guard isEnabled && supplyOptions.healthEnabled, !outcomes.isEmpty || playback != nil else { return }
         let store = preferencesProvider(), known = Set(sources.map(\.id))
         var h = store.value.vodSupply.health
         for (id,cause) in outcomes where known.contains(id) {
             var value = h[id] ?? VodSourceHealth()
             value.record(cause, at: now); h[id] = value
         }
-        if h != store.value.vodSupply.health { store.value.vodSupply.health = h }
-        publishActiveSourceSnapshot(); scheduleSourceMaintenance()
+        if let (id, cause) = playback, known.contains(id) {
+            var value = h[id] ?? VodSourceHealth()
+            value.recordPlayback(cause)
+            h[id] = value
+        }
+        guard h != store.value.vodSupply.health else { return }
+        store.value.vodSupply.health = h
+        // A playback outcome cannot change which sources are enabled or schedule a retry.
+        if !outcomes.isEmpty { publishActiveSourceSnapshot(); scheduleSourceMaintenance() }
     }
     public func restoreSource(id: UUID) throws {
         try requireSupply(supplyOptions.healthEnabled)
@@ -337,6 +387,7 @@ extension VodStore {
     }
     func decisions(for title: VodTitle, episode: Int?, honorManual: Bool, byFollowLabel: Bool = false) -> [VodLineDecision] {
         let probes = probeResultsByTitleKey[title.titleKey] ?? [:], health = healthRanks, options = supplyOptions
+        let playbackFaults = sourceHealth.compactMapValues { $0.playback?.count }
         let manual = honorManual ? manualSelections[title.titleKey] : nil
         let floor = permitsPassiveDiscovery(.subscriptions) && permitsPassiveDiscovery(.preferences)
             ? discovery.heightFloor(for: title, episode: episode) : nil
@@ -372,11 +423,13 @@ extension VodStore {
                 if let reason { bad.append((key.sourceID,key,reason)) } else { good.append(key) }
             }
         }
-        var ordered = VodProbe.rank(good.compactMap { probes[$0] }, manualChoice: manual, sourceHealth: health).map(\.selection)
+        var ordered = VodProbe.rank(good.compactMap { probes[$0] }, manualChoice: manual, sourceHealth: health, playbackFaults: playbackFaults).map(\.selection)
         let reported = Set(ordered)
         ordered += good.enumerated().filter { !reported.contains($0.element) }.sorted {
             let a = health[$0.element.sourceID] ?? 50, b = health[$1.element.sourceID] ?? 50
-            return a != b ? a > b : $0.offset < $1.offset
+            if a != b { return a > b }
+            let x = playbackFaults[$0.element.sourceID] ?? 0, y = playbackFaults[$1.element.sourceID] ?? 0
+            return x != y ? x < y : $0.offset < $1.offset
         }.map(\.element)
         // An opt-in subscription can move only an already eligible next-episode line. A valid manual choice still wins.
         var promoted: VodLineSelection?

@@ -34,7 +34,7 @@ private struct CinemaPreferenceInputs {
 
     init(_ value: FlayerPreferences) {
         persistHistory = value.persistHistory
-        onlinePosterMatching = value.onlinePosterMatching
+        onlinePosterMatching = value.allowsOnlinePosterMatching
         vodEnabled = value.vodEnabled
         cinema = value.cinema
     }
@@ -42,6 +42,11 @@ private struct CinemaPreferenceInputs {
     func artworkPolicyChanged(from old: Self) -> Bool {
         persistHistory != old.persistHistory || onlinePosterMatching != old.onlinePosterMatching
             || cinema.onlineEnrichment != old.cinema.onlineEnrichment
+    }
+
+    func artworkPermissionRevoked(from old: Self) -> Bool {
+        (old.persistHistory && !persistHistory) || (old.onlinePosterMatching && !onlinePosterMatching)
+            || (old.cinema.onlineEnrichment && !cinema.onlineEnrichment)
     }
 
     func snapshotChanged(from old: Self) -> Bool {
@@ -91,6 +96,15 @@ final class CinemaService {
     var myListOnly: Bool = false {
         didSet { recomputeFilteredTitles() }
     }
+    /// Active only in this session; disabling creators cannot enter or retain their shelf scope.
+    private(set) var shelfScope: CinemaShelfScope?
+    func setShelfScope(_ scope: CinemaShelfScope?) {
+        let allowed = scope == .creatorPicks && !preferencesProvider().value.allowsVod(.creatorSubscriptions) ? nil : scope
+        guard shelfScope != allowed else { return }
+        shelfScope = allowed
+        recomputeFilteredTitles()
+    }
+
     var unwatchedOnly: Bool = false {
         didSet { recomputeFilteredTitles() }
     }
@@ -187,7 +201,7 @@ final class CinemaService {
         artwork.ownerAllowsLookup = { [weak self] needsVOD, startingRequest in
             guard let self else { return false }
             let settings = self.preferencesProvider().value
-            guard settings.persistHistory, settings.onlinePosterMatching, settings.cinema.onlineEnrichment else { return false }
+            guard settings.persistHistory, settings.allowsOnlinePosterMatching, settings.cinema.onlineEnrichment else { return false }
             guard needsVOD else { return true }
             // A passive status read must not instantiate the session's lazy VOD store.
             guard settings.vodEnabled else { return false }
@@ -238,7 +252,7 @@ final class CinemaService {
             var previous = initialInputs
             while !Task.isCancelled, self != nil {
                 let current = CinemaPreferenceInputs(prefs.value)
-                if current.artworkPolicyChanged(from: previous) { self?.artwork.clearRemoteCache() }
+                if current.artworkPermissionRevoked(from: previous) { self?.artwork.clearRemoteCache() }
                 let mode = CinemaDisplayMode(rawValue: current.cinema.defaultDisplayMode) ?? .shelves
                 if self?.displayMode != mode { self?.displayMode = mode }
                 if current.snapshotChanged(from: previous) { _ = self?.refresh() }
@@ -579,7 +593,7 @@ final class CinemaService {
         }
     }
 
-    // MARK: Free curation — Add & remove items from local, cloud, VOD (LibreTV), and Creator (Peach)
+    // MARK: Add and remove local files, remote files, online-video titles, and creator items
 
     /// Adds a single local or USB video file directly into Cinema without requiring a full folder scan.
     @discardableResult
@@ -643,7 +657,7 @@ final class CinemaService {
         return item
     }
 
-    /// Curates a VOD title (from LibreTV-style VOD search/detail) into Private Cinema.
+    /// Adds an online-video title from search or detail to Private Cinema.
     /// Stores only a secret-free `CinemaVODSnapshot` (never stream URLs, tokens, or CMS endpoints).
     @discardableResult
     func addVodTitle(_ title: VodTitle, preferredOffer: VodOffer? = nil) async throws -> CinemaEntry {
@@ -656,7 +670,7 @@ final class CinemaService {
         return entry
     }
 
-    /// Curates a Creator / RSS / Atom / JSON Feed item (from Peach-style creator subscriptions) into Private Cinema.
+    /// Adds a creator feed item (RSS, Atom or JSON Feed) to Private Cinema.
     /// Stores only a secret-free `CinemaCreatorSnapshot` (never raw feed/media/original URLs).
     @discardableResult
     func addCreatorItem(feed: CreatorFeedListing, item: CreatorItemListing) async throws -> CinemaEntry {
@@ -919,6 +933,7 @@ final class CinemaService {
     }
 
     func resetFilters() {
+        setShelfScope(nil)
         filter = CinemaFilter()
         sourceFilterID = nil
         myListOnly = false
@@ -928,7 +943,8 @@ final class CinemaService {
     // MARK: Private helpers
 
     private func recomputeFilteredTitles() {
-        var result = CinemaCatalogBuilder.filtered(snapshot.allTitles, by: filter)
+        if shelfScope == .creatorPicks, !preferencesProvider().value.allowsVod(.creatorSubscriptions) { shelfScope = nil }
+        var result = CinemaCatalogBuilder.filtered(snapshot.allTitles, by: filter, shelfScope: shelfScope)
         if let sourceFilterID {
             result = result.filter { title in
                 title.entries.contains { $0.sourceID == sourceFilterID }

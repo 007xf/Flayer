@@ -176,7 +176,34 @@ extension FlayerRenderSurfaces {
         }
     }
 
+    /// Two real source-manager panels at shipping width so a long badge is not given the space of a double-width row.
+    private static let vodPlaybackHealthSize = CGSize(width: 1041, height: 850)
+    private static let vodPlaybackHealthComparison = FlayerRenderSurface(
+        name: "vod-sources-panel-playback-health", group: "panel", size: vodPlaybackHealthSize) { env in
+            let sources = vodFourSources() + [vodManagedSource("示例源 E", "e"), vodManagedSource("示例源 F", "f")] // l10n-ignore
+            let paused = VodSourceHealthModel.State.autoPaused(retryAt: vodSourcesNow.addingTimeInterval(23 * 3600),
+                probing: false, consecutiveFailures: 3, lastFailure: .timeout, lastFailureAt: nil)
+            var left = VodSourceManagerFixture(sources: Array(sources.prefix(3)), features: vodFeatures(health: true), now: vodSourcesNow)
+            left.states = [sources[0].id: .finished(.reachable(latencyMs: 120))]
+            left.healthModels = [
+                sources[1].id: .init(state: .record(percent: 75, consecutiveFailures: 0, lastFailure: nil, lastFailureAt: nil)),
+                sources[2].id: .init(state: .playbackOnly, playback: .openFailure)]
+            var right = VodSourceManagerFixture(sources: Array(sources.suffix(3)), features: vodFeatures(health: true), now: vodSourcesNow)
+            right.healthModels = [sources[3].id: .init(state: .playbackOnly, playback: .stall),
+                                  sources[4].id: .init(state: paused), sources[5].id: .init(state: paused, playback: .openFailure)]
+            var built = titledWindow(env, title: FL("影视源"), size: vodPlaybackHealthSize, hidesTitle: true) {
+                HStack(spacing: 0) {
+                    VodSourceManagerSheet(session: env.session, focusAddress: false, fixture: left, heightOverride: vodPlaybackHealthSize.height, close: {})
+                    Divider().frame(width: 1)
+                    VodSourceManagerSheet(session: env.session, focusAddress: false, fixture: right, heightOverride: vodPlaybackHealthSize.height, close: {})
+                }.tint(FlayerPalette.accent).flayerTextScaleRoot()
+            }
+            built.notes.append("Left A/B/C: healthy (120 ms), catalogue record (75%), playback open failed. Right D/E/F: playback stalled, paused, paused plus playback open failed. Synthetic fixtures; no network.")
+            return built
+        }
+
     static let vodSources: [FlayerRenderSurface] = [
+        vodPlaybackHealthComparison,
         vodSourcesPanel("vod-sources-panel", fixture: vodManagerFixture(),
                         note: "Three sources: A available (120 ms), B testing, C switched off after a time-out; the add section is empty."),
         vodSourcesPanel("vod-sources-panel-empty", fixture: VodSourceManagerFixture(sources: [], draft: VodSourceDraft(address: "示例", name: "", addressVisited: true)),  // l10n-ignore
