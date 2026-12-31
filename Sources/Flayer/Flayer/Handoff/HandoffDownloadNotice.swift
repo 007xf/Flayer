@@ -6,15 +6,14 @@ struct HandoffDownloadNotice: View {
     let watcher: HandoffArrivalWatcher
     var excluding: Set<UUID> = []
 
-    var body: some View {
+    var body: FlayerInlineNotice? {
         let arrivals = HandoffCandidateRules.plainArrivals(watcher.arrivals, excluding: excluding)
-        if let newest = arrivals.first {
-            FlayerInlineNotice(text: Self.text(for: arrivals), actions: arrivals.count == 1
-                ? [FlayerNoticeAction(title: FL("播放", context: "notice")) { if watcher.arrivals.contains(newest) { watcher.play(newest) } },
+        guard let newest = arrivals.first else { return nil }
+        return FlayerInlineNotice(text: Self.text(for: arrivals), actions: arrivals.count == 1
+                ? [FlayerNoticeAction(title: FL("播放", context: "notice"), isPrimary: true) { if watcher.arrivals.contains(newest) { watcher.play(newest) } },
                    FlayerNoticeAction(title: FL("忽略")) { watcher.dismiss(newest) }]
-                : [FlayerNoticeAction(title: FL("全部播放")) { watcher.playAll(arrivals) },
+                : [FlayerNoticeAction(title: FL("全部播放"), isPrimary: true) { watcher.playAll(arrivals) },
                    FlayerNoticeAction(title: FL("忽略")) { for item in arrivals { watcher.dismiss(item) } }])
-        }
     }
 
     /// Longest file name shown before the middle is cut (the notice wraps, so a name is cut before it is put in the sentence).

@@ -5,6 +5,7 @@ import Foundation
 public enum FlayerPlatformActions {
     /// Matches `NSApplication.willTerminateNotification` without importing AppKit into lower layers.
     public static let appWillTerminateNotification = Notification.Name("NSApplicationWillTerminateNotification")
+    public static let appDidBecomeActiveNotification = Notification.Name("NSApplicationDidBecomeActiveNotification")
     /// Matches `NSWorkspace.didMountNotification` without importing AppKit into lower layers.
     public static let volumeDidMountNotification = Notification.Name("NSWorkspaceDidMountNotification")
     /// Matches `NSWorkspace.didUnmountNotification` without importing AppKit into lower layers.

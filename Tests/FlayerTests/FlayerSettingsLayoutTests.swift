@@ -3,7 +3,7 @@ import SwiftUI
 import Testing
 @testable import Flayer
 
-/// Rules G1-G6 and P1, P4, P12, P13 of the layout spec as they apply to the settings window: the sidebar is as wide as its widest
+/// Rules G1-G6 and P1, P4, P12, P13 of the layout spec as they apply to the settings: the column of categories is as wide as its widest
 /// entry, a field row never squeezes its field, the keyboard pane's form keeps room for wrapped hints, the About capsules and the
 /// Google notice sheet follow their text.
 @MainActor
@@ -20,38 +20,31 @@ struct FlayerSettingsLayoutTests {
 
     // MARK: Sidebar (P1, G6)
 
-    @Test func sidebarKeepsTheOldWidthsForChineseAndGrowsForLongLanguages() {
-        let zh = inLanguage(.zhHans) { FlayerSettingsSidebarMetrics.current }
-        #expect(zh.min == 200 && zh.ideal == 220 && zh.max == 300, "Simplified Chinese keeps today's column; the maximum grew from 280 to 300 (D13)")
+    @Test func theColumnOfCategoriesIsNarrowInChineseAndGrowsForLongLanguages() {
+        #expect(inLanguage(.zhHans) { FlayerSettingsSidebarMetrics.width() } == 176, "the width of the approved sample")
         for language in [FlayerL10n.Language.de, .ru, .es, .ptBR, .fr] {
-            let widths = inLanguage(language) { FlayerSettingsSidebarMetrics.current }
-            #expect(widths.ideal > 220, "\(language.rawValue) needs more than the old 220")
-            #expect(widths.ideal <= 300 && widths.max >= widths.ideal)
-            #expect(widths.min <= widths.ideal)
+            let width = inLanguage(language) { FlayerSettingsSidebarMetrics.width() }
+            #expect(width > 176 && width <= 250, "\(language.rawValue): \(width)")
         }
     }
 
-    @Test func everySidebarTitleFitsOneLineOrTheSecondLineInEveryLanguage() {
+    @Test func everyCategoryFitsOneLineOrTheSecondLineInEveryLanguage() {
         for language in FlayerL10n.Language.allCases {
             inLanguage(language) {
-                let widths = FlayerSettingsSidebarMetrics.current
-                let text = widths.ideal - FlayerSettingsSidebarMetrics.chrome
+                let text = FlayerSettingsSidebarMetrics.width() - RoomMetrics.beamLead * 2
                 for page in FlayerSettingsPage.all {
-                    let lines = FlayerFit.lineCount(page.title, font: FlayerSettingsSidebarMetrics.font, width: text)
+                    let lines = FlayerFit.lineCount(page.title, font: FlayerFit.nsFont(.roomCategory), width: text)
                     #expect(lines <= 2, "\(language.rawValue): \(page.title) takes \(lines) lines")
                 }
             }
         }
     }
 
-    @Test func sidebarWidthIsTheWidestEntryWithinTheMaximum() {
-        let narrow = FlayerSettingsSidebarMetrics.columnWidths(titles: ["A", "B"])
-        #expect(narrow.ideal == 220 && narrow.min == 200)
-        let wide = FlayerSettingsSidebarMetrics.columnWidths(titles: ["Wiedergabeliste und Mediathek und noch mehr Text hier"])
-        #expect(wide.ideal == 300 && wide.max == 300)
-        let some = FlayerSettingsSidebarMetrics.columnWidths(titles: ["Lista de reproducción y mediateca"])
-        #expect(some.ideal >= ceil(FlayerFit.textWidth("Lista de reproducción y mediateca", font: FlayerSettingsSidebarMetrics.font) + FlayerSettingsSidebarMetrics.chrome) || some.ideal == 300)
-        #expect(some.min == some.ideal || some.ideal == 220)
+    @Test func theColumnIsAsWideAsItsWidestCategoryWithinTheLimits() {
+        #expect(FlayerSettingsSidebarMetrics.width(titles: ["A", "B"]) == 176)
+        #expect(FlayerSettingsSidebarMetrics.width(titles: ["Wiedergabeliste und Mediathek und noch mehr Text hier"]) == 250)
+        let some = "Untertitel und mehr"
+        #expect(FlayerSettingsSidebarMetrics.width(titles: [some]) >= ceil(FlayerFit.textWidth(some, font: FlayerFit.nsFont(.roomCategory))) + RoomMetrics.beamLead * 2)
     }
 
     // MARK: Field rows (P12, G1, G5)
@@ -96,66 +89,6 @@ struct FlayerSettingsLayoutTests {
         #expect(stackedHeight > sideBySideHeight, "stacked rows are taller: label line plus field line")
     }
 
-    // MARK: Keyboard pane (P12)
-
-    @Test func theKeyboardFormKeepsItsHeightWhenTheHintsFitAndGrowsWhenTheyWrap() {
-        let toggles = ["使用经典默认键位（Ctrl → ⌘，Alt → ⌥）", "停用 Flayer 内置单键快捷键（空格、方向键、F、M 等）", "长按 → / ← 变速播放", "触控板左右轻扫快进快退、捏合缩放画面"]
-        let notes = ["按住 → 以 2× 快进，按住 ← 以约 2× 倒放，松开即恢复；轻按仍按步长跳转。", "优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。", "滚轮调节音量；双击画面切换全屏；单击暂停或播放。"]
-        #expect(InputPaneLayout.formHeight(paneWidth: 640, toggles: toggles, notes: notes) == FlayerMetrics.settingsKeyListHeight)
-        #expect(InputPaneLayout.formHeight(paneWidth: 0, toggles: toggles, notes: notes) == FlayerMetrics.settingsKeyListHeight)
-        let spanish = ["Usa la rueda para ajustar el volumen, haz doble clic en el vídeo para alternar la pantalla completa y un clic para reproducir o pausar."]
-        let wide = InputPaneLayout.formHeight(paneWidth: 640, toggles: [], notes: spanish)
-        let narrow = InputPaneLayout.formHeight(paneWidth: 400, toggles: [], notes: spanish)
-        #expect(narrow > wide && wide >= FlayerMetrics.settingsKeyListHeight)
-        // Every language of the real texts at the window's smallest pane (720 - 200 sidebar).
-        for language in FlayerL10n.Language.allCases {
-            inLanguage(language) {
-                let height = InputPaneLayout.formHeight(paneWidth: 520, toggles: toggles.map { FlayerL10n.translation(of: $0) ?? $0 }, notes: notes.map { FlayerL10n.translation(of: $0) ?? $0 })
-                #expect(height >= FlayerMetrics.settingsKeyListHeight && height < FlayerMetrics.settingsKeyListHeight + 120)
-            }
-        }
-    }
-
-    /// The boss key's rows: in every language at the window's least pane width the form is as high as its rows' texts need, and without
-    /// the master switch it is exactly as high as before.
-    @Test func theBossKeyRowsKeepRoomForTheirTextsInEveryLanguage() {
-        let states: [(String, BossKeySettingsData)] = [
-            ("not set", BossKeySettingsData(masterOn: true, optedIn: true, status: .notSet)),
-            ("active", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active)),
-            ("refused", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", recording: true, rejection: BossKeyRejection(hint: .needsModifiers, pressed: "⌘B"))),
-            ("in use", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active, attempt: .inUse("⌥⌘K"))),
-            ("unavailable", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .unavailable)),
-            ("overlap", BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌘F", status: .active, inAppConflict: BossKeyConflict(title: "全屏", chord: "⌃⌘F"))),
-        ]
-        let base = InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [])
-        for language in FlayerL10n.Language.allCases {
-            inLanguage(language) {
-                for (name, data) in states {
-                    let rows = BossKeyRules.rows(for: data)
-                    let addition = BossKeyRules.formHeightAddition(data: data, paneWidth: 520)
-                    let font = FlayerFit.nsFont(.cardCaption)
-                    var needed: CGFloat = 0
-                    for row in rows {
-                        switch row {
-                        case .toggle:
-                            needed += CGFloat(FlayerFit.lineCount(BossKeyRules.toggleCaption, font: font, width: 520 - InputPaneLayout.toggleInset)) * InputPaneLayout.lineHeight(font)
-                        case .recorder: break
-                        default:
-                            if let text = BossKeyRules.text(for: row, data: data) {
-                                needed += CGFloat(FlayerFit.lineCount(text, font: font, width: 520 - InputPaneLayout.noteInset)) * InputPaneLayout.lineHeight(font)
-                            }
-                        }
-                    }
-                    #expect(addition >= needed, "\(language.rawValue) \(name)")
-                    #expect(InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [], extraHeight: addition) == base + addition)
-                }
-                var off = states[1].1
-                off.masterOn = false
-                #expect(InputPaneLayout.formHeight(paneWidth: 520, toggles: [], notes: [], extraHeight: BossKeyRules.formHeightAddition(data: off, paneWidth: 520)) == base, "\(language.rawValue)")
-            }
-        }
-    }
-
     // MARK: About (P4) and the Google notice (P13)
 
     @Test func theAboutCapsulesStayInsideTheWindowInEveryLanguage() {
@@ -196,6 +129,9 @@ struct FlayerSettingsLayoutTests {
         host.layoutSubtreeIfNeeded()
         return host
     }
+
+    /// A form of the page in a window: the height of its rows. A host of 300 points is enough, the form scrolls.
+    private func pageHeight<V: View>(_ form: V, width: CGFloat) -> CGFloat { settled(form.settingsPageForm(width: width), width: width).settingsFormHeight }
 
     // MARK: Settings readouts and the ad-rules sheet
 
@@ -247,7 +183,7 @@ struct FlayerSettingsLayoutTests {
     }
 
     @Test(arguments: [FlayerL10n.Language.de, .ru])
-    func adRuleFieldsShareAColumnAndTheFooterEndsAtTheCardEdge(_ language: FlayerL10n.Language) {
+    func adRuleFieldsShareAColumnAndTheFooterAlignsWithTheTitle(_ language: FlayerL10n.Language) {
         inLanguage(language) {
             let fields = VodHLSRuleFields(address: .constant(""), paths: .constant(""), invalidAddress: false)
             let a = fields.address, b = fields.paths
@@ -275,7 +211,7 @@ struct FlayerSettingsLayoutTests {
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("adFooter")) } action: { frame.add = $0 }
             }
             _ = settled(footer.coordinateSpace(name: "adFooter"), width: width)
-            #expect(frame.add.width > 0 && abs(width - frame.add.maxX - FlayerMetrics.settingsCardInset) <= 1)
+            #expect(frame.add.width > 0 && abs(width - frame.add.maxX - RoomMetrics.toolInset) <= 1)
         }
     }
 
@@ -394,8 +330,8 @@ struct FlayerSettingsLayoutTests {
         #expect(wide < together - 20, "both inline when both fit (\(wide))")
     }
 
-    @Test func theRowsOfAGroupStackTogetherInsideAGroupedFormWithoutWideningIt() {
-        // A preference does not cross the rows of a grouped form, so the group's decision travels in an object: the two rows of
+    @Test func theRowsOfAGroupStackTogetherInTheFormOfThePageWithoutWideningIt() {
+        // A preference does not cross the rows of a form, so the group's decision travels in an object: the two rows of
         // the card stack together at a narrow width, and a stacked card never asks for more width than it is given.
         let long = "Adresse des Übersetzungsdienstes im lokalen Netzwerk (HTTP)"
         func form(width: CGFloat) -> CGSize {
@@ -407,18 +343,18 @@ struct FlayerSettingsLayoutTests {
                         SettingsFieldRow(label: "Token", text: Binding(get: { b }, set: { b = $0 }), isSecure: true)
                     }
                 }
-            }.formStyle(.grouped)
-            return settled(view, width: width).fittingSize
+            }.settingsPageForm(width: width)
+            let host = settled(view, width: width)
+            return CGSize(width: host.fittingSize.width, height: host.settingsFormHeight)
         }
         let narrow = form(width: 380), wide = form(width: 900)
         #expect(narrow.width <= 380.5 && wide.width <= 900.5, "the form keeps the width it is given (\(narrow), \(wide))")
         #expect(narrow.height > wide.height + 25, "stacked rows are taller than inline rows (\(narrow.height) against \(wide.height))")
     }
 
-    /// Subtract an otherwise identical grouped form, not a stack of rows: AppKit supplies the insets and dividers.
-    /// Never set the height being tested on the host. Both forms keep the permanent note above the boss-key rows.
-    @Test(arguments: [FlayerL10n.Language.zhHans, .de, .ru])
-    func bossKeyAdditionMatchesTheLaidOutSection(_ language: FlayerL10n.Language) {
+    /// In every state, as the page draws them: one row under the other, none wider than the page, and each as high as its text needs.
+    @Test(arguments: FlayerL10n.Language.allCases)
+    func theBossKeyRowsDoNotOverlapAndAreNotCut(_ language: FlayerL10n.Language) {
         inLanguage(language) {
             let plain = BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active)
             func changed(_ edit: (inout BossKeySettingsData) -> Void) -> BossKeySettingsData {
@@ -446,25 +382,45 @@ struct FlayerSettingsLayoutTests {
                 ("storage", changed { $0.attempt = .storage }),
                 ("disabled", changed { $0.attempt = .disabled }),
             ]
-            for width in [720, 860] as [CGFloat] {
-                let pane = width - FlayerSettingsSidebarMetrics.current.ideal
-                @MainActor func measured(_ data: BossKeySettingsData) -> CGFloat {
+            final class Frames: @unchecked Sendable { var all: [String: CGRect] = [:] }
+            let noteFont = FlayerFit.nsFont(.roomNote)
+            let line = ceil(noteFont.ascender - noteFont.descender + noteFont.leading) - 1
+            let resultFont = FlayerFit.nsFont(.cardCaption)
+            let resultLine = ceil(resultFont.ascender - resultFont.descender + resultFont.leading) - 1
+            for width in SettingsPaneTestWidths.pages {
+                for (name, data) in cases {
+                    let id = "\(language.rawValue) \(width) \(name)"
+                    let frames = Frames()
                     let form = Form {
                         Section(FL("键位")) {
                             SettingsNote(text: FL("优先级：菜单栏快捷键 › 自定义快捷键 › 经典键位 › Flayer 内置键位。"))
                             BossKeySettingsRows(data: data)
                         }
-                    }.formStyle(.grouped).toggleStyle(SettingsSwitchToggleStyle()).scrollDisabled(true)
-                    return settled(form, width: pane).fittingSize.height
-                }
-                let baseline = measured(BossKeySettingsData())
-                for (name, data) in cases {
-                    let actual = measured(data) - baseline
-                    let counted = BossKeyRules.formHeightAddition(data: data, paneWidth: pane)
-                    let content = BossKeyRules.contentWidth(paneWidth: pane)
-                    let required = BossKeyRules.recorderWidthNeeded(.oneLine, data: data)
-                    #expect(abs(actual - counted) <= 2,
-                            "\(language.rawValue) \(width) \(name): measured \(actual), counted \(counted); one line needs \(required) of \(content)")
+                    }.settingsPageForm(width: width)
+                        .coordinateSpace(name: "flayerLayoutProbe").environment(\.flayerLayoutProbe) { frames.all[$0] = $1 }
+                    let host = settled(form, width: width)
+                    let rows = BossKeyRules.rows(for: data)
+                    let drawn = rows.compactMap { row in frames.all["settings.bossKey.\(row)"].map { (row, $0) } }
+                    #expect(drawn.count == rows.count && !rows.isEmpty, "\(id): \(drawn.count) of \(rows.count) rows")
+                    for (upper, lower) in zip(drawn, drawn.dropFirst()) {
+                        #expect(lower.1.minY >= upper.1.maxY - 0.5, "\(id): \(lower.0) \(lower.1) lies on \(upper.0) \(upper.1)")
+                    }
+                    for (row, frame) in drawn {
+                        #expect(frame.minX >= -0.5 && frame.maxX <= width + 0.5, "\(id): \(row) \(frame) is wider than the page")
+                        guard let text = BossKeyRules.text(for: row, data: data) else { continue }
+                        // A result or a warning has a type of its own. Beside a button or a switch the text has only the width it is drawn in.
+                        let toned = BossKeyRules.tone(of: row, data: data) != .neutral
+                        let lines = FlayerFit.lineCount(text, font: toned ? resultFont : noteFont, width: frame.width)
+                        #expect(frame.height >= CGFloat(lines) * (toned ? resultLine : line), "\(id): \(row) is \(frame.height) high, \(lines) lines need more")
+                        if row == .toggle || row == .storedClear {
+                            guard let own = frames.all["settings.bossKey.text.\(row)"] else { Issue.record("\(id): \(row) has no text of its own"); continue }
+                            #expect(own.width < frame.width - 30, "\(id): \(row) leaves room for its control: \(own) in \(frame)")
+                            // A point more: the text is drawn as wide as its longest line, rounded.
+                            let ownLines = FlayerFit.lineCount(text, font: noteFont, width: own.width + 1)
+                            #expect(own.height >= CGFloat(ownLines) * line, "\(id): the text of \(row) is \(own), \(ownLines) lines need more")
+                        }
+                    }
+                    if let last = drawn.last { #expect(last.1.maxY <= RoomMetrics.pageTop + host.settingsFormHeight + 0.5, "\(id): the last row is under the end of the form") }
                 }
             }
         }
@@ -476,7 +432,7 @@ struct FlayerSettingsLayoutTests {
             @MainActor func height(_ width: CGFloat) -> CGFloat {
                 let row = SettingsChoiceRow(label: "x", selection: Binding(get: { size }, set: { size = $0 }),
                                             items: FlayerTextSize.allCases.map { ($0, $0.title) }) { Text("Размер текста интерфейса") }
-                return settled(Form { Section { row } }.formStyle(.grouped), width: width).fittingSize.height
+                return pageHeight(Form { Section { row } }, width: width)
             }
             let onTheRow = height(900), stacked = height(330)
             #expect(stacked > onTheRow + 15, "label above, full-width pop-up below at the narrowest width (\(stacked) against \(onTheRow))")
@@ -498,12 +454,11 @@ struct FlayerSettingsLayoutTests {
         }
     }
 
-    @Test func theRowsOfOneColumnShareTheWidestLabelAndALongPlaceholderMakesTheRunLeading() {
+    @Test func theRowsOfOneColumnShareTheWidestLabel() {
         let zh = inLanguage(.zhHans) { (FL("首选字幕语言"), FL("首选音轨语言"), FL("ja, jpn（留空保持文件默认）")) }
         let zhColumn: [(label: String, prompt: String?)] = [(zh.0, "zh, chi, en"), (zh.1, zh.2)]
         let zhWidths = [zh.0, zh.1].map { SettingsFieldRow.labelColumnWidth(label: $0, column: zhColumn) }
         #expect(zhWidths[0] == zhWidths[1], "equally wide Chinese labels: one column")
-        #expect(!SettingsFieldRow.runTextIsLeading(prompts: ["zh, chi, en", zh.2]), "Chinese keeps its right-aligned text")
 
         let fr = inLanguage(.fr) { (FL("首选字幕语言"), FL("首选音轨语言"), FL("ja, jpn（留空保持文件默认）")) }
         let frColumn: [(label: String, prompt: String?)] = [(fr.0, "zh, chi, en"), (fr.1, fr.2)]
@@ -511,7 +466,6 @@ struct FlayerSettingsLayoutTests {
         #expect(a == b, "both rows of the run take the widest label as their label column")
         #expect(a >= FlayerFit.textWidth(fr.0, font: .systemFont(ofSize: NSFont.systemFontSize)))
         #expect(a >= FlayerFit.textWidth(fr.1, font: .systemFont(ofSize: NSFont.systemFontSize)))
-        #expect(SettingsFieldRow.runTextIsLeading(prompts: ["zh, chi, en", fr.2]), "a long placeholder is a hint: leading text")
         #expect(SettingsFieldRow.labelColumnWidth(label: "x", column: []) == FlayerFit.textWidth("x", font: .systemFont(ofSize: NSFont.systemFontSize)), "a row on its own is unchanged")
     }
 
@@ -532,23 +486,26 @@ struct FlayerSettingsLayoutTests {
         let longPath = "~/Movies/Archive/2026/ProjectRecordings/Subfolder/AudioCaptureOutput"
         for language in FlayerL10n.Language.allCases {
             inLanguage(language) {
-                let width = max(860 - FlayerSettingsSidebarMetrics.current.ideal, 520)
                 let heights = (shortPaths + [longPath]).map { path in
-                    settled(Form { Section { CaptureLocationRow(path: path, choose: {}, open: {}) } }.formStyle(.grouped), width: width).fittingSize.height
+                    pageHeight(Form { Section { CaptureLocationRow(path: path, choose: {}, open: {}) } }, width: SettingsPaneTestWidths.page(window: 1180))
                 }
                 for height in heights {
                     #expect(abs(height - heights[0]) <= 1, "\(language.rawValue): capture location rows must stay one line (\(heights))")
                 }
-                let narrow = settled(Form { Section { CaptureLocationRow(path: longPath, choose: {}, open: {}) } }.formStyle(.grouped), width: 520).fittingSize
-                #expect(narrow.width <= 520.5 && abs(narrow.height - heights[0]) <= 1, "\(language.rawValue) narrow capture row: \(narrow)")
+                let narrowWidth = SettingsPaneTestWidths.narrowestPage()
+                let narrow = settled(Form { Section { CaptureLocationRow(path: longPath, choose: {}, open: {}) } }.settingsPageForm(width: narrowWidth), width: narrowWidth)
+                // French buttons leave the path less than its least width there: they go to a second line (rule of `FolderPathRow`).
+                let extra = narrow.settingsFormHeight - heights[0]
+                #expect(narrow.fittingSize.width <= narrowWidth + 0.5 && (language == .fr ? extra > 20 && extra < 34 : abs(extra) <= 1),
+                        "\(language.rawValue) narrow capture row: \(narrow.fittingSize), \(narrow.settingsFormHeight) against \(heights[0])")
             }
         }
     }
 
-    @Test func thePlaybackSimilarFilesRowStacksInsideAGroupedFormInLongLanguagesAndStaysInlineInChinese() {
+    @Test func thePlaybackSimilarFilesRowStacksOnThePageInLongLanguagesAndStaysInlineInChinese() {
         @MainActor func sectionHeight(_ language: FlayerL10n.Language, width: CGFloat? = nil) -> CGFloat {
             inLanguage(language) {
-                let paneWidth = width ?? (860 - FlayerSettingsSidebarMetrics.current.ideal)
+                let paneWidth = width ?? SettingsPaneTestWidths.page(window: 1180)
                 var value = SimilarFilesPolicy.similar
                 let view = Form {
                     Section {
@@ -556,16 +513,16 @@ struct FlayerSettingsLayoutTests {
                             PlaybackSettingsPane.similarFilesRow(selection: Binding(get: { value }, set: { value = $0 }))
                         }
                     }
-                }.formStyle(.grouped)
-                return settled(view, width: paneWidth).fittingSize.height
+                }
+                return pageHeight(view, width: paneWidth)
             }
         }
         let zhDefault = sectionHeight(.zhHans)
-        let zhNarrow = sectionHeight(.zhHans, width: 520)
+        let zhNarrow = sectionHeight(.zhHans, width: inLanguage(.zhHans) { SettingsPaneTestWidths.narrowestPage() })
         #expect(abs(zhDefault - zhNarrow) <= 1, "Simplified Chinese stays inline even at the narrowest pane")
         for language in [FlayerL10n.Language.de, .fr, .ru, .ptBR] {
-            let height = sectionHeight(language)
-            #expect(height > zhDefault + 14, "\(language.rawValue) stacks in the grouped form so the pop-up value is whole (\(height) against \(zhDefault))")
+            let height = sectionHeight(language, width: inLanguage(language) { SettingsPaneTestWidths.narrowestPage() })
+            #expect(height > zhDefault + 14, "\(language.rawValue) stacks on the narrowest page so the pop-up value is whole (\(height) against \(zhDefault))")
         }
     }
 
@@ -628,14 +585,14 @@ struct FlayerSettingsLayoutTests {
         // 2. Narrow row with a long path and all three buttons including Reset in every language.
         for language in FlayerL10n.Language.allCases {
             inLanguage(language) {
-                let minPaneWidth = 720 - FlayerSettingsSidebarMetrics.current.ideal
-                for width in [CGFloat(520), minPaneWidth] {
+                for width in SettingsPaneTestWidths.pages {
                     let row = Form {
                         Section {
                             CaptureLocationRow(path: longPath, canReset: true, choose: {}, open: {}, reset: {})
                         }
-                    }.formStyle(.grouped)
-                    let size = settled(row, width: width).fittingSize
+                    }.settingsPageForm(width: width)
+                    let host = settled(row, width: width)
+                    let size = CGSize(width: host.fittingSize.width, height: host.settingsFormHeight)
                     #expect(size.width <= width + 0.5 && size.height.isFinite && size.height > 20,
                             "\(language.rawValue) narrow 3-button capture row at \(width): \(size)")
                 }
@@ -765,9 +722,10 @@ struct FlayerSettingsLayoutTests {
                                                 discovery: WhisperModelDiscovery(modelFolder: modelsFolder, roots: [modelsFolder]),
                                                 listFiles: { _ in [] })
         inLanguage(.ko) {
-            let paneWidth = 860 - FlayerSettingsSidebarMetrics.current.ideal
-            let host = settled(ExtensionsSettingsPane(session: session, whisperModels: whisperList).formStyle(.grouped), width: paneWidth)
-            #expect(host.fittingSize.width <= paneWidth + 0.5 && host.fittingSize.height > 200)
+            for paneWidth in SettingsPaneTestWidths.pages {
+                let host = settled(ExtensionsSettingsPane(session: session, whisperModels: whisperList).settingsPageForm(width: paneWidth), width: paneWidth)
+                #expect(host.fittingSize.width <= paneWidth + 0.5 && host.settingsFormHeight > 200)
+            }
         }
         await coordinator.shutdown()
         coordinator.library.close()
@@ -788,8 +746,7 @@ struct FlayerSettingsLayoutTests {
         let view = Form {
             NASSettingsSection(store: store, registeredDrives: { [] })
         }
-        .formStyle(.grouped)
-        .toggleStyle(SettingsSwitchToggleStyle())
+        .settingsPageForm(width: 560)
         .frame(width: 560)
         .coordinateSpace(name: "flayerLayoutProbe")
         .environment(\.flayerLayoutProbe) { id, rect in frames.values[id] = rect }

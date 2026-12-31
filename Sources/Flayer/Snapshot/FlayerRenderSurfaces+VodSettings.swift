@@ -186,15 +186,12 @@ extension FlayerRenderSurfaces {
     static func vodSettingsCapture(_ sample: VodSettingsSample, named name: String? = nil) -> FlayerRenderSurface {
         FlayerRenderSurface(name: name ?? sample.rawValue, group: sample.isPanel ? "panel" : "settings", size: sample.size) { env in
             let size = sample.captureSize(textSize: env.options.textSize)
-            var built = titledWindow(env, title: sample.isPanel ? FL("广告规则") : FL("Flayer 设置"),
-                                     size: size, hidesTitle: sample.isPanel) {
-                if sample.isPanel {
+            var built = sample.isPanel
+                ? titledWindow(env, title: FL("广告规则"), size: size, hidesTitle: true) {
                     VodHLSRulesSheet(session: env.session, fixture: sample.panelFixture(height: size.height), close: {})
                         .tint(FlayerPalette.accent)
-                } else {
-                    FlayerSettingsRoot(state: sample.settingsState(env.session)).flayerTextScaleRoot().flayerHostedRoot()
                 }
-            }
+                : settingsWindow(env, size: size, state: sample.settingsState(env.session))
             built.notes.append(sample.note)
             built.notes.append("Fixture data only. No store, keychain or network access. Native text-field contents and menus may not be visible. Long forms scroll; the image captures the viewport.")
             return built

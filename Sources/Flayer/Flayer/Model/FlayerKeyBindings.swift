@@ -89,7 +89,7 @@ struct FlayerKeyChord: Codable, Hashable {
 
 /// Command → shortcut map (设置 › 键盘与鼠标). Custom bindings always apply; the classic
 /// layout (catalog defaults, Ctrl→⌘, Alt→⌥) is opt-in because it overlaps Flayer's own keys.
-/// Menu-bar key equivalents are handled by AppKit first and therefore always win.
+/// In the player window, the local key monitor (FlayerWindowController.handleKey) runs an enabled binding before the menu sees the key.
 @MainActor
 @Observable
 final class FlayerKeyBindings {
@@ -111,6 +111,7 @@ final class FlayerKeyBindings {
     private static let defaultsKey = "flayer.keybindings.v1"
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var ownerCache: (revision: Int, owners: [FlayerKeyChord: String])?
 
     private init() { defaults = FlayerUITestEnvironment.defaults ?? .standard; readStored() }
 
@@ -152,7 +153,7 @@ final class FlayerKeyBindings {
         return defaults.filter { owner[$0.value] == $0.key }
     }
 
-    /// Effective binding of a command.
+    /// Configured binding, including a classic default shadowed by another command (as shown by settings).
     func chord(for id: FlayerCommandID) -> FlayerKeyChord? {
         if let chord = custom[id.rawValue] { return chord }
         guard useClassicLayout, !unbound.contains(id.rawValue) else { return nil }
@@ -161,13 +162,29 @@ final class FlayerKeyBindings {
 
     func classicDefault(for id: FlayerCommandID) -> FlayerKeyChord? { classicDefaults[id.rawValue] }
 
+    /// A binding that reaches this command in the dispatcher; settings still show the configured chord separately.
+    func effectiveChord(for id: FlayerCommandID) -> FlayerKeyChord? {
+        guard let chord = chord(for: id), command(for: chord) == id else { return nil }
+        return chord
+    }
+
     func command(for event: NSEvent) -> FlayerCommandID? {
         guard let chord = FlayerKeyChord(event: event) else { return nil }
-        if let match = custom.first(where: { $0.value == chord }) { return FlayerCommandID(rawValue: match.key) }
-        guard useClassicLayout else { return nil }
-        let match = classicDefaults.filter { !unbound.contains($0.key) && custom[$0.key] == nil && $0.value == chord }
-            .min { $0.key < $1.key }
-        return match.map { FlayerCommandID(rawValue: $0.key) }
+        return command(for: chord)
+    }
+
+    private func command(for chord: FlayerKeyChord) -> FlayerCommandID? {
+        // The palette looks up the whole catalogue: build this once per revision, not once per row.
+        if ownerCache?.revision != revision {
+            var owners = Dictionary(custom.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
+            if useClassicLayout {
+                let eligible = classicDefaults.filter { !unbound.contains($0.key) && custom[$0.key] == nil && owners[$0.value] == nil }
+                for (id, key) in Self.classicWinners(eligible) { owners[key] = id }
+            }
+            ownerCache = (revision, owners)
+        }
+        guard let id = ownerCache?.owners[chord] else { return nil }
+        return FlayerCommandID(rawValue: id)
     }
 
     /// Other commands already using `chord`.

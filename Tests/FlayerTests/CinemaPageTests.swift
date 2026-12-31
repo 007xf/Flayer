@@ -157,8 +157,8 @@ import Testing
         #expect(CinemaPageRules.jump(for: .myList) == .myList)
         #expect(CinemaPageRules.jump(for: .movies) == .category(.movie))
         #expect(CinemaPageRules.jump(for: .collections) == .category(.collection))
-        #expect(CinemaPageRules.jump(for: .genre(id: "g", name: "G")) == .genre(CinemaGenre("g")))
-        #expect(CinemaPageRules.jump(for: .source(id: "s1", name: "n", kind: .localFolder)) == .source("s1"))
+        #expect(CinemaPageRules.jump(for: .genre(id: "g", name: "G")) == .genre(CinemaGenre("g"), name: "G"))
+        #expect(CinemaPageRules.jump(for: .source(id: "s1", name: "n", kind: .localFolder)) == .source("s1", name: "n"))
         for kind in [CinemaShelfKind.continueWatching, .creatorPicks, .vodPicks] { #expect(CinemaPageRules.jump(for: kind) != nil) }
         #expect(CinemaPageRules.jump(for: .other) == nil)
     }
@@ -176,7 +176,7 @@ import Testing
         #expect(CinemaPageRules.apply(.myList, to: base).state.myListOnly)
         #expect(CinemaPageRules.apply(.unwatched, to: base).state.unwatchedOnly)
         #expect(CinemaPageRules.apply(.category(.anime), to: base).state.filter.category == .anime)
-        #expect(CinemaPageRules.apply(.source("s9"), to: base).state.sourceFilterID == "s9")
+        #expect(CinemaPageRules.apply(.source("s9", name: "fixture"), to: base).state.sourceFilterID == "s9")
         let recent = CinemaPageRules.apply(.recentlyAdded, to: base)
         #expect(recent.opensGrid && recent.state.activeCount == 0)
         #expect(!CinemaPageRules.apply(.myList, to: base).opensGrid)
@@ -325,21 +325,28 @@ import Testing
     // MARK: Picture review
 
     @Test func headerGivesWayInOrderAtTheMeasuredEdges() {
-        func fit(_ available: CGFloat, scan: CGFloat = 200) -> CinemaHeaderFit {
-            .choose(available: available, fixed: 400, scan: scan, scanIcon: 50, sources: 100, sourcesIcon: 26)
+        func fit(_ available: CGFloat, scan: CGFloat = 200) -> CinemaControlsForm? { .choose(available: available, fixed: 300, scan: scan, scanIcon: 80) }
+        #expect(fit(900) == CinemaControlsForm() && fit(900)?.searchWidth == RoomMetrics.searchWidthCinema)
+        #expect(fit(899) == CinemaControlsForm(compactScan: true))
+        #expect(fit(780) == CinemaControlsForm(compactScan: true))
+        #expect(fit(779) == CinemaControlsForm(searchWidth: 399, compactScan: true))
+        #expect(fit(580) == CinemaControlsForm(searchWidth: 200, compactScan: true))
+        #expect(fit(579) == nil, "no room for a field of 200")
+        #expect(fit(700, scan: 0) == CinemaControlsForm())
+        #expect(fit(699, scan: 0) == CinemaControlsForm(searchWidth: 399))
+        #expect(fit(500, scan: 0)?.searchWidth == 200)
+        #expect(fit(499, scan: 0) == nil)
+
+        // The short row: the filter and the scan stay as long as they fit; an open field takes 150 before them and what is left after them.
+        func short(_ available: CGFloat, open: Bool) -> CinemaControlsForm { .narrow(available: available, fixed: 100, filter: 50, scan: 80, isOpen: open) }
+        func form(_ width: CGFloat, filter: Bool, scan: Bool) -> CinemaControlsForm {
+            CinemaControlsForm(searchWidth: width, compactScan: true, isNarrow: true, showsFilter: filter, showsScan: scan)
         }
-        #expect(fit(940) == CinemaHeaderFit())
-        #expect(fit(939) == CinemaHeaderFit(compactScan: true))
-        #expect(fit(790) == CinemaHeaderFit(compactScan: true))
-        #expect(fit(789) == CinemaHeaderFit(compactScan: true, compactSources: true))
-        #expect(fit(716).searchWidth == 240)
-        #expect(fit(715).searchWidth == 239)
-        #expect(fit(636) == CinemaHeaderFit(compactScan: true, compactSources: true, searchWidth: 160))
-        #expect(fit(635) == .narrow)
-        #expect(fit(740, scan: 0) == CinemaHeaderFit())
-        #expect(fit(739, scan: 0) == CinemaHeaderFit(compactSources: true))
-        #expect(fit(586, scan: 0).searchWidth == 160)
-        #expect(fit(585, scan: 0) == .narrow)
+        #expect(short(230, open: false) == form(0, filter: true, scan: true) && short(229, open: false) == form(0, filter: true, scan: false))
+        #expect(short(149, open: false) == form(0, filter: false, scan: false))
+        #expect(short(380, open: true) == form(150, filter: true, scan: true) && short(480, open: true) == form(250, filter: true, scan: true))
+        #expect(short(379, open: true) == form(229, filter: true, scan: false) && short(299, open: true) == form(199, filter: false, scan: false))
+        #expect(short(900, open: true).searchWidth == RoomMetrics.searchWidthCinema)
     }
 
     @Test func emptyScanningHasOnlyTheEmptyStatesStopControl() {
@@ -354,59 +361,52 @@ import Testing
         #expect(Set(symbols).count == 3)
     }
 
+    /// The controls stand in one line with the window's own buttons, each as high as the row. Which form they take in which window is
+    /// written down here, for a page with and without a running scan.
     @Test(arguments: [FlayerL10n.Language.de, .ru])
     func headerKeepsOneLineWithoutClipping(language: FlayerL10n.Language) throws {
         try FlayerL10n.$override.withValue(language) {
-            for width: CGFloat in [640, 1180, 1440] {
+            // Window width, scan, then: a magnifier instead of the field, the width of the field, the words of the scan beside the shelves
+            // and on the wall (which has no filter button and so more room).
+            let table: [(width: CGFloat, count: Int, isNarrow: Bool, field: CGFloat?, words: (shelves: Bool, wall: Bool))] = [
+                (640, 0, true, nil, (false, false)), (640, 2, true, nil, (false, false)),
+                (1180, 0, false, 400, (false, false)), (1180, 2, false, 400, (false, true)),
+                (1440, 0, false, 400, (false, false)), (1440, 2, false, 400, (true, true))]
+            for (width, count, isNarrow, field, scanWords) in table {
                 let layout = HomeLayout.frame(windowWidth: width)
-                var heights: [CGFloat] = []
-                var summaries: [CGFloat] = []
-                for count in [0, 2] {
-                    for filtered in [false, true] {
-                        let item = title(ring)
-                        var input = CinemaPageInput(hasLoadedOnce: true, allTitles: [item], filteredTitles: [item], scanningCount: count)
-                        input.isNarrow = layout.innerWidth < FlayerMetrics.cinemaNarrowBreakpoint
-                        input.state.unwatchedOnly = filtered
-                        let data = CinemaPageData.make(input)
-                        let frames = hostedHeader(data, layout: layout)
-                        let row = try #require(frames["controls"])
-                        let summary = try #require(frames["summary"])
-                        heights.append(row.height)
-                        summaries.append(summary.height)
-                        #expect(row.height == FlayerMetrics.iconButton)
-                        #expect(row.minX >= 0 && row.maxX <= layout.contentWidth + 0.5)
-                        #expect((frames["scan"] != nil) == (count > 0))
-                        #expect((frames["reset"] != nil) == filtered)
-                        #expect(frames["sources"] != nil || frames["folder"] != nil)
-                        let narrow = frames["searchIcon"] != nil
-                        #expect(narrow == (width == 640))
-                        let keys = narrow ? ["searchIcon", "segment", "filter", "scan", "browse"]
-                                          : ["field", "segment", "filter", "sort", "scan", "browse", "folder", "sources"]
-                        let controls = keys.compactMap { frames[$0] }
-                        #expect(controls.count == (narrow ? 4 : 6) + (count > 0 ? 1 : 0))
-                        for rect in controls {
-                            #expect(rect.width > 0 && rect.height > 0)
-                            #expect(rect.minX >= row.minX - 0.5 && rect.maxX <= row.maxX + 0.5)
-                            #expect(abs(rect.midY - row.midY) <= 0.5)
-                        }
-                        for (leading, trailing) in zip(controls, controls.dropFirst()) { #expect(leading.maxX <= trailing.minX) }
-                        if let field = frames["field"] { #expect((160...240).contains(field.width)) }
-                        let font = FlayerFit.nsFont(.cardCaption, emphasized: true)
-                        for (key, caption) in [("sources", FL("来源", context: "cinema")), ("sort", FL("排序", context: "cinema")),
-                                               ("filter", data.filterMenu.buttonTitle), ("stop", FL("停止扫描"))] {
-                            if let rect = frames[key] {
-                                #expect(rect.width + 1 >= FlayerFit.textWidth(caption, font: font) + 2 * FlayerMetrics.chipPadding)
-                            }
-                        }
-                        if let text = frames["scanText"] {
-                            let caption = FL("正在扫描 \(count) 个来源")
-                            #expect(text.width + 1 >= FlayerFit.textWidth(caption, font: FlayerFit.nsFont(.cardCaption)))
-                            #expect(text.height <= row.height && frames["stop"] != nil)
-                        }
+                for filtered in [false, true] {
+                    let item = title(ring)
+                    var input = CinemaPageInput(hasLoadedOnce: true, sources: [CinemaSource(kind: .localFolder, name: "A", path: "/a")], allTitles: [item],
+                                                filteredTitles: [item], shelves: [CinemaShelf(id: "movies", title: FL("电影"), titles: [item], kind: .movies)],
+                                                scanningCount: count)
+                    input.isNarrow = layout.innerWidth < FlayerMetrics.cinemaNarrowBreakpoint
+                    input.state.unwatchedOnly = filtered
+                    let data = CinemaPageData.make(input)
+                    let frames = hostedHeader(data, layout: layout)
+                    let row = try #require(frames["controls"])
+                    #expect(row.minX >= 0 && row.maxX <= layout.contentWidth + 0.5)
+                    #expect((frames["scan"] != nil) == (count > 0))
+                    #expect((frames["reset"] != nil) == filtered, "the wall that a filter opens has its words")
+                    #expect(abs(row.height - RoomMetrics.topBarHeight) <= 0.5, "\(row)")
+                    #expect((frames["searchIcon"] != nil) == isNarrow && frames["field"].map { ($0.width * 2).rounded() / 2 } == field, "\(width) \(count) \(String(describing: frames["field"]))")
+                    #expect((frames["scanText"] != nil) == (filtered ? scanWords.wall : scanWords.shelves), "\(width) \(count) \(filtered)")
+                    // On the wall the filter is a line of words, on the shelves a round button.
+                    #expect((frames["filter"] != nil) == !filtered && (frames["words"] != nil) == filtered)
+                    let keys = isNarrow ? ["scan", "searchIcon", "filter", "more"] : ["field", "scan", "filter", "more"]
+                    let controls = keys.compactMap { frames[$0] }
+                    #expect(controls.count == 2 + (filtered ? 0 : 1) + (count > 0 ? 1 : 0))
+                    for rect in controls {
+                        #expect(rect.width >= RoomMetrics.topButton - 0.5 && abs(rect.height - RoomMetrics.topBarHeight) <= 0.5, "\(width) \(rect)")
+                        #expect(rect.minX >= row.minX - 0.5 && rect.maxX <= row.maxX + 0.5, "\(width) \(rect) \(row)")
+                        #expect(abs(rect.midY - row.midY) <= 0.5)
+                    }
+                    for (leading, trailing) in zip(controls, controls.dropFirst()) { #expect(leading.maxX <= trailing.minX) }
+                    if let text = frames["scanText"] {
+                        let caption = FL("正在扫描 \(count) 个来源")
+                        #expect(text.width + 1 >= FlayerFit.textWidth(caption, font: FlayerFit.nsFont(.roomCaption)))
+                        #expect(text.height <= row.height)
                     }
                 }
-                #expect(Set(heights).count == 1)
-                #expect(Set(summaries).count == 1)
             }
         }
     }
@@ -416,7 +416,7 @@ import Testing
         let view = CinemaPageBody(data: data, layout: layout, draft: .constant(""), searchExpanded: .constant(false),
                                   artwork: CinemaPageLive.artwork(of: CinemaPageFixture(data: data)), actions: CinemaPageActions(),
                                   headerMeasurement: { frames[$0] = $1 })
-        let host = NSHostingView(rootView: view.frame(width: layout.contentWidth, height: 720).flayerTextScaleRoot().flayerHostedRoot())
+        let host = NSHostingView(rootView: view.frame(width: layout.contentWidth, height: 720).flayerFamilyRoot(.room).flayerTextScaleRoot().flayerHostedRoot())
         host.frame = CGRect(x: 0, y: 0, width: layout.contentWidth, height: 720)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -435,8 +435,9 @@ import Testing
                 let shelves = CinemaCatalogBuilder.build(input).shelves
                 let series = try #require(shelves.first { $0.id == "series" })
                 #expect(series.kind == .series)
-                #expect(series.title == FL("剧集", context: "series"))
-                #expect(CinemaMediaCategory.series.displayName == series.title)
+                #expect(series.title == FL("剧集", context: "shelf"))
+                #expect(CinemaMediaCategory.series.displayName == FL("剧集", context: "series"))
+                #expect(series.title != CinemaMediaCategory.series.displayName)
                 #expect(CinemaMediaCategory.series.rawValue == "series")
             }
         }
@@ -607,7 +608,6 @@ import Testing
     @Test func theWallGridUsesTheLayoutsColumns() {
         let layout = HomeLayout.frame(windowWidth: 1100)
         #expect(CinemaWallGrid.columns(layout).count == layout.columns)
-        #expect(CinemaWallGrid.scrollID("a") != CinemaShelvesView.scrollID("a"))
     }
 
     @Test func aFixturePageNeverBuildsTheServiceAndTheNoticeButtonsAreTheSpecifiedOnes() throws {
@@ -779,10 +779,11 @@ import Testing
         actions.setMode = { clicked.append("mode:\($0.rawValue)") }
         actions.toggleFullBrowse = { clicked.append("browse") }
         actions.stopScan = { clicked.append("stop") }
+        let expanded = Binding(get: { false }, set: { if $0 { clicked.append("search") } })
         var frames: [String: CGRect] = [:]
         let layout = HomeLayout.frame(windowWidth: 900)
         let page = ZStack(alignment: .top) {
-            CinemaPageBody(data: data, layout: layout, draft: .constant(""), searchExpanded: .constant(false),
+            CinemaPageBody(data: data, layout: layout, draft: .constant(""), searchExpanded: expanded,
                            artwork: CinemaPageLive.artwork(of: CinemaPageFixture(data: data)), actions: actions,
                            headerMeasurement: { frames[$0] = $1 })
             HomeTopRow(compact: layout.compactTopRow, scrolled: false, page: .cinema, selectPage: { _ in },
@@ -824,24 +825,29 @@ import Testing
             try? await Task.sleep(for: .milliseconds(50))
         }
 
-        let folderRect = try #require(frames["folder"])
-        let segmentRect = try #require(frames["segment"])
+        let searchRect = try #require(frames["searchIcon"])
         let filterRect = try #require(frames["filter"])
-        let browseRect = try #require(frames["browse"])
+        let moreRect = try #require(frames["more"])
         let scanRect = try #require(frames["scan"])
-        for (name, rect) in [("folder", folderRect), ("segment", segmentRect), ("filter", filterRect), ("browse", browseRect), ("scan", scanRect)] {
+        for (name, rect) in [("search", searchRect), ("filter", filterRect), ("more", moreRect), ("scan", scanRect)] {
             #expect(rect.width > 0 && rect.height > 0, "\(name) has zero size")
             #expect(hitTest(topLeftPt: NSPoint(x: rect.midX, y: rect.midY)) != nil, "\(name) center missed hitTest")
         }
-        // Verify CinemaMenuPill's full capsule (including leading/trailing padding) is hit-testable.
+        // Verify that the whole round filter button is hit-testable.
         #expect(hitTest(topLeftPt: NSPoint(x: filterRect.minX + 4, y: filterRect.midY)) != nil)
         #expect(hitTest(topLeftPt: NSPoint(x: filterRect.maxX - 4, y: filterRect.midY)) != nil)
 
-        await click(topLeftPt: NSPoint(x: folderRect.midX, y: folderRect.midY))
-        await click(topLeftPt: NSPoint(x: segmentRect.maxX - 15, y: segmentRect.midY))
-        await click(topLeftPt: NSPoint(x: browseRect.midX, y: browseRect.midY))
+        await click(topLeftPt: NSPoint(x: searchRect.midX, y: searchRect.midY))
         await click(topLeftPt: NSPoint(x: scanRect.maxX - 12, y: scanRect.midY))
-        #expect(clicked == ["sources", "mode:posterWall", "browse", "stop"])
+        #expect(clicked == ["search", "stop"])
+        // The rest is in the menu of the ⋯ button. The menu itself would block the test, so its entries are run as the menu runs them.
+        clicked = []
+        let entries = CinemaControls.menu(data, stopsScan: false, actions: actions).flatMap { $0 }
+        #expect(entries.map(\.title) == [FL("货架"), FL("海报墙"), FL("管理来源"), FL("全屏浏览")] && entries.map(\.isChecked) == [true, false, false, false])
+        #expect(entries.map(\.isEnabled) == [true, true, true, true])
+        for entry in entries.dropFirst() { entry.run?() }
+        #expect(clicked == ["mode:posterWall", "sources", "browse"])
+        #expect(CinemaControls.menu(data, stopsScan: true, actions: actions).flatMap { $0 }.map(\.title).contains(FL("停止扫描")))
 
         // 2. Verify the real FlayerWindowController routes header-band hits directly to FlayerChromeHostingView.
         let controller = FlayerWindowController(session: session)

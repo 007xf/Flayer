@@ -481,6 +481,49 @@ class SmokeHarnessTests(unittest.TestCase):
         self.assertEqual(volume, {"lastVolume": 0, "rememberVolume": True})
         self.assertEqual(summary["mpvLog"], str(work / "mpv.log"))
 
+    # The stand-in's inspect answer is for an 8 s clip.
+    SEEDED = ("--seed", "pages", "--clip-seconds", "8")
+
+    def seeded_app(self, **state: object) -> Path:
+        """A stand-in that knows the seed switch and reports a seeded home page with nothing playing."""
+        seeded = {"seededPages": True, "homePage": "home", "titlePageOpen": False, "libraryTitleCount": 5,
+                  "playbackPhase": "idle", "hasMedia": False, "mainWindowNumber": 7}
+        seeded.update(state)
+        return self.window_app(before='# FLAYER_UI_TEST_SEED\necho "$# $FLAYER_UI_TEST_SEED $FLAYER_UI_TEST_PAGE" > "$FLAYER_UI_TEST_ROOT/asked"\n'
+                                      'test -f "$FLAYER_UI_TEST_ROOT/seed-clip.mkv" || exit 9\n', **seeded)
+
+    def test_a_seeded_window_opens_without_a_file_argument_and_passes_on_the_home_page(self) -> None:
+        result, summary = self.smoke(self.seeded_app(), "--gui", *self.SEEDED, "--window-timeout", "6")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sample page home, 5 titles", self.details(summary)["window"])
+        self.assertEqual((self.root / "work-0" / "ui-root" / "asked").read_text(encoding="utf-8").strip(), "0 pages home")
+        self.assertNoLeftovers()
+
+    def test_a_seeded_window_fails_when_the_app_did_not_fill_it(self) -> None:
+        self.assert_window_fails(self.seeded_app(seededPages=False), "did not report", *self.SEEDED)
+
+    def test_a_seeded_window_fails_on_another_page_an_empty_library_or_playback(self) -> None:
+        for index, state in enumerate(({"homePage": "recents"}, {"libraryTitleCount": 0}, {"playbackPhase": "playing", "hasMedia": True},
+                                       {"titlePageOpen": True})):
+            with self.subTest(state=state):
+                self.assert_window_fails(self.seeded_app(**state), "sample page 'home' did not happen", *self.SEEDED)
+
+    def test_the_settings_and_detail_pages_must_really_be_open(self) -> None:
+        for page in ("settings", "detail"):
+            with self.subTest(page=page):
+                self.assert_window_fails(self.seeded_app(), f"sample page '{page}' did not happen", *self.SEEDED, "--page", page)
+
+    def test_a_build_without_the_seed_switch_fails_before_it_is_started(self) -> None:
+        _, summary = self.assert_window_fails(self.window_app(), "cannot fill the window", *self.SEEDED)
+        self.assertEqual(list(self.root.rglob("pid")), [], summary)
+
+    def test_seed_needs_gui_and_page_needs_seed(self) -> None:
+        for extra, message in ((["--seed", "pages"], "--seed needs --gui"), (["--gui", "--page", "home"], "--page needs --seed")):
+            with self.subTest(extra=extra):
+                result, _ = self.smoke(self.window_app(), *extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_hold_with_a_failing_window_step_leaves_no_process_and_no_hold_file(self) -> None:
         binary = self.window_app(engine="other")
         result, summary = self.smoke(binary, "--gui", "--hold", "--window-timeout", "6", "--gui-seconds", "3")

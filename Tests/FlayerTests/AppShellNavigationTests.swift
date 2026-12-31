@@ -24,7 +24,7 @@ import Testing
     @Test func theCinemaRouteAndPageMapBothWays() {
         #expect(HomeRoute.root(of: .cinema) == .cinema)
         #expect(HomeRoute.cinema.page == .cinema)
-        for page in [HomePage.home, .recents, .drives, .vod, .cinema] {
+        for page in [HomePage.home, .recents, .drives, .vod, .cinema, .live, .settings] {
             #expect(HomeRoute.root(of: page).page == page)
         }
         #expect(HomeRoute.title(key: "k", from: .cinema).page == .cinema)
@@ -64,12 +64,6 @@ import Testing
         #expect(HomeSidebar.width(titles: on) >= HomeSidebar.width(titles: off))
     }
 
-    @Test func theNarrowSwitchWithThreeSegmentsIsWiderThanWithTwo() {
-        let two = HomeTopRow.switchWidth(titles: HomePage.pageGroup(cinemaEnabled: false).map(\.title), textScale: 1)
-        let three = HomeTopRow.switchWidth(titles: HomePage.pageGroup(cinemaEnabled: true).map(\.title), textScale: 1)
-        #expect(three > two)
-    }
-
     @Test func theCinemaBackLabelIsItsOwn() {
         #expect(HomePage.cinema.backLabel == FL("返回影院"))
         #expect(HomePage.cinema.backLabel != HomePage.home.backLabel)
@@ -92,16 +86,16 @@ import Testing
     @Test func theTopRowOffersTheSidebarBackOnlyWhenItWasHiddenInAWideEnoughIdleWindow() {
         // Hidden by the user, a window that fits the sidebar, nothing playing: the button is there.
         #expect(HomeLayout.showsSidebarButton(windowWidth: 1280, sidebarHidden: true, playing: false))
-        #expect(HomeLayout.showsSidebarButton(windowWidth: 968, sidebarHidden: true, playing: false), "the narrowest width that still fits the sidebar")
+        #expect(HomeLayout.showsSidebarButton(windowWidth: 976, sidebarHidden: true, playing: false), "the narrowest width that still fits the sidebar")
         // Not hidden: the sidebar is there (or the window is narrow), no button.
         #expect(!HomeLayout.showsSidebarButton(windowWidth: 1280, sidebarHidden: false, playing: false))
         // Too narrow for the sidebar: it has none to show, even if it was hidden.
-        #expect(!HomeLayout.showsSidebarButton(windowWidth: 967, sidebarHidden: true, playing: false))
+        #expect(!HomeLayout.showsSidebarButton(windowWidth: 975, sidebarHidden: true, playing: false))
         #expect(!HomeLayout.showsSidebarButton(windowWidth: 700, sidebarHidden: true, playing: false))
         // Playing: the menu item is disabled, so the button is absent.
         #expect(!HomeLayout.showsSidebarButton(windowWidth: 1280, sidebarHidden: true, playing: true))
         // A language with a wider sidebar fits the same windows (the width at which the sidebar hides does not depend on the language).
-        #expect(HomeLayout.showsSidebarButton(windowWidth: 968, sidebarWidth: 264, sidebarHidden: true, playing: false))
+        #expect(HomeLayout.showsSidebarButton(windowWidth: 976, sidebarWidth: 264, sidebarHidden: true, playing: false))
     }
 
     @Test func hidingTheSidebarSurvivesNavigation() {

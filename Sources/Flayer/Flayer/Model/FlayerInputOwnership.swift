@@ -41,6 +41,16 @@ enum FlayerInputOwnership {
         return isComposing(event: event, keyWindow: NSApp?.keyWindow)
     }
 
+    /// An Escape that arrives as a key equivalent comes before the input method sees it. While something is being composed it takes back
+    /// the composition and nothing else: true then, and true when this same key press has already ended one.
+    static func cancelComposition(in window: NSWindow?) -> Bool {
+        guard let editor = window?.firstResponder as? NSTextView, editor.hasMarkedText() else { return composingForCurrentEvent }
+        editor.inputContext?.discardMarkedText()
+        editor.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        editor.unmarkText()
+        return true
+    }
+
     static func isEditing(in window: NSWindow) -> Bool {
         let responder = window.firstResponder
         if responder is NSTextView || responder is NSTextField || hasMarkedText(in: window) { return true }

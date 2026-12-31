@@ -166,14 +166,16 @@ struct HomeFollowUpdatesActions {
 /// Draws the block; knows nothing of the session.
 struct HomeFollowUpdatesSection: View {
     let data: HomeFollowUpdatesData
-    let layout: HomeLayout.Frame
     var actions = HomeFollowUpdatesActions()
 
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-            header
+        VStack(alignment: .leading, spacing: FlayerSpace.control) {
+            Group {
+                if data.totalRows > data.rows.count { header.accessibilityHint(FL("在“影视”的追更里查看全部")) } else { header }
+            }
+            .flayerLayoutProbe("home.follow.header")
             if let notice = data.notice, let text = HomeFollowUpdatesRules.noticeText(notice) {
                 FlayerInlineNotice(text: text, actions: [
                     FlayerNoticeAction(title: FL("重试"), action: actions.retry),
@@ -182,12 +184,13 @@ struct HomeFollowUpdatesSection: View {
                 .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
             if !data.rows.isEmpty {
-                VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
+                RoomBeamList(selection: UUID?.none) {
                     ForEach(data.rows) { row in
-                        HomeFollowUpdateRow(row: row, stacked: layout.heroStacked, play: { actions.play(row) }, ignore: { actions.ignore(row) })
+                        HomeFollowUpdateRow(row: row, play: { actions.play(row) }, ignore: { actions.ignore(row) })
                             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                     }
                 }
+                .padding(.leading, -RoomMetrics.beamLead)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -195,116 +198,89 @@ struct HomeFollowUpdatesSection: View {
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.notice)
     }
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            FlayerSectionHeader(title: FL("剧集更新"), count: nil)
-            if data.totalRows > data.rows.count { showAllButton }
-        }
-    }
-
-    /// Put the text edge, not the outside of the ghost pill, on the dismiss buttons' trailing edge.
-    var showAllButton: some View {
-        FlayerPillButton(title: FL("全部 \(data.totalRows) 部"), style: .ghost, size: .compact, action: actions.showAll)
-            .accessibilityHint(FL("在“影视”的追更里查看全部"))
-            .environment(\.flayerGhostPillAlignsText, true)
-            .padding(.trailing, FlayerMetrics.homeLiveRowPadding)
+    /// With more series than rows the whole heading opens the list of all of them.
+    var header: FlayerSectionHeader {
+        let hasMore = data.totalRows > data.rows.count
+        return FlayerSectionHeader(title: FL("剧集更新"), count: hasMore ? FL("全部 \(data.totalRows) 部") : nil, more: hasMore ? actions.showAll : nil)
     }
 }
 
-/// One row: the glyph, "片名 · 更新了第 7 集", the play button and the dismiss button. The row is not a button itself.
+/// One followed series as a line: its name, what is new, the episode a press plays. The cross at the end lets the news go. A press starts
+/// playback, so the line always says of which episode: what does not fit beside the name goes under it, and wraps there. (`RoomLine` drops
+/// the columns that do not fit.)
 struct HomeFollowUpdateRow: View {
     let row: HomeFollowUpdateRowData
-    /// A narrow content column: a row that does not fit on one line puts its buttons on a second one.
-    var stacked = false
     let play: () -> Void
     let ignore: () -> Void
+    @Environment(\.flayerTextScale) private var textScale
 
-    @StateObject private var hovering = FlayerLocal(false)
-    @Environment(\.flayerReduceMotion) private var reduceMotion
-    @Environment(\.flayerIncreaseContrast) private var increaseContrast
-
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous) }
-
-    private var glyph: some View {
-        Image(systemName: "bell.badge")
-            .font(.flayerGlyph(FlayerMetrics.sidebarRowSymbolSize))
-            .foregroundStyle(FlayerPalette.textSecondary)
-            .accessibilityHidden(true)
-    }
-
-    private var line: Text {
-        Text(verbatim: row.title).foregroundStyle(FlayerPalette.textPrimary)
-            + Text(verbatim: " · ").foregroundStyle(FlayerPalette.textSecondary)
-            + Text(verbatim: row.event).foregroundStyle(FlayerPalette.textSecondary)
-    }
-
-    private func text(lines: Int, fixed: Bool) -> some View {
-        line
-            .flayerFont(.rowLabel)
-            .lineLimit(lines)
-            .truncationMode(.tail)
-            .fixedSize(horizontal: fixed, vertical: !fixed)
-            .flayerFullText(row.fullText)
-    }
-
-    private var playButton: some View {
-        FlayerPillButton(title: FL("播放第 \(row.episode) 集"), symbol: "play.fill", style: .secondary, size: .compact, action: play)
-            .fixedSize()
-    }
-
-    private var ignoreButton: some View {
-        FlayerIconButton(symbol: "xmark", label: FL("忽略这条更新"), size: FlayerMetrics.homeCompactButton, action: ignore)
-            .help(FL("忽略这条更新"))
-    }
+    private var scale: CGFloat { max(textScale, 1) }
+    private var playText: String { FL("播放第 \(row.episode) 集") }
 
     var body: some View {
-        Group {
-            if stacked {
-                ViewThatFits(in: .horizontal) {
-                    singleLine(fixedText: true)
-                    twoLines
+        // The cross stands beside the row of the list, not in it: the row takes Return and Space for playing, and leaves no other stop of
+        // the keyboard inside.
+        HStack(spacing: FlayerSpace.sm) {
+            Button(action: play) {
+                HStack(spacing: 0) {
+                    Image(systemName: "bell.badge").flayerFont(size: FlayerMetrics.rowSymbolSize, weight: .medium)
+                        .frame(width: RoomMetrics.lineGlyphWidth, alignment: .leading)
+                        .accessibilityHidden(true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) {
+                            title.padding(.trailing, FlayerSpace.sm).frame(width: RoomMetrics.lineTitleWidth * scale, alignment: .leading)
+                            fact(row.event, "event").padding(.trailing, FlayerSpace.sm)
+                                .frame(minWidth: RoomMetrics.lineColumnWidth * scale, alignment: .leading)
+                            fact(playText, "play")
+                        }
+                        under {
+                            HStack(spacing: FlayerSpace.md) {
+                                fact(row.event, "event")
+                                fact(playText, "play")
+                            }
+                        }
+                        under {
+                            fact(row.event, "event", wraps: true)
+                            fact(playText, "play", wraps: true)
+                        }
+                    }
                 }
-            } else {
-                singleLine(fixedText: false)
+                .foregroundStyle(FlayerPalette.textPrimary)
+                .padding(.leading, RoomMetrics.beamLead)
+                .padding(.trailing, FlayerSpace.md)
+                .frame(maxWidth: .infinity, minHeight: RoomMetrics.lineHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+            .help(row.fullText)
+            .accessibilityLabel([row.title, row.event, playText].joined(separator: ", "))
+            .roomBeamRow(row.id, perform: play)
+            FlayerIconButton(symbol: "xmark", label: FL("忽略这条更新"), size: RoomMetrics.rowButton, action: ignore)
+                .roomKeyStop(.circle, perform: ignore)
+                .flayerLayoutProbe("home.follow.\(row.id).ignore")
         }
-        .padding(.horizontal, FlayerMetrics.homeLiveRowPadding)
-        .frame(maxWidth: .infinity, minHeight: FlayerMetrics.sidebarRowHeight, alignment: .leading)
-        .background(shape.fill(hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)))
-        .overlay { if hovering.value && increaseContrast { shape.strokeBorder(FlayerPalette.hairlineStrong, lineWidth: FlayerMetrics.outlineWidth) } }
-        .contentShape(shape)
-        .onHover { hovering.value = $0 }
-        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: hovering.value)
+        .padding(.trailing, FlayerSpace.sm)
+        .frame(maxWidth: RoomMetrics.lineWidth * scale, alignment: .leading)
+        .flayerLayoutProbe("home.follow.\(row.id).row")
         .accessibilityElement(children: .contain)
     }
 
-    private func singleLine(fixedText: Bool) -> some View {
-        HStack(spacing: FlayerSpace.md) {
-            glyph
-            if fixedText {
-                text(lines: 1, fixed: true)
-            } else {
-                text(lines: 1, fixed: false).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Spacer(minLength: FlayerSpace.md)
-            playButton
-            ignoreButton
-        }
+    private var title: some View {
+        Text(row.title).flayerFont(.roomLine).lineLimit(1).truncationMode(.middle)
     }
 
-    private var twoLines: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-            HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.md) {
-                glyph
-                text(lines: 2, fixed: false).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            HStack(spacing: FlayerSpace.md) {
-                Spacer(minLength: 0)
-                playButton
-                ignoreButton
-            }
+    private func under<Facts: View>(@ViewBuilder _ facts: () -> Facts) -> some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+            title
+            facts()
         }
-        .padding(.vertical, FlayerSpace.xs)
+        .padding(.vertical, FlayerSpace.sm)
+    }
+
+    private func fact(_ text: String, _ probe: String, wraps: Bool = false) -> some View {
+        Text(text).flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
+            .fixedSize(horizontal: !wraps, vertical: true)
+            .flayerLayoutProbe("home.follow.\(row.id).\(probe)")
     }
 }
 
@@ -314,7 +290,21 @@ struct HomeFollowUpdateRow: View {
 /// session's slots; the block watches the serial.
 @MainActor @Observable final class HomeFollowScrollRequest {
     private(set) var serial = 0
-    func bump() { serial += 1 }
+    @ObservationIgnored private var served = 0
+    @ObservationIgnored private var departures: UInt64 = 0
+    @ObservationIgnored private weak var ui: FlayerUIState?
+
+    init(ui: FlayerUIState) { self.ui = ui }
+
+    func bump() {
+        departures = ui?.homeDepartures ?? 0
+        serial += 1
+    }
+
+    /// A click that no block has answered yet: the one on screen does, or the one that comes up with the page. Playback in between does not
+    /// matter; once the user has gone to another page the click is forgotten.
+    var isPending: Bool { served != serial && departures == ui?.homeDepartures }
+    func take() { served = serial }
 }
 
 /// The task of the one running 播放第 %@ 集 flow (a new one cancels the old).
@@ -337,7 +327,7 @@ extension FlayerSession {
         set { slots.set(newValue.map(HomeFollowUpdatesFixture.init), for: followUpdatesFixtureKey) }
     }
 
-    var homeFollowScrollRequest: HomeFollowScrollRequest { slots.value(for: followScrollRequestKey, orInsert: { HomeFollowScrollRequest() }) }
+    var homeFollowScrollRequest: HomeFollowScrollRequest { slots.value(for: followScrollRequestKey, orInsert: { HomeFollowScrollRequest(ui: ui) }) }
 
     /// The task of the running 播放第 %@ 集 flow, for the tests that wait for it.
     var followPlaybackTaskForTesting: Task<Void, Never>? { slots.value(for: followPlayHolderKey)?.task }
@@ -394,53 +384,75 @@ extension FlayerSession {
         }
     }
 
-    /// The home page, with the 剧集更新 block in view. A home page already on screen scrolls to the very top; one
-    /// that is not is built from its top (the offset it was left at is forgotten). An overlay over the home page (the palette, a
+    /// The home page, with the 剧集更新 block in view: the block brings itself up under the top row, on a page that is on screen already and
+    /// on one that is only built now (the offset it was left at is forgotten). An overlay over the home page (the palette, a
     /// browser) is closed, because the user asked to see the news; while something plays, the video and what is open over it are left
     /// alone (the home page is not on screen then, and the route is the one playback ends on).
     func showFollowUpdatesFromNotification() {
-        if !hasMedia { ui.overlay = .none }
+        if !filmIsHere { ui.overlay = .none }
         ui.homeScrollOffsets[.home] = nil
         ui.navigation.select(.home)
         homeFollowScrollRequest.bump()
     }
 }
 
-/// A notification click must scroll an already visible page all the way up, even when the block is already on screen.
-/// Use the enclosing scroll view, not an extra anchor at the block (the hero and earlier notices belong above it).
+/// Lies behind the block, as large as it. A notification click scrolls the page until the block's title stands right under the top row
+/// (it is below the first screen, so the head of the page would not show it). It moves the page's own scroll view.
 struct HomeFollowScrollTarget: NSViewRepresentable {
+    let request: HomeFollowScrollRequest
+    /// Read here so that a click draws the marker again.
     let serial: Int
 
+    init(request: HomeFollowScrollRequest) {
+        self.request = request
+        serial = request.serial
+    }
+
     final class Marker: NSView {
-        var serial = 0
+        var request: HomeFollowScrollRequest?
+        /// A page that is only being built has no layout yet; it is waited for, but not for ever.
+        private static let tries = 40
+        private static let pause: DispatchTimeInterval = .milliseconds(25)
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { serve() }
+        }
+
+        func serve(tries: Int = Marker.tries) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil, let request = self.request, request.isPending else { return }
+                guard let clip = sequence(first: self as NSView, next: \.superview).lazy.compactMap({ $0 as? NSClipView }).first,
+                      self.bounds.height > 0, let document = clip.documentView,
+                      document.bounds.height > clip.bounds.height || tries == 0 else {
+                    if tries > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + Marker.pause) { self.serve(tries: tries - 1) } }
+                    return
+                }
+                request.take()
+                HomeFollowScrollTarget.scroll(clip, to: self)
+            }
+        }
     }
 
     func makeNSView(context: Context) -> Marker {
         let view = Marker(frame: .zero)
-        view.serial = serial
+        view.request = request
         return view
     }
 
     func updateNSView(_ view: Marker, context: Context) {
-        guard view.serial != serial else { return }
-        view.serial = serial
-        // The marker is already inside the home page's scrolling document. Move that document without adding an inner scroller.
-        var ancestor = view.superview
-        while let parent = ancestor {
-            if let clip = parent as? NSClipView {
-                Self.scrollToTop(clip)
-                return
-            }
-            ancestor = parent.superview
-        }
+        view.request = request
+        if request.isPending { view.serve() }
     }
 
-    static func scrollToTop(_ clip: NSClipView) {
+    /// Puts the top of `marker` where the content of a page begins, as far as the page can be scrolled.
+    static func scroll(_ clip: NSClipView, to marker: NSView) {
         guard let document = clip.documentView else { return }
-        let visible = document.convert(clip.bounds, from: clip)
-        let y = document.isFlipped ? document.bounds.minY : max(document.bounds.minY, document.bounds.maxY - visible.height)
-        document.scroll(NSPoint(x: visible.minX, y: y))
+        let visible = document.convert(clip.bounds, from: clip), block = document.convert(marker.bounds, from: marker), all = document.bounds
+        let wanted = document.isFlipped ? block.minY - RoomMetrics.pageTop : block.maxY + RoomMetrics.pageTop - visible.height
+        document.scroll(NSPoint(x: visible.minX, y: min(max(wanted, all.minY), max(all.maxY - visible.height, all.minY))))
     }
 }
 
@@ -450,7 +462,6 @@ struct HomeFollowScrollTarget: NSViewRepresentable {
 /// centre (the store is built by this: the user has opted in).
 struct HomeFollowUpdatesLive: View {
     let session: FlayerSession
-    let layout: HomeLayout.Frame
 
     /// The block's own state: a failed dismissal, the revision of the read failure the user dismissed, and a counter that makes a retry read again.
     private struct Local {
@@ -481,8 +492,8 @@ struct HomeFollowUpdatesLive: View {
     }
 
     private func block(_ data: HomeFollowUpdatesData, actions: HomeFollowUpdatesActions) -> some View {
-        HomeFollowUpdatesSection(data: data, layout: layout, actions: actions)
-            .background(HomeFollowScrollTarget(serial: session.homeFollowScrollRequest.serial).accessibilityHidden(true))
+        HomeFollowUpdatesSection(data: data, actions: actions)
+            .background(HomeFollowScrollTarget(request: session.homeFollowScrollRequest).accessibilityHidden(true))
             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
     }
 

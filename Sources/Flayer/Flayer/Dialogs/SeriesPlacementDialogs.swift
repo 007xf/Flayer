@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Sheet listing TMDB Season 0 specials so the user can hand-match a row in `特别篇` (Decision 13; UI spec).
+/// Dialog listing TMDB Season 0 specials so the user can hand-match a row in `特别篇` (Decision 13; UI spec).
 struct SpecialEpisodeMatchDialog: View {
     @ObservedObject var model: TitleDetailModel
     let fileTitle: String
@@ -9,7 +9,6 @@ struct SpecialEpisodeMatchDialog: View {
     let finish: (Int?) -> Void
 
     @StateObject private var query = FlayerLocal("")
-    @StateObject private var hovered = FlayerLocal<Int?>(nil)
 
     static let width = FlayerMetrics.matchDialogWidth
 
@@ -47,29 +46,23 @@ struct SpecialEpisodeMatchDialog: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                Text(FL("匹配特别篇")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-                Text(fileTitle).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
+        RoomDialogColumn(title: FL("匹配特别篇"), message: fileTitle) {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                FlayerField(
+                    placeholder: FL("搜索特别篇"),
+                    text: Binding(get: { query.value }, set: { query.value = $0 }),
+                    style: .field,
+                    symbol: "magnifyingglass",
+                    autofocus: true,
+                    minHeight: FlayerMetrics.homeSearchHeight + FlayerSpace.xs
+                ) {}
+                listBody
+                    .frame(height: FlayerMetrics.matchListHeight)
+                    .padding(.leading, -RoomMetrics.beamLead)
             }
-            FlayerField(
-                placeholder: FL("搜索特别篇"),
-                text: Binding(get: { query.value }, set: { query.value = $0 }),
-                style: .field,
-                symbol: "magnifyingglass",
-                autofocus: true,
-                minHeight: FlayerMetrics.homeSearchHeight + FlayerSpace.xs
-            ) {}
-            listBody
-                .frame(height: FlayerMetrics.matchListHeight)
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
-                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
-            HStack {
-                Spacer(minLength: 0)
-                FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true) { finish(nil) }
-            }
+        } buttons: {
+            FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero, isCancel: true) { finish(nil) }
         }
-        .padding(FlayerSpace.xl)
     }
 
     @ViewBuilder private var listBody: some View {
@@ -85,21 +78,20 @@ struct SpecialEpisodeMatchDialog: View {
                 title: FL("没有可匹配的特别篇"),
                 message: FL("这部剧集的 TMDB 资料里暂时没有特别篇列表。")
             )
+            .padding(.leading, RoomMetrics.beamLead)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             FlayerScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(episodes, id: \.number) { ep in
-                        episodeRow(ep)
-                    }
+                RoomBeamList(selection: currentEpisodeNumber) {
+                    ForEach(episodes, id: \.number) { ep in episodeRow(ep).roomBeamRow(ep.number) }
                 }
-                .padding(FlayerSpace.sm)
+                .padding(.bottom, RoomMetrics.dialogListFade)
             }
+            .roomListEnd()
         }
     }
 
     private func episodeRow(_ ep: TMDBEpisodeDetails) -> some View {
-        let shape = RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous)
         let isCurrent = currentEpisodeNumber == ep.number
         let name = ep.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let titleText = name.isEmpty ? TitleDetailText.episode(ep.number) : "\(TitleDetailText.episode(ep.number)) · \(name)"
@@ -111,32 +103,29 @@ struct SpecialEpisodeMatchDialog: View {
         return Button { finish(ep.number) } label: {
             HStack(spacing: FlayerSpace.md) {
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    Text(titleText).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                    Text(titleText).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
                     if !meta.isEmpty {
-                        Text(meta).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                        Text(meta).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: FlayerSpace.sm)
                 if isCurrent {
-                    Image(systemName: "checkmark").font(.flayerGlyph(12, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
+                    Image(systemName: "checkmark").font(.flayerGlyph(12, weight: .semibold)).foregroundStyle(FlayerPalette.mark)
                 }
             }
-            .padding(.horizontal, FlayerSpace.control)
+            .padding(.leading, RoomMetrics.beamLead)
+            .padding(.trailing, FlayerSpace.md)
             .padding(.vertical, FlayerSpace.sm)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(hovered.value == ep.number || isCurrent ? AnyShapeStyle(FlayerPalette.selectedFill) : AnyShapeStyle(Color.clear)))
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
-        .onHover { inside in
-            if inside { hovered.value = ep.number } else if hovered.value == ep.number { hovered.value = nil }
-        }
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
         .accessibilityLabel(titleText)
         .accessibilityValue(meta)
     }
 }
 
-/// Sheet presenting a searchable list of Home series so a standalone film can join one as a theatrical film
+/// Dialog with a searchable list of Home series so a standalone film can join one as a theatrical film
 /// (`加入剧集…`, Decisions 8 & 13).
 struct HomeSeriesPickerDialog: View {
     let home: FlayerHomeService
@@ -145,7 +134,6 @@ struct HomeSeriesPickerDialog: View {
     let finish: (String?) -> Void
 
     @StateObject private var query = FlayerLocal("")
-    @StateObject private var hovered = FlayerLocal<String?>(nil)
     @StateObject private var errorText = FlayerLocal<String?>(nil)
 
     static let width = FlayerMetrics.matchDialogWidth
@@ -168,33 +156,24 @@ struct HomeSeriesPickerDialog: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                Text(FL("加入剧集")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-                Text(FL("选择要将“\(verbatim: film.displayTitle)”归入的剧集。")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
-                    .lineLimit(2)
+        RoomDialogColumn(title: FL("加入剧集"), message: FL("选择要将“\(verbatim: film.displayTitle)”归入的剧集。")) {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                FlayerField(
+                    placeholder: FL("搜索剧集"),
+                    text: Binding(get: { query.value }, set: { query.value = $0 }),
+                    style: .field,
+                    symbol: "magnifyingglass",
+                    autofocus: true,
+                    minHeight: FlayerMetrics.homeSearchHeight + FlayerSpace.xs
+                ) {}
+                listBody
+                    .frame(height: FlayerMetrics.matchListHeight)
+                    .padding(.leading, -RoomMetrics.beamLead)
+                if let text = errorText.value { FlayerFormMessage(text: text) }
             }
-            FlayerField(
-                placeholder: FL("搜索剧集"),
-                text: Binding(get: { query.value }, set: { query.value = $0 }),
-                style: .field,
-                symbol: "magnifyingglass",
-                autofocus: true,
-                minHeight: FlayerMetrics.homeSearchHeight + FlayerSpace.xs
-            ) {}
-            listBody
-                .frame(height: FlayerMetrics.matchListHeight)
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
-                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
-            HStack(spacing: FlayerSpace.md) {
-                if let text = errorText.value {
-                    FlayerFormMessage(text: text)
-                }
-                Spacer(minLength: 0)
-                FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true) { finish(nil) }
-            }
+        } buttons: {
+            FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero, isCancel: true) { finish(nil) }
         }
-        .padding(FlayerSpace.xl)
     }
 
     @ViewBuilder private var listBody: some View {
@@ -204,27 +183,26 @@ struct HomeSeriesPickerDialog: View {
                 title: FL("没有找到剧集"),
                 message: FL("换个关键词试试。")
             )
+            .padding(.leading, RoomMetrics.beamLead)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             FlayerScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(filtered) { series in
-                        seriesRow(series)
-                    }
+                RoomBeamList(selection: String?.none) {
+                    ForEach(filtered) { series in seriesRow(series).roomBeamRow(series.key) }
                 }
-                .padding(FlayerSpace.sm)
+                .padding(.bottom, RoomMetrics.dialogListFade)
             }
+            .roomListEnd()
         }
     }
 
     private func seriesRow(_ series: HomeTitle) -> some View {
-        let shape = RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous)
         let meta = [series.year.map(String.init), TitleDetailFormat.count(series.items.count)].compactMap { $0 }.joined(separator: " · ")
         return Button {
             select(series)
         } label: {
             HomeArtLoader(title: series, home: home) { art in
-                HStack(spacing: FlayerSpace.md) {
+                HStack(spacing: FlayerSpace.lg) {
                     let thumbShape = RoundedRectangle(cornerRadius: FlayerRadius.xs, style: .continuous)
                     Rectangle().fill(FlayerPalette.fillHover)
                         .overlay {
@@ -234,26 +212,22 @@ struct HomeSeriesPickerDialog: View {
                         }
                         .frame(width: FlayerMetrics.matchRowPoster, height: FlayerMetrics.matchRowPoster / FlayerMetrics.posterAspect)
                         .clipShape(thumbShape)
-                        .overlay(thumbShape.strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(series.displayTitle).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                        Text(series.displayTitle).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
                         if !meta.isEmpty {
-                            Text(meta).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                            Text(meta).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
                         }
                     }
                     Spacer(minLength: FlayerSpace.md)
                 }
-                .padding(.horizontal, FlayerSpace.control)
+                .padding(.leading, RoomMetrics.beamLead)
+                .padding(.trailing, FlayerSpace.md)
                 .frame(maxWidth: .infinity, minHeight: FlayerMetrics.matchRowHeight, alignment: .leading)
-                .background(shape.fill(hovered.value == series.key ? AnyShapeStyle(FlayerPalette.selectedFill) : AnyShapeStyle(Color.clear)))
-                .contentShape(shape)
+                .contentShape(Rectangle())
             }
         }
-        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
-        .onHover { inside in
-            if inside { hovered.value = series.key } else if hovered.value == series.key { hovered.value = nil }
-        }
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
         .accessibilityLabel(series.displayTitle)
         .accessibilityValue(meta)
     }

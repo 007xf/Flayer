@@ -215,7 +215,39 @@ enum FlayerUITestEnvironment {
     }
 }
 
-/// Read-only observation of real UI state, never a command execution backdoor.
+/// What an isolated GUI-test launch was asked to show. Every switch is inert without `FLAYER_UI_TEST_ROOT`.
+struct FlayerUITestOptions: Equatable, Sendable {
+    enum Page: String, CaseIterable, Sendable { case home, recents, cinema, vod, drives, settings, detail }
+    /// `FLAYER_UI_TEST_SEED=pages`: fill the window with the sample content of `FlayerUITestPageSeed`.
+    var seedsPages = false
+    /// `FLAYER_UI_TEST_PAGE`: the first page.
+    var page: Page?
+    /// `FLAYER_UI_TEST_LAUNCH=1`: play the launch moment, which isolated runs otherwise skip.
+    var playsLaunch = false
+    /// `FLAYER_UI_TEST_NOTICE=1`: the home page still asks about matching posters online, which the sample content otherwise answers.
+    var asksAboutMatching = false
+
+    static let current = (try? FlayerUITestOptions(environment: ProcessInfo.processInfo.environment)) ?? FlayerUITestOptions()
+
+    init() {}
+
+    /// Throws on a value this build does not know, so that a misspelt request cannot pass as the default window.
+    init(environment: [String: String]) throws {
+        guard environment["FLAYER_UI_TEST_ROOT"] != nil else { return }
+        if let seed = environment["FLAYER_UI_TEST_SEED"], !seed.isEmpty {
+            guard seed == "pages" else { throw CocoaError(.featureUnsupported) }
+            seedsPages = true
+        }
+        if let raw = environment["FLAYER_UI_TEST_PAGE"], !raw.isEmpty {
+            guard let value = Page(rawValue: raw) else { throw CocoaError(.featureUnsupported) }
+            page = value
+        }
+        playsLaunch = environment["FLAYER_UI_TEST_LAUNCH"] == "1"
+        asksAboutMatching = environment["FLAYER_UI_TEST_NOTICE"] == "1"
+    }
+}
+
+/// Observation of real UI state, never a command execution backdoor (the one word it takes: `takeCommand`).
 /// It is disabled without FLAYER_UI_STATE_FILE. No media name, path, credential,
 /// pasted text, subtitle, OSD or error message is serialized.
 @MainActor enum FlayerUITestSupport {
@@ -237,12 +269,41 @@ enum FlayerUITestEnvironment {
         guard destination != nil else { return }
         self.session = session
         timer?.invalidate()
-        let observation = Timer(timeInterval: 0.2, repeats: true) { _ in MainActor.assumeIsolated { write() } }
+        let observation = Timer(timeInterval: 0.2, repeats: true) { _ in MainActor.assumeIsolated { observe() } }
         RunLoop.main.add(observation, forMode: .common)
         RunLoop.main.add(observation, forMode: .modalPanel)
         timer = observation
         write()
     }
+    /// On the way into the film and back nothing is written: writing takes a frame, and the way is what is being looked at.
+    private static func observe() {
+        takeCommand()
+        if session?.ui.roomMove == nil { write() }
+    }
+
+    /// The orders an isolated run takes from outside, one word in a file `<state file>.command`: `leave` goes back from the film to the
+    /// room, as the back button does; `cover` and `zoom` are 最大化并盖住菜单栏 and 缩放. Only with an isolated data root; the file is removed
+    /// first and anything else in it is ignored.
+    @discardableResult
+    static func takeCommand() -> Bool {
+        guard let session, let destination else { return false }
+        return takeCommand(session: session, destination: destination, isIsolated: FlayerUITestEnvironment.rootURL != nil)
+    }
+
+    static func takeCommand(session: FlayerSession, destination: URL, isIsolated: Bool) -> Bool {
+        guard isIsolated else { return false }
+        let file = destination.appendingPathExtension("command")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return false }
+        try? FileManager.default.removeItem(at: file)
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "leave": session.leavePlayback()
+        case "cover": session.onWindowCommand?(.maximizeCoveringMenuBar)
+        case "zoom": session.onWindowCommand?(.toggleMaximize)
+        default: return false
+        }
+        return true
+    }
+
     static func stop() { timer?.invalidate(); timer = nil; session = nil }
     static func recordCommand(_ id: FlayerCommandID) { lastCommandID = id.rawValue; write() }
     static func recordInput(_ purpose: CommandInputPurpose?) { inputPurpose = purpose?.rawValue; write() }
@@ -264,13 +325,26 @@ enum FlayerUITestEnvironment {
         case .properties: return "properties"
         case .nasBrowser: return "nasBrowser"
         case .vodDetail: return "vodDetail"
+        case .settings: return "settings"
         }
+    }
+
+    private static func filmFrame(in window: NSWindow?) -> [String: Double] {
+        guard let canvas = window?.contentView as? FlayerCanvasView, let film = canvas.layers.film.first?.frame else { return [:] }
+        return ["x": film.minX, "y": canvas.bounds.height - film.maxY, "width": film.width, "height": film.height]
+    }
+
+    private static func keysHost(in window: NSWindow?) -> String {
+        guard let layers = (window?.contentView as? FlayerCanvasView)?.layers, let holder = window?.firstResponder as? NSView else { return "none" }
+        if let pages = layers.pages, holder.isDescendant(of: pages) { return "pages" }
+        return layers.film.last.map(holder.isDescendant(of:)) == true ? "player" : "other"
     }
 
     static func snapshot(_ session: FlayerSession) -> [String: Any] {
         let ui = session.ui
         let visible = NSApp.windows.filter(\.isVisible)
-        let settingsVisible = visible.contains { $0.windowController is FlayerSettingsWindowController }
+        // The settings are a page of the main window.
+        let settingsVisible = session.window?.isVisible == true && session.settingsOnScreen
         let options = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(ui.options))) ?? [:]
         let frame = session.window?.frame ?? .zero
         let phase: String
@@ -292,7 +366,16 @@ enum FlayerUITestEnvironment {
             "visibleWindowCount": visible.count, "mainWindowVisible": session.window?.isVisible ?? false,
             "mainWindowFrame": ["x": frame.origin.x, "y": frame.origin.y,
                                 "width": frame.size.width, "height": frame.size.height],
+            // Where the picture's view stands in the window, from its upper left corner; and which of the two hosts has the keys.
+            "filmFrame": filmFrame(in: session.window), "mainWindowZoomed": session.window?.isZoomed ?? false, "keysHost": keysHost(in: session.window),
             "mainWindowAlpha": session.window?.alphaValue ?? 0,
+            // The window number is what `screencapture -l` takes.
+            "mainWindowNumber": session.window?.windowNumber ?? 0,
+            "settingsWindowNumber": settingsVisible ? session.window?.windowNumber ?? 0 : 0,
+            "seededPages": FlayerUITestOptions.current.seedsPages,
+            // While the settings are open: the page behind them. `settingsVisible` says that they are.
+            "homePage": "\(ui.navigation.pageBehindSettings)", "titlePageOpen": ui.navigation.route.titleKey != nil,
+            "libraryTitleCount": session.home.model.model.allTitles.count,
             "mainWindowLevel": session.window?.level.rawValue ?? 0,
             "mainWindowMiniaturized": session.window?.isMiniaturized ?? false,
             "mainWindowKey": session.window?.isKeyWindow ?? false,

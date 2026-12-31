@@ -287,6 +287,11 @@ extension CinemaDetailRules {
         return FL("已看 \(verbatim: percent)")
     }
 
+    /// The one line under the title: what it is and when, then the genres, the badges and the source.
+    static func headFacts(_ detail: CinemaTitleDetail) -> String {
+        [eyebrow(detail), metaLine(detail)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     static func cardLabel(_ detail: CinemaTitleDetail) -> String {
         let meta = metaLine(detail)
         return meta.isEmpty ? detail.title.title : FL("\(verbatim: detail.title.title)，\(verbatim: meta)")
@@ -395,11 +400,9 @@ extension CinemaArtwork {
 struct CinemaDetailUpdates: ViewModifier {
     let title: CinemaTitle
     let artwork: CinemaArtwork
-    let art: FlayerLocal<HomeArt>
     let sticky: FlayerLocal<Bool>
     let request: FlayerLocal<CinemaLookupRequest?>
     let failure: FlayerLocal<String?>
-    @Environment(\.flayerReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
@@ -409,27 +412,27 @@ struct CinemaDetailUpdates: ViewModifier {
                 failure.value = nil
             }
             .task(id: title.id) {
-                art.value = artwork.start(title).art
-                for await frame in artwork.updates(title, true) {
-                    if Task.isCancelled { break }
-                    withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { art.value = frame }
-                }
+                // The window's ground shows the film. Nothing is drawn here; asking for the poster looks it up once online posters are allowed.
+                _ = artwork.start(title)
+                for await _ in artwork.updates(title, false) where Task.isCancelled { break }
             }
     }
 }
 
 // MARK: - The live layer
 
-/// The detail layer of the cinema (spec 2): over the page while `cinema.selectedTitle` is set. It draws the column's top row itself (back
-/// pill; once the card's buttons have scrolled away, the title and a compact play button), as the 影视 detail layer does.
+/// The detail layer of the cinema (spec 2): over the page while `cinema.selectedTitle` is set. The film of the title stays on the ground;
+/// the window's top row carries the back button and, once the page's own buttons have scrolled away, the title and a play button.
 struct CinemaDetailLive: View {
     let session: FlayerSession
     let layout: HomeLayout.Frame
     let page: HomePage
     let selectPage: (HomePage) -> Void
+    /// How clear the ground is, for the page underneath (`CinemaPageView`).
+    var focus: FlayerLocal<RoomFocus>?
 
     @StateObject private var sticky = FlayerLocal(false)
-    @StateObject private var art = FlayerLocal(HomeArt())
+    @StateObject private var scrolled = FlayerLocal(false)
     @StateObject private var request = FlayerLocal<CinemaLookupRequest?>(nil)
     @StateObject private var clock = FlayerLocal(Date())
     @StateObject private var tick = FlayerLocal(0)
@@ -448,8 +451,8 @@ struct CinemaDetailLive: View {
     @ViewBuilder private func live(_ cinema: CinemaService) -> some View {
         if let title = cinema.selectedTitle, let detail = cinema.selectedDetail {
             let data = makeData(cinema, title: title, detail: detail)
-            frame(data: data, art: art.value, showsSticky: sticky.value, titleFixture: nil, actions: actions(cinema, title: title, detail: detail))
-                .modifier(CinemaDetailUpdates(title: title, artwork: .live(cinema.artwork), art: art,
+            frame(data: data, art: HomeArt(), showsSticky: sticky.value, titleFixture: nil, actions: actions(cinema, title: title, detail: detail))
+                .modifier(CinemaDetailUpdates(title: title, artwork: .live(cinema.artwork),
                                               sticky: sticky, request: request, failure: failure))
                 .task(id: request.value) { await followRequest(cinema, title: title) }
                 .onChange(of: session.creatorOn) { _, on in
@@ -465,7 +468,7 @@ struct CinemaDetailLive: View {
         let state = allowed ? cinema.onlineLookupState(for: title.id) : .disabled
         let phase = CinemaDetailRules.lookupPhase(state: state, allowed: allowed, request: request.value, now: clock.value)
         return CinemaDetailData(title: title, detail: detail, historyOn: session.historyOn, creatorOn: session.creatorOn,
-                                isOpening: session.cinemaPage.openingTitleID == title.id, notice: failure.value ?? cinema.lastError,
+                                isOpening: session.cinemaPage.openingTitleID == title.id, notice: failure.value ?? cinema.actionError,
                                 posterNote: CinemaDetailRules.posterNote(origin: cinema.artworkOrigin(for: title.id), lookup: state, allowed: allowed),
                                 lookup: phase)
     }
@@ -485,17 +488,19 @@ struct CinemaDetailLive: View {
 
     private func frame(data: CinemaDetailData, art: HomeArt, showsSticky: Bool, titleFixture: TitleDetailFixture?, actions: CinemaDetailActions) -> some View {
         let buttons = CinemaDetailRules.buttons(data)
+        let groundVisible = scrolled.value || session.snapshotCinemaDetail?.sticky == true
         let bar = HomeTopRow.DetailBar(
             backTitle: FL("影院"), backLabel: FL("返回影院"), back: actions.back,
             stickyTitle: showsSticky ? data.title.title : nil,
             play: showsSticky ? HomeTopRow.DetailBar.Play(title: buttons.primaryTitle, isEnabled: buttons.isPlayEnabled) { actions.play(false) } : nil)
-        return ZStack(alignment: .top) {
-            CinemaDetailBody(session: session, data: data, art: art, titleFixture: titleFixture, focusMoreRequest: focusMoreRequest.value, actions: actions)
-                .id(data.title.id)
-            HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky, page: page, selectPage: selectPage,
-                       openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
-                .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
-        }
+        return CinemaDetailBody(session: session, data: data, art: art, titleFixture: titleFixture, focusMoreRequest: focusMoreRequest.value,
+                                scrolled: { if scrolled.value != $0 { scrolled.value = $0 } }, softened: { focus?.value = $0 ? .soft : .clear }, actions: actions)
+            .roomBar(RoomBarItems(page: page, detail: bar, scrolled: groundVisible)) {
+                HomeTopRow(compact: layout.compactTopRow, scrolled: groundVisible, page: page, selectPage: selectPage,
+                           openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
+                    .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
+            }
+            .onChange(of: data.title.id) { scrolled.value = false; focus?.value = .clear }
     }
 
     // MARK: Actions
@@ -541,7 +546,7 @@ struct CinemaDetailLive: View {
             session.ui.navigation.openStandaloneTitle(home)
         }
         a.sticky = { if sticky.value != $0 { sticky.value = $0 } }
-        a.dismissNotice = { failure.value = nil; cinema.clearLastError() }
+        a.dismissNotice = { failure.value = nil; cinema.clearActionErrorIfNeeded() }
         a.retryHydrate = { cinema.openDetail(for: title) }
         a.retryPosterLookup = {
             guard case .failed(let failedAt) = cinema.onlineLookupState(for: title.id) else { return }
@@ -563,52 +568,71 @@ struct CinemaDetailLive: View {
 
 // MARK: - The body
 
-/// The layer's content under the top row, drawn from plain values: the card and the body of its kind.
+/// The layer's page, drawn from plain values: the words of the title at the height every title page has them, and the body of its kind.
 struct CinemaDetailBody: View {
     let session: FlayerSession
     let data: CinemaDetailData
     var art = HomeArt()
     var titleFixture: TitleDetailFixture?
     var focusMoreRequest = 0
+    var scrolled: (Bool) -> Void = { _ in }
+    /// The page is read further down: the ground goes out of focus.
+    var softened: (Bool) -> Void = { _ in }
     var actions: CinemaDetailActions
 
     @StateObject private var overviewExpanded = FlayerLocal(false)
+    @StateObject private var position = FlayerLocal(ScrollPosition())
+    @StateObject private var soft = FlayerLocal(false)
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     private static let scrollSpace = "cinemaDetailScroll"
 
-    var body: some View {
-        GeometryReader { proxy in
-            let inner = max(proxy.size.width - FlayerMetrics.homeMargin * 2, 0)
-            let compact = TitleDetailLayout.isCompact(innerWidth: inner)
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
-                    if let notice = data.notice {
-                        FlayerInlineNotice(text: notice, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissNotice)])
-                    }
-                    CinemaDetailCard(data: data, art: art, compact: compact, scrollSpace: Self.scrollSpace, expanded: overviewExpanded.value,
-                                     toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { overviewExpanded.value.toggle() } },
-                                     focusMoreRequest: focusMoreRequest, actions: actions)
-                    kindBody(inner: inner, compact: compact)
-                }
-                .padding(.horizontal, FlayerMetrics.homeMargin)
-                .padding(.top, FlayerSpace.xs)
-                .padding(.bottom, FlayerMetrics.homeBottomInset)
-                .frame(maxWidth: .infinity, minHeight: max(proxy.size.height - FlayerMetrics.homeTopRowHeight, 0), alignment: .topLeading)
-            }
-            // The scroll view starts under the top row, so nothing that has scrolled above it shows through the row's scrim.
-            .coordinateSpace(.named(Self.scrollSpace))
-            .padding(.top, FlayerMetrics.homeTopRowHeight)
-            .clipped()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    /// The service has the picture of a live title; a fixture brings its own.
+    private var subject: RoomSubject {
+        RoomSubject(id: data.title.id, source: session.snapshotCinemaDetail == nil ? .cinema(data.title) : .pictures(still: nil, poster: art.image))
     }
 
-    @ViewBuilder private func kindBody(inner: CGFloat, compact: Bool) -> some View {
+    private var isSoft: Bool { soft.value || session.snapshotCinemaDetail?.sticky == true }
+
+    var body: some View {
+        RoomPage(page: data.title.id, focus: isSoft ? .soft : .clear, subject: subject, scroll: RoomPageScroll(
+            position: Binding(get: { position.value }, set: { position.value = $0 }), moved: { offset in
+                scrolled(HomeLayout.isScrolled(contentOffsetY: offset))
+                let out = HomeLayout.isSoft(offset: offset)
+                if soft.value != out { soft.value = out; softened(out) }
+            })) { frame in
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                    if let failure = session.openFailure {
+                        ErrorCard(error: failure, session: session).frame(maxWidth: RoomMetrics.dialogWidth, alignment: .leading)
+                            .flayerLayoutProbe("cinema.detail.failure")
+                    }
+                    if let notice = data.notice {
+                        FlayerInlineNotice(text: notice, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissNotice)])
+                            .frame(maxWidth: RoomMetrics.dialogWidth, alignment: .leading)
+                    }
+                    Spacer(minLength: 0)
+                    CinemaDetailCard(data: data, scrollSpace: Self.scrollSpace, expanded: overviewExpanded.value,
+                                     toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { overviewExpanded.value.toggle() } },
+                                     focusMoreRequest: focusMoreRequest, actions: actions)
+                }
+                .frame(minHeight: max(frame.heroBottom + RoomMetrics.titlePageDrop - RoomMetrics.pageTop, 0), alignment: .bottomLeading)
+                kindBody(frame).padding(.top, RoomMetrics.heroShelfGap)
+            }
+            .padding(.bottom, FlayerMetrics.homeBottomInset)
+        }
+        .coordinateSpace(.named(Self.scrollSpace))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: data.title.id) { overviewExpanded.value = false; soft.value = false }
+    }
+
+    @ViewBuilder private func kindBody(_ frame: RoomLayout.Frame) -> some View {
         switch CinemaDetailRules.bodyKind(data.detail) {
         case .file:
             if let home = data.detail.homeTitle {
-                CinemaFileSections(session: session, cinemaTitle: data.title, home: home, fixture: titleFixture, innerWidth: inner, compact: compact)
+                CinemaFileSections(session: session, cinemaTitle: data.title, home: home, fixture: titleFixture, innerWidth: frame.innerWidth,
+                                   compact: TitleDetailLayout.isCompact(innerWidth: frame.innerWidth))
+                    .id(data.title.id)
             }
         case .offline:
             CinemaOfflineEpisodes(detail: data.detail)
@@ -624,14 +648,12 @@ struct CinemaDetailBody: View {
     }
 }
 
-// MARK: - The card
+// MARK: - The head of the page
 
-/// The dark card (spec 2.2): poster with the note under it, eyebrow, title, facts, tags, progress, overview, buttons, and 「⋯」. The
-/// poster, blurred, is its ground.
+/// The words over the film's own picture (spec 2.2): the title, its facts, the plot, tags, where the poster is from and why the title
+/// cannot play, how far it was watched, the buttons, and 「⋯」 after them.
 struct CinemaDetailCard: View {
     let data: CinemaDetailData
-    var art = HomeArt()
-    let compact: Bool
     let scrollSpace: String
     let expanded: Bool
     let toggleExpanded: () -> Void
@@ -640,124 +662,81 @@ struct CinemaDetailCard: View {
 
     @StateObject private var anchor = HomeMenuAnchor()
     @FocusState private var focus: Focus?
-    @Environment(\.flayerReduceMotion) private var reduceMotion
     enum Focus: Hashable { case primary, more }
 
+    private var posterLines: [String] { CinemaDetailRules.posterLines(note: data.posterNote, phase: data.lookup) }
+    private var overview: String? { data.detail.overview.flatMap { $0.isEmpty ? nil : $0 } }
+
     var body: some View {
-        let title = data.title
-        let width = compact ? FlayerMetrics.posterWidth : FlayerMetrics.cinemaDetailPosterWidth
-        let lines = CinemaDetailRules.posterLines(note: data.posterNote, phase: data.lookup)
-        let poster = VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-            HomePosterFace(image: art.image, width: width, progress: nil, finished: false, shadow: .heroPoster).accessibilityHidden(true)
-            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                Text(line).flayerFont(.cardCaption)
-                    .foregroundStyle(data.lookup != .hidden && index == lines.count - 1 ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.OnImage.textSecondary))
-                    .fixedSize(horizontal: false, vertical: true).accessibilityHidden(true)
+        let title = data.title, buttons = CinemaDetailRules.buttons(data)
+        let hasDetail = overview != nil || !title.tags.isEmpty || !posterLines.isEmpty || buttons.reason != nil
+        RoomHero(title: title.title, meta: CinemaDetailRules.headFacts(data.detail),
+                 progress: CinemaPageRules.hasProgress(title) ? title.watchProgress : nil, remaining: CinemaPageRules.heroRemaining(title),
+                 isLarge: true, detail: hasDetail ? AnyView(detail(title, reason: buttons.reason)) : nil) { row(buttons) }
+            .accessibilityLabel(CinemaDetailRules.cardDescription(detail: data.detail, posterLines: posterLines))
+            .onKeyPress(keys: [.return]) { press in
+                guard press.modifiers == .command, CinemaDetailRules.buttons(data).isPlayEnabled else { return .ignored }
+                actions.play(false)
+                return .handled
             }
-        }
-        .frame(width: width, alignment: .leading)
-        Group {
-            if compact {
-                VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-                    poster
-                    texts(title)
-                }
-            } else {
-                HStack(alignment: .center, spacing: FlayerMetrics.detailCardGap) {
-                    poster
-                    texts(title)
+    }
+
+    private func detail(_ title: CinemaTitle, reason: String?) -> some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.md) {
+            if let overview { TitleDetailOverview(text: overview, expanded: expanded, toggle: toggleExpanded) }
+            if !title.tags.isEmpty {
+                FlayerFlowLayout(spacing: FlayerSpace.gap) {
+                    ForEach(title.tags, id: \.self) { FlayerBadge(text: $0, tone: .neutral) }
                 }
             }
+            if !posterLines.isEmpty {
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                    ForEach(Array(posterLines.enumerated()), id: \.offset) { index, line in
+                        Text(line).flayerFont(.roomCaption)
+                            .foregroundStyle(data.lookup != .hidden && index == posterLines.count - 1 ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.textTertiary))
+                            .fixedSize(horizontal: false, vertical: true).accessibilityHidden(true)
+                    }
+                }
+            }
+            if let reason {
+                Text(reason).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(FlayerSpace.xl)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .topTrailing) { moreButton.padding(FlayerSpace.md) }
-        .background(HomeHeroGround(art: art, stripShown: false, stacked: compact))
-        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.hero, style: .continuous))
-        .flayerFamilyRoot(.onVideo)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(CinemaDetailRules.cardDescription(detail: data.detail, posterLines: lines))
-        .onKeyPress(keys: [.return]) { press in
-            guard press.modifiers == .command, CinemaDetailRules.buttons(data).isPlayEnabled else { return .ignored }
-            actions.play(false)
-            return .handled
+        .padding(.top, RoomMetrics.heroOverviewTop)
+    }
+
+    @ViewBuilder private func row(_ buttons: CinemaDetailRules.Buttons) -> some View {
+        FlayerPillButton(title: buttons.primaryTitle, symbol: "play.fill", style: .prominent, size: .hero, isEnabled: buttons.isPlayEnabled) { actions.play(false) }
+            .focused($focus, equals: .primary)
+            .task(id: buttons.isPlayEnabled) { if buttons.isPlayEnabled { focus = .primary } }
+            .flayerLayoutProbe("cinema.detail.play")
+            .onGeometryChange(for: Bool.self, of: { CinemaDetailRules.showsStickyPlay(buttonsBottom: $0.frame(in: .named(scrollSpace)).maxY) },
+                              action: { actions.sticky($0) })
+        if buttons.showsFromStart {
+            FlayerPillButton(title: FL("从头播放"), size: .hero, isEnabled: buttons.isPlayEnabled) { actions.play(true) }
         }
+        if buttons.showsOpenOriginal {
+            FlayerPillButton(title: FL("打开原页"), symbol: "safari", size: .hero, isEnabled: buttons.isOpenOriginalEnabled, action: actions.openOriginal)
+        }
+        FlayerPillButton(title: buttons.listTitle, symbol: buttons.listSymbol, size: .hero, action: actions.toggleMyList)
+            .accessibilityValue(data.title.inMyList ? FL("在我的片单里") : "")
+            .flayerLayoutProbe("cinema.detail.list")
+        if buttons.showsFullDetail {
+            FlayerPillButton(title: FL("查看完整详情"), size: .hero, action: actions.openFullDetail)
+        }
+        moreButton
     }
 
     private var moreButton: some View {
-        FlayerIconButton(symbol: "ellipsis", label: FL("更多")) {
+        FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: RoomMetrics.heroButton) {
             let menu = CinemaDetailRules.menu(title: data.title, copies: data.detail.sourceCopies, historyOn: data.historyOn, lookup: data.lookup)
             anchor.popUp(sections: CinemaDetailRules.menuSections(menu, copies: data.detail.sourceCopies, actions: actions), atTrailingEdge: true,
                          onCancel: { focus = .more })
         }
         .focused($focus, equals: .more)
         .background(HomeMenuAnchorView(anchor: anchor))
+        .flayerLayoutProbe("cinema.detail.more")
         .onChange(of: focusMoreRequest) { _, _ in DispatchQueue.main.async { focus = .more } }
-    }
-
-    private func texts(_ title: CinemaTitle) -> some View {
-        let buttons = CinemaDetailRules.buttons(data)
-        let meta = CinemaDetailRules.metaLine(data.detail)
-        return VStack(alignment: .leading, spacing: 0) {
-            Text(CinemaDetailRules.eyebrow(data.detail)).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
-            Text(title.title).flayerFont(.heroTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2).truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true).help(title.title)
-                .padding(.top, FlayerSpace.gap)
-            if !meta.isEmpty {
-                Text(meta).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(2).truncationMode(.tail)
-                    .padding(.top, FlayerSpace.xs)
-            }
-            if let overview = data.detail.overview, !overview.isEmpty {
-                TitleDetailOverview(text: overview, expanded: expanded, toggle: toggleExpanded).padding(.top, FlayerSpace.md)
-            }
-            if !title.tags.isEmpty {
-                FlayerFlowLayout(spacing: FlayerSpace.gap) {
-                    ForEach(title.tags, id: \.self) { FlayerBadge(text: $0, tone: .neutral) }
-                }
-                .padding(.top, FlayerSpace.md)
-            }
-            if let progress = title.watchProgress, let line = CinemaDetailRules.progressLine(title) {
-                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    HomeProgressBar(progress: progress, width: nil)
-                    Text(line).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                }
-                .frame(maxWidth: 280, alignment: .leading)
-                .padding(.top, FlayerSpace.md)
-            }
-            buttonRow(buttons)
-                .padding(.top, FlayerSpace.pill)
-                .onGeometryChange(for: Bool.self, of: { CinemaDetailRules.showsStickyPlay(buttonsBottom: $0.frame(in: .named(scrollSpace)).maxY + FlayerMetrics.homeTopRowHeight) },
-                                  action: { actions.sticky($0) })
-            if buttons.showsFullDetail {
-                FlayerPillButton(title: FL("查看完整详情"), style: .ghost, size: .compact, action: actions.openFullDetail)
-                    .padding(.top, FlayerSpace.sm).padding(.leading, -FlayerSpace.md)
-            }
-            if let reason = buttons.reason {
-                Text(reason).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warningText)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, FlayerSpace.md)
-            }
-        }
-        .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
-    }
-
-    private func buttonRow(_ buttons: CinemaDetailRules.Buttons) -> some View {
-        DriveHeroButtons {
-            HStack(spacing: FlayerSpace.control) {
-                FlayerCapsuleButton(title: buttons.primaryTitle, symbol: "play.fill", style: .onImagePrimary, isEnabled: buttons.isPlayEnabled) { actions.play(false) }
-                    .focused($focus, equals: .primary)
-                    .task(id: buttons.isPlayEnabled) { if buttons.isPlayEnabled { focus = .primary } }
-                if buttons.showsOpenOriginal {
-                    FlayerCapsuleButton(title: FL("打开原页"), symbol: "safari", style: .onImageSecondary, isEnabled: buttons.isOpenOriginalEnabled, action: actions.openOriginal)
-                }
-            }
-        } second: {
-            if buttons.showsFromStart {
-                FlayerCapsuleButton(title: FL("从头播放"), style: .onImageSecondary, isEnabled: buttons.isPlayEnabled) { actions.play(true) }
-            }
-        } third: {
-            FlayerCapsuleButton(title: buttons.listTitle, symbol: buttons.listSymbol, style: .onImageSecondary, action: actions.toggleMyList)
-                .accessibilityValue(data.title.inMyList ? FL("在我的片单里") : "")
-        }
     }
 }
 
@@ -779,14 +758,20 @@ struct CinemaFileSections: View {
         self.innerWidth = innerWidth
         self.compact = compact
         let service = session.home
-        let made = fixture == nil ? session.cinema.detailService.makeHomeDetailModel(for: cinemaTitle, homeService: service) : nil
-        _model = StateObject(wrappedValue: made ?? TitleDetailModel(title: home, home: service, fixture: fixture))
+        let allowsLookup: @MainActor () -> Bool = { CinemaDetailRules.lookupAllowed(session.cinemaPreferences) }
+        let made = fixture == nil ? session.cinema.detailService.makeHomeDetailModel(
+            for: cinemaTitle, homeService: service, ownerAllowsLookup: allowsLookup) : nil
+        _model = StateObject(wrappedValue: made ?? TitleDetailModel(title: home, home: service, fixture: fixture,
+                                                                    ownerAllowsLookup: allowsLookup))
         _posters = ObservedObject(wrappedValue: service.posters)
     }
 
+    /// A series with films keeps them as a list with their own play buttons: the head of this page is the cinema's title, not the film chosen.
+    private var page: TitleDetailSections.Page { model.sortedFilms.isEmpty ? .room(.none) : .standard }
+
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
-            TitleDetailSections(model: model, session: session, innerWidth: innerWidth, compact: compact)
+        LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
+            TitleDetailSections(model: model, session: session, innerWidth: innerWidth, compact: compact, page: page)
         }
         .modifier(TitleDetailScreen.LoadTask(model: model, title: home, posters: posters, preferences: session.cinemaPreferences))
         .onDisappear { model.stop() }
@@ -802,11 +787,8 @@ struct CinemaOfflineEpisodes: View {
             VStack(alignment: .leading, spacing: 0) {
                 CinemaDetailSectionTitle(title: FL("选集"))
                 ForEach(detail.episodes) { entry in
-                    FlayerRow(title: CinemaDetailRules.episodeRowTitle(entry), subtitle: nil, symbol: "film", action: {}) {
-                        Text(CinemaDetailRules.offlineTag(entry)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                    }
-                    .disabled(true)
-                    .frame(minHeight: FlayerMetrics.rowHeight)
+                    RoomLine(title: CinemaDetailRules.episodeRowTitle(entry), columns: [CinemaDetailRules.offlineTag(entry)], symbol: "film", action: {})
+                        .disabled(true)
                 }
             }
             .accessibilityElement(children: .contain)
@@ -842,10 +824,7 @@ struct CinemaVodSections: View {
             EmptyView()
         case .skeleton:
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
-                HStack(alignment: .firstTextBaseline, spacing: FlayerMetrics.sectionHeaderGap) {
-                    Text(FL("选集")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary).accessibilityAddTraits(.isHeader)
-                    Text(FL("正在读取选集…")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                }
+                FlayerSectionHeader(title: FL("选集"), count: FL("正在读取选集…"))
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: CinemaDetailRules.episodeButtonMinWidth), spacing: FlayerSpace.sm)], alignment: .leading, spacing: FlayerSpace.sm) {
                     ForEach(0..<12, id: \.self) { _ in
                         RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill).frame(height: FlayerMetrics.chipHeight)
@@ -929,10 +908,8 @@ struct CinemaTagsForm: View {
     }
 }
 
-/// The section heading of the detail layer's own bodies; the size of the file-class sections (`.sectionTitle`), not the small settings heading.
+/// The section heading of the detail layer's own bodies: the one every page of the room has.
 struct CinemaDetailSectionTitle: View {
     let title: String
-    var body: some View {
-        Text(title).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary).accessibilityAddTraits(.isHeader)
-    }
+    var body: some View { FlayerSectionHeader(title: title, count: nil) }
 }

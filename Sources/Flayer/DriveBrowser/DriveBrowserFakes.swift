@@ -381,12 +381,15 @@ final class FakeDriveOnlineLookup: DriveOnlineLookup, @unchecked Sendable {
         var sentQueries: [DriveLookupQuery] = []
         var sentSeasons: [(providerID: String, season: Int)] = []
         var fetchedImages: [DriveArtworkRef] = []
+        var storedImages: [DriveArtworkRef: Data] = [:]
     }
     private let state = DriveFakeLock(State())
 
     init(outcomes: [DriveLookupQuery: DriveLookupOutcome] = [:]) { state.withLock { $0.outcomes = outcomes } }
 
     func setOutcome(_ outcome: DriveLookupOutcome?, for query: DriveLookupQuery) { state.withLock { $0.outcomes[query] = outcome } }
+    /// On the disk already; `imageData` answers without it.
+    func setStoredImage(_ data: Data?, for ref: DriveArtworkRef) { state.withLock { $0.storedImages[ref] = data } }
     func setEpisodes(_ episodes: [DriveEpisodeStill], providerID: String, season: Int) {
         state.withLock { $0.seasons[providerID, default: [:]][season] = episodes }
     }
@@ -414,6 +417,10 @@ final class FakeDriveOnlineLookup: DriveOnlineLookup, @unchecked Sendable {
         guard policy.allowsOnlineLookup else { return nil }
         state.withLock { $0.fetchedImages.append(ref) }
         return DriveFakePictures.block(seed: ref.provider + ":" + ref.id)
+    }
+
+    func storedImageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data? {
+        policy.allowsOnlineLookup ? state.withLock { $0.storedImages[ref] } : nil
     }
 }
 

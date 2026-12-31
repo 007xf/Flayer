@@ -35,7 +35,7 @@ enum EpisodePatternsPanel {
         FlayerUtilityWindows.present(id: windowID, title: FL("检测片头片尾"),
                                      size: NSSize(width: FlayerMetrics.utilityEpisodePatternsSize.width, height: FlayerMetrics.utilityEpisodePatternsSize.height),
                                      minSize: NSSize(width: FlayerMetrics.utilityEpisodePatternsMinimum.width, height: FlayerMetrics.utilityEpisodePatternsMinimum.height),
-                                     sizingOptions: [], parent: session.window, onClose: {
+                                     sizingOptions: [], parent: session.window, stage: session.ui.stage, onClose: {
             controller.cancel()
             if EpisodePatternsRegistry.controller === controller { EpisodePatternsRegistry.controller = nil }
         }) {
@@ -404,7 +404,7 @@ struct EpisodePatternsView: View {
     }
 
     var body: some View {
-        UtilityPanelPage(title: FL("检测片头片尾"), form: { form }, footer: { runBar })
+        UtilityPanelPage(title: FL("检测片头片尾"), inRoom: true, form: { form }, footer: { runBar })
             .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.phase)
             .accessibilityElement(children: .contain)
     }
@@ -447,7 +447,6 @@ struct EpisodePatternsView: View {
                     FlayerInlineNotice(text: copy.message, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissNotice)],
                                        status: .warning, title: copy.title)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, -FlayerSpace.control)
                 }
             }
             seriesSection
@@ -465,7 +464,6 @@ struct EpisodePatternsView: View {
                                                         : FL("这几集开头和结尾没有找到足够长、足够一致的重复声音。这不代表它们没有片头片尾。可以换几集再试。"),
                                      actionTitle: FL("重新选择"), action: actions.reselect, scale: .small)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, -FlayerSpace.control)
                 }
                 .transition(sectionTransition)
             default:
@@ -485,8 +483,8 @@ struct EpisodePatternsView: View {
     private var audioBinding: Binding<Int> { Binding(get: { data.selectedAudio }, set: { actions.selectAudio($0) }) }
 
     private var seriesSection: some View {
-        Section(FL("剧集")) {
-            LabeledContent(FL("剧名")) { Text(verbatim: data.title).lineLimit(1).truncationMode(.tail) }
+        Section {
+            UtilityValueRow(title: FL("剧名")) { Text(verbatim: data.title).lineLimit(1).truncationMode(.tail) }
             if data.groups.count > 1 {
                 Picker(FL("分组"), selection: groupBinding) {
                     ForEach(data.groups) { Text(verbatim: $0.title).tag(Optional($0.id)) }
@@ -494,7 +492,7 @@ struct EpisodePatternsView: View {
                 .pickerStyle(.menu)
                 .disabled(data.isAnalyzing)
             } else if let only = data.groups.first {
-                LabeledContent(FL("分组"), value: only.title)
+                UtilityValueRow(FL("分组"), value: only.title)
             }
             if data.audio.count > 1 {
                 Picker(FL("音轨"), selection: audioBinding) {
@@ -503,8 +501,11 @@ struct EpisodePatternsView: View {
                 .pickerStyle(.menu)
                 .disabled(data.isAnalyzing)
             } else {
-                LabeledContent(FL("音轨"), value: FL("第 \((data.audio.first ?? 0) + 1) 条音轨"))
+                UtilityValueRow(FL("音轨"), value: FL("第 \((data.audio.first ?? 0) + 1) 条音轨"))
             }
+        } header: {
+            let series = FL("剧集", context: "series")
+            Text(series).flayerLayoutProbe("player.episodePatterns.heading." + series)
         }
     }
 
@@ -600,10 +601,10 @@ struct EpisodePatternsView: View {
             .help(FL("在播放器里打开这一集，从这段开始播放。"))
         // The time never truncates: when it and the button do not fit side by side the button moves under it.
         let rangeText = Text(range).monospacedDigit().lineLimit(1).fixedSize(horizontal: true, vertical: false)
-        return LabeledContent(row.label) {
+        return FlayerSettingsActionRow(title: row.label) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: FlayerSpace.md) { rangeText; button }
-                VStack(alignment: .trailing, spacing: FlayerSpace.xs) { rangeText; button }
+                HStack(spacing: FlayerSpace.md) { rangeText.foregroundStyle(FlayerPalette.textSecondary); button }
+                VStack(alignment: .trailing, spacing: FlayerSpace.xs) { rangeText.foregroundStyle(FlayerPalette.textSecondary); button }
             }
         }
         .accessibilityElement(children: .contain)

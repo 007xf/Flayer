@@ -26,11 +26,10 @@ Packaging one edition (run from a checkout of the matching tree):
 --live-helpers DIR     the dist folder written by scripts/build-live-helpers.py (default .build/live-helpers/dist).
 --output DIR           where Flayer.app is written (default .app-bundle).
 --embed-release-metadata-key
-                       release builds only: read the TMDB key from the build machine's login Keychain (service app.flayer.release.tmdb,
-                       account flayer) and write it to Contents/Resources/MetadataKeys.json before signing (see
-                       scripts/release_metadata_key.py). The key is never printed, logged, recorded in the manifest or passed as an argument
-                       or through the environment. Without this option nothing is read and the bundle has no key. A missing or malformed
-                       item stops the script with a message that names the service and the account.
+                       release builds only: read the TMDB and OpenSubtitles application keys from the build machine's login Keychain
+                       (services app.flayer.release.tmdb and app.flayer.release.opensubtitles, account flayer) and write both to
+                       Contents/Resources/MetadataKeys.json before signing. A missing or malformed item stops packaging at the start.
+                       Values never enter messages, the manifest, arguments or the environment. Without this option neither key is read.
 
 Both editions carry the surround data file (third_party/audio-data/, copied to Contents/Resources/AudioData/ with its Apache-2.0 text and attribution); a
 bundle without it, or with a file that differs from third_party/audio-data/index.json, is refused. Both editions also carry the speech-detection (VAD)
@@ -58,7 +57,7 @@ p.add_argument('--output', type=pathlib.Path, help='folder that receives Flayer.
 p.add_argument('--sign', default='-', help='codesign identity, default ad-hoc; no notarization without user identity')
 p.add_argument('--notary-profile', help='existing notarytool Keychain profile; requires a Developer ID --sign identity')
 p.add_argument('--embed-release-metadata-key', action='store_true',
-               help='read the release TMDB key from the login Keychain (service app.flayer.release.tmdb, account flayer) and write it to the bundle resource; never printed or recorded')
+               help='embed the release TMDB and OpenSubtitles application keys from the login Keychain in the bundle; both are required, neither is printed or logged')
 p.add_argument('--edition', choices=['full', 'public'],
                help='full: the tree and the bundle must contain the complete compatibility pack; public: neither may contain any of it')
 p.add_argument('--name-check-root', type=pathlib.Path,
@@ -192,11 +191,10 @@ if a.minimum_macos and not re.fullmatch(r'\d+\.\d+', a.minimum_macos): p.error('
 if a.notary_profile and a.sign == '-': p.error('--notary-profile requires a Developer ID --sign identity')
 if a.development_use_installed_homebrew and (a.notary_profile or a.sign.startswith('Developer ID')):
     p.error('a development build (--development-use-installed-homebrew) is never signed with a Developer ID identity or notarized: it has no whisper-cli and carries the installed Homebrew libraries; use --runtime-prefix for a release')
-# The release TMDB key: read only with --embed-release-metadata-key, and before the long build so that a missing item stops the run at once.
-# It is never printed, logged, recorded in the manifest, passed as an argument or handed on through the environment.
-embedded_metadata_key = None
+# Read both keys up front or neither. No partially configured resource or build when an item is missing.
+embedded_metadata_keys = None
 if a.embed_release_metadata_key:
-    try: embedded_metadata_key = release_metadata_key.read_release_key()
+    try: embedded_metadata_keys = release_metadata_key.read_release_keys()
     except release_metadata_key.MetadataKeyFailure as error: fail(str(error))
 root = pathlib.Path(__file__).resolve().parent.parent
 os.chdir(root)
@@ -508,8 +506,8 @@ shutil.copytree(bundle, resources / bundle.name)
 edition_problems = check_edition(resources / bundle.name, a.edition)
 if edition_problems: sys.exit('Refusing to package the ' + a.edition + ' edition: ' + '; '.join(edition_problems))
 
-# The release TMDB key (read at the start of the run) goes into the bundle before anything is signed.
-if embedded_metadata_key is not None: metadata_key_file = release_metadata_key.write_resource(resources, embedded_metadata_key)
+# Write the validated release keys before signing.
+if embedded_metadata_keys is not None: metadata_key_file = release_metadata_key.write_resource(resources, embedded_metadata_keys)
 
 queue = collections.deque(); copied = {}; original = {}; graph = {}; receipts = {}
 
@@ -971,7 +969,7 @@ components.append({'name': 'PyInstaller', 'version': helper_manifest['pyinstalle
 manifest = {'bundle': 'Flayer.app', 'version': app_version, 'edition': a.edition, 'architecture': run(['lipo', '-archs', str(mac / 'Flayer')], True).strip(),
             'sourceIdentity': build_source, 'nameCheck': name_check_mode,
             'applicationIcon': icon_identity,
-            'embeddedMetadataKey': embedded_metadata_key is not None,
+            'embeddedMetadataKey': embedded_metadata_keys is not None,
             'minimumMacOS': minimum_system, 'minimumMacOSClaimed': bool(CLAIMED_MINIMUM), 'supportedArchitectures': ['arm64'], 'machOInventory': inventory_summary,
             'developmentBuild': RUNTIME_PREFIX is None,
             'runtimeLibraries': ({'bottleTag': runtime_manifest['bottleTag'], 'manifestFormulae': len(runtime_manifest['formulae']),
@@ -1030,14 +1028,14 @@ def refuse_bundle(message):
     fail(message)  # the staging folder is removed on exit
 
 
-# The metadata key resource is present exactly when it was asked for, is well formed, and the key is in no other file of the bundle.
+# The resource exists exactly when requested, is well formed, and neither key appears in another bundle file.
 try: metadata_key_state = release_metadata_key.check_resource(resources)
 except release_metadata_key.MetadataKeyFailure as error: refuse_bundle(str(error) + ' (the bundle was removed)')
-if (metadata_key_state is not None) != (embedded_metadata_key is not None):
+if (metadata_key_state is not None) != (embedded_metadata_keys is not None):
     refuse_bundle('the metadata key resource is ' + ('present although --embed-release-metadata-key was not given' if metadata_key_state else 'missing although --embed-release-metadata-key was given') + ' (the bundle was removed)')
-if embedded_metadata_key is not None:
-    copies = release_metadata_key.files_containing(app, embedded_metadata_key, except_path=metadata_key_file)
-    if copies: refuse_bundle(f'the metadata key appears in {len(copies)} files besides its resource, for example ' + ', '.join(copies[:5]) + ' (the bundle was removed)')
+if embedded_metadata_keys is not None:
+    try: release_metadata_key.check_no_other_copies(app, embedded_metadata_keys, metadata_key_file)
+    except release_metadata_key.MetadataKeyFailure as error: refuse_bundle(str(error) + ' (the bundle was removed)')
 audio_final_problems = release_records.audio_data_bundle_problems(audio_data_index, resources)
 if audio_final_problems: refuse_bundle('the finished bundle has no valid surround data: ' + '; '.join(audio_final_problems) + ' (the bundle was removed)')
 model_final_problems = release_records.model_data_bundle_problems(model_data_index, resources)

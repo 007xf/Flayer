@@ -281,9 +281,10 @@ public final class FlayerMediaCommandService {
 
     // MARK: Audio processing
 
-    /// Voice emphasis built from an equaliser and a gentle compressor (lab/impl/audio-08 section 3). Unlike
-    /// `dialoguenhance` it keeps the channel layout (that filter turns 5.1 or even stereo into 3.0) and adds no
-    /// content shift (+32 ms, which mpv does not compensate); it works on every layout, live included.
+    /// Voice emphasis built from an equaliser and a gentle compressor (lowers a band around 150 Hz and raises
+    /// 1 and 2.8 kHz). Unlike `dialoguenhance` it keeps the channel layout (that filter turns 5.1 or even
+    /// stereo into 3.0) and adds no content shift (+32 ms, which mpv does not compensate); it works on every
+    /// layout, live included.
     nonisolated static let voiceFragment = "volume=-3.5dB,equalizer=f=150:t=o:w=1.5:g=-2,equalizer=f=1000:t=o:w=1:g=1.5,"
         + "equalizer=f=2800:t=o:w=1:g=3,acompressor=threshold=0.1:ratio=1.8:attack=15:release=200:knee=4:makeup=1.2"
 

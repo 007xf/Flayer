@@ -12,6 +12,16 @@ extension CinemaMediaCategory {
         case .other: return FL("其他")
         }
     }
+
+    /// The title over several titles of this category: a shelf and the page it opens.
+    var shelfTitle: String {
+        switch self {
+        case .movie: return FL("电影", context: "films")
+        case .series: return FL("剧集", context: "shelf")
+        case .collection: return FL("合集", context: "shelf")
+        case .anime, .documentary, .creatorVideo, .other: return displayName
+        }
+    }
 }
 
 extension CinemaSourceKind {
@@ -169,9 +179,12 @@ final class CinemaDetailService {
 
     /// Creates a live `TitleDetailModel` reusing Flayer's full TMDB / NFO / season / collection detail loader
     /// whenever `title` has a file-backed `HomeTitle`. Returns `nil` for offline-only, VOD-only, or Creator-only titles.
-    func makeHomeDetailModel(for title: CinemaTitle, homeService: FlayerHomeService) -> TitleDetailModel? {
+    func makeHomeDetailModel(for title: CinemaTitle, homeService: FlayerHomeService,
+                             ownerAllowsLookup: (@MainActor () -> Bool)? = nil) -> TitleDetailModel? {
         guard let homeTitle = title.asHomeTitle() else { return nil }
-        return TitleDetailModel(title: homeTitle, home: homeService)
+        let preferences = homeService.preferences
+        let allowed: @MainActor () -> Bool = ownerAllowsLookup ?? { CinemaDetailRules.lookupAllowed(preferences.value) }
+        return TitleDetailModel(title: homeTitle, home: homeService, ownerAllowsLookup: allowed)
     }
 
     /// On-demand hydration of a curated VOD title's live lines & episode list through `VodStore`.

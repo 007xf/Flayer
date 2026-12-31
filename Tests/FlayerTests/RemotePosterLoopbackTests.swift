@@ -29,7 +29,8 @@ struct RemotePosterLoopbackTests {
                 try await withCheckedThrowingContinuation { continuation in
                     let (cancelled, ready) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
                         if Task.isCancelled {
-                            cancelledCounts[duration, default: 0] += 1
+                            // Never registered as an active waiter; match the early Task.checkCancellation() path
+                            // so an already-cancelled watchdog cannot bump cancelledCounts on its detached task later.
                             return (true, [])
                         }
                         waiters.append(Waiter(id: id, duration: duration, continuation: continuation))

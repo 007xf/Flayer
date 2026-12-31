@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import Testing
 @testable import Flayer
 
@@ -383,7 +384,7 @@ struct CinemaServiceIntegrationTests {
         let center = NotificationCenter()
         let actions = Actions()
 
-        init(_ root: URL) throws {
+        init(_ root: URL, mountedShares: [URL] = []) throws {
             let url = root.appendingPathComponent("test.sqlite")
             let library = MediaLibrary(databaseURL: url, drives: drives)
             self.library = library
@@ -401,7 +402,7 @@ struct CinemaServiceIntegrationTests {
                 library: library, store: store, volumeResolver: resolver,
                 volumeMonitor: CinemaVolumeMonitor(notificationCenter: center), artwork: art,
                 preferencesProvider: { [preferences] in preferences }, drivesProvider: { [drives] in drives },
-                mountedSharesProvider: { [] }, playlistProvider: { [queue] in queue },
+                mountedSharesProvider: { mountedShares }, playlistProvider: { [queue] in queue },
                 opener: { [actions] in actions.opened.append($0) },
                 playVod: { [actions] in actions.vod.append(($0, $1, $2)); return true },
                 playCreator: { [actions] in actions.creator.append(($0, $1)); return true }
@@ -705,10 +706,10 @@ struct CinemaServiceIntegrationTests {
         let drive: Drive
         let unavailable: Bool
 
-        func listIfReady(_ folder: RemoteDriveFolder, source: CinemaSource) async throws -> [NetworkShareEntry] {
+        func listForScan(_ folder: RemoteDriveFolder, source: CinemaSource, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
             _ = await gate.wait()
             if unavailable { throw CinemaError.sourceUnavailable }
-            return [drive.row("时轨之门.mkv")]
+            return RemoteDriveScanListing(entries: [drive.row("时轨之门.mkv")])
         }
     }
 
@@ -736,7 +737,7 @@ struct CinemaServiceIntegrationTests {
             let url = drive.row("星环战记.mkv").url
             let winner = CinemaEntry(id: "new", sourceID: source.id, relativePath: "星环战记.mkv",
                                      title: "星环战记", stableURL: url)
-            try peer.commit([winner], for: source)
+            try peer.commit(CinemaScanResult(entries: [winner], missedPaths: []), for: source)
             let committed = try peer.sources()
             gate.release(1)
             await late.value
@@ -805,7 +806,7 @@ struct CinemaServiceIntegrationTests {
                                                         name: "晴空物语", scanImmediately: false)
         let file = drive.row("星环战记.mkv")
         let entry = CinemaEntry(id: "new", sourceID: source.id, relativePath: file.name, title: "星环战记", stableURL: file.url)
-        try peer.commit([entry], for: snapshot, requiringUnchangedScan: true)
+        try peer.commit(CinemaScanResult(entries: [entry], missedPaths: []), for: snapshot, requiringUnchangedScan: true)
         let stored = try #require(try rig.store.sources().first)
         #expect(stored.name == "晴空物语" && stored.lastScannedAt != nil)
         #expect(try rig.store.loadCatalog(persistHistory: false).entries.map(\.id) == [entry.id])
@@ -875,15 +876,15 @@ struct CinemaServiceIntegrationTests {
         let gate: Gate
         let drive: Drive
 
-        func listIfReady(_ folder: RemoteDriveFolder, source: CinemaSource) async throws -> [NetworkShareEntry] {
+        func listForScan(_ folder: RemoteDriveFolder, source: CinemaSource, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
             if folder == drive.rootFolder {
                 let child = NetworkShareEntry(url: folder.url.appendingPathComponent("Sub", isDirectory: true),
                                               name: "Sub", kind: .folder, size: nil, modified: nil)
                 let video = drive.row("Found.2020.mkv")
-                return [child, video, video] // Only unique accepted videos count.
+                return RemoteDriveScanListing(entries: [child, video, video]) // Only unique accepted videos count.
             }
             _ = await gate.wait()
-            return []
+            return RemoteDriveScanListing(entries: [])
         }
     }
 
@@ -1356,8 +1357,8 @@ struct CinemaServiceIntegrationTests {
 
     private struct FailedListing: CinemaRemoteListing {
         let incomplete: Bool
-        func listIfReady(_ folder: RemoteDriveFolder, source: CinemaSource) async throws -> [NetworkShareEntry] {
-            if incomplete { throw CinemaError.incompleteScan }
+        func listForScan(_ folder: RemoteDriveFolder, source: CinemaSource, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
+            if incomplete { throw CinemaScanListingError(reason: .timedOut) }
             throw NSError(domain: "fixture", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "/private/fixture https://fixture.invalid/?token=not-a-credential"
             ])
@@ -1380,10 +1381,17 @@ struct CinemaServiceIntegrationTests {
             defer { service.stop() }
             await service.refresh().value
             await service.scanSource(id: source.id)
-            let expected = incomplete ? CinemaError.incompleteScan.localizedDescription : FL("影院扫描失败")
-            #expect(service.lastError == expected)
+            if incomplete {
+                let report = try #require(service.scanReports[source.id])
+                #expect(report.outcome == .failed && report.missedFolders == 0 && report.reasons == [.timedOut: 1])
+                #expect(service.lastError == report.message)
+                #expect(service.scanSummaries[source.id]?.lastError == report.shortMessage)
+            } else {
+                #expect(service.scanReports[source.id] == nil)
+                #expect(service.lastError == FL("影院扫描失败"))
+                #expect(service.scanSummaries[source.id]?.lastError == FL("影院扫描失败"))
+            }
             #expect(service.scanProgress.isEmpty && !service.isScanning)
-            #expect(service.scanSummaries[source.id]?.lastError == expected)
         }
         let folder = try directory(root, "Files")
         try video(folder, "Harbor.2020.mkv")
@@ -1651,6 +1659,796 @@ struct CinemaServiceIntegrationTests {
             c.close()
             #expect(!c.isReturningToLive && !c.isBehindLiveEdge)
             await c.shutdown()
+        }
+    }
+
+    enum ArtworkPermissionChange: String, CaseIterable, Sendable {
+        case revokePersistHistory
+        case revokeOnlinePosterMatching
+        case revokeCinemaOnlineEnrichment
+        case unrelatedSetting
+
+        var clearsRemoteCache: Bool { self != .unrelatedSetting }
+    }
+
+    @MainActor private final class PreferenceReadCounter {
+        var count = 0
+    }
+
+    @Test(arguments: ArtworkPermissionChange.allCases)
+    func preferenceObservationClearsRemoteArtCacheOnlyWhenPermissionIsRevoked(_ change: ArtworkPermissionChange) async throws {
+        let root = try scratch()
+        defer { try? fm.removeItem(at: root) }
+        let dbURL = root.appendingPathComponent("test.sqlite")
+        let drives = RemoteDriveRegistry()
+        let volumes = Volumes()
+        let center = NotificationCenter()
+        let library = MediaLibrary(databaseURL: dbURL, drives: drives)
+        defer { library.close() }
+        let resolver = CinemaVolumeResolver(probe: volumes)
+        let store = try CinemaStore(path: dbURL.path, volumeResolver: resolver, artworkDirectories: library.artworkDirectories)
+        let preferences = FlayerPreferencesStore(
+            fileURL: root.appendingPathComponent("prefs.json"),
+            mediaServerTokens: MemoryMediaServerTokenStore()
+        )
+        preferences.value.persistHistory = true
+        preferences.value.onlinePosterMatching = true
+        preferences.value.onlinePosterNoticeVersion = FlayerPreferences.currentOnlinePosterNoticeVersion
+        preferences.value.cinema.onlineEnrichment = true
+        preferences.value.cinema.autoRefreshOnOpen = false
+
+        let imageBytes = try png()
+        let posters = FlayerPosterStore(artworkStore: nil, resolver: nil, isPassive: true)
+        let artwork = CinemaArtworkService(
+            posters: posters,
+            allowsOnlineEnrichment: {
+                let current = preferences.value
+                return current.persistHistory && current.allowsOnlinePosterMatching && current.cinema.onlineEnrichment
+            },
+            isPassive: false,
+            artworkDirectories: library.artworkDirectories,
+            remoteFetcher: { _ in imageBytes }
+        )
+        let preferenceReads = PreferenceReadCounter()
+        let service = CinemaService(
+            library: library,
+            store: store,
+            volumeResolver: resolver,
+            volumeMonitor: CinemaVolumeMonitor(notificationCenter: center),
+            artwork: artwork,
+            preferencesProvider: {
+                preferenceReads.count += 1
+                return preferences
+            },
+            drivesProvider: { drives },
+            mountedSharesProvider: { [] }
+        )
+        service.start()
+        defer { service.stop() }
+        try await eventually { !service.isLoading }
+
+        let url = try #require(URL(string: "https://images.example.org/hero.png"))
+        let title = CinemaTitle(id: "remote-hero", title: "星环战记", category: .movie, entries: [], posterURL: url)
+        let loaded = await firstArt(service.artwork, title, backdrop: true)
+        #expect(loaded?.source == .online && loaded?.image != nil && loaded?.backdrop != nil)
+        #expect(service.artwork.cachedHero(for: title, pixelWidth: 80) != nil)
+
+        let readsBeforeChange = preferenceReads.count
+        switch change {
+        case .revokePersistHistory:
+            preferences.value.persistHistory = false
+        case .revokeOnlinePosterMatching:
+            preferences.value.onlinePosterMatching = false
+        case .revokeCinemaOnlineEnrichment:
+            preferences.value.cinema.onlineEnrichment = false
+        case .unrelatedSetting:
+            preferences.value.cinema.defaultDisplayMode = "posterWall"
+        }
+
+        try await eventually { preferenceReads.count > readsBeforeChange }
+
+        if change.clearsRemoteCache {
+            #expect(service.artwork.cachedHero(for: title, pixelWidth: 80) == nil)
+        } else {
+            #expect(service.displayMode == .posterWall)
+            #expect(service.artwork.cachedHero(for: title, pixelWidth: 80) != nil)
+        }
+    }
+}
+
+extension CinemaServiceIntegrationTests {
+    /// The store starts in the *opposite* state to the private registry/mount snapshot.
+    @Suite @MainActor struct CinemaDriveReadinessTests {
+        private let fixture = CinemaServiceIntegrationTests()
+
+        private func observed(_ expected: @MainActor () -> Bool) async throws {
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            while !expected(), ContinuousClock.now < limit {
+                try Task.checkCancellation(); await Task.yield()
+            }
+            try #require(expected())
+        }
+
+        @discardableResult
+        private func seed(_ store: CinemaStore, kind: CinemaSourceKind, drive: Drive?,
+                          mount: URL? = nil, stored: Bool) throws -> CinemaSource {
+            let source = try store.upsertSource(CinemaSource(kind: kind, name: "时轨之门",
+                path: drive?.rootFolder.url.absoluteString ?? mount!.path, shareID: drive?.id,
+                itemID: drive?.rootFolder.itemID))
+            let name = "时轨之门.mkv"
+            let entry = CinemaEntry(id: UUID().uuidString, sourceID: source.id, relativePath: name,
+                title: "时轨之门", stableURL: drive?.row(name).url ?? mount?.appendingPathComponent(name))
+            try store.commit(CinemaScanResult(entries: [entry], missedPaths: []), for: source)
+            try store.setOnline(stored, sourceID: source.id)
+            return source
+        }
+
+        @Test func quarkRecoveredBeforeScanCompletes() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root)
+            defer { rig.close() }
+            let gate = Gate()
+            defer { gate.finish() }
+            let drive = try Drive(.quarkFS, gate: gate)
+            rig.drives.setProviders([drive], for: .webDAV)
+            let source = try seed(rig.store, kind: .quarkFS, drive: drive, stored: false)
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == true)
+            let scan = Task { await rig.service.scanSource(id: source.id) }
+            try await fixture.requireFirstRequest(gate)
+            await rig.service.refresh().value
+            let title = try #require(rig.service.snapshot.allTitles.first)
+            let entry = try #require(title.primaryEntry)
+            #expect(entry.isAvailable)
+            #expect(!rig.service.sources.contains { !$0.isOnline })
+            let opened = await rig.service.playEntry(entry, in: title)
+            #expect(opened && rig.actions.urls == [drive.row("时轨之门.mkv").url])
+            #expect(try rig.store.sources().first?.isOnline == false)
+            gate.finish()
+            await scan.value
+        }
+
+        @Test(arguments: [CinemaSourceKind.webDAV, .oneDrive, .googleDrive, .mountedShare])
+        func otherDriveFamiliesRecoverWithoutScan(_ kind: CinemaSourceKind) async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let mount = try fixture.directory(root, "share")
+            let rig = try Rig(root, mountedShares: [mount])
+            defer { rig.close() }
+            let drive = kind.isRemote ? try Drive(kind) : nil
+            if let drive { rig.drives.setProviders([drive], for: .webDAV) }
+            _ = try fixture.video(mount, "时轨之门.mkv")
+            try seed(rig.store, kind: kind, drive: drive, mount: mount, stored: false)
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == true)
+            let title = try #require(rig.service.snapshot.allTitles.first)
+            let entry = try #require(title.primaryEntry)
+            #expect(entry.isAvailable)
+            let opened = await rig.service.playEntry(entry, in: title)
+            #expect(opened)
+            #expect(try rig.store.loadCatalog(persistHistory: false).sources.first?.isOnline == false)
+        }
+
+        @Test func absentDriveCannotUseStoredOnlineOrLaunch() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root)
+            defer { rig.close() }
+            let drive = try Drive(.quarkFS)
+            try seed(rig.store, kind: .quarkFS, drive: drive, stored: true)
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == false)
+            let title = try #require(rig.service.snapshot.allTitles.first)
+            let entry = try #require(title.primaryEntry)
+            #expect(!entry.isAvailable)
+            let opened = await rig.service.playEntry(entry, in: title)
+            #expect(!opened && rig.actions.opened.isEmpty)
+            #expect(try rig.store.sources().first?.isOnline == true)
+        }
+
+        @Test(arguments: [false, true])
+        func installedConfiguredClosedHelperStaysUsable(stored: Bool) async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root)
+            defer { rig.close() }
+            let bundle = root.appendingPathComponent("Fixture.app")
+            let bridge = QuarkFSBridge(credentialsURL: root.appendingPathComponent("absent.json"),
+                installedApplication: { bundle }, installedVersion: { "1.0" }, applicationRunning: { false },
+                processFacts: { _ in nil }, loopbackListeners: { _ in [] },
+                readSettings: { Data(#"{"infusePort":54321}"#.utf8) })
+            let counter = OSAllocatedUnfairLock(initialState: 0)
+            let provider = bridge.provider(starter: QuarkFSStarter(bridge: bridge,
+                launch: { counter.withLock { $0 += 1 } }, timeout: 0, interval: 0))
+            rig.drives.setProviders([provider], for: .webDAV)
+            let source = try rig.store.upsertSource(.init(kind: .quarkFS, name: "时轨之门",
+                path: provider.rootFolder.url.absoluteString, shareID: provider.id))
+            let file = provider.rootFolder.url.appendingPathComponent("时轨之门.mkv")
+            let entry = CinemaEntry(id: UUID().uuidString, sourceID: source.id, relativePath: "时轨之门.mkv",
+                title: "时轨之门", stableURL: file)
+            try rig.store.commit(.init(entries: [entry], missedPaths: []), for: source)
+            try rig.store.setOnline(stored, sourceID: source.id)
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == true)
+            await rig.service.scanSource(id: source.id)
+            #expect(rig.service.scanReports[source.id]?.reasons[.notRunning] == 1)
+            #expect(rig.service.sources.first?.isOnline == true)
+            let title = try #require(rig.service.snapshot.allTitles.first)
+            #expect(title.primaryEntry?.isAvailable == true)
+            let opened = await rig.service.playEntry(entry, in: title)
+            #expect(opened && rig.actions.urls == [file])
+            #expect(counter.withLock { $0 } == 0) // This fixture's opener only captures the handoff.
+        }
+
+        private enum Plan: Sendable, Equatable { case ready, refused, delayedRoot, delayedChild, lostChild }
+
+        /// Only a typed, passive listing; no implementation here can open a network connection.
+        private struct ScriptDrive: RemoteDriveProvider {
+            let drive: Drive
+            let gate: Gate
+            let mode = OSAllocatedUnfairLock(initialState: Plan.ready)
+            let online = OSAllocatedUnfairLock(initialState: true)
+            let measured: @Sendable () -> Void
+            init(_ drive: Drive, gate: Gate, measured: @escaping @Sendable () -> Void = {}) {
+                self.drive = drive; self.gate = gate; self.measured = measured
+            }
+            var id: String { drive.id }
+            var displayName: String { drive.displayName }
+            var rootFolder: RemoteDriveFolder { drive.rootFolder }
+            var availability: RemoteDriveAvailability {
+                let availableNow = online.withLock { $0 }
+                measured()
+                return availableNow ? .ready : .needsAttention(.init(message: "offline"))
+            }
+            func ownership(of url: URL) -> Int? { drive.ownership(of: url) }
+            func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
+                let plan = mode.withLock { $0 }
+                if plan == .refused { throw RemoteDriveScanError(reason: .signInNeeded, httpStatus: 401) }
+                if plan == .delayedRoot || ((plan == .delayedChild || plan == .lostChild) && folder != rootFolder) {
+                    _ = await gate.wait() // Deliberately returns a provider error even after caller cancellation.
+                    if plan == .lostChild { throw RemoteDriveScanError(reason: .notRunning) }
+                    throw RemoteDriveScanError(reason: .signInNeeded, httpStatus: 401)
+                }
+                var entries = [drive.row("时轨之门.mkv")]
+                if plan == .delayedChild || plan == .lostChild {
+                    let url = drive.cloud?.url(itemID: "subfolder", name: "子目录") ?? rootFolder.url.appendingPathComponent("子目录")
+                    entries.append(.init(url: url, name: "子目录", kind: .folder, size: nil,
+                                         modified: nil, itemID: "subfolder"))
+                }
+                return .init(entries: entries)
+            }
+            func list(_ folder: RemoteDriveFolder) async throws -> [NetworkShareEntry] { throw CinemaError.invalidSource }
+            func playbackSource(for entry: NetworkShareEntry) async throws -> MediaSource { throw CinemaError.invalidEntry }
+            func downloadSubtitle(_ entry: NetworkShareEntry) async throws -> URL { throw CinemaError.invalidEntry }
+        }
+
+
+        // Hold one or two production availability observations, never the main actor or a listing.
+        private struct HeldMeasurements: Sendable {
+            private struct State {
+                var remaining = 0
+                var next = 0
+                var gates: [Int: DispatchSemaphore] = [:]
+                var departed = Set<Int>()
+            }
+            private let state = OSAllocatedUnfairLock(initialState: State())
+            func arm(_ count: Int) { state.withLock { $0.remaining = count } }
+            func entered(_ id: Int) -> Bool { state.withLock { $0.gates[id] != nil } }
+            func departed(_ id: Int) -> Bool { state.withLock { $0.departed.contains(id) } }
+            func hold() {
+                let ticket = state.withLock { state -> (Int, DispatchSemaphore)? in
+                    guard state.remaining > 0 else { return nil }
+                    state.remaining -= 1; state.next += 1
+                    let gate = DispatchSemaphore(value: 0); state.gates[state.next] = gate
+                    return (state.next, gate)
+                }
+                guard let (id, gate) = ticket else { return }
+                #expect(!Thread.isMainThread)
+                #expect(gate.wait(timeout: .now() + 5) == .success)
+                state.withLock { _ = $0.departed.insert(id) }
+            }
+            func release(_ id: Int) { state.withLock { $0.gates.removeValue(forKey: id) }?.signal() }
+            func finish() {
+                let gates = state.withLock { state in
+                    defer { state.remaining = 0; state.gates.removeAll() }
+                    return Array(state.gates.values)
+                }
+                for gate in gates { gate.signal() }
+            }
+        }
+
+        @Test(arguments: ["markClose", "markOther", "markSame", "playClose", "playOpenDetail",
+                          "playMark", "markPlay", "playNext", "stopMark", "stopPlay"])
+        func return1ActionsKeepTheirOwnMeaning(_ scenario: String) async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let gate = Gate(); defer { gate.finish() }
+            let held = HeldMeasurements(); defer { held.finish() }
+            let drive = try Drive(.webDAV)
+            let provider = ScriptDrive(drive, gate: gate, measured: { held.hold() })
+            rig.drives.setProviders([provider], for: .webDAV)
+            let source = try rig.store.upsertSource(.init(kind: .webDAV, name: "时轨之门",
+                path: drive.rootFolder.url.absoluteString, shareID: drive.id))
+            let first = "时轨之门", second = "星环战记"
+            let entries = [first, second].map { name in
+                CinemaEntry(id: UUID().uuidString, sourceID: source.id, relativePath: name + ".mkv",
+                    title: name, isFilm: true, stableURL: drive.row(name + ".mkv").url)
+            }
+            try rig.store.commit(.init(entries: entries, missedPaths: []), for: source)
+            let service = rig.service
+            await service.refresh().value
+            let a = try #require(service.snapshot.allTitles.first { $0.title == first })
+            let b = try #require(service.snapshot.allTitles.first { $0.title == second })
+            let aURL = try #require(a.primaryEntry?.stableURL), bURL = try #require(b.primaryEntry?.stableURL)
+            func watched(_ url: URL) throws -> Int64? {
+                try rig.db.scalarInt("SELECT watched FROM media WHERE path=?", [.text(url.absoluteString)])
+            }
+            service.openDetail(for: a)
+            let marksFirst = scenario.hasPrefix("mark") || scenario == "stopMark"
+            let twice = ["markOther", "markSame", "playMark", "markPlay", "playNext"].contains(scenario)
+            held.arm(twice ? 2 : 1)
+            let action = Task { marksFirst ? await service.markWatched(a, watched: true) : await service.play(a) }
+            try await observed { held.entered(1) }
+            var later: Task<Bool, Never>?
+            switch scenario {
+            case "markClose", "playClose": service.closeDetail()
+            case "playOpenDetail": service.openDetail(for: b)
+            case "markOther": later = Task { await service.markWatched(b, watched: true) }
+            case "markSame": later = Task { await service.markWatched(a, watched: false) }
+            case "playMark": later = Task { await service.markWatched(b, watched: true) }
+            case "markPlay", "playNext": later = Task { await service.play(b) }
+            case "stopMark", "stopPlay": service.stop()
+            default: Issue.record("unexpected fixture")
+            }
+            if twice {
+                try await observed { held.entered(2) }
+                // The later measurement can finish first; writes must still respect the owner's order.
+                held.release(2)
+                try await observed { held.departed(2) }
+            }
+            held.release(1)
+            let firstResult = await action.value
+            let laterResult = await later?.value
+            if scenario == "playNext" || scenario.hasPrefix("stop") {
+                #expect(!firstResult)
+            } else {
+                #expect(firstResult, "a separate intent must not discard this action")
+            }
+            if twice { #expect(laterResult == true) }
+            switch scenario {
+            case "markClose": #expect(try watched(aURL) == 1)
+            case "markOther": #expect(try watched(aURL) == 1 && watched(bURL) == 1)
+            case "markSame": #expect(try watched(aURL) == 0)
+            case "playClose", "playOpenDetail": #expect(rig.actions.urls == [aURL])
+            case "playMark": #expect(rig.actions.urls == [aURL]); #expect(try watched(bURL) == 1)
+            case "markPlay": #expect(rig.actions.urls == [bURL]); #expect(try watched(aURL) == 1)
+            case "playNext": #expect(rig.actions.urls == [bURL])
+            case "stopMark": #expect(try watched(aURL) == nil)
+            case "stopPlay": #expect(rig.actions.urls.isEmpty)
+            default: break
+            }
+        }
+
+        @Test func return1FailedMarkMeasurementReportsTheActionError() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = try Drive(.webDAV)
+            rig.drives.setProviders([drive], for: .webDAV)
+            try seed(rig.store, kind: .webDAV, drive: drive, stored: true)
+            await rig.service.refresh().value
+            let title = try #require(rig.service.snapshot.allTitles.first)
+            // The real store read now fails, not the provider.
+            try rig.db.execute("ALTER TABLE cinema_source RENAME TO cinema_source_fixture")
+            defer { try? rig.db.execute("ALTER TABLE cinema_source_fixture RENAME TO cinema_source") }
+            #expect(!(await rig.service.markWatched(title, watched: true)))
+            #expect(rig.service.lastError == FL("无法更新观看状态"))
+            #expect(try rig.db.scalarInt("SELECT COUNT(*) FROM media WHERE watched=1") == 0)
+        }
+
+        @Test(arguments: [false, true])
+        func cancelledRefusalDoesNotChangeStoreOrForgetEarlierRefusal(afterFirst: Bool) async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root)
+            defer { rig.close() }
+            let gate = Gate(); defer { gate.finish() }
+            let drive = try Drive(.webDAV)
+            let provider = ScriptDrive(drive, gate: gate)
+            rig.drives.setProviders([provider], for: .webDAV)
+            let source = try seed(rig.store, kind: .webDAV, drive: drive, stored: true)
+            await rig.service.refresh().value
+            provider.mode.withLock { $0 = .refused }
+            await rig.service.scanSource(id: source.id)
+            #expect(rig.service.sources.first?.isOnline == false)
+            let original = try rig.store.sources()
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == false)
+            provider.mode.withLock { $0 = afterFirst ? .delayedChild : .delayedRoot }
+            let late = Task { await rig.service.scanSource(id: source.id) }
+            try await fixture.requireFirstRequest(gate)
+            if afterFirst { try await observed { rig.service.sources.first?.isOnline == true } }
+            rig.service.cancelScan(sourceID: source.id)
+            gate.finish()
+            await late.value
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == false)
+            #expect(try rig.store.sources() == original)
+            provider.mode.withLock { $0 = .ready }
+            await rig.service.scanSource(id: source.id)
+            #expect(rig.service.sources.first?.isOnline == true)
+        }
+
+        @Test func refusalExpiresOnRegistryRegistrationSourceRegistrationAndRestart() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root)
+            defer { rig.close() }
+            let drive = try Drive(.webDAV), gate = Gate(); defer { gate.finish() }
+            let provider = ScriptDrive(drive, gate: gate)
+            rig.drives.setProviders([provider], for: .webDAV)
+            let source = try seed(rig.store, kind: .webDAV, drive: drive, stored: true)
+            provider.mode.withLock { $0 = .refused }
+            for phase in 0...2 {
+                await rig.service.scanSource(id: source.id)
+                #expect(rig.service.scanReports[source.id]?.reasons[.signInNeeded] == 1)
+                #expect(rig.service.sources.first?.isOnline == false)
+                if phase == 0 {
+                    rig.drives.setProviders([provider], for: .webDAV)
+                } else if phase == 1 {
+                    try rig.store.removeSource(id: source.id)
+                    _ = try rig.store.upsertSource(source)
+                } else {
+                    let reopened = CinemaService(library: rig.library, store: rig.store,
+                        volumeMonitor: .init(notificationCenter: rig.center), artwork: rig.service.artwork,
+                        preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives }, mountedSharesProvider: { [] })
+                    await reopened.refresh().value
+                    #expect(reopened.sources.first?.isOnline == true)
+                    reopened.stop()
+                    return
+                }
+                await rig.service.refresh().value
+                #expect(rig.service.sources.first?.isOnline == true)
+            }
+        }
+
+        @Test func triggersReadCurrentStateWithoutListingOrScanning() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = try Drive(.webDAV), gate = Gate(); defer { gate.finish() }
+            let provider = ScriptDrive(drive, gate: gate)
+            let source = try seed(rig.store, kind: .webDAV, drive: drive, stored: true)
+            rig.service.start()
+            try await observed { !rig.service.isLoading && rig.service.sources.first?.isOnline == false }
+            let saved = try rig.store.sources()
+            rig.drives.setProviders([provider], for: .webDAV)
+            try await observed { rig.service.sources.first?.isOnline == true }
+            let version = rig.drives.resolutionCacheRevision
+            provider.online.withLock { $0 = false }
+            rig.drives.notifyReadinessChanged()
+            try await observed { rig.service.sources.first?.isOnline == false }
+            #expect(rig.drives.resolutionCacheRevision == version)
+            provider.online.withLock { $0 = true }
+            rig.center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+            try await observed { rig.service.sources.first?.isOnline == true }
+            provider.online.withLock { $0 = false }
+            rig.service.start()
+            try await observed { rig.service.sources.first?.isOnline == false }
+            provider.online.withLock { $0 = true }
+            rig.center.post(name: NSWorkspace.didMountNotification, object: nil,
+                            userInfo: [NSWorkspace.volumeURLUserInfoKey: root])
+            try await observed { rig.service.sources.first?.isOnline == true }
+            provider.online.withLock { $0 = false }
+            rig.center.post(name: NSWorkspace.didUnmountNotification, object: nil,
+                            userInfo: [NSWorkspace.volumeURLUserInfoKey: root])
+            try await observed { rig.service.sources.first?.isOnline == false }
+            #expect(try rig.store.sources() == saved)
+            // A scan intersects cloud-provider removal. Re-registration must recover from its saved 0.
+            rig.drives.removeProviders(for: .webDAV)
+            await rig.service.scanSource(id: source.id)
+            #expect(try rig.store.sources().first?.isOnline == false)
+            provider.online.withLock { $0 = true }
+            rig.drives.setProviders([provider], for: .webDAV)
+            try await observed { rig.service.sources.first?.isOnline == true }
+            #expect(try rig.store.sources().first?.isOnline == false)
+            rig.service.stop()
+            rig.drives.removeProviders(for: .webDAV)
+            #expect(rig.service.sources.first?.isOnline == true)
+        }
+
+        @Test func realCloudConfigurationGapRecoversFromAnOfflineScan() async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let key = String(repeating: "a", count: 32), drive = try Drive(.oneDrive)
+            let vault = CloudTokenVault(store: InMemoryCloudCredentials()), browser = FakeCloudBrowser()
+            try vault.save(.init(refreshToken: "fixture", accessToken: "fixture", accessTokenExpiry: .distantFuture),
+                           service: .oneDrive, accountKey: key)
+            try rig.preferences.setCloudAccounts([.init(service: .oneDrive, key: key)])
+            rig.preferences.value.cloudDeveloper.oneDriveClientID = "fixture"
+            let noService = try #require(URL(string: "http://127.0.0.1:0"))
+            let oauth = CloudOAuthEndpoints(authorize: noService, token: noService)
+            let cloud = CloudAccountsStore(preferences: rig.preferences, library: rig.library, registry: rig.drives,
+                vault: vault, browser: browser, endpoints: .init(oneDriveOAuth: oauth, googleOAuth: oauth,
+                oneDriveAPI: noService, googleAPI: noService), readConfiguration: { .init(infoDictionary: nil, developer: $0) })
+            let source = try seed(rig.store, kind: .oneDrive, drive: drive, stored: true)
+            rig.service.start()
+            try await observed { rig.service.sources.first?.isOnline == true }
+            rig.preferences.value.cloudDeveloper.oneDriveClientID = ""
+            cloud.configurationDidChange()
+            // Keep the gap open deterministically. The scan cannot issue a cloud request without a provider.
+            try await observed { rig.drives.provider(id: drive.id) == nil && rig.service.sources.first?.isOnline == false }
+            await rig.service.scanSource(id: source.id)
+            #expect(try rig.store.sources().first?.isOnline == false)
+            rig.preferences.value.cloudDeveloper.oneDriveClientID = "fixture-new"
+            cloud.configurationDidChange()
+            try await observed { rig.service.sources.first?.isOnline == true }
+            #expect(rig.service.snapshot.allTitles.first?.primaryEntry?.isAvailable == true)
+            #expect(try rig.store.sources().first?.isOnline == false)
+            #expect(cloud.accounts.first?.state == .connected && browser.opened.isEmpty)
+        }
+
+        @Test func oneObservationPerDriveOffMainAndOutsideSQLiteLock() async throws {
+            let root = try fixture.scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let store = try CinemaStore(database: rig.db, volumeResolver: .init(probe: rig.volumes))
+            let drive = try Drive(.webDAV), gate = Gate(); defer { gate.finish() }
+            let measurements = OSAllocatedUnfairLock(initialState: [(main: Bool, locked: Bool, ms: Double)]())
+            let provider = ScriptDrive(drive, gate: gate) {
+                let started = ProcessInfo.processInfo.systemUptime
+                let main = Thread.isMainThread
+                let done = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async { _ = try? store.sources(); done.signal() }
+                let locked = done.wait(timeout: .now() + 3) != .success
+                let ms = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                measurements.withLock { $0.append((main, locked, ms)) }
+            }
+            rig.drives.setProviders([provider], for: .webDAV)
+            for _ in 0..<3 { _ = try seed(store, kind: .webDAV, drive: drive, stored: false) }
+            let service = CinemaService(library: rig.library, store: store, volumeMonitor: .init(notificationCenter: rig.center),
+                artwork: rig.service.artwork, preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives },
+                mountedSharesProvider: { [] })
+            defer { service.stop() }
+            await service.refresh().value
+            let measured = measurements.withLock { $0 }
+            #expect(measured.count == 1)
+            #expect(measured.allSatisfy { !$0.main && !$0.locked })
+            #expect(service.sources.count == 3 && service.sources.allSatisfy(\.isOnline))
+            if let sample = measured.first { print("CinemaDriveReadinessTests observation_ms=\(sample.ms)") }
+        }
+
+        @Test func aSlowRefreshCannotPermanentlyUndoANewerLoginSignal() async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let marker = try fixture.directory(root, "marker")
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = try Drive(.webDAV), gate = Gate(); defer { gate.finish() }
+            let showMarker = OSAllocatedUnfairLock(initialState: false)
+            let arm = OSAllocatedUnfairLock(initialState: false), captured = OSAllocatedUnfairLock(initialState: false)
+            let permit = DispatchSemaphore(value: 0); defer { permit.signal() }
+            let provider = ScriptDrive(drive, gate: gate) {
+                let first = arm.withLock { value in let first = value; value = false; return first }
+                if first {
+                    captured.withLock { $0 = true }
+                    _ = permit.wait(timeout: .now() + 5)
+                }
+            }
+            provider.online.withLock { $0 = false }
+            rig.drives.setProviders([provider], for: .webDAV)
+            try seed(rig.store, kind: .webDAV, drive: drive, stored: true)
+            let service = CinemaService(library: rig.library, store: rig.store,
+                volumeMonitor: .init(notificationCenter: rig.center), artwork: rig.service.artwork,
+                preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives },
+                mountedSharesProvider: { showMarker.withLock { $0 } ? [marker] : [] })
+            defer { service.stop() }
+            service.start(); await service.refresh().value
+            #expect(service.sources.first?.isOnline == false)
+            provider.online.withLock { $0 = true }
+            arm.withLock { $0 = true }
+            let old = service.refresh()
+            try await observed { captured.withLock { $0 } }
+            provider.online.withLock { $0 = false }
+            showMarker.withLock { $0 = true }
+            rig.drives.notifyReadinessChanged()
+            // The comparison has returned: the menu includes the new signal's marker while the
+            // published source is still offline. The pre-signal result remains held off-main.
+            try await observed { service.connectableDrives.contains { $0.rootURL == marker } }
+            permit.signal(); await old.value
+            try await observed { !service.isLoading && service.sources.first?.isOnline == false &&
+                service.connectableDrives.contains { $0.rootURL == marker } }
+        }
+
+        private struct InterruptedTraversal: CinemaRemoteListing {
+            let live: CinemaLiveRemoteListing
+            let gate: Gate
+            let drive: Drive?
+            let lost: OSAllocatedUnfairLock<Bool>
+            let googleRootBlocked = OSAllocatedUnfairLock(initialState: false)
+            var revision: UInt64 { live.revision }
+            func root(for s: CinemaSource) throws -> RemoteDriveFolder { try live.root(for: s) }
+            func configuredRoot(for s: CinemaSource) throws -> RemoteDriveFolder { try live.configuredRoot(for: s) }
+            func isReady(for s: CinemaSource) -> Bool { live.isReady(for: s) }
+            func readings(for sources: [CinemaSource], mounts: [URL]) -> CinemaDriveReadings { live.readings(for: sources, mounts: mounts) }
+            func stableURL(for e: NetworkShareEntry, source: CinemaSource) throws -> URL { try live.stableURL(for: e, source: source) }
+            func listForScan(_ folder: RemoteDriveFolder, source: CinemaSource, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
+                let first = try root(for: source)
+                if first.url == folder.url {
+                    // Google drive.file enumerates only picked items; it has no child folder to gate.
+                    if source.kind == .googleDrive, googleRootBlocked.withLock({ $0 }) {
+                        _ = await gate.wait()
+                        if lost.withLock({ $0 }) { throw CinemaScanListingError(reason: .vanished) }
+                    }
+                    let child = drive?.cloud?.url(itemID: "subfolder", name: "Sub") ?? folder.url.appendingPathComponent("Sub", isDirectory: true)
+                    let item = drive?.row("雾港的回声.mkv") ?? .init(url: folder.url.appendingPathComponent("雾港的回声.mkv"), name: "雾港的回声.mkv",
+                                                               kind: .media, size: nil, modified: nil)
+                    return .init(entries: [item, .init(url: child, name: "Sub", kind: .folder, size: nil, modified: nil, itemID: "subfolder")])
+                }
+                _ = await gate.wait()
+                if lost.withLock({ $0 }) {
+                    throw CinemaScanListingError(reason: source.kind == .quarkFS ? .notRunning : .vanished)
+                }
+                return .init(entries: [])
+            }
+        }
+
+        @Test(arguments: [CinemaSourceKind.webDAV, .quarkFS, .oneDrive, .googleDrive, .mountedShare])
+        func interruptionPerFamilyKeepsAcceptedEntriesAndRecoversWithoutRescan(_ kind: CinemaSourceKind) async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let mount = try fixture.directory(root, "share")
+            _ = try fixture.directory(mount, "Sub")
+            _ = try fixture.video(mount, "雾港的回声.mkv")
+            let lost = OSAllocatedUnfairLock(initialState: false), launches = OSAllocatedUnfairLock(initialState: 0)
+            let mounts: @Sendable () -> [URL] = { lost.withLock { $0 } ? [] : [mount] }
+            let gate = Gate(); defer { gate.finish() }
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = kind.isRemote ? try Drive(kind) : nil
+            if let drive {
+                if kind == .quarkFS {
+                    var q = WebDAVDriveProvider(id: drive.id, displayName: "Quark fixture", baseURL: { drive.rootFolder.url },
+                        prepare: { _ in launches.withLock { $0 += 1 } }, isQuarkFS: true,
+                        isReadyPassively: { !lost.withLock { $0 } }, passiveScanReadiness: { lost.withLock { $0 } ? .notRunning : nil })
+                    q.passiveQuarkSnapshot = { (lost.withLock { $0 } ? .notRunning : .availableLegacy(drive.rootFolder.url), "test-1") }
+                    rig.drives.setProviders([q], for: .quarkFS)
+                } else {
+                    let provider = ScriptDrive(drive, gate: gate)
+                    rig.drives.setProviders([provider], for: .webDAV)
+                }
+            }
+            let live = CinemaLiveRemoteListing(registry: rig.drives, mountedShares: mounts)
+            let listing = InterruptedTraversal(live: live, gate: gate, drive: drive, lost: lost)
+            let service = CinemaService(library: rig.library, store: rig.store, scanner: CinemaScanner(remoteListing: listing),
+                volumeMonitor: .init(notificationCenter: rig.center), artwork: rig.service.artwork,
+                preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives }, mountedSharesProvider: mounts)
+            defer { service.stop() }
+            let source = try seed(rig.store, kind: kind, drive: drive, mount: mount, stored: true)
+            service.start(); await service.refresh().value
+            if kind == .googleDrive {
+                // Save a genuine, completed flat listing first; a refused in-flight replacement
+                // listing must preserve that exact picked item, not invent a traversable folder.
+                await service.scanSource(id: source.id)
+                #expect(service.scanReports[source.id] == nil)
+                #expect(try rig.store.loadCatalog(persistHistory: false).entries.contains { $0.sourceID == source.id && $0.relativePath == "雾港的回声.mkv" })
+                listing.googleRootBlocked.withLock { $0 = true }
+            }
+            let running = Task { await service.scanSource(id: source.id) }
+            try await fixture.requireFirstRequest(gate)
+            lost.withLock { $0 = true }
+            if kind != .quarkFS, let p = rig.drives.provider(id: drive?.id ?? "") as? ScriptDrive {
+                p.online.withLock { $0 = false }
+            }
+            gate.finish(); await running.value
+            #expect(service.sources.first?.isOnline == (kind == .quarkFS))
+            #expect((service.scanReports[source.id]?.reasons.values.reduce(0, +) ?? 0) > 0)
+            if kind == .quarkFS { #expect(service.scanReports[source.id]?.reasons[.notRunning] == 1) }
+            #expect(try rig.store.visibleScannedEntryCount(for: source.id) > 0)
+            #expect(try rig.store.loadCatalog(persistHistory: false).entries.contains { $0.sourceID == source.id && $0.relativePath == "雾港的回声.mkv" })
+            lost.withLock { $0 = false }
+            if let p = rig.drives.provider(id: drive?.id ?? "") as? ScriptDrive { p.online.withLock { $0 = true } }
+            await service.refresh().value
+            #expect(service.sources.first?.isOnline == true && launches.withLock { $0 } == 0)
+        }
+
+        @Test func disappearingMountCannotPublishRowsFromAReplacedPhysicalRoot() async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let mount = try fixture.directory(root, "share")
+            _ = try fixture.directory(mount, "Sub")
+            _ = try fixture.video(mount, "雾港的回声.mkv")
+            let lost = OSAllocatedUnfairLock(initialState: false)
+            let mounts: @Sendable () -> [URL] = { lost.withLock { $0 } ? [] : [mount] }
+            let rig = try Rig(root); defer { rig.close() }
+            let gate = Gate(); defer { gate.finish() }
+            let listing = InterruptedTraversal(live: .init(registry: rig.drives, mountedShares: mounts),
+                                               gate: gate, drive: nil, lost: lost)
+            let service = CinemaService(library: rig.library, store: rig.store, scanner: CinemaScanner(remoteListing: listing),
+                volumeMonitor: .init(notificationCenter: rig.center), artwork: rig.service.artwork,
+                preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives }, mountedSharesProvider: mounts)
+            defer { service.stop() }
+            let source = try seed(rig.store, kind: .mountedShare, drive: nil, mount: mount, stored: true)
+            await service.refresh().value
+            let before = try rig.store.loadCatalog(persistHistory: false).entries.map(\.id)
+            let running = Task { await service.scanSource(id: source.id) }
+            try await fixture.requireFirstRequest(gate)
+            try FileManager.default.moveItem(at: mount, to: root.appendingPathComponent("old"))
+            _ = try fixture.directory(root, "share")
+            lost.withLock { $0 = true }
+            gate.finish(); await running.value
+            #expect(service.sources.first?.isOnline == false)
+            #expect(service.scanReports[source.id]?.reasons[.vanished] == 1)
+            #expect(try rig.store.loadCatalog(persistHistory: false).entries.map(\.id) == before)
+        }
+
+        private struct RefusedRoot: CinemaRemoteListing {
+            let live: CinemaLiveRemoteListing
+            var revision: UInt64 { live.revision }
+            func root(for s: CinemaSource) throws -> RemoteDriveFolder { try live.root(for: s) }
+            func configuredRoot(for s: CinemaSource) throws -> RemoteDriveFolder { try live.configuredRoot(for: s) }
+            func isReady(for s: CinemaSource) -> Bool { live.isReady(for: s) }
+            func readings(for s: [CinemaSource], mounts: [URL]) -> CinemaDriveReadings { live.readings(for: s, mounts: mounts) }
+            func listForScan(_ folder: RemoteDriveFolder, source: CinemaSource, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing {
+                throw CinemaScanListingError(reason: .signInNeeded, httpStatus: 401)
+            }
+        }
+
+        @Test func quarkGenerationInvalidatesOnlyTheRefusalForThatGeneration() async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = try Drive(.quarkFS), epoch = OSAllocatedUnfairLock(initialState: "engine-1")
+            var q = WebDAVDriveProvider(id: drive.id, displayName: "Fake Quark", baseURL: { drive.rootFolder.url },
+                                        isQuarkFS: true)
+            q.passiveQuarkSnapshot = { (.availableLegacy(drive.rootFolder.url), epoch.withLock { $0 }) }
+            rig.drives.setProviders([q], for: .quarkFS)
+            let source = try seed(rig.store, kind: .quarkFS, drive: drive, stored: true)
+            let service = CinemaService(library: rig.library, store: rig.store,
+                scanner: CinemaScanner(remoteListing: RefusedRoot(live: .init(registry: rig.drives, mountedShares: { [] }))),
+                volumeMonitor: .init(notificationCenter: rig.center), artwork: rig.service.artwork,
+                preferencesProvider: { rig.preferences }, drivesProvider: { rig.drives }, mountedSharesProvider: { [] })
+            defer { service.stop() }
+            await service.refresh().value; await service.scanSource(id: source.id)
+            #expect(service.scanReports[source.id]?.reasons[.signInNeeded] == 1)
+            await service.refresh().value
+            #expect(service.sources.first?.isOnline == false)
+            let original = rig.drives.resolutionCacheRevision
+            epoch.withLock { $0 = "engine-2" }
+            await service.refresh().value
+            #expect(service.sources.first?.isOnline == true)
+            #expect(rig.drives.resolutionCacheRevision == original)
+        }
+
+        @Test func aRefusedReadyDriveDoesNotHideAStartableHelperWithNoGeneration() {
+            let stamp = CinemaReadinessStamp(registration: UUID(), revision: 1, generation: nil)
+            var readings = CinemaDriveReadings()
+            readings.sources["test"] = .init(state: .usable, stamp: stamp)
+            #expect(readings.applying(["test": stamp])["test"]?.state == .unavailable)
+            readings.sources["test"]?.state = .startable
+            #expect(readings.applying(["test": stamp])["test"]?.state == .startable)
+        }
+
+        @Test func refusesUnstartableReasonsAndWrongOwnershipDespiteStoredOnline() async throws {
+            let root = try fixture.scratch(); defer { try? FileManager.default.removeItem(at: root) }
+            let rig = try Rig(root); defer { rig.close() }
+            let drive = try Drive(.quarkFS), launches = OSAllocatedUnfairLock(initialState: 0)
+            let origin = drive.rootFolder.url
+            let sample = OSAllocatedUnfairLock(initialState: QuarkFSBridge.Status.notInstalled)
+            let owns = OSAllocatedUnfairLock(initialState: true)
+            var q = WebDAVDriveProvider(id: drive.id, displayName: "Fake Quark", baseURL: { origin },
+                prepare: { _ in launches.withLock { $0 += 1 } }, owning: { owns.withLock { $0 } }, isQuarkFS: true)
+            q.passiveQuarkSnapshot = { (sample.withLock { $0 }, "epoch") }
+            rig.drives.setProviders([q], for: .quarkFS)
+            try seed(rig.store, kind: .quarkFS, drive: drive, stored: true)
+            for condition in [QuarkFSBridge.Status.notInstalled, .needsSetup, .portTaken, .availableLegacy(origin)] {
+                sample.withLock { $0 = condition }
+                owns.withLock { $0 = condition != .availableLegacy(origin) }
+                await rig.service.refresh().value
+                let title = try #require(rig.service.snapshot.allTitles.first), entry = try #require(title.primaryEntry)
+                #expect(!entry.isAvailable && rig.service.sources.first?.isOnline == false)
+                #expect(await rig.service.playEntry(entry, in: title) == false)
+            }
+            #expect(launches.withLock { $0 } == 0 && rig.actions.opened.isEmpty)
+            owns.withLock { $0 = true }
+            await rig.service.refresh().value
+            #expect(rig.service.sources.first?.isOnline == true)
         }
     }
 }

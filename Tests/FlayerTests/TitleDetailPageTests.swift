@@ -95,14 +95,41 @@ struct PosterClickRuleTests {
         typealias Rule = HomePosterRule
         for gesture: Rule.Gesture in [.click, .returnKey, .spaceKey] {
             #expect(Rule.outcome(on: .wallTile, gesture) == .openDetail)
-            #expect(Rule.outcome(on: .heroPoster, gesture) == .openDetail)
-            #expect(Rule.outcome(on: .stripPoster, gesture) == .openDetail)
         }
         for gesture: Rule.Gesture in [.doubleClick, .hoverPlayButton, .commandReturn] {
             #expect(Rule.outcome(on: .wallTile, gesture) == .play)
-            #expect(Rule.outcome(on: .heroPoster, gesture) == .play)
-            #expect(Rule.outcome(on: .stripPoster, gesture) == .play)
+            #expect(Rule.outcome(on: .still(isCurrent: true), gesture) == .play)
+            #expect(Rule.outcome(on: .still(isCurrent: false), gesture) == .play)
         }
+        // 继续观看: a click or Return on another still puts its film on the ground, on the current one it plays; Space opens the page.
+        for gesture: Rule.Gesture in [.click, .returnKey] {
+            #expect(Rule.outcome(on: .still(isCurrent: false), gesture) == .choose)
+            #expect(Rule.outcome(on: .still(isCurrent: true), gesture) == .play)
+        }
+        #expect(Rule.outcome(on: .still(isCurrent: true), .spaceKey) == .openDetail)
+        #expect(Rule.outcome(on: .still(isCurrent: false), .spaceKey) == .openDetail)
+    }
+
+    @Test func aStillChoosesThenPlaysAndADoubleClickPlaysOnce() {
+        var got: [HomePosterRule.Outcome] = []
+        let resolver = HomeStillClickResolver { got.append($0) }
+        resolver.press(clickCount: 1, isCurrent: false)
+        resolver.press(clickCount: 1, isCurrent: true)
+        #expect(got == [.choose, .play], "two single clicks: choose, then play")
+        got = []
+        resolver.press(clickCount: 1, isCurrent: false)
+        resolver.press(clickCount: 2, isCurrent: true)
+        resolver.press(clickCount: 3, isCurrent: true)
+        #expect(got == [.choose, .play], "a double-click on another film: its first click has made it the current one")
+        got = []
+        resolver.press(clickCount: 1, isCurrent: true)
+        resolver.press(clickCount: 2, isCurrent: true)
+        #expect(got == [.play], "a double-click on the current film does not start it twice")
+        got = []
+        resolver.press(clickCount: 0, isCurrent: true)
+        resolver.press(clickCount: 0, isCurrent: true)
+        resolver.press(clickCount: 0, isCurrent: false)
+        #expect(got == [.play, .play, .choose], "VoiceOver presses are single clicks, each of its own")
     }
 
     @MainActor private final class Rig {
@@ -240,6 +267,8 @@ struct PosterDoubleClickWindowTests {
     private func armed(_ controller: FlayerWindowController) -> Opened {
         let opened = Opened()
         controller.session.home.opener = { opened.requests.append($0) }
+        // The library of this window is empty. A page whose title it does not have is closed as soon as it has been read.
+        controller.session.ui.navigation.openStandaloneTitle(homeTitle())
         controller.session.ui.navigation.openTitleByClick(homeTitle())
         return opened
     }
@@ -284,6 +313,10 @@ struct PosterDoubleClickWindowTests {
         #expect(controller.session.ui.navigation.origin?.urls.contains(extra) == false, "before the page's list is read")
         await controller.originWidening?.value
         #expect(controller.session.ui.navigation.origin?.urls.contains(extra) == true)
+        // However late the library is read, the page stays.
+        for _ in 0..<300 where !controller.session.home.model.hasLoaded { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(controller.session.home.model.hasLoaded)
+        try await Task.sleep(for: .milliseconds(100))
         var after = controller.session.ui.navigation
         after.mediaChanged(url: URL(fileURLWithPath: "/fixture/k.mkv"), hasMedia: true)
         after.mediaChanged(url: extra, hasMedia: true)   // auto-advance to a file the wall never listed
@@ -637,7 +670,7 @@ struct TitleDetailPageModelTests {
         #expect(TitleDetailLayout.showsStickyPlay(buttonsBottom: 40) && !TitleDetailLayout.showsStickyPlay(buttonsBottom: 400))
         #expect(TitleDetailLayout.detailColumns(innerWidth: 699) == 2 && TitleDetailLayout.detailColumns(innerWidth: 1008) == 3)
         #expect(!TitleDetailLayout.castOverflows(count: 3, itemWidth: 88, available: 1008) && TitleDetailLayout.castOverflows(count: 12, itemWidth: 88, available: 1008))
-        #expect(TitleDetailLayout.textColumnEnd(compact: false, cardWidth: 1008) == CGFloat(878))
+        #expect(TitleDetailLayout.textColumnEnd(compact: false, cardWidth: 1008) == CGFloat(758))
     }
 
     // MARK: Contrast

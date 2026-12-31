@@ -273,7 +273,7 @@ public struct AudioExtractor: Sendable {
                 return try await BackendProcess.run(executable: executableURL, arguments: arguments, timeout: Self.absoluteLimit,
                                              killProcessGroup: true, environment: environment,
                                              stdoutUpdates: { decoder.receive($0) }, stalled: { watchdog.shouldStop })
-            } onCancel: { relay?.close() }
+            } onCancel: { relay?.cancel() }
             try Task.checkCancellation()
             if relay?.bodyEndedEarly == true, detectEarlyBodyEnd {
                 throw RelayEarlyBodyEnd(original: relay?.failure ?? AudioExtractionError.network)

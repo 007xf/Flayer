@@ -76,7 +76,7 @@ struct FlayerStatusItemActions {
     var settings: @MainActor () -> Void
 
     @MainActor static func live(session: FlayerSession) -> FlayerStatusItemActions {
-        .init(togglePlay: { session.togglePlay() },
+        .init(togglePlay: { if session.ui.roomMove != .leaving { session.togglePlay() } },
               command: { session.perform(.init(rawValue: $0)) },
               open: { session.open(.init(source: .url($0))) },
               openFile: { session.presentOpenPanel() },

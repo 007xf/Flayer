@@ -15,7 +15,7 @@ extension FlayerMetrics {
     static let livePlatformCardHeight: CGFloat = 52
     static let livePlatformCardGap: CGFloat = 12
     /// 常用: the large tiles of the platforms opened lately (smallest tile, height, brand dot above the name), at most `liveRecentLimit`.
-    static let liveRecentTileMinimum: CGFloat = 160
+    static let liveRecentTileMinimum: CGFloat = livePlatformCardMinimum
     static let liveRecentTileHeight: CGFloat = 84
     static let liveRecentDot: CGFloat = 34
     static let liveRecentLimit = 8

@@ -239,37 +239,57 @@ public struct QuarkFSBridge: Sendable {
         readiness().status
     }
 
-    private func readiness(requestPort: Int? = nil) -> (status: Status, credentials: Credentials?) {
-        guard let bundle = installedApplication() else { return (.notInstalled, nil) }
+    // A cinema refresh obtains status and process identity from one listener walk.
+    // Request-time authorization retains its independent, mandatory verification.
+    private func readiness(requestPort: Int? = nil, captureGeneration: Bool = false)
+        -> (status: Status, credentials: Credentials?, generation: String?) {
+        guard let bundle = installedApplication() else { return (.notInstalled, nil, nil) }
         let credentials: Credentials?
         switch credentialFileState() {
         case .valid(let value):
             credentials = value
         case .malformed:
-            return (.needsSetup, nil)
+            return (.needsSetup, nil, nil)
         case .missing:
             if Self.isAuthenticatedVersion(installedVersion()) {
                 if applicationRunning(),
                    Self.listenerMatch(loopbackListeners(requestPort ?? port), bundlePrefix: Self.bundlePrefix(bundle)) == .outsideBundle {
-                    return (.portTaken, nil)
+                    return (.portTaken, nil, nil)
                 }
-                return (.needsSetup, nil)
+                return (.needsSetup, nil, nil)
             }
             credentials = nil
         }
 
-        guard applicationRunning() else { return (.notRunning, nil) }
+        guard applicationRunning() else {
+            // A stopped helper is startable only when its port is not occupied by a foreign listener.
+            if captureGeneration,
+               Self.listenerMatch(loopbackListeners(requestPort ?? port), bundlePrefix: Self.bundlePrefix(bundle)) == .outsideBundle {
+                return (.portTaken, nil, nil)
+            }
+            return (.notRunning, nil, nil)
+        }
         let port = requestPort ?? self.port
         let listeners = loopbackListeners(port)
         let bundlePrefix = Self.bundlePrefix(bundle)
         switch Self.listenerMatch(listeners, bundlePrefix: bundlePrefix) {
-        case .outsideBundle: return (.portTaken, nil)
-        case .none: return (.webDAVStopped, nil)
+        case .outsideBundle: return (.portTaken, nil, nil)
+        case .none: return (.webDAVStopped, nil, nil)
         case .insideBundle:
-            guard let credentials else { return (.availableLegacy(Self.baseURL(port: port)), nil) }
-            guard let pid = verifiedEngine(bundlePrefix: bundlePrefix)?.pid,
-                  listeners.contains(where: { $0.loopbackOnly && $0.pid == pid }) else { return (.notRunning, nil) }
-            return (.available(Self.baseURL(port: port)), credentials)
+            guard let credentials else {
+                var generation: String?
+                if captureGeneration, listeners.count == 1, let listener = listeners.first,
+                   let facts = processFacts(listener.pid), !facts.isZombie, facts.path == listener.path {
+                    generation = "legacy:\(listener.pid):\(facts.startSeconds):\(facts.startMicroseconds)"
+                }
+                return (.availableLegacy(Self.baseURL(port: port)), nil, generation)
+            }
+            guard let engine = verifiedEngine(bundlePrefix: bundlePrefix),
+                  listeners.contains(where: { $0.loopbackOnly && $0.pid == engine.pid }) else {
+                return (.notRunning, nil, nil)
+            }
+            let generation = captureGeneration ? "\(engine.pid):\(engine.seconds):\(engine.micros)" : nil
+            return (.available(Self.baseURL(port: port)), credentials, generation)
         }
     }
 
@@ -296,6 +316,15 @@ public struct QuarkFSBridge: Sendable {
         switch status() {
         case .available, .availableLegacy: return true
         default: return false
+        }
+    }
+
+    /// Passive readiness classification for library scans: never launches QuarkFS or prompts.
+    func passiveScanNotReadyReason() -> RemoteDriveScanReason? {
+        switch status() {
+        case .available, .availableLegacy: return nil
+        case .needsSetup: return .signInNeeded
+        case .notRunning, .webDAVStopped, .portTaken, .notInstalled: return .notRunning
         }
     }
 
@@ -601,9 +630,14 @@ public struct QuarkFSBridge: Sendable {
             },
             isQuarkFS: true,
             quarkFSVersion: { bridge.version },
-            isReadyPassively: { bridge.isRunning })
+            isReadyPassively: { bridge.isRunning },
+            passiveScanReadiness: { bridge.passiveScanNotReadyReason() })
         provider.resetForExplicitBrowserRetry = { bridge.refresh() }
         provider.quarkFSGeneration = { bridge.cacheGenerationID() }
+        provider.passiveQuarkSnapshot = {
+            let value = bridge.readiness(captureGeneration: true)
+            return (value.status, value.generation)
+        }
         return provider
     }
 }

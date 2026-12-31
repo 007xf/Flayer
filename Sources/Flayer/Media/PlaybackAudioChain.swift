@@ -5,7 +5,7 @@ import Foundation
 /// instances in chain order) and writes it through `mutateAudioFilters`, the same gated path the
 /// other producers use. mpv keeps an entry whose label and arguments are unchanged, so a stateful instance survives a change to any
 /// other that comes after it in the chain. mpv also re-creates a stateful instance when the audio format reaching it changes (observed
-/// in lab report fu-40-meter; the mechanism is inferred from experiments, not read from mpv's source), which a write in front of it
+/// in local probe experiments; the mechanism is inferred from experiments, not read from mpv's source), which a write in front of it
 /// (the equalizer on or off, a second base-graph filter, `@dmx`, `@sur`) used to cause. `AudioFilterChain.render` therefore writes a
 /// format pin (`AudioEffectRecipes.formatPin`, an unlabelled `lavfi=[aformat=sample_fmts=fltp]`) directly before the first stateful
 /// instance, and only when one is rendered: the instance always receives the same sample format, and those writes leave its history

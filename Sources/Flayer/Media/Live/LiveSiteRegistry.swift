@@ -176,7 +176,7 @@ public struct HelperLiveAdapter: LiveSiteAdapter {
     public init(platform: FlayerLivePlatformInfo) { self.platform = platform }
     public func match(_ url: URL) -> FlayerLivePlatformMatch? { LivePlatformMatcher.match(url, platform: platform) }
     public func resolveRoom(_ match: FlayerLivePlatformMatch, session: LiveHTTPSession) async throws -> LiveRoomInfo {
-        .init(platform: platform, roomID: match.roomID ?? "", pageURL: match.normalizedURL, title: platform.displayName)
+        .init(platform: platform, roomID: match.roomID ?? "", pageURL: match.normalizedURL, title: platform.displayName, titleIsFallback: true)
     }
     public func fetchStreams(_ room: LiveRoomInfo, session: LiveHTTPSession) async throws -> [LiveStreamCandidate] {
         try await NativeLiveResolver.helperCandidates(room: room, session: session)

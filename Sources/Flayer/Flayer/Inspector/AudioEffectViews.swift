@@ -2,8 +2,8 @@ import AppKit
 import CoreText
 import SwiftUI
 
-/// The "当前：…" line of the inspector: a quiet panel under a mode row. `text` is what follows the colon; the picture-effect and
-/// the audio-effect sections both use it.
+/// The "当前：…" line of the inspector: a note under a mode row, on the picture itself like every other note of the lists. `text` is
+/// what follows the colon; the picture-effect and the audio-effect sections both use it.
 struct InspectorStatusLine: View {
     let text: String
     /// `false`: the text is a sentence of its own (the audio section's passthrough and system-engine states) and is shown without "当前：".
@@ -24,8 +24,8 @@ struct InspectorStatusLine: View {
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(FlayerSpace.control)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
+        // Nearer to the row it speaks of than to the next one.
+        .padding(.bottom, FlayerSpace.sm)
     }
 }
 
@@ -88,10 +88,9 @@ struct AudioEffectInspectorSection: View {
 
     private func strengthRow(_ mode: AudioEffectMode, settings: AudioEffectSettings) -> some View {
         let night = mode == .night
-        return FlayerChoiceRow(title: FL("强度"), selection: Binding(get: { night ? settings.nightStrength : settings.voiceStrength },
+        return PlayerChoiceRow(title: FL("强度"), selection: Binding(get: { night ? settings.nightStrength : settings.voiceStrength },
                                                                     set: { night ? source?.setNightStrength($0) : source?.setVoiceStrength($0) }),
                                items: AudioEffectStrength.allCases.map { FlayerSegmentItem(value: $0, title: $0.title) })
-            .padding(.vertical, FlayerSpace.xs)
     }
 
     // MARK: 自定义
@@ -136,16 +135,15 @@ struct AudioEffectInspectorSection: View {
     /// its own width, `customPopupWidths`) when one does not (a group never mixes the two), stacked when some row's pop-up does not fit
     /// beside its label (the group then stacks them all).
     static func customChoiceStep(textScale: CGFloat) -> FlayerFit.ChoiceStep {
-        let body = FlayerFit.nsFont(.body, scale: textScale)
         let popups = customPopupWidths(textScale: textScale)
-        let tasteLabel = ceil(FlayerFit.textWidth(FL("音色"), font: body))
+        let tasteLabel = PlayerListTitle.width(FL("音色"), scale: textScale)
         let tasteSegmented = max(FlayerFit.popupNaturalWidth(titles: AudioTasteEQ.allCases.map(\.title), scale: textScale),
                                  segmentedTrackMinimum(scale: textScale))
         var rows: [(label: CGFloat, segmented: CGFloat, popup: CGFloat)] = [
             (label: tasteLabel, segmented: tasteSegmented, popup: popups.taste)
         ]
         rows.append(contentsOf: customChoiceRows().map { row in
-            (label: ceil(FlayerFit.textWidth(row.label, font: body)),
+            (label: PlayerListTitle.width(row.label, scale: textScale),
              segmented: FlayerFit.segmentedNaturalWidth(titles: row.titles, style: .caption, scale: textScale),
              popup: popups.levels)
         })
@@ -179,14 +177,14 @@ struct AudioEffectInspectorSection: View {
                     InspectorMenuRow(label: FL("音色"), title: custom.taste.title) {
                         tasteMenuItems(current: custom.taste)
                     }
-                    FlayerChoiceRow(title: FL("夜间"), selection: Binding(get: { custom.night }, set: { value in source?.editEffect { $0.night = value } }),
-                                    items: levelItems()).padding(.vertical, FlayerSpace.xs)
-                    FlayerChoiceRow(title: FL("人声", context: "audio effect"), selection: Binding(get: { custom.voice }, set: { value in source?.editEffect { $0.voice = value } }),
-                                    items: levelItems()).padding(.vertical, FlayerSpace.xs)
-                    FlayerChoiceRow(title: FL("音量标准化"),
+                    PlayerChoiceRow(title: FL("夜间"), selection: Binding(get: { custom.night }, set: { value in source?.editEffect { $0.night = value } }),
+                                    items: levelItems())
+                    PlayerChoiceRow(title: FL("人声", context: "audio effect"), selection: Binding(get: { custom.voice }, set: { value in source?.editEffect { $0.voice = value } }),
+                                    items: levelItems())
+                    PlayerChoiceRow(title: FL("音量标准化"),
                                     selection: Binding(get: { custom.loudness == .automatic ? .off : custom.loudness },
                                                        set: { value in source?.editEffect { $0.loudness = value } }),
-                                    items: loudnessItems).padding(.vertical, FlayerSpace.xs)
+                                    items: loudnessItems)
                 }
             }
         }
@@ -197,20 +195,18 @@ struct AudioEffectInspectorSection: View {
         // While surround cannot run the switch keeps the stored choice and looks disabled (audio-ui-design 1.6: the value applies again when the
         // reason clears). A device whose own surround choice is on file (the memory has one; the interface has no control for it) shows and
         // changes that choice, because the plan follows it.
-        FlayerToggleRow(title: FL("耳机环绕"), subtitle: FL("把 5.1 / 7.1 变成耳机里的环绕声"),
+        PlayerListToggle(title: FL("耳机环绕"), subtitle: FL("把 5.1 / 7.1 变成耳机里的环绕声"),
                         isOn: Binding(get: { state.device?.surroundOverride ?? custom.surround },
                                       set: { value in
                                           if state.device?.surroundOverride != nil { source?.setDeviceSurround(value) } else { source?.editEffect { $0.surround = value } }
-                                      }),
-                        balancedCaption: true)
+                                      }))
             .disabled(!rows.surroundEnabled)
         if let reason = rows.surroundReason {
             FlayerBalancedTitle(text: reason, style: .caption, leading: true)
                 .foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
         }
-        FlayerToggleRow(title: FL("按设备校正"), subtitle: FL("扬声器和耳机各用一条温和的曲线"),
-                        isOn: Binding(get: { custom.deviceCorrection }, set: { value in source?.editEffect { $0.deviceCorrection = value } }),
-                        balancedCaption: true)
+        PlayerListToggle(title: FL("按设备校正"), subtitle: FL("扬声器和耳机各用一条温和的曲线"),
+                        isOn: Binding(get: { custom.deviceCorrection }, set: { value in source?.editEffect { $0.deviceCorrection = value } }))
     }
 
     @ViewBuilder private func tasteMenuItems(current: AudioTasteEQ) -> some View {
@@ -242,7 +238,7 @@ private struct AudioCustomUniformMenuRow<Items: View>: View {
             sideBySide
         } stacked: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                labelText.fixedSize(horizontal: false, vertical: true)
+                PlayerListTitle(label).fixedSize(horizontal: false, vertical: true)
                 InspectorMenu(title: title, fills: true) { items }
             }
         }
@@ -250,13 +246,9 @@ private struct AudioCustomUniformMenuRow<Items: View>: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var labelText: some View {
-        Text(label).flayerFont(.body).foregroundStyle(isEnabled ? AnyShapeStyle(FlayerPalette.textPrimary) : AnyShapeStyle(FlayerPalette.textDisabled))
-    }
-
     private var sideBySide: some View {
         HStack(alignment: .center, spacing: 0) {
-            labelText.fixedSize(horizontal: true, vertical: false)
+            PlayerListTitle(label).fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: FlayerSpace.md)
             Menu { items } label: {
                 HStack(spacing: FlayerSpace.sm) {
@@ -290,7 +282,6 @@ private struct AudioCustomUniformChoiceRow<Value: Hashable>: View {
     @Binding var selection: Value
     let items: [FlayerSegmentItem<Value>]
     let popupWidth: CGFloat
-    @Environment(\.isEnabled) private var isEnabled
 
     private var pairs: [(Value, String)] { items.map { ($0.value, $0.title) } }
     private var disabledValues: Set<Value> { Set(items.filter { !$0.isEnabled }.map(\.value)) }
@@ -302,7 +293,7 @@ private struct AudioCustomUniformChoiceRow<Value: Hashable>: View {
             sideBySide
         } stacked: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                labelText.fixedSize(horizontal: false, vertical: true)
+                PlayerListTitle(title).fixedSize(horizontal: false, vertical: true)
                 FlayerSegmentPopup(label: title, selection: $selection, items: pairs, form: .fullWidth, disabled: disabledValues)
             }
         }
@@ -310,13 +301,9 @@ private struct AudioCustomUniformChoiceRow<Value: Hashable>: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var labelText: some View {
-        Text(title).flayerFont(.body).foregroundStyle(isEnabled ? AnyShapeStyle(FlayerPalette.textPrimary) : AnyShapeStyle(FlayerPalette.textDisabled))
-    }
-
     private var sideBySide: some View {
         HStack(alignment: .center, spacing: 0) {
-            labelText.fixedSize(horizontal: true, vertical: false)
+            PlayerListTitle(title).fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: FlayerSpace.md)
             FlayerSegmentPopup(label: title, selection: $selection, items: pairs, form: .fullWidth, disabled: disabledValues)
                 .frame(width: popupWidth)
@@ -440,7 +427,7 @@ struct AudioDeviceInspectorRow: View {
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(FlayerPalette.fillSubtle))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(device.name).flayerFont(.rowLabel, emphasized: true).foregroundStyle(FlayerPalette.textPrimary)
+                    PlayerListTitle(device.name)
                         .fixedSize(horizontal: false, vertical: true)
                     deviceCaptionView
                 }
@@ -453,7 +440,7 @@ struct AudioDeviceInspectorRow: View {
             }
             .padding(.vertical, FlayerSpace.xxs)
             if isAdjusting {
-                // The device's own settings sit in a panel of the status line's surface, under the device row, so that they do not read as
+                // The device's own settings sit on a plate of their own, under the device row, so that they do not read as
                 // rows of the 音效 section.
                 VStack(alignment: .leading, spacing: FlayerSpace.sm) {
                     FlayerArrangementGroup {
@@ -558,8 +545,7 @@ enum AudioLoudnessReadoutLayout: Equatable {
     /// Pure: from the label and the pieces of the control, with the real fonts at `scale`. `available` is the width of the row.
     static func decide(label: String, chip: String?, word: String?, number: String?, available: CGFloat, scale: CGFloat) -> AudioLoudnessReadoutLayout {
         let caption = FlayerFit.nsFont(.caption, scale: scale)
-        let body = FlayerFit.nsFont(.body, scale: scale)
-        let labelWidth = ceil(FlayerFit.textWidth(label, font: body))
+        let labelWidth = PlayerListTitle.width(label, scale: scale)
         let gap = FlayerSpace.sm
         var core: CGFloat = barWidth
         if let chip { core += gap + ceil(FlayerFit.textWidth(chip, font: FlayerFit.nsFont(.micro, scale: scale))) + FlayerSpace.md * 2 }
@@ -607,12 +593,12 @@ struct AudioLoudnessReadout: View {
 
     private static func pausedLayout(label: String, scale: CGFloat) -> AudioLoudnessReadoutLayout {
         let width = InspectorFit.contentWidth(textScale: scale)
-        let used = ceil(FlayerFit.textWidth(label, font: FlayerFit.nsFont(.body, scale: scale))) + FlayerSpace.md
+        let used = PlayerListTitle.width(label, scale: scale) + FlayerSpace.md
             + ceil(FlayerFit.textWidth(FL("暂停时不测量"), font: FlayerFit.nsFont(.caption, scale: scale)))
         return used <= width ? .full : .stacked
     }
 
-    private var labelText: some View { Text(label).flayerFont(.body).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true) }
+    private var labelText: some View { PlayerListTitle(label).fixedSize(horizontal: false, vertical: true) }
 
     @ViewBuilder private func control(showNumber: Bool) -> some View {
         if readout.isPaused {
@@ -639,14 +625,19 @@ struct AudioLoudnessReadout: View {
         let fraction = readout.shortTerm.map { min(max(($0 - low) / span, 0), 1) } ?? 0
         let ticks = [(-5.0 - -23.0) / span, (5.0 - -23.0) / span]
         return ZStack(alignment: .leading) {
-            Capsule().fill(FlayerPalette.trackBackground)
-            Capsule().fill(FlayerPalette.textPrimary.opacity(0.85)).frame(width: AudioLoudnessReadoutLayout.barWidth * fraction)
-            ForEach(Array(ticks.enumerated()), id: \.offset) { _, t in
+            Capsule().fill(FlayerPalette.trackBackground).frame(height: AudioLoudnessReadoutLayout.barHeight)
+                .flayerLayoutProbe("player.loudness.track")
+            Capsule().fill(FlayerPalette.textPrimary.opacity(0.85))
+                .frame(width: AudioLoudnessReadoutLayout.barWidth * fraction, height: AudioLoudnessReadoutLayout.barHeight)
+                .flayerLayoutProbe("player.loudness.fill")
+            ForEach(Array(ticks.enumerated()), id: \.offset) { index, t in
                 Rectangle().fill(FlayerPalette.textTertiary).frame(width: FlayerMetrics.hairlineWidth, height: AudioLoudnessReadoutLayout.barHeight + 4)
+                    .flayerLayoutProbe("player.loudness.tick.\(index)")
                     .offset(x: AudioLoudnessReadoutLayout.barWidth * t)
             }
         }
-        .frame(width: AudioLoudnessReadoutLayout.barWidth, height: AudioLoudnessReadoutLayout.barHeight)
+        .frame(width: AudioLoudnessReadoutLayout.barWidth, height: AudioLoudnessReadoutLayout.barHeight + 4)
+        .flayerLayoutProbe("player.loudness.marks")
         .accessibilityHidden(true)
     }
 }

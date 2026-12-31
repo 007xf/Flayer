@@ -41,94 +41,61 @@ extension FlayerSettingsSidebarNavigation {
     }
 }
 
-/// The width of the settings sidebar in the language in use (rule G6): as wide as its widest entry, between today's width (220)
-/// and 300 (D13). Pure, so a test can check it for every language.
+/// The width of the column of categories in the language in use (rule G6): as wide as its widest name, between the two limits. The upper one
+/// grows with the text, and no single word is ever broken for it. Pure, so a test can check it for every language.
 enum FlayerSettingsSidebarMetrics {
-    /// Everything around an entry's text: the list's side insets, the row's padding, the symbol and the gap after it, and a few
-    /// points so that a title does not wrap on a rounding difference (CJK faces measure a little narrower than they are drawn).
-    static var chrome: CGFloat {
-        FlayerMetrics.settingsSidebarInset * 2 + FlayerSpace.control * 2 + FlayerMetrics.sidebarRowGlyph + FlayerSpace.control + 16
+    static func width(titles: [String] = FlayerSettingsPage.all.map(\.title), textScale: CGFloat = 1) -> CGFloat {
+        let font = FlayerFit.nsFont(.roomCategory, scale: textScale), chrome = RoomMetrics.beamLead * 2
+        let words = titles.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+        let longestWord = words.map { FlayerFit.textWidth($0, font: font) }.max() ?? 0
+        return FlayerFit.sidebarWidth(labels: titles, font: font, minimum: FlayerMetrics.settingsColumnWidth,
+                                      maximum: max(FlayerMetrics.settingsColumnMaxWidth * max(textScale, 1), ceil(longestWord + chrome)), chrome: chrome)
     }
-
-    /// The font the selected (widest) entry is drawn in.
-    static var font: NSFont { FlayerFit.nsFont(.rowLabel, emphasized: true) }
-
-    /// The ideal width, and the smallest and largest the column may take. Narrow languages keep the old 200-220 and may grow to 300; a language
-    /// whose longest entry needs more gets a column that wide and no narrower.
-    static func columnWidths(titles: [String]) -> (min: CGFloat, ideal: CGFloat, max: CGFloat) {
-        let ideal = FlayerFit.sidebarWidth(labels: titles, font: font, minimum: FlayerMetrics.settingsSidebarIdealWidth,
-                                           maximum: FlayerFit.SidebarMaximum.settings, chrome: chrome)
-        let minimum = ideal > FlayerMetrics.settingsSidebarIdealWidth ? ideal : FlayerMetrics.settingsSidebarMinWidth
-        return (minimum, ideal, max(ideal, FlayerMetrics.settingsSidebarMaxWidth))
-    }
-
-    /// The widths for the pages of the sidebar in the language in use.
-    static var current: (min: CGFloat, ideal: CGFloat, max: CGFloat) { columnWidths(titles: FlayerSettingsPage.all.map(\.title)) }
 }
 
-/// A sidebar entry of the settings window: the design system's sidebar row, with an entry that is still too long for the widest
-/// column taking a second line before its tail is cut (G6), the full title as tooltip.
+/// One category: a word in the column. The band of light behind it is the list's (`roomBeamRow`).
 struct SettingsSidebarRow: View {
-    let symbol: String
     let title: String
     var isSelected = false
     let action: () -> Void
 
-    @StateObject private var hovering = FlayerLocal(false)
-    @Environment(\.flayerHoverOverride) private var hoverOverride
-    @Environment(\.flayerReduceMotion) private var reduceMotion
-
-    private var isHovering: Bool { hoverOverride ?? hovering.value }
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous) }
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: FlayerSpace.control) {
-                Image(systemName: symbol)
-                    .font(.flayerGlyph(FlayerMetrics.sidebarRowSymbolSize))
-                    .foregroundStyle(isSelected ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(FlayerPalette.textSecondary))
-                    .frame(width: FlayerMetrics.sidebarRowGlyph, height: FlayerMetrics.sidebarRowGlyph)
-                    .accessibilityHidden(true)
-                FlayerSidebarEntryText(text: title, emphasized: isSelected)
-                    .foregroundStyle(FlayerPalette.textPrimary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, FlayerSpace.control)
-            .padding(.vertical, FlayerSpace.xs)
-            .frame(maxWidth: .infinity, minHeight: FlayerMetrics.sidebarRowHeight, alignment: .leading)
-            .background(shape.fill(fill))
-            .contentShape(shape)
+            Text(title)
+                .flayerFont(.roomCategory)
+                .foregroundStyle(isSelected ? FlayerPalette.textPrimary : FlayerPalette.textSecondary)
+                .multilineTextAlignment(.leading)
+                // As many lines as the name needs: at the normal size that is two at most, in large text it may be three.
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, RoomMetrics.beamLead)
+                .padding(.vertical, FlayerSpace.xs)
+                .frame(maxWidth: .infinity, minHeight: FlayerMetrics.settingsCategoryRow, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isHovering)
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+        .help(title)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
-
-    private var fill: AnyShapeStyle {
-        if isSelected { return AnyShapeStyle(FlayerPalette.selectedFill) }
-        return isHovering ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)
-    }
 }
 
-/// The settings window's own sidebar: the shared compact search field above a scrolling list of `FlayerSidebarRow`s. The
-/// search keeps the matching of `FlayerSettingsPage.matching`; the arrow keys, Home and End move the selection while the list
-/// has the keyboard focus; the list is one accessibility group whose rows carry the selected state.
+/// The categories of the settings: a column of words, or in a narrow window one pop-up. The search keeps the matching of
+/// `FlayerSettingsPage.matching`; the arrow keys, Home and End move the selection while the list has the keyboard focus; the list is one
+/// accessibility group whose rows carry the selected state.
 struct FlayerSettingsSidebar: View {
     @Bindable var state: FlayerSettingsState
+    var isPopup = false
     var matchPages: (String, FlayerSettingsSearchScope) -> [FlayerSettingsPage] = FlayerSettingsPage.matching(_:scope:)
     @FocusState private var listFocused: Bool
-    /// True while the list is scrolled away from its top: the rows then fade out under the search field instead of being cut.
-    @StateObject private var scrolled = FlayerLocal(false)
     @StateObject private var scopeObserver: FlayerSettingsSearchScopeObserver
-    private var scrolledFromTop: Bool { scrolled.value }
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     init(state: FlayerSettingsState,
          scopeObserver: FlayerSettingsSearchScopeObserver? = nil,
+         isPopup: Bool = false,
          matchPages: @escaping (String, FlayerSettingsSearchScope) -> [FlayerSettingsPage] = FlayerSettingsPage.matching(_:scope:)) {
         self.state = state
+        self.isPopup = isPopup
         self.matchPages = matchPages
         if let scopeObserver {
             _scopeObserver = StateObject(wrappedValue: scopeObserver)
@@ -142,20 +109,34 @@ struct FlayerSettingsSidebar: View {
 
     var body: some View {
         let pages = matchPages(state.search, scopeObserver.scope)
-        VStack(spacing: 0) {
-            FlayerField(placeholder: FL("搜索设置"), text: $state.search, style: .search)
-                .padding(.horizontal, FlayerMetrics.settingsSidebarInset)
-                .padding(.vertical, FlayerSpace.sm)
-            if pages.isEmpty {
-                FlayerEmptyState(symbol: "magnifyingglass", title: FL("没有匹配的设置"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        Group {
+            if isPopup {
+                popup(pages: pages)
+            } else if pages.isEmpty {
+                nothing.padding(.top, FlayerMetrics.settingsColumnTop).padding(.leading, RoomMetrics.beamLead)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 list(pages: pages)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { scopeObserver.attach(to: state.session.attachedPreferences ?? FlayerPreferencesStore.shared) }
         .onDisappear { scopeObserver.stop() }
+    }
+
+    private var nothing: some View {
+        Text(FL("没有匹配的设置")).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func popup(pages: [FlayerSettingsPage]) -> some View {
+        HStack(spacing: FlayerSpace.md) {
+            // A page that the search hides is still the one shown below, so it stays in the list.
+            let listed = pages.contains(state.selection) ? pages : [state.selection] + pages
+            FlayerSegmentPopup(label: FL("设置"), selection: $state.selection, items: listed.map { ($0, $0.title) }, form: .compact)
+                .accessibilityAddTraits(.isHeader)
+                .flayerLayoutProbe("settings.popup")
+            if pages.isEmpty { nothing }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func list(pages: [FlayerSettingsPage]) -> some View {
@@ -176,36 +157,24 @@ struct FlayerSettingsSidebar: View {
         }
     }
 
-    /// Opaque everywhere; once the list is scrolled, the top edge fades over a few points so a row passing under the search field
-    /// is not cut off in the middle of its text.
-    private var topFade: some View {
-        VStack(spacing: 0) {
-            LinearGradient(colors: [.black.opacity(scrolledFromTop ? 0 : 1), .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: FlayerMetrics.settingsSidebarFadeHeight)
-            Color.black
-        }
-        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: scrolledFromTop)
-    }
-
     private func listContent(pages: [FlayerSettingsPage]) -> some View {
         FlayerScrollView {
-            VStack(spacing: FlayerMetrics.settingsSidebarRowGap) {
+            RoomBeamList(selection: state.selection) {
                 ForEach(pages, id: \.self) { page in
-                    SettingsSidebarRow(symbol: page.symbol, title: page.title, isSelected: page == state.selection) { state.selection = page }
+                    SettingsSidebarRow(title: page.title, isSelected: page == state.selection) { state.selection = page }
                         .focusable(false)
                         .id(page)
-                        .overlay { FlayerFocusRing(shape: .rounded(FlayerRadius.control), isFocused: listFocused && page == state.selection) }
+                        // Without an action of its own: the arrows choose here, they do not only move the focus.
+                        .roomBeamRow(page)
+                        .overlay { FlayerFocusRing(shape: .rounded(RoomMetrics.beamRadius), isFocused: listFocused && page == state.selection) }
                 }
             }
-            .padding(.horizontal, FlayerMetrics.settingsSidebarInset)
-            .padding(.bottom, FlayerSpace.md)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(FL("设置"))
         }
-        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > FlayerMetrics.settingsSidebarFadeHeight / 2 } action: { _, new in
-            if scrolled.value != new { scrolled.value = new }
-        }
-        .mask(alignment: .top) { topFade }
+        .contentMargins(.top, FlayerMetrics.settingsColumnTop, for: .scrollContent)
+        .contentMargins(.bottom, FlayerSpace.lg, for: .scrollContent)
+        .modifier(RoomScrollEdge())
         .focusable()
         .focused($listFocused)
         .focusEffectDisabled()

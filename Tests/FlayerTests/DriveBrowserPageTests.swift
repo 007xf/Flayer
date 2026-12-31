@@ -28,7 +28,7 @@ import Testing
 }
 
 /// A drive whose listing answers when the test says so (or fails with the error it is given).
-private final class GatedDrive: RemoteDriveProvider, @unchecked Sendable {
+final class GatedDrive: RemoteDriveProvider, @unchecked Sendable {
     let id: String
     let displayName: String
     let host: String
@@ -151,25 +151,28 @@ private final class PagePictureSleeper: @unchecked Sendable {
 private final class PageReaderGate: @unchecked Sendable {
     private let lock = NSLock()
     private var started: Set<String> = []
-    private var waiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var pendingReleases: [String: Int] = [:]
     private var startedWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var autoRelease = false
 
     func enter(_ name: String) async {
-        let shouldWait = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
-            started.insert(name)
-            let notify = startedWaiters.removeValue(forKey: name) ?? []
-            return (!autoRelease, notify)
-        }
-        for cont in shouldWait.1 { cont.resume() }
-        guard shouldWait.0 else { return }
         await withCheckedContinuation { cont in
-            let immediate = lock.withLock { () -> Bool in
-                if autoRelease { return true }
-                waiters[name] = cont
-                return false
+            let (resumeNow, notify) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
+                started.insert(name)
+                let notify = startedWaiters.removeValue(forKey: name) ?? []
+                if autoRelease {
+                    return (true, notify)
+                }
+                if let pending = pendingReleases[name], pending > 0 {
+                    if pending == 1 { pendingReleases.removeValue(forKey: name) } else { pendingReleases[name] = pending - 1 }
+                    return (true, notify)
+                }
+                waiters[name, default: []].append(cont)
+                return (false, notify)
             }
-            if immediate { cont.resume() }
+            for waiter in notify { waiter.resume() }
+            if resumeNow { cont.resume() }
         }
     }
 
@@ -185,15 +188,28 @@ private final class PageReaderGate: @unchecked Sendable {
     }
 
     func release(_ name: String) {
-        let cont = lock.withLock { waiters.removeValue(forKey: name) }
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            if var list = waiters[name], !list.isEmpty {
+                let first = list.removeFirst()
+                if list.isEmpty { waiters.removeValue(forKey: name) } else { waiters[name] = list }
+                return first
+            }
+            pendingReleases[name, default: 0] += 1
+            return nil
+        }
         cont?.resume()
+    }
+
+    func waiterCount(for name: String) -> Int {
+        lock.withLock { waiters[name]?.count ?? 0 }
     }
 
     func releaseAllAndAutoRelease() {
         let all: [CheckedContinuation<Void, Never>] = lock.withLock {
             autoRelease = true
-            let list = Array(waiters.values)
+            let list = waiters.values.flatMap { $0 }
             waiters.removeAll()
+            pendingReleases.removeAll()
             return list
         }
         for cont in all { cont.resume() }
@@ -573,6 +589,31 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         try await yieldUntil { !rig.state.loading }
         rig.state.refreshVisibleWatchStates()
         #expect(rig.state.folderFacts[folderB.url] == nil)
+    }
+
+    /// A folder that was opened says what it holds: its videos, else its folders, and nothing where it is empty. Never `0 个视频`.
+    @Test func aFolderThatWasOpenedNeverSaysZeroVideos() async throws {
+        let rig = try Rig()
+        let shows = entry("Shows", .folder), one = entry("One", .folder), mixed = entry("Mixed", .folder), empty = entry("Empty", .folder)
+        rig.drive.answerNext(.success([shows, one, mixed, empty]))
+        rig.state.selectDrive("webdav-home")
+        try await yieldUntil { !rig.state.loading }
+        #expect(rig.state.itemData(for: shows).caption == nil, "nothing is known before it was opened")
+        let holds: [(folder: NetworkShareEntry, listing: [NetworkShareEntry], caption: String?)] = [
+            (shows, [entry("Show A", .folder), entry("Show B", .folder)], FL("\(2) 个文件夹")),
+            (one, [entry("Show A", .folder)], FL("1 个文件夹")),
+            (mixed, [entry("Show A", .folder), entry("A.mp4"), entry("B.mp4")], FL("\(2) 个视频")),
+            (empty, [], nil),
+        ]
+        for hold in holds {
+            rig.drive.answerNext(.success(hold.listing))
+            rig.state.activate(hold.folder)
+            try await yieldUntil { !rig.state.loading && rig.state.folderFacts[hold.folder.url] != nil }
+            #expect(rig.state.itemData(for: hold.folder).caption == hold.caption)
+            rig.drive.answerNext(.success([shows, one, mixed, empty]))
+            rig.state.goUp()
+            try await yieldUntil { !rig.state.loading && rig.state.files.count == 4 }
+        }
     }
 
     @Test func firstFullWatchBatchIsNeverCancelledByVisibleOnlyRefresh() async throws {
@@ -1353,6 +1394,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         await pictures.waitForFrameQueuedForTesting(identity: modelB.request.identity)
         await pictures.waitForFrameQueuedForTesting(identity: modelC.request.identity)
         try await yieldUntil { state.pictureStatus.driveReadsTotal == 3 }
+        await picSleeper.waitForActiveWaiters(3, matching: .seconds(30))
         gate.release("a-ok.mkv")
         try await yieldUntil {
             if case .picture = modelA.state { return state.pictureStatus.driveReadsFinished == 1 }
@@ -1487,6 +1529,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         m2.appear()
         await pictures.waitForFrameQueuedForTesting(identity: m2.request.identity)
         try await yieldUntil { state.pictureStatus.driveReadsTotal == 2 }
+        await picSleeper.waitForActiveWaiters(2, matching: .seconds(17))
 
         // First read times out -> drive pauses for 30 s while ep2 is still queued.
         gate.release("ep1-timeout.mkv")
@@ -1660,6 +1703,42 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
                 == FL("网盘响应很慢，稍后继续读取画面"))
     }
 
+    @Test func pageReaderGateRemembersEarlyReleaseAndLetsOneEntryThrough() async throws {
+        let gate = PageReaderGate()
+
+        // A release arriving before the reader parks is remembered and consumed by the first entry;
+        // a second entry for the same name must still wait until a second release arrives.
+        gate.release("ep1.mkv")
+        await gate.enter("ep1.mkv")
+        #expect(gate.waiterCount(for: "ep1.mkv") == 0)
+
+        let secondEntry = Task {
+            await gate.enter("ep1.mkv")
+            return true
+        }
+        try await yieldUntil { gate.waiterCount(for: "ep1.mkv") == 1 }
+        #expect(gate.waiterCount(for: "ep1.mkv") == 1)
+        gate.release("ep1.mkv")
+        #expect(await secondEntry.value)
+        #expect(gate.waiterCount(for: "ep1.mkv") == 0)
+
+        // Rapid waitStarted -> release handoffs must never lose a release.
+        for round in 0..<100 {
+            let name = "handoff-\(round).mkv"
+            let reader = Task { await gate.enter(name) }
+            await gate.waitStarted(name)
+            gate.release(name)
+            await reader.value
+        }
+
+        // releaseAllAndAutoRelease wakes parked entries and lets subsequent entries pass through.
+        let parked = Task { await gate.enter("parked.mkv") }
+        try await yieldUntil { gate.waiterCount(for: "parked.mkv") == 1 }
+        gate.releaseAllAndAutoRelease()
+        await parked.value
+        await gate.enter("after-auto.mkv")
+    }
+
     nonisolated fileprivate static func syntheticSample() -> PosterFrameOutcome {
         let pixels = [UInt8](repeating: 0x66, count: 16 * 9 * 3)
         let frame = RGBFrame(width: 16, height: 9, pixels: pixels)!
@@ -1775,7 +1854,7 @@ private func entry(_ name: String, _ kind: NetworkShareEntry.Kind = .media, size
         )
         FlayerL10n.$override.withValue(.en) {
             let visible = rig.state.visibleEntries(sort: DriveBrowserSort(field: .name, ascending: true), showsSubtitles: false)
-            let w1 = DriveGridMetrics.tileTitleWidth(viewportWidth: 1180 - 208, margin: 32)
+            let w1 = DriveGridMetrics.tileTitleWidth(viewportWidth: 1180 - 216, margin: 32)
             let rowsAt4Cols = rig.state.rowReservesSecondTitleLine(for: visible, columns: 4, tileTitleWidth: w1, textScale: 1)
             #expect(rowsAt4Cols == [false, false, true])
             #expect(rig.state.titleWidthMeasureCountForTesting == 1)

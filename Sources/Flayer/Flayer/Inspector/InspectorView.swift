@@ -54,62 +54,77 @@ extension View {
     }
 }
 
-/// Right-side glass inspector with icon tabs. It floats over the picture in the on-video family (dark-locked): the
-/// player window lays the picture out full-bleed, so docking would change the video view's frame.
+/// The list of an open word, directly on the darkened right side of the picture: as high as what it holds, up to the room there is.
 struct InspectorView: View {
     let session: FlayerSession
+    /// In a low window the words at the head scroll with the rows, and the list ends at the window's edge.
+    var isLow = false
+    /// Optional shipped-document ink for clipping probes. Nil in the application; has no layout or input effect.
+    var documentProbeInk: Color? = nil
+    /// The list goes on past its lower edge and fades out there.
+    @StateObject private var heights = FlayerLocal<(content: CGFloat, shown: CGFloat)>((0, 0))
     private var ui: FlayerUIState { session.ui }
 
-    private var tabs: [FlayerInspectorTab] {
-        FlayerInspectorTab.allCases.filter { $0 != .live || session.model.live != nil }
+    var body: some View {
+        PlayerListHeight {
+            VStack(alignment: .leading, spacing: 0) {
+                if !isLow { PlayerListWords(session: session).padding(.horizontal, FlayerSpace.md) }
+                document
+            }
+        }
+        // Rows, switches and sliders as they are everywhere in the room.
+        .flayerFamilyRoot(.room)
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape) { ui.inspectorVisible = false }
+        .accessibilityAction(named: FL("关闭检查器")) { ui.inspectorVisible = false }
     }
 
-    var body: some View {
-        @Bindable var ui = session.ui
-        VStack(spacing: 0) {
-            HStack {
-                Text(ui.inspectorTab.title).flayerFont(.title).foregroundStyle(FlayerPalette.textPrimary)
-                Spacer()
-                FlayerIconButton(symbol: "xmark", label: FL("关闭检查器"), size: FlayerMetrics.inspectorHeaderButton) { ui.inspectorVisible = false }
-            }
-            .padding(.horizontal, FlayerSpace.pill)
-            .padding(.top, FlayerSpace.md)
-            .padding(.bottom, FlayerSpace.xs)
-            FlayerSegmented(selection: $ui.inspectorTab,
-                            items: tabs.map { FlayerSegmentItem(value: $0, title: $0.title, symbol: $0.symbol) },
-                            compact: true)
-                .padding(.horizontal, FlayerSpace.control)
-                .padding(.vertical, FlayerSpace.control)
-            Divider().overlay(FlayerPalette.hairline)
-            ScrollViewReader { proxy in
-                FlayerScrollView {
-                    Group {
-                        // Lazy only for the playlist: a long thumbnail list must not build (and fetch posters for) every row at once.
-                        // The other tabs are short and laid out in full, so no row is left unrealised below a group.
-                        if ui.inspectorTab == .playlist {
-                            LazyVStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
-                        } else {
-                            VStack(alignment: .leading, spacing: FlayerSpace.xxs) { tabContent }
-                        }
+    private var document: some View {
+        let isLong = heights.value.content > heights.value.shown + 1
+        return ScrollViewReader { proxy in
+            FlayerScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if isLow { PlayerListWords(session: session, hasAll: true) }
+                    // Lazy only for the playlist: a long thumbnail list must not build (and fetch posters for) every row at once.
+                    // The other tabs are short and laid out in full, so no row is left unrealised below a group.
+                    if ui.inspectorTab == .playlist {
+                        LazyVStack(alignment: .leading, spacing: 0) { tabContent }
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) { tabContent }
                     }
-                    .padding(.horizontal, FlayerSpace.md)
-                    .padding(.bottom, FlayerSpace.lg)
                 }
-                // Automatic: the system's "Show scroll bars" decides, and a long list shows that more follows.
-                .scrollIndicators(.automatic)
-                // Photograph the target section, not the geometry controls or the chapters above it.
-                .defaultScrollAnchor(session.snapshotVodAnime4K != nil || session.snapshotVodSkipPoints != nil ? .bottom : nil, for: .initialOffset)
-                .onChange(of: ui.inspectorScrollTarget, initial: true) { _, target in
-                    guard target == .vodSkipPoints else { return }
-                    ui.inspectorScrollTarget = nil
-                    if ui.inspectorTab == .chapters && PlayerInspectorGates(session: session).skipPoints {
-                        proxy.scrollTo("vod-skip-points", anchor: .top)
-                    }
+                .padding(.horizontal, FlayerSpace.md)
+                .flayerLayoutProbe("player.inspector.lastContent")
+                .padding(.bottom, isLow ? FlayerSpace.lg : RoomMetrics.playerListEnd)
+                .flayerLayoutProbe("player.inspector.content")
+                .overlay { if let documentProbeInk { documentProbeInk.allowsHitTesting(false).accessibilityHidden(true) } }
+                .background(GeometryReader { content in
+                    Color.clear.onChange(of: content.size.height, initial: true) { _, height in heights.value.content = height }
+                })
+            }
+            // Automatic: the system's "Show scroll bars" decides, and a long list shows that more follows.
+            .scrollIndicators(.automatic)
+            // Photograph the target section, not the geometry controls or the chapters above it.
+            .defaultScrollAnchor(session.snapshotVodAnime4K != nil || session.snapshotVodSkipPoints != nil ? .bottom : nil, for: .initialOffset)
+            .onChange(of: ui.inspectorScrollTarget, initial: true) { _, target in
+                guard target == .vodSkipPoints else { return }
+                ui.inspectorScrollTarget = nil
+                if ui.inspectorTab == .chapters && PlayerInspectorGates(session: session).skipPoints {
+                    proxy.scrollTo("vod-skip-points", anchor: .top)
                 }
             }
         }
-        .flayerGlass(.clear, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.panel)
+        .background(GeometryReader { shown in
+            Color.clear.onChange(of: shown.size.height, initial: true) { _, height in heights.value.shown = height }
+        })
+        .mask {
+            VStack(spacing: 0) {
+                if isLong { LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: RoomMetrics.playerListFadeTop) }
+                Color.black
+                if isLong { LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: RoomMetrics.playerListFadeBottom) }
+            }
+        }
+        .flayerLayoutProbe("player.inspector.clip")
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -163,6 +178,12 @@ struct PlaylistTab: View {
         let filtered = query.value.isEmpty ? visible : visibleRows(matching: query.value)
         let selection = session.ui.playlistSelection.intersection(visible.lazy.map { $0.element.id })
         let style = session.ui.options.playlistStyle
+        PlayerListRow(title: FL("上一个"), symbol: "backward.end.fill") { playlist.requestPrevious() }
+            .disabled(!playlist.canGoPrevious).opacity(playlist.canGoPrevious ? 1 : FlayerDisabledLook.controlOpacity)
+            .flayerLayoutProbe("player.playlist.previous")
+        PlayerListRow(title: FL("下一个"), symbol: "forward.end.fill") { playlist.requestNext() }
+            .disabled(!playlist.canGoNext).opacity(playlist.canGoNext ? 1 : FlayerDisabledLook.controlOpacity)
+            .flayerLayoutProbe("player.playlist.next")
         FlayerField(placeholder: FL("搜索播放列表"), text: $query.value, style: .search)
             .padding(.top, FlayerSpace.control)
 
@@ -209,7 +230,7 @@ struct PlaylistTab: View {
         ForEach(filtered, id: \.element.id) { index, item in
             Group {
                 if style == 0 {
-                    FlayerRow(title: item.displayTitle,
+                    PlayerListRow(title: item.displayTitle,
                               subtitle: rowSubtitle(item),
                               symbol: index == playlist.currentIndex ? "play.fill" : "film",
                               isPlaying: index == playlist.currentIndex) {
@@ -223,8 +244,7 @@ struct PlaylistTab: View {
                     }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-                .fill(FlayerPalette.style(selection.contains(item.id), FlayerPalette.selectedFill, else: Color.clear)))
+            .background { if selection.contains(item.id) { RoomBeam(strength: RoomPalette.hoverBeam).padding(.horizontal, -FlayerSpace.md) } }
             .draggable(item.id.uuidString)
             .dropDestination(for: String.self) { values, _ in
                 guard let raw = values.first, let id = UUID(uuidString: raw),
@@ -233,6 +253,8 @@ struct PlaylistTab: View {
                 return true
             }
             .contextMenu { contextMenu(index: index, item: item) }
+            // Every text in sight was drawn again whenever a row was built; as a group of its own a row is moved as a whole.
+            .geometryGroup()
         }
     }
 
@@ -334,16 +356,17 @@ private struct PlaylistThumbnailRow: View {
                     }
                     if isCurrent {
                         Image(systemName: "play.fill").font(.flayerGlyph(FlayerMetrics.inspectorStatusGlyph, weight: .bold)).foregroundStyle(.white)
-                            .padding(FlayerSpace.xs).background(Circle().fill(FlayerPalette.accent))
+                            .padding(FlayerSpace.xs).background(Circle().fill(FlayerPalette.OnVideo.canvas))
                     }
                 }
                 .frame(width: height * (wide ? 16 / 9 : 4 / 3), height: height)
                 .clipShape(RoundedRectangle(cornerRadius: FlayerMetrics.inspectorThumbRadius, style: .continuous))
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    Text(item.displayTitle).flayerFont(.rowLabel, emphasized: isCurrent)
+                    Text(item.displayTitle).flayerFont(PlayerListTitle.style, emphasized: isCurrent)
                         .foregroundStyle(FlayerPalette.textPrimary)
                         .lineLimit(1).truncationMode(.middle)
                         .flayerFullText(item.displayTitle)
+                        .flayerLayoutProbe("player.list.title." + item.displayTitle)
                     ForEach(Array(details.prefix(lines - 1).enumerated()), id: \.offset) { _, line in
                         Text(line).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary).lineLimit(1).truncationMode(.middle)
                             .flayerFullText(line)
@@ -352,7 +375,7 @@ private struct PlaylistThumbnailRow: View {
                 Spacer(minLength: 0)
             }
             .padding(FlayerSpace.xs)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.style(hovering.value, FlayerPalette.quietFill, else: Color.clear)))
+            .background { FlayerRowGround(isSelected: isCurrent, isHovering: hovering.value).padding(.horizontal, -FlayerSpace.md) }
             .contentShape(Rectangle())
         }
         .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
@@ -436,25 +459,26 @@ struct ChaptersTab: View {
 
     var body: some View {
         let model = session.model
-        FlayerSectionHeader(title: FL("章节"))
+        PlayerListHead(title: FL("章节"))
         if model.chapters.isEmpty {
             Text(FL("当前媒体没有章节")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).padding(.vertical, FlayerSpace.gap)
         }
         ForEach(model.chapters) { chapter in
-            FlayerRow(title: chapter.title.isEmpty ? FL("章节 \(chapter.id + 1)") : chapter.title,
+            PlayerListRow(title: chapter.title.isEmpty ? FL("章节 \(chapter.id + 1)") : chapter.title,
                       subtitle: FlayerFormat.time(chapter.start),
                       isSelected: model.currentChapterIndex == chapter.id, showsCheckmark: true) {
                 Self.seekChapter(chapter, on: session)
             }
+            .flayerLayoutProbe("player.chapter.\(chapter.id)")
         }
 
-        FlayerSectionHeader(title: FL("书签"), trailing: AnyView(
+        PlayerListHead(title: FL("书签"), trailing: AnyView(
             FlayerPillButton(title: FL("添加"), symbol: "plus", style: .secondary, size: .compact) { session.controller.addBookmark(title: nil) }))
         if model.bookmarks.isEmpty {
             Text(FL("还没有书签")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).padding(.vertical, FlayerSpace.gap)
         }
         ForEach(model.bookmarks) { mark in
-            FlayerRow(title: mark.title, subtitle: FlayerFormat.time(mark.time), symbol: "bookmark.fill") {
+            PlayerListRow(title: mark.title, subtitle: FlayerFormat.time(mark.time), symbol: "bookmark.fill") {
                 Self.seekBookmark(mark, on: session)
             } accessory: {
                 Button { session.controller.removeBookmark(mark.id) } label: {
@@ -463,12 +487,12 @@ struct ChaptersTab: View {
             }
         }
 
-        FlayerSectionHeader(title: FL("A-B 循环"))
+        PlayerListHead(title: FL("A-B 循环"))
         // A flow: the three pills sit in one row when they fit and wrap onto a second one when a longer value ("Nicht festgelegt")
         // would otherwise be cut (P5).
         let startTitle = "A  " + (model.abLoop.start.map(FlayerFormat.time) ?? FL("未设置"))
         let endTitle = "B  " + (model.abLoop.end.map(FlayerFormat.time) ?? FL("未设置"))
-        let available = ABLoopRules.availability(position: model.position, loop: model.abLoop)
+        let available = ABLoopRules.availability(position: session.playhead().position, loop: model.abLoop)
         let aReason = FL("A 点必须在 B 点之前")
         let bReason = FL("B 点必须在 A 点之后")
         InspectorChipFlow {
@@ -572,7 +596,7 @@ struct SubtitleTab: View {
         let result = aiResult(track)
         let row = SubtitleRowPresentation(track: track, result: result)
         if let result, row.isRemovable || row.isFromCache {
-            FlayerRow(title: row.title, subtitle: row.subtitle, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select) {
+            PlayerListRow(title: row.title, subtitle: row.subtitle, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select) {
                 HStack(spacing: FlayerSpace.xs) {
                     if row.isFromCache { FlayerBadge(text: FL("来自缓存")) }
                     if row.isRemovable {
@@ -589,9 +613,15 @@ struct SubtitleTab: View {
             // The delete is also an action of the row, so that VoiceOver reaches it even when the button inside the row is merged into it.
             .accessibilityAction(named: FL("删除这条字幕")) { if row.isRemovable, !deleting.value { requestDelete(track, result) } }
         } else {
-            FlayerRow(title: row.title, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select)
+            PlayerListRow(title: row.title, symbol: row.symbol, isSelected: isSelected, showsCheckmark: true, action: select)
                 .help(row.help ?? "")
         }
+    }
+
+    var translationChip: InspectorChip {
+        let translate = session.controller.subtitleActionAvailability.translate
+        return InspectorChip(title: FL("翻译字幕"), symbol: "character.bubble", isEnabled: translate.isEnabled,
+                             disabledReason: translate.reason) { session.ui.overlay = .translate }
     }
 
     /// Deleting removes a file for good: ask first (the coordinator restores the previous primary subtitle by itself).
@@ -625,11 +655,11 @@ struct SubtitleTab: View {
     var body: some View {
         let model = session.model
         let tracks = model.tracks.filter { $0.id.kind == .subtitle }
-        FlayerSectionHeader(title: FL("主字幕"))
+        PlayerListHead(title: FL("主字幕"))
         if let text = notice.value {
             FlayerInlineNotice(text: text, actions: [FlayerNoticeAction(title: FL("好")) { notice.value = nil }], status: .error, compact: true)
         }
-        FlayerRow(title: FL("关闭"), symbol: "nosign", isSelected: model.selectedTracks[.subtitle] == nil, showsCheckmark: true) {
+        PlayerListRow(title: FL("关闭"), symbol: "nosign", isSelected: model.selectedTracks[.subtitle] == nil, showsCheckmark: true) {
             Self.turnOffPrimary(using: session.perform)
         }
         ForEach(tracks) { track in
@@ -643,8 +673,7 @@ struct SubtitleTab: View {
         let availability = session.controller.subtitleActionAvailability
         InspectorChipGroups(first: [
             InspectorChip(title: FL("加载字幕"), symbol: "plus") { session.loadExternal(kind: .subtitle) },
-            InspectorChip(title: FL("翻译字幕"), symbol: "character.bubble", style: .prominent, isEnabled: availability.translate.isEnabled,
-                          disabledReason: availability.translate.reason) { session.ui.overlay = .translate },
+            translationChip,
         ], second: [
             InspectorChip(title: FL("在线字幕"), symbol: "magnifyingglass") { FlayerOnlineSubtitlePanel.show(session: session) },
             InspectorChip(title: FL("AI 识别"), symbol: "waveform.badge.mic", isEnabled: availability.recognize.isEnabled,
@@ -652,11 +681,12 @@ struct SubtitleTab: View {
             InspectorChip(title: FL("浏览"), symbol: "text.quote", isEnabled: availability.browse.isEnabled,
                           disabledReason: availability.browse.reason) { session.ui.overlay = .subtitleBrowser },
         ])
+        .flayerLayoutProbe("player.subtitles.actions")
         SeriesTrackForgetRowLive(session: session)
 
         if model.capabilities.supportsSecondarySubtitle {
-            FlayerSectionHeader(title: FL("次字幕（双语）"))
-            FlayerRow(title: FL("关闭"), symbol: "nosign", isSelected: model.secondarySubtitle == nil, showsCheckmark: true) {
+            PlayerListHead(title: FL("次字幕（双语）"))
+            PlayerListRow(title: FL("关闭"), symbol: "nosign", isSelected: model.secondarySubtitle == nil, showsCheckmark: true) {
                 session.controller.selectSecondarySubtitle(nil)
             }
             ForEach(tracks.filter { $0.id != model.selectedTracks[.subtitle] }) { track in
@@ -666,7 +696,7 @@ struct SubtitleTab: View {
             }
         }
 
-        FlayerSectionHeader(title: FL("同步"))
+        PlayerListHead(title: FL("同步"))
         DelayStepper(title: FL("字幕延迟"), value: model.subtitleDelay) { session.controller.setSubtitleDelay($0) }
         if PlayerInspectorGates(session: session).subtitleSync {
             let local = session.model.media?.sourceURL?.isFileURL == true
@@ -684,13 +714,13 @@ struct SubtitleTab: View {
         }
 
         if model.live == nil {
-            FlayerSectionHeader(title: FL("弹幕"))
+            PlayerListHead(title: FL("弹幕"))
             if let vod = session.ui.vodDanmaku {
                 @Bindable var ui = session.ui
-                FlayerToggleRow(title: FL("显示弹幕 · \(vod.items.count) 条"), isOn: $ui.danmakuEnabled)
-                FlayerSliderRow(title: FL("不透明度"), value: $ui.danmakuOpacity, range: 0.2...1, defaultValue: 0.85, format: { FlayerL10n.percent($0) })
-                FlayerSliderRow(title: FL("字号"), value: $ui.danmakuFontScale, range: 0.6...1.6, defaultValue: 1, format: { FlayerL10n.percent($0) })
-                FlayerSliderRow(title: FL("密度"), value: $ui.danmakuDensity, range: 0.2...1, defaultValue: 1, format: { FlayerL10n.percent($0) })
+                PlayerListToggle(title: FL("显示弹幕 · \(vod.items.count) 条"), isOn: $ui.danmakuEnabled)
+                PlayerSliderRow(title: FL("不透明度"), value: $ui.danmakuOpacity, range: 0.2...1, defaultValue: 0.85, format: { FlayerL10n.percent($0) })
+                PlayerSliderRow(title: FL("字号"), value: $ui.danmakuFontScale, range: 0.6...1.6, defaultValue: 1, format: { FlayerL10n.percent($0) })
+                PlayerSliderRow(title: FL("密度"), value: $ui.danmakuDensity, range: 0.2...1, defaultValue: 1, format: { FlayerL10n.percent($0) })
             }
             let matchTitle = session.ui.vodDanmaku == nil ? FL("弹弹play 匹配…") : FL("更换弹幕…")
             InspectorChipFlow {
@@ -707,7 +737,7 @@ struct SubtitleTab: View {
             .padding(.vertical, FlayerSpace.xs)
         }
 
-        FlayerSectionHeader(title: FL("样式"))
+        PlayerListHead(title: FL("样式"))
         SubtitleStyleEditor(session: session)
     }
 }
@@ -732,19 +762,32 @@ struct DelayStepper: View {
     private var stepText: String { isDefaultStep ? "" : FlayerL10n.decimal("%.2f", step) }
 
     var body: some View {
+        // A long name stands over its control instead of being broken in the middle of a word.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: FlayerSpace.gap) {
+                PlayerListTitle(title).fixedSize()
+                Spacer(minLength: 0)
+                control
+            }
+            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                PlayerListTitle(title).fixedSize(horizontal: false, vertical: true)
+                control.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .padding(.vertical, FlayerSpace.xxs)
+    }
+
+    private var control: some View {
         HStack(spacing: FlayerSpace.gap) {
-            Text(title).flayerFont(.callout).foregroundStyle(FlayerPalette.textSecondary)
-            Spacer()
             FlayerIconButton(symbol: "minus", label: isDefaultStep ? FL("-0.1 秒") : FL("-\(stepText) 秒"), size: FlayerMetrics.inspectorHeaderButton) { set(moved(-1)) }
             Text(FlayerL10n.decimal(format, value))
                 .flayerFont(.time)
-                .foregroundStyle(FlayerPalette.style(abs(value) > 0.001, FlayerPalette.accent, else: FlayerPalette.textPrimary))
+                .foregroundStyle(FlayerPalette.style(abs(value) > 0.001, FlayerPalette.mark, else: FlayerPalette.textPrimary))
                 .frame(minWidth: 64)
                 .contentTransition(.numericText(value: value))
             FlayerIconButton(symbol: "plus", label: isDefaultStep ? FL("+0.1 秒") : FL("+\(stepText) 秒"), size: FlayerMetrics.inspectorHeaderButton) { set(moved(1)) }
             FlayerIconButton(symbol: "arrow.counterclockwise", label: FL("重置"), size: FlayerMetrics.inspectorHeaderButton, isEnabled: abs(value) > 0.001) { set(0) }
         }
-        .padding(.vertical, FlayerSpace.xxs)
     }
 }
 
@@ -760,14 +803,14 @@ struct SubtitleStyleEditor: View {
             Text(FL("当前内核不支持覆盖字幕样式")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
         }
         Group {
-            FlayerSliderRow(title: FL("字号"), value: binding(\.fontSize, style), range: 20...96, step: 1, defaultValue: 46)
-            FlayerSliderRow(title: FL("描边"), value: binding(\.outlineWidth, style), range: 0...8, step: 0.5, defaultValue: 2.5,
+            PlayerSliderRow(title: FL("字号"), value: binding(\.fontSize, style), range: 20...96, step: 1, defaultValue: 46)
+            PlayerSliderRow(title: FL("描边"), value: binding(\.outlineWidth, style), range: 0...8, step: 0.5, defaultValue: 2.5,
                             format: { FlayerL10n.decimal("%.1f", $0) }) { _ in }
-            FlayerSliderRow(title: FL("阴影"), value: binding(\.shadowOffset, style), range: 0...6, step: 0.5, defaultValue: 1,
+            PlayerSliderRow(title: FL("阴影"), value: binding(\.shadowOffset, style), range: 0...6, step: 0.5, defaultValue: 1,
                             format: { FlayerL10n.decimal("%.1f", $0) }) { _ in }
-            FlayerSliderRow(title: FL("底部边距"), value: binding(\.bottomMarginPercent, style), range: 0...30, step: 1, defaultValue: 6,
+            PlayerSliderRow(title: FL("底部边距"), value: binding(\.bottomMarginPercent, style), range: 0...30, step: 1, defaultValue: 6,
                             format: { FlayerL10n.percent($0 / 100) }) { _ in }
-            FlayerToggleRow(title: FL("覆盖 ASS 样式"), subtitle: FL("用上面的样式替换特效字幕的原有样式"),
+            PlayerListToggle(title: FL("覆盖 ASS 样式"), subtitle: FL("用上面的样式替换特效字幕的原有样式"),
                             isOn: Binding(get: { style.overrideASS },
                                           set: { var s = style; s.overrideASS = $0; session.controller.setSubtitleStyle(s) }))
         }
@@ -794,9 +837,11 @@ struct AudioTab: View {
         let _ = source?.changes.count
         let state = source?.inspectorState ?? .idle
         let rows = AudioEffectInspectorRows(state)
-        FlayerSectionHeader(title: FL("音轨"))
+        PlayerListHead(title: FL("音量"))
+        VolumeControl(session: session)
+        PlayerListHead(title: FL("音轨"))
         ForEach(model.tracks.filter { $0.id.kind == .audio }) { track in
-            FlayerRow(title: trackTitle(track), symbol: "waveform", isSelected: model.selectedTracks[.audio] == track.id, showsCheckmark: true) {
+            PlayerListRow(title: trackTitle(track), symbol: "waveform", isSelected: model.selectedTracks[.audio] == track.id, showsCheckmark: true) {
                 session.controller.select(track: track.id, kind: .audio)
             }
         }
@@ -805,22 +850,22 @@ struct AudioTab: View {
 
         SeriesTrackForgetRowLive(session: session)
 
-        FlayerSectionHeader(title: FL("音效"))
+        PlayerListHead(title: FL("音效"))
         AudioEffectInspectorSection(source: source, openAudioSettings: { session.onShowSettings?(.audio) })
 
-        FlayerSectionHeader(title: FL("音量与同步"))
-        FlayerSliderRow(title: FL("音量"), value: Binding(get: { model.volume * 100 }, set: { session.controller.setVolume($0 / 100) }),
-                        range: 0...200, step: 1, defaultValue: 100, format: { FlayerL10n.percent($0 / 100) })
+        PlayerListControl(title: "AirPlay") { AirPlayRouteButton(session: session) }
+            .flayerLayoutProbe("player.audio.airPlay")
+        PlayerListHead(title: FL("同步"))
         DelayStepper(title: FL("音频延迟"), value: model.audioDelay) { session.controller.setAudioDelay($0) }
-        FlayerToggleRow(title: FL("变速时保持音高"), isOn: Binding(get: { ui.audio.preservePitch },
+        PlayerListToggle(title: FL("变速时保持音高"), isOn: Binding(get: { ui.audio.preservePitch },
                                                          set: { ui.audio.preservePitch = $0; session.commitAudio() }))
             .disabled(!model.capabilities.supportsAudioFilters && model.media != nil)
 
         // The user's own equalizer is independent of the modes: last in the tab, and the one control that also works on the system engine.
         let engineAllows = model.capabilities.supportsAudioFilters || model.media == nil || state.availability == .avfoundation
         Group {
-            FlayerSectionHeader(title: FL("均衡器"))
-            FlayerToggleRow(title: FL("启用均衡器"), subtitle: FL("你自己调的频段，任何模式下都生效"),
+            PlayerListHead(title: FL("均衡器"))
+            PlayerListToggle(title: FL("启用均衡器"), subtitle: FL("你自己调的频段，任何模式下都生效"),
                             isOn: Binding(get: { ui.audio.equalizerEnabled }, set: { ui.audio.equalizerEnabled = $0; session.commitAudio() }))
             if ui.audio.equalizerEnabled {
                 HStack(alignment: .bottom, spacing: FlayerSpace.xs) {
@@ -856,6 +901,7 @@ struct VerticalGainSlider: View {
     var range: ClosedRange<Double> = -12...12
     let onCommit: () -> Void
     var band = ""
+    @Environment(\.roomInk) private var ink
 
     var body: some View {
         GeometryReader { proxy in
@@ -864,7 +910,7 @@ struct VerticalGainSlider: View {
             ZStack(alignment: .bottom) {
                 Capsule().fill(FlayerPalette.trackBackground).frame(width: FlayerMetrics.equalizerTrack)
                 Rectangle().fill(FlayerPalette.textTertiary).frame(width: FlayerSpace.control, height: FlayerMetrics.outlineWidth).offset(y: -height / 2)
-                Capsule().fill(FlayerPalette.played).frame(width: FlayerMetrics.equalizerTrack, height: max(FlayerMetrics.equalizerTrack, height * fraction))
+                Capsule().fill(Color(nsColor: ink.tint)).frame(width: FlayerMetrics.equalizerTrack, height: max(FlayerMetrics.equalizerTrack, height * fraction))
                 Circle().fill(FlayerPalette.OnVideo.played).frame(width: FlayerMetrics.equalizerThumb, height: FlayerMetrics.equalizerThumb)
                     .flayerShadow(.thumb)
                     .offset(y: -height * fraction + FlayerMetrics.equalizerThumb / 2)
@@ -904,27 +950,26 @@ struct VideoTab: View {
         let model = session.model
         let quality = session.controller.webQuality
         if quality.isAvailable {
-            FlayerSectionHeader(title: FL("清晰度"))
-            FlayerRow(title: FL("自动（最高）"), subtitle: quality.choice == .automatic ? quality.playingLabel : nil,
+            PlayerListHead(title: FL("清晰度"))
+            PlayerListRow(title: FL("自动（最高）"), subtitle: quality.choice == .automatic ? quality.playingLabel : nil,
                       isSelected: quality.choice == .automatic, showsCheckmark: true) { session.selectWebQuality(nil) }
             ForEach(quality.entries) { entry in
-                FlayerRow(title: entry.label,
+                PlayerListRow(title: entry.label,
                           subtitle: [entry.codec?.uppercased(), FlayerFormat.bitrate(entry.bitrate), entry.isHDR ? "HDR" : nil,
                                      entry.id == quality.playingEntryID ? FL("正在播放") : nil].compactMap { $0 }.joined(separator: " · "),
                           isSelected: quality.choice != .automatic && entry.id == quality.selectedEntryID, showsCheckmark: true) { session.selectWebQuality(entry.id) }
             }
         }
-        FlayerSectionHeader(title: FL("播放内核"))
-        FlayerFittingSegmented(label: FL("播放内核"), selection: Binding(get: { model.engine }, set: { engine in
-            Task { do { try await session.controller.switchEngine(engine) }
-                   catch is CancellationError {}
-                   catch let error as FlayerError where error.category == .cancelled {}
-                   catch { session.ui.showOSD(FL("切换内核失败：\(error.localizedDescription)"), symbol: "exclamationmark.triangle") } }
-        }), items: [FlayerSegmentItem(value: FlayerEngineKind.mpv, title: FL("mpv（推荐）")),
-                    FlayerSegmentItem(value: FlayerEngineKind.avfoundation, title: FL("系统 AVFoundation"))])
+        if VodLinePlayback.menuModel(session: session) != nil {
+            PlayerListControl(title: FL("线路")) { VodLineMenu(session: session) }
+                .flayerLayoutProbe("player.video.line")
+        }
+        PlayerListHead(title: FL("播放速度"))
+        SpeedWords(session: session)
 
-        FlayerSectionHeader(title: FL("画面调节"), trailing: AnyView(
+        PlayerListHead(title: FL("画面调节"), trailing: AnyView(
             FlayerPillButton(title: FL("全部重置"), style: .ghost, size: .compact) { ui.video = FlayerVideoAdjustments(); session.commitVideo() }))
+            .flayerLayoutProbe("player.video.look")
         Group {
             adjust(FL("亮度"), \.brightness, -100...100)
             adjust(FL("对比度"), \.contrast, -100...100)
@@ -935,11 +980,11 @@ struct VideoTab: View {
             adjust(FL("降噪"), \.denoise, 0...100)
         }
         .disabled(!model.capabilities.supportsVideoFilters && model.media != nil)
-        FlayerToggleRow(title: FL("去色带"), isOn: Binding(get: { ui.video.deband }, set: { ui.video.deband = $0; session.commitVideo() }))
-        FlayerToggleRow(title: FL("反交错"), isOn: Binding(get: { ui.video.deinterlace }, set: { ui.video.deinterlace = $0; session.commitVideo() }))
+        PlayerListToggle(title: FL("去色带"), isOn: Binding(get: { ui.video.deband }, set: { ui.video.deband = $0; session.commitVideo() }))
+        PlayerListToggle(title: FL("反交错"), isOn: Binding(get: { ui.video.deinterlace }, set: { ui.video.deinterlace = $0; session.commitVideo() }))
 
-        FlayerSectionHeader(title: FL("几何"))
-        // The four buttons and the aspect menu share a row when they fit; otherwise the menu moves to its own line (P6).
+        PlayerListHead(title: FL("几何")).flayerLayoutProbe("player.video.shape")
+        // The aspect menu and the four buttons share a row when they fit; otherwise the buttons move to a line of their own (P6).
         let transforms = HStack(spacing: FlayerSpace.xxs) {
             FlayerIconButton(symbol: "rotate.left", label: FL("向左旋转")) {
                 ui.video.rotationDegrees = (ui.video.rotationDegrees + 270) % 360; session.commitVideo()
@@ -954,16 +999,34 @@ struct VideoTab: View {
         }
         let aspectTitle = FL("比例：") + aspectLabel(ui.video.aspectRatio)
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: FlayerSpace.md) { transforms; Spacer(minLength: 0); aspectMenu(aspectTitle, fills: false) }
-            // Below the buttons it is the same plate at the full width, and its own title carries the label (D4).
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) { transforms; aspectMenu(aspectTitle, fills: true) }
+            HStack(spacing: FlayerSpace.md) { aspectMenu(aspectTitle, fills: false); Spacer(minLength: 0); transforms }
+            // Above the buttons it is the same plate at the full width, and its own title carries the label (D4).
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) { aspectMenu(aspectTitle, fills: true); transforms }
                 .padding(.bottom, FlayerSpace.xs)
         }
-        FlayerSliderRow(title: FL("缩放"), value: Binding(get: { ui.video.zoom * 100 }, set: { ui.video.zoom = $0 / 100 }),
-                        range: 50...300, step: 5, defaultValue: 100, format: { FlayerL10n.percent($0 / 100) }) { _ in session.commitVideo() }
+        PlayerSliderRow(title: FL("缩放"), value: Binding(get: { ui.video.zoom * 100 }, set: { ui.video.zoom = $0 / 100 }),
+                        range: 50...300, step: 5, defaultValue: 100, fillsFromDefault: true, format: { FlayerL10n.percent($0 / 100) }) { _ in session.commitVideo() }
 
-        FlayerSectionHeader(title: FL("着色器"))
+        PlayerListHead(title: FL("着色器")).flayerLayoutProbe("player.video.shaders")
         PictureEffectInspectorSection(session: session, store: session.attachedPreferences ?? .shared)
+
+        PlayerListRow(title: FL("截图"), symbol: "camera") { session.snapshot() }
+            .disabled(!session.hasMedia)
+            .flayerLayoutProbe("player.video.snapshot")
+        if model.capabilities.canPictureInPicture {
+            PlayerListRow(title: FL("画中画"), symbol: "pip.enter") { session.togglePictureInPicture() }
+                .flayerLayoutProbe("player.video.pip")
+        }
+        PlayerListHead(title: FL("播放内核")).flayerLayoutProbe("player.video.engine")
+        FlayerFittingSegmented(label: FL("播放内核"), selection: Binding(get: { model.engine }, set: { engine in
+            Task { do { try await session.controller.switchEngine(engine) }
+                   catch is CancellationError {}
+                   catch let error as FlayerError where error.category == .cancelled {}
+                   catch { session.ui.showOSD(FL("切换内核失败：\(error.localizedDescription)"), symbol: "exclamationmark.triangle") } }
+        }), items: [FlayerSegmentItem(value: FlayerEngineKind.mpv, title: FL("mpv（推荐）")),
+                    FlayerSegmentItem(value: FlayerEngineKind.avfoundation, title: FL("系统 AVFoundation"))])
+        PlayerListRow(title: FL("媒体信息"), symbol: "info.circle") { ui.inspectorTab = .info }
+            .flayerLayoutProbe("player.video.info")
     }
 
     private func aspectMenu(_ title: String, fills: Bool) -> some View {
@@ -985,7 +1048,7 @@ struct VideoTab: View {
     }
 
     private func adjust(_ title: String, _ path: WritableKeyPath<FlayerVideoAdjustments, Double>, _ range: ClosedRange<Double>) -> some View {
-        FlayerSliderRow(title: title,
+        PlayerSliderRow(title: title,
                         value: Binding(get: { session.ui.video[keyPath: path] }, set: { session.ui.video[keyPath: path] = $0 }),
                         range: range, step: 1, defaultValue: 0, onCommit: { _ in session.commitVideo() })
     }
@@ -1000,8 +1063,9 @@ struct LiveTab: View {
         @Bindable var ui = session.ui
         if let live = session.model.live {
             HStack(spacing: FlayerSpace.control) {
-                Circle().fill(Color(hex: live.platform.brandColorHex)).frame(width: FlayerMetrics.iconButton + FlayerSpace.xxs, height: FlayerMetrics.iconButton + FlayerSpace.xxs)
-                    .overlay(Text(String(live.platform.displayName.prefix(1))).flayerFont(.headline).foregroundStyle(.white))
+                FlayerBrandDot(hex: live.platform.brandColorHex, size: FlayerMetrics.iconButton + FlayerSpace.xxs)
+                    .overlay(Text(String(live.platform.displayName.prefix(1))).flayerFont(.headline)
+                        .foregroundStyle(FlayerBrandDot.glyphColor(on: live.platform.brandColorHex)))
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
                     Text(live.roomTitle).flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2)
                     Text([live.streamer, live.platform.displayName, FL("房间 \(live.roomID)")].compactMap { $0 }.joined(separator: " · "))
@@ -1010,34 +1074,36 @@ struct LiveTab: View {
             }
             .padding(.vertical, FlayerSpace.control)
 
-            FlayerSectionHeader(title: FL("画质"))
+            PlayerListRow(title: FL("回到直播"), symbol: "dot.radiowaves.left.and.right") { session.returnToLive() }
+                .disabled(!session.canReturnToLive).opacity(session.canReturnToLive ? 1 : FlayerDisabledLook.controlOpacity)
+                .flayerLayoutProbe("player.live.back")
+            PlayerListRow(title: FL("打开直播网页"), symbol: "safari") { session.presentLive() }
+                .flayerLayoutProbe("player.live.webPage")
+
+            PlayerListHead(title: FL("画质"))
             ForEach(live.variants) { variant in
-                FlayerRow(title: FlayerL10n.displayWords(variant.label),
+                PlayerListRow(title: FlayerL10n.displayWords(variant.label),
                           subtitle: [variant.height.map { "\($0)p" }, variant.framesPerSecond.map { FlayerL10n.decimal("%.0ffps", $0) },
                                      FlayerFormat.bitrate(variant.bitrate), variant.codec?.uppercased(),
                                      variant.requiresLogin ? FL("需登录") : nil].compactMap { $0 }.joined(separator: " · "),
-                          isSelected: variant.id == live.selectedVariantID, showsCheckmark: true) {
-                    Task { do { try await session.controller.selectLiveVariant(variant.id) }
-                           catch { session.ui.showOSD(error.localizedDescription, symbol: "exclamationmark.triangle") } }
-                }
+                          isSelected: variant.id == live.selectedVariantID, showsCheckmark: true) { session.selectLiveVariant(variant.id) }
             }
             if !live.lines.isEmpty {
-                FlayerSectionHeader(title: FL("线路"))
+                PlayerListHead(title: FL("线路"))
                 ForEach(live.lines) { line in
-                    FlayerRow(title: FlayerL10n.displayWords(line.label), symbol: "network", isSelected: line.id == live.selectedLineID, showsCheckmark: true) {
-                        Task { do { try await session.controller.selectLiveLine(line.id) }
-                               catch { session.ui.showOSD(error.localizedDescription, symbol: "exclamationmark.triangle") } }
+                    PlayerListRow(title: FlayerL10n.displayWords(line.label), symbol: "network", isSelected: line.id == live.selectedLineID, showsCheckmark: true) {
+                        session.selectLiveLine(line.id)
                     }
                 }
             }
-            FlayerSectionHeader(title: FL("弹幕"))
+            PlayerListHead(title: FL("弹幕"))
             if live.danmakuAvailable {
-                FlayerToggleRow(title: FL("显示弹幕"), isOn: $ui.danmakuEnabled)
-                FlayerSliderRow(title: FL("不透明度"), value: $ui.danmakuOpacity, range: 0.2...1, defaultValue: 0.85,
+                PlayerListToggle(title: FL("显示弹幕"), isOn: $ui.danmakuEnabled)
+                PlayerSliderRow(title: FL("不透明度"), value: $ui.danmakuOpacity, range: 0.2...1, defaultValue: 0.85,
                                 format: { FlayerL10n.percent($0) })
-                FlayerSliderRow(title: FL("速度"), value: $ui.danmakuSpeed, range: 0.5...2, defaultValue: 1,
+                PlayerSliderRow(title: FL("速度"), value: $ui.danmakuSpeed, range: 0.5...2, defaultValue: 1,
                                 format: { FlayerL10n.decimal("%.1f×", $0) })
-                FlayerSliderRow(title: FL("显示区域"), value: $ui.danmakuArea, range: 0.25...1, defaultValue: 0.5,
+                PlayerSliderRow(title: FL("显示区域"), value: $ui.danmakuArea, range: 0.25...1, defaultValue: 0.5,
                                 format: { FlayerL10n.percent($0) })
             } else {
                 Text(FL("这个直播间暂不支持弹幕")).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
@@ -1057,7 +1123,7 @@ struct InfoTab: View {
 
     /// Every label the tab can show, so the label column is the same in each section and does not move when a row appears.
     private var labels: [String] {
-        [FL("标题"), FL("来源"), FL("容器"), FL("时长"), FL("编码"), FL("分辨率"), FL("帧率"), FL("位深"), "HDR", FL("硬件解码"), FL("渲染"),
+        [FL("标题"), FL("来源"), FL("容器"), FL("时长"), FL("编码"), FL("分辨率"), FL("帧率"), FL("位深"), "HDR", FL("硬件解码"), FL("渲染"), FL("播放内核"),
          FL("声道"), FL("采样率"), FL("掉帧"), FL("显示帧率"), FL("音画同步"), FL("视频码率"), FL("音频码率"), FL("缓存")]
     }
 
@@ -1075,22 +1141,22 @@ struct InfoTab: View {
     var body: some View {
         let model = session.model
         if let media = model.media {
-            FlayerSectionHeader(title: FL("媒体"))
+            PlayerListHead(title: FL("媒体"))
             info(FL("标题"), media.title)
             info(FL("来源"), media.sourceURL.map { $0.isFileURL ? $0.path : (RemoteDriveRegistry.live.sourceLabel(for: $0) ?? FL("网络")) })
             info(FL("容器"), media.container)
             info(FL("时长"), model.duration.map(FlayerFormat.time))
             let video = Self.videoRows(media), audio = Self.audioRows(media)
             if !video.isEmpty {
-                FlayerSectionHeader(title: FL("视频"))
+                PlayerListHead(title: FL("视频"))
                 ForEach(video, id: \.label) { info($0.label, $0.value) }
             }
             if !audio.isEmpty {
-                FlayerSectionHeader(title: FL("音频"))
+                PlayerListHead(title: FL("音频"))
                 ForEach(audio, id: \.label) { info($0.label, $0.value) }
             }
             if let stats = model.stats {
-                FlayerSectionHeader(title: FL("实时统计"))
+                PlayerListHead(title: FL("实时统计"))
                 info(FL("掉帧"), FL("\(stats.droppedFrames)（解码 \(stats.decoderDroppedFrames)）"))
                 info(FL("显示帧率"), stats.displayFPS.map { FlayerL10n.decimal("%.2f", $0) })
                 info(FL("音画同步"), stats.avSyncSeconds.map { FlayerL10n.decimal(FL("%+.3f 秒"), $0) })
@@ -1118,6 +1184,7 @@ struct InfoTab: View {
             ("HDR", media.hdr == .sdr ? "SDR" : media.hdr.rawValue.uppercased()),
             (FL("硬件解码"), media.hardwareDecoding ? FL("已启用") : FL("未启用")),
             (FL("渲染"), media.renderer),
+            (FL("播放内核"), media.engine.rawValue),
         ]
         // Without a video track only the always-present flags (HDR, hardware decoding, renderer) remain: they say nothing.
         let hasVideo = !media.isAudioOnly && (media.videoCodec?.isEmpty == false || media.width != nil || media.height != nil || media.framesPerSecond != nil)

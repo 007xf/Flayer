@@ -158,10 +158,13 @@ struct SubtitleRenderingSettingsSection: View {
     @StateObject private var revision = VideoSettingsRevision()
 
     var body: some View {
-        Section(FL("特效字幕")) {
+        Section {
             Toggle(FL("开启 ASS/SSA 动态字幕"), isOn: binding(\.assAnimations, default: true))
             Toggle(FL("副字幕保留 ASS 样式"), isOn: binding(\.secondaryASSStyles, default: false))
-            SettingsNote(text: FL("关闭动态字幕时只显示 ASS/SSA 的文字。副字幕默认按纯文本显示，以免其定位与主字幕重叠。"))
+        } header: {
+            Text(FL("特效字幕"))
+        } footer: {
+            SettingsSectionFooter(id: "subtitles.ass") { SettingsNote(text: FL("关闭动态字幕时只显示 ASS/SSA 的文字。副字幕默认按纯文本显示，以免其定位与主字幕重叠。")) }
         }
     }
 
@@ -182,10 +185,13 @@ struct VisualizationSettingsSection: View {
 
     var body: some View {
         let _ = video.changes.count
-        Section(FL("纯音频画面")) {
+        Section {
             Toggle(FL("显示音频频谱可视化"), isOn: video.binding(\.visualization, revision: revision) { try await $0.applyVisualization() })
             Toggle(FL("显示专辑封面"), isOn: video.binding(\.albumArt, revision: revision) { try await $0.applyVisualization() })
-            SettingsNote(text: FL("只在播放纯音频文件时生效；可视化优先于封面。"))
+        } header: {
+            Text(FL("纯音频画面"))
+        } footer: {
+            SettingsSectionFooter(id: "audio.visualization") { SettingsNote(text: FL("只在播放纯音频文件时生效；可视化优先于封面。")) }
         }
     }
 }
@@ -274,9 +280,24 @@ enum OnlineSubtitleLoginRules {
         signIn: { try await OpenSubtitlesRESTClient().login(username: $0, password: $1) },
         signOut: { try await OpenSubtitlesRESTClient().logout() },
         hasToken: {
-            guard let account = OpenSubtitlesRESTConfiguration().tokenAccount else { return false }
-            return TranslationCredentialStore(service: "org.flayer.subtitles").hasToken(for: account)
+            guard !ArtworkOnlineEnvironment.isIsolated else { return false }
+            return (try? OpenSubtitlesRESTClient().hasLoginToken) ?? false
         })
+}
+
+/// The view needs presence and an explicit save/remove operation, never the resolved key.
+@MainActor struct OnlineSubtitleSettingsKeyServices {
+    var status: () -> OpenSubtitlesKeyStatus
+    var save: (String?) throws -> Void
+
+    static let live = Self(
+        status: { (try? OpenSubtitlesRESTClient().keyStatus) ?? .init(source: nil, hasSavedKey: false) },
+        save: { try OpenSubtitlesRESTClient().saveAPIKey($0) })
+
+    /// Packaging writes this resource only after validating both application keys. Membership is a build marker:
+    /// the UI does not open the resource or touch the keychain to classify the build. Live state uses `status`.
+    static let isBundledBuild = Bundle.main.url(forResource: MetadataKeyLookup.bundleResourceName,
+                                               withExtension: MetadataKeyLookup.bundleResourceExtension) != nil
 }
 
 /// What a render fixture shows in the account rows (nothing is read from the keychain).
@@ -288,6 +309,58 @@ struct OnlineSubtitleLoginSnapshot {
     var progress = Progress.idle
     var status: String?
     var statusIsWarning = false
+    var keySource: MetadataKeyOrigin?
+    var hasSavedKey: Bool?
+
+    var keyStatus: OpenSubtitlesKeyStatus {
+        let source = keySource ?? (hasKey ? .saved : nil)
+        return .init(source: source, hasSavedKey: hasSavedKey ?? (source == .saved))
+    }
+}
+
+@MainActor final class OnlineSubtitleSettingsKeys: ObservableObject {
+    @Published var draft = ""
+    @Published private(set) var status: OpenSubtitlesKeyStatus
+    @Published private(set) var note: OnlineSubtitleLoginRules.Note?
+    var notice: String? { note?.text }
+    let isolated: Bool
+    let isSnapshot: Bool
+    private let services: OnlineSubtitleSettingsKeyServices
+
+    init(services: OnlineSubtitleSettingsKeyServices, snapshot: OnlineSubtitleLoginSnapshot?,
+         isolated: Bool, bundledBuild: Bool) {
+        self.services = services; self.isolated = isolated; isSnapshot = snapshot != nil
+        status = snapshot?.keyStatus ?? .init(source: bundledBuild ? .builtIn : nil, hasSavedKey: false)
+    }
+
+    var isBundled: Bool { status.source == .builtIn }
+    var readsCredentials: Bool { !isolated && !isSnapshot }
+
+    func refresh() {
+        guard readsCredentials else { return }
+        let current = services.status()
+        if status.hasSavedKey != current.hasSavedKey && note?.isWarning == false { note = nil }
+        status = current
+    }
+
+    /// No editable key in a bundled build. Only an already-saved fallback gets a removal action.
+    var removeOldKey: (() -> Void)? {
+        guard isBundled, status.hasSavedKey else { return nil }
+        return { [weak self] in
+            guard let self, self.isBundled, self.status.hasSavedKey else { return }
+            self.save(nil)
+        }
+    }
+
+    func save(_ value: String?) {
+        guard readsCredentials, !isBundled || value == nil else { return }
+        do {
+            try services.save(value)
+            draft = ""
+            refresh()
+            note = .init(text: value == nil ? FL("已移除 API Key") : FL("API Key 已保存到钥匙串"))
+        } catch { note = .init(text: FL("保存失败：\(error.localizedDescription)"), isWarning: true) }
+    }
 }
 
 /// The state and the actions of the OpenSubtitles account rows. The password lives in `password` and in the one call that uses it; it is
@@ -318,7 +391,11 @@ final class OnlineSubtitleLoginController: ObservableObject {
     var canSignIn: Bool { OnlineSubtitleLoginRules.canSignIn(username: username, password: password, busy: busy) }
 
     /// Reads whether a token is saved (when the row appears and after every action).
-    func refresh() { hasToken = services.hasToken() }
+    func refresh() {
+        let current = services.hasToken()
+        if hasToken && !current && note?.isWarning == false { note = nil }
+        hasToken = current
+    }
 
     func signIn() {
         guard canSignIn else { return }
@@ -360,119 +437,142 @@ final class OnlineSubtitleLoginController: ObservableObject {
 
 /// 在线字幕搜索 (字幕 pane): the OpenSubtitles key and login token live in the keychain, never in preferences.
 struct OnlineSubtitleSettingsSection: View {
-    @StateObject private var key = FlayerLocal("")
-    @StateObject private var status = FlayerLocal<String?>(nil)
-    @StateObject private var hasKey: FlayerLocal<Bool>
+    @StateObject private var keys: OnlineSubtitleSettingsKeys
     @StateObject private var login: OnlineSubtitleLoginController
-    private let store = TranslationCredentialStore(service: "org.flayer.subtitles")
-    private let account = OpenSubtitlesRESTConfiguration().apiKeyAccount
-    private let isSnapshot: Bool
+    private let windowNotifications: NotificationCenter
     @FocusState private var focus: Field?
     private enum Field { case username, password }
 
     /// A snapshot shows the saved-key state and the given account state; no keychain is read.
-    init(snapshot: OnlineSubtitleLoginSnapshot? = nil, services: OnlineSubtitleLoginServices? = nil) {
+    init(snapshot: OnlineSubtitleLoginSnapshot? = nil, services: OnlineSubtitleLoginServices? = nil,
+         keyServices: OnlineSubtitleSettingsKeyServices? = nil,
+         isolated: Bool = ArtworkOnlineEnvironment.isIsolated,
+         bundledSubtitleKey: Bool? = nil,
+         windowNotifications: NotificationCenter = .default) {
+        self.windowNotifications = windowNotifications
         _login = StateObject(wrappedValue: OnlineSubtitleLoginController(services: services, snapshot: snapshot))
-        _hasKey = StateObject(wrappedValue: FlayerLocal(snapshot?.hasKey ?? false))
-        isSnapshot = snapshot != nil
+        _keys = StateObject(wrappedValue: OnlineSubtitleSettingsKeys(
+            services: keyServices ?? .live, snapshot: snapshot, isolated: isolated,
+            bundledBuild: bundledSubtitleKey ?? (snapshot == nil && OnlineSubtitleSettingsKeyServices.isBundledBuild)))
     }
 
     var body: some View {
-        Section(FL("在线字幕搜索（OpenSubtitles）")) {
-            if !OnlineSubtitleLoginRules.showsAccountRows(isolated: FlayerUITestEnvironment.requested, isSnapshot: isSnapshot) {
-                SettingsUnsupportedRow(title: "API Key", note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
-                SettingsUnsupportedRow(title: FL("OpenSubtitles 账号（可选）"), note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
-            } else {
-                LabeledContent("API Key", value: hasKey.value ? FL("已保存在钥匙串") : FL("未设置"))
-                HStack {
-                    SecureField("API Key", text: $key.value, prompt: Text(verbatim: FL("在 opensubtitles.com 免费申请后粘贴")))
-                    SettingsButton(FL("保存")) { save(key.value) }.disabled(key.value.isEmpty)
-                    if hasKey.value { SettingsButton(FL("移除")) { save(nil) } }
+        Section {
+            if !OnlineSubtitleLoginRules.showsAccountRows(isolated: keys.isolated, isSnapshot: keys.isSnapshot) {
+                if !keys.isBundled {
+                    SettingsUnsupportedRow(title: "API Key", note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
+                        .flayerLayoutProbe("osub.settings.keyPlaceholder")
                 }
+                SettingsUnsupportedRow(title: FL("OpenSubtitles 账号（可选）"), note: FL("GUI 隔离验收不读取或写入真实服务凭据"))
+                    .flayerLayoutProbe("osub.settings.accountPlaceholder")
+            } else {
+                if keys.isBundled {
+                    if let remove = keys.removeOldKey {
+                        FlayerSettingsActionRow(title: FL("以前保存的 API Key"), subtitle: FL("这个版本自带密钥，不会使用它。")) {
+                            SettingsButton(FL("移除"), action: remove)
+                        }
+                        .flayerLayoutProbe("osub.settings.oldKeyRemove")
+                    }
+                } else {
+                    let keyState = keys.status.hasSavedKey ? FL("已保存在钥匙串") : FL("未设置")
+                    LabeledContent("API Key", value: keyState)
+                        .flayerLayoutProbe("osub.settings.keyState:\(keyState)")
+                    LabeledContent("API Key") {
+                        HStack {
+                            SecureField("API Key", text: $keys.draft, prompt: Text(verbatim: FL("在 opensubtitles.com 免费申请后粘贴")))
+                                .labelsHidden()
+                                .accessibilityLabel("API Key")
+                                .roomFormField()
+                                .multilineTextAlignment(.leading)
+                                .flayerLayoutProbe("osub.settings.keyInput")
+                            SettingsButton(FL("保存")) { keys.save(keys.draft) }.disabled(keys.draft.isEmpty)
+                                .flayerLayoutProbe("osub.settings.keySave")
+                            if keys.status.hasSavedKey {
+                                SettingsButton(FL("移除")) { keys.save(nil) }
+                                    .flayerLayoutProbe("osub.settings.keyRemove")
+                            }
+                        }
+                    }
+                }
+                if let note = keys.note { statusNote(note, scope: "key") }
                 if login.hasToken {
-                    accountWithSignOut
+                    accountWithSignOut.flayerLayoutProbe("osub.settings.signedIn")
                 } else {
                     LabeledContent(FL("OpenSubtitles 账号（可选）"), value: FL("未设置"))
+                        .flayerLayoutProbe("osub.settings.signedOut")
                     LabeledContent(FL("用户名")) {
                         TextField(FL("用户名"), text: $login.username, prompt: Text(verbatim: FL("用户名")))
                             .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
+                            .roomFormField()
                             .multilineTextAlignment(.leading)
                             .autocorrectionDisabled()
                             .disabled(login.busy)
                             .focused($focus, equals: .username)
                             .onSubmit { focus = .password }
                             .accessibilityLabel(FL("用户名"))
+                            .flayerLayoutProbe("osub.settings.usernameInput")
                     }
                     LabeledContent(FL("密码")) {
                         HStack(spacing: FlayerSpace.sm) {
                             SecureField(FL("密码"), text: $login.password, prompt: Text(verbatim: FL("密码")))
                                 .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
+                                .roomFormField()
                                 .multilineTextAlignment(.leading)
                                 .disabled(login.busy)
                                 .focused($focus, equals: .password)
                                 .onSubmit { login.signIn() }
                                 .accessibilityLabel(FL("密码"))
+                                .flayerLayoutProbe("osub.settings.passwordInput")
                             if login.progress == .signingIn {
                                 ProgressView().controlSize(.small).accessibilityHidden(true)
                                 Text(FL("正在登录…")).settingsCaption()
                             } else {
                                 SettingsButton(FL("登录")) { login.signIn() }.disabled(!login.canSignIn)
+                                    .flayerLayoutProbe("osub.settings.signIn")
                             }
                         }
                     }
                 }
-                if let note = login.note, let color = note.warningColor {
-                    FlayerShortText(text: note.text, style: .cardCaption)
-                        .foregroundStyle(color)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if let text = login.status ?? status.value {
-                    SettingsNote(text: text)
-                }
-                SettingsNote(text: FL("登录后，Flayer 只在钥匙串里保存 OpenSubtitles 签发的登录令牌，不保存密码。令牌用于按账号计算下载额度，可以不登录；令牌有效期有限，过期后搜索或下载会提示凭证无效，需要重新登录。"))
+                if let note = login.note { statusNote(note, scope: "login") }
             }
-            SettingsNote(text: FL("按文件指纹和文件名搜索，指纹匹配的结果排在前面；在播放器的“字幕 › 在线字幕”面板中选择语言并下载。"))
+            OpenSubtitlesAttribution().flayerLayoutProbe("osub.settings.attribution")
+        } header: {
+            Text(FL("在线字幕搜索（OpenSubtitles）"))
+        } footer: {
+            SettingsSectionFooter(id: "subtitles.online") {
+                if OnlineSubtitleLoginRules.showsAccountRows(isolated: keys.isolated, isSnapshot: keys.isSnapshot) {
+                    SettingsNote(text: FL("登录后，Flayer 只在钥匙串里保存 OpenSubtitles 签发的登录令牌，不保存密码。令牌用于按账号计算下载额度，可以不登录；令牌过期后会提示重新登录。"))
+                }
+                SettingsNote(text: FL("本地文件按文件指纹和文件名搜索，指纹匹配的结果排在前面；网盘和在线影视只按片名搜索。在播放器的“字幕 › 在线字幕”面板中选择语言并下载。"))
+            }
         }
         .onAppear { refresh() }
+        .onReceive(windowNotifications.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in refresh() }
         .onDisappear { login.cancel() }
     }
 
-    private var accountWithSignOut: some View {
-        let label = Text(FL("OpenSubtitles 账号（可选）"))
-        let value = Text(FL("已保存在钥匙串")).foregroundStyle(FlayerPalette.textSecondary)
-        let signOut = SettingsButton(FL("退出登录")) { login.signOut() }.disabled(login.busy)
-        return ViewThatFits(in: .horizontal) {
-            // The grouped Form's value column sizes its content separately from its label.
-            // Measure all three natural widths together instead; the button ends at the row's trailing edge.
-            HStack(spacing: FlayerSpace.sm) {
-                label.fixedSize()
-                Spacer(minLength: 0)
-                value.fixedSize()
-                signOut.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                label.fixedSize(horizontal: false, vertical: true)
-                value.fixedSize(horizontal: false, vertical: true)
-                signOut.frame(maxWidth: .infinity, alignment: .trailing)
-            }
+    @ViewBuilder private func statusNote(_ note: OnlineSubtitleLoginRules.Note, scope: String) -> some View {
+        if let color = note.warningColor {
+            FlayerShortText(text: note.text, style: .cardCaption)
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+                .flayerLayoutProbe("osub.settings.\(scope).warning:\(note.text)")
+        } else {
+            SettingsNote(text: note.text)
+                .flayerLayoutProbe("osub.settings.\(scope).status:\(note.text)")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var accountWithSignOut: some View {
+        FlayerSettingsActionRow(title: FL("OpenSubtitles 账号（可选）"), value: FL("已保存在钥匙串")) {
+            SettingsButton(FL("退出登录")) { login.signOut() }.disabled(login.busy)
+        }
     }
 
     private func refresh() {
-        guard !FlayerUITestEnvironment.requested, !isSnapshot else { return }
-        hasKey.value = store.hasToken(for: account)
+        guard keys.readsCredentials else { return }
+        keys.refresh()
         login.refresh()
-    }
-
-    private func save(_ value: String?) {
-        do {
-            try OpenSubtitlesRESTClient().saveAPIKey(value)
-            key.value = ""
-            status.value = value == nil ? FL("已移除 API Key") : FL("API Key 已保存到钥匙串")
-            refresh()
-        } catch { status.value = FL("保存失败：\(error.localizedDescription)") }
     }
 }
 

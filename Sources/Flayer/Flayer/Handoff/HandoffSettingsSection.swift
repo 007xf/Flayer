@@ -144,18 +144,18 @@ struct HandoffSettingsSection: View {
 
     private var folderRow: some View {
         let shown = folderPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? FL("未选择")
-        return LabeledContent(FL("下载文件夹")) {
-            CaptureLocationTrailingLayout(spacing: FlayerSpace.sm) {
-                Text(verbatim: shown)
-                    .flayerFont(.cardCaption)
-                    .foregroundStyle(FlayerPalette.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .flayerFullText(folderPath)
-                SettingsButton(FL("选择…"), action: chooseFolder)
-                SettingsButton(FL("清除", context: "folder")) { session.handoffArrivals.setLocalFolder(nil) }
-                    .disabled(folderPath == nil)
-            }
+        return FolderPathRow(label: FL("下载文件夹"), probe: "handoff.folder.label") {
+            Text(verbatim: shown)
+                .flayerFont(.cardCaption)
+                .foregroundStyle(FlayerPalette.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .flayerFullText(folderPath)
+                .flayerLayoutProbe("handoff.folder.path")
+            SettingsButton(FL("选择…"), action: chooseFolder).flayerLayoutProbe("handoff.folder.choose")
+            SettingsButton(FL("清除", context: "folder")) { session.handoffArrivals.setLocalFolder(nil) }
+                .disabled(folderPath == nil)
+                .flayerLayoutProbe("handoff.folder.clear")
         }
     }
 

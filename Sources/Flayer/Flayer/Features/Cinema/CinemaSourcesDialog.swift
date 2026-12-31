@@ -34,20 +34,27 @@ enum CinemaSourcesRules {
         }
     }
 
-    /// 类型 · n 部 [· 上次扫描 …], or with a failed last scan 类型 · n 部 · 上次扫描出错：…. `summary` is nil before a scan has told;
+    static func kindAndCount(_ source: CinemaSource, summary: CinemaSourceScanSummary?, titleCount: Int) -> String {
+        let count = summary?.entryCount ?? titleCount
+        return FL("\(verbatim: source.kind.displayName) · \(count) 部")
+    }
+
+    /// 类型 · n 部 [· 上次扫描 …], or after a scan that missed something its short sentence · 类型 · n 部, or with another error of the last scan
+    /// 上次扫描出错：… · 类型 · n 部. `summary` is nil before a scan has told;
     /// the count then comes from the titles that have a copy in the source. A scan time of nil is not written (it is only kept in
     /// memory, so a restart empties it).
-    static func subtitle(_ source: CinemaSource, summary: CinemaSourceScanSummary?, titleCount: Int, now: Date = Date()) -> String {
-        let count = summary?.entryCount ?? titleCount
-        let lead = FL("\(verbatim: source.kind.displayName) · \(count) 部")
-        if let error = summary?.lastError, !error.isEmpty { return lead + " · " + FL("上次扫描出错：\(verbatim: error)") }
+    static func subtitle(_ source: CinemaSource, summary: CinemaSourceScanSummary?, report: CinemaScanReport? = nil, titleCount: Int, now: Date = Date()) -> String {
+        let lead = kindAndCount(source, summary: summary, titleCount: titleCount)
+        if let report { return report.shortMessage + " · " + lead }
+        if let error = summary?.lastError, !error.isEmpty { return FL("上次扫描出错：\(verbatim: error)") + " · " + lead }
         guard let scanned = summary?.lastScannedAt ?? source.lastScannedAt else { return lead }
         return lead + " · " + FL("上次扫描 \(verbatim: relativeTime(scanned, now: now))")
     }
 
-    /// The VoiceOver value of a connected row: 部数 and, when it is known, the last scan (spec 3.8).
-    static func spokenValue(_ source: CinemaSource, summary: CinemaSourceScanSummary?, titleCount: Int, now: Date = Date()) -> String {
+    /// The VoiceOver value of a connected row: 部数 and, when it is known, the last scan (spec 3.8); what that scan missed comes first.
+    static func spokenValue(_ source: CinemaSource, summary: CinemaSourceScanSummary?, report: CinemaScanReport? = nil, titleCount: Int, now: Date = Date()) -> String {
         let count = summary?.entryCount ?? titleCount
+        if let report { return report.shortMessage + " · " + FL("\(count) 部") }
         guard let scanned = summary?.lastScannedAt ?? source.lastScannedAt else { return FL("\(count) 部") }
         return FL("\(count) 部，上次扫描 \(verbatim: relativeTime(scanned, now: now))")
     }
@@ -212,7 +219,12 @@ struct CinemaSourceRowModel: Identifiable, Equatable {
     var menu: CinemaSourcesRules.RowMenu
     /// The spoken value of the row (nil: the subtitle is read).
     var spoken: String? = nil
+    /// While a fresh scan runs, draw only the kind and count; help and VoiceOver retain the full prior diagnostic.
+    var scanningSubtitle: String? = nil
     var id: String { source.id }
+    var displayedSubtitle: String { scanningSubtitle ?? subtitle }
+    var helpText: String { subtitle }
+    var accessibilityValue: String { CinemaSourcesRules.rowValue(self) }
 }
 
 /// Everything the form draws (spec 3.6).
@@ -232,19 +244,21 @@ struct CinemaSourcesData {
 
     var removedTitle: String { CinemaSourcesRules.removedTabTitle(groupCount: excludedGroups.count) }
 
-    static func make(sources: [CinemaSource], summaries: [String: CinemaSourceScanSummary], titles: [CinemaTitle], scanning: Set<String>,
+    static func make(sources: [CinemaSource], summaries: [String: CinemaSourceScanSummary], reports: [String: CinemaScanReport] = [:], titles: [CinemaTitle], scanning: Set<String>,
                      excluded: [CinemaEntry], drives: [CinemaConnectableDrive], organizerOn: Bool, isLoaded: Bool, page: CinemaSourcesPage,
                      tab: CinemaSourcesTab, isAdding: Bool, error: String?, now: Date = Date()) -> CinemaSourcesData {
         let counts = CinemaSourcesRules.titleCounts(titles)
         let rows = sources.map { source in
-            CinemaSourceRowModel(
+            let summary = summaries[source.id], report = reports[source.id], count = counts[source.id] ?? 0
+            let isScanning = scanning.contains(source.id), hasError = report != nil || CinemaSourcesRules.hasScanError(summary)
+            return CinemaSourceRowModel(
                 source: source,
-                subtitle: CinemaSourcesRules.subtitle(source, summary: summaries[source.id], titleCount: counts[source.id] ?? 0, now: now),
-                symbol: CinemaSourcesRules.symbol(kind: source.kind, online: source.isOnline), isScanning: scanning.contains(source.id),
-                hasError: CinemaSourcesRules.hasScanError(summaries[source.id]),
-                menu: CinemaSourcesRules.rowMenu(for: source, isScanning: scanning.contains(source.id), organizerOn: organizerOn),
-                spoken: CinemaSourcesRules.hasScanError(summaries[source.id]) ? nil
-                    : CinemaSourcesRules.spokenValue(source, summary: summaries[source.id], titleCount: counts[source.id] ?? 0, now: now))
+                subtitle: CinemaSourcesRules.subtitle(source, summary: summary, report: report, titleCount: count, now: now),
+                symbol: CinemaSourcesRules.symbol(kind: source.kind, online: source.isOnline), isScanning: isScanning,
+                hasError: hasError,
+                menu: CinemaSourcesRules.rowMenu(for: source, isScanning: isScanning, organizerOn: organizerOn),
+                spoken: hasError && report == nil ? nil : CinemaSourcesRules.spokenValue(source, summary: summary, report: report, titleCount: count, now: now),
+                scanningSubtitle: isScanning ? CinemaSourcesRules.kindAndCount(source, summary: summary, titleCount: count) : nil)
         }
         return CinemaSourcesData(page: page, tab: tab, isLoaded: isLoaded, rows: rows,
                                  excludedGroups: CinemaSourcesRules.groupExcluded(excluded, sources: sources),
@@ -341,9 +355,9 @@ struct CinemaSourcesDialog: View {
         }
     }
 
-    private func data(_ cinema: CinemaService) -> CinemaSourcesData {
-        let loaded = CinemaPageRules.isLoaded(hasLoadedOnce: session.cinemaPage.hasLoadedOnce, isLoading: cinema.isLoading, lastError: cinema.lastError)
-        return CinemaSourcesData.make(sources: cinema.sources, summaries: cinema.scanSummaries, titles: cinema.snapshot.allTitles,
+    func data(_ cinema: CinemaService) -> CinemaSourcesData {
+        let loaded = CinemaPageRules.isLoaded(hasLoadedOnce: session.cinemaPage.hasLoadedOnce, isLoading: cinema.isLoading, lastError: cinema.pageError)
+        return CinemaSourcesData.make(sources: cinema.sources, summaries: cinema.scanSummaries, reports: cinema.scanReports, titles: cinema.snapshot.allTitles,
                                       scanning: cinema.scanningSourceIDs, excluded: cinema.excludedEntries, drives: cinema.connectableDrives,
                                       organizerOn: session.organizerOn, isLoaded: loaded, page: page.value, tab: tab.value,
                                       isAdding: isAdding.value, error: error.value)
@@ -456,6 +470,7 @@ struct CinemaSourcesDialogBody: View {
     var rowMeasurement: CinemaMeasurement?
 
     @StateObject private var selectedRow = FlayerLocal<String?>(nil)
+    @Environment(\.flayerFamily) private var family
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -479,15 +494,37 @@ struct CinemaSourcesDialogBody: View {
 
     // MARK: The list page
 
+    /// The sources come in after the form has opened: in a low window the page scrolls and its buttons stay.
     private var listPage: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+        RoomDialogKeepingButtons {
+            listContent.padding([.horizontal, .top], FlayerSpace.xl)
+        } buttons: {
+            Group {
+                switch data.tab {
+                case .sources: sourceButtons
+                case .removed: removedButtons
+                }
+            }
+            // The content brings the space of its fade along, which is more than the gap between the two.
+            .padding(.top, FlayerSpace.md - RoomMetrics.dialogListFade)
+            .padding([.horizontal, .bottom], FlayerSpace.xl)
+        }
+        .background {
+            // Esc closes the form; Return is the visible 完成.
+            Button(FL("完成"), action: actions.done).keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+        }
+    }
+
+    private var listContent: some View {
+        VStack(alignment: .leading, spacing: family == .room ? FlayerSpace.xl : FlayerSpace.lg) {
             header
             FlayerFittingSegmented(label: FL("管理来源"), selection: Binding(get: { data.tab }, set: { actions.selectTab($0) }),
                                    items: [FlayerSegmentItem(value: CinemaSourcesTab.sources, title: FL("来源", context: "cinema")),
                                            FlayerSegmentItem(value: CinemaSourcesTab.removed, title: data.removedTitle,
                                                              accessibilityLabel: FL("已移除的影片"))])
             if let error = data.error {
-                FlayerInlineNotice(text: error, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissError)])
+                FlayerInlineNotice(text: error, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissError)], status: .error)
+                    .flayerLayoutProbe("cinema.sources.addError")
                     .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
             switch data.tab {
@@ -495,18 +532,29 @@ struct CinemaSourcesDialogBody: View {
             case .removed: removedTab
             }
         }
-        .padding(FlayerSpace.xl)
-        .background {
-            // Esc closes the form; Return is the visible 完成.
-            Button(FL("完成"), action: actions.done).keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+    }
+
+    /// On the ground of the window the head is that of `RoomDialogFrame`; in a panel of its own the form keeps the icon block.
+    @ViewBuilder private var header: some View {
+        if family == .room {
+            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                Text(FL("管理来源")).flayerFont(.roomDialogTitle).foregroundStyle(FlayerPalette.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                Text(FL("扫描只读取来源里的文件，不会改动它们。")).flayerFont(.roomBody).lineSpacing(RoomMetrics.overviewLineSpacing)
+                    .foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            panelHeader
         }
     }
 
-    private var header: some View {
+    private var buttonSize: FlayerPillButton.Size { family == .room ? .hero : .regular }
+
+    private var panelHeader: some View {
         HStack(alignment: .top, spacing: FlayerSpace.md) {
             Image(systemName: "folder")
                 .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                .foregroundStyle(FlayerPalette.accent)
+                .foregroundStyle(FlayerPalette.mark)
                 .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
                 .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
                 .accessibilityHidden(true)
@@ -536,7 +584,6 @@ struct CinemaSourcesDialogBody: View {
                                 style: .cardCaption)
                     .foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
             }
-            sourceButtons
         }
     }
 
@@ -562,17 +609,19 @@ struct CinemaSourcesDialogBody: View {
 
     private func sourceRow(_ row: CinemaSourceRowModel) -> some View {
         let source = row.source
-        var subtitle = AttributedString(row.subtitle)
-        if row.hasError { subtitle.foregroundColor = FlayerPalette.warningText }
+        let line = row.displayedSubtitle
+        let highlightsError = row.hasError && !row.isScanning
+        var subtitle = AttributedString(line)
+        if highlightsError { subtitle.foregroundColor = FlayerPalette.warningText }
         // Siblings, not an overlay or a nested button. The text gets the remaining width, even at the largest type size.
         return HStack(spacing: FlayerSpace.xs) {
-            FlayerRow(title: source.name, subtitle: row.subtitle, symbol: row.symbol, isSelected: selectedRowID == row.id || selectedRow.value == row.id,
+            FlayerRow(title: source.name, subtitle: line, symbol: row.symbol, isSelected: selectedRowID == row.id || selectedRow.value == row.id,
                       action: { selectedRow.value = row.id }) { EmptyView() }
                 .secondarySubtitle()
-                .attributedSubtitle(row.hasError ? subtitle : nil)
-                .help(row.subtitle)
+                .attributedSubtitle(highlightsError ? subtitle : nil)
+                .help(row.helpText)
                 .cinemaMeasure("text", report: rowMeasurement)
-                .onKeyPress(keys: [.delete, .deleteForward], phases: .down) { _ in
+                .onKeyPress(keys: KeyEquivalent.backspaces.union([.deleteForward]), phases: .down) { _ in
                     guard CinemaSourcesRules.keyOutcome(.delete, page: .list, hasFocusedRow: true) == .askRemove else { return .ignored }
                     actions.askRemove(source)
                     return .handled
@@ -594,7 +643,7 @@ struct CinemaSourcesDialogBody: View {
         .cinemaMeasure("row", report: rowMeasurement)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(FL("\(verbatim: source.name)，\(verbatim: source.kind.displayName)"))
-        .accessibilityValue(CinemaSourcesRules.rowValue(row))
+        .accessibilityValue(row.accessibilityValue)
     }
 
     private func rowMenu(_ row: CinemaSourceRowModel) -> some View {
@@ -617,7 +666,7 @@ struct CinemaSourcesDialogBody: View {
         .accessibilityLabel(FL("\(verbatim: source.name) 的更多操作"))
     }
 
-    // MARK: Buttons of the sources tab
+    // MARK: The buttons
 
     private var sourceButtons: some View {
         let adding = data.isAdding
@@ -636,7 +685,7 @@ struct CinemaSourcesDialogBody: View {
     }
 
     @ViewBuilder private func addButtons(adding: Bool) -> some View {
-        FlayerPillButton(title: adding ? FL("正在添加…") : FL("添加文件夹…"), style: .secondary, isEnabled: !adding,
+        FlayerPillButton(title: adding ? FL("正在添加…") : FL("添加文件夹…"), style: .secondary, size: buttonSize, isEnabled: !adding,
                          reservedTitles: [FL("添加文件夹…"), FL("正在添加…")], action: actions.addFolder)
         CinemaMenuPill(title: adding ? FL("正在添加…") : FL("添加网盘"), symbol: "externaldrive.connected.to.line.below", label: FL("添加网盘"), isRegular: true) {
             if data.drives.isEmpty {
@@ -654,13 +703,22 @@ struct CinemaSourcesDialogBody: View {
         }
         .disabled(adding)
         .onHover { if $0 { actions.refreshDrives() } }
+        .flayerLayoutProbe("cinema.sources.addDrive")
     }
 
     @ViewBuilder private func scanAndDone(title: String) -> some View {
-        FlayerPillButton(title: title, style: .secondary, isEnabled: !data.rows.isEmpty, reservedTitles: [FL("全部扫描"), FL("停止全部扫描")]) {
+        FlayerPillButton(title: title, style: .secondary, size: buttonSize, isEnabled: !data.rows.isEmpty, reservedTitles: [FL("全部扫描"), FL("停止全部扫描")]) {
             if data.isScanningAll { actions.stopAll() } else { actions.scanAll() }
         }
-        FlayerPillButton(title: FL("完成"), style: .prominent, isDefault: true, action: actions.done)
+        FlayerPillButton(title: FL("完成"), style: .prominent, size: buttonSize, isDefault: true, action: actions.done)
+    }
+
+    private var removedButtons: some View {
+        HStack(spacing: FlayerSpace.sm) {
+            Spacer(minLength: 0)
+            FlayerPillButton(title: FL("全部恢复"), style: .secondary, size: buttonSize, isEnabled: !data.excludedGroups.isEmpty, action: actions.restoreAll)
+            FlayerPillButton(title: FL("完成"), style: .prominent, size: buttonSize, isDefault: true, action: actions.done)
+        }
     }
 
     // MARK: The removed titles
@@ -680,11 +738,6 @@ struct CinemaSourcesDialogBody: View {
             }
             FlayerShortText(text: FL("只列出扫描得到的影片。手动添加的影片移除后不会出现在这里，需要重新添加。"), style: .cardCaption)
                 .foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: FlayerSpace.sm) {
-                Spacer(minLength: 0)
-                FlayerPillButton(title: FL("全部恢复"), style: .secondary, isEnabled: !data.excludedGroups.isEmpty, action: actions.restoreAll)
-                FlayerPillButton(title: FL("完成"), style: .prominent, isDefault: true, action: actions.done)
-            }
         }
     }
 

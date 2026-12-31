@@ -1,8 +1,32 @@
+import AppKit
 import Foundation
+
+/// The search draft of the page on screen (weak: it lives with the page), so that a reset empties it whoever asks for it.
+@MainActor final class CinemaSearchDraft {
+    weak var text: FlayerLocal<String>?
+
+    /// Empties the draft, which also ends its pending commit. A word the input method is still composing has not reached the draft
+    /// yet: its composition in the page's search field (`window`'s first responder) is thrown away too.
+    func clear(in window: NSWindow?) {
+        guard let text else { return }
+        if let editor = window?.firstResponder as? NSTextView, editor.hasMarkedText(), let field = editor.delegate as? NSTextField,
+           (field.placeholderString ?? field.placeholderAttributedString?.string) == FL("搜索影院") {
+            editor.inputContext?.discardMarkedText()
+            editor.unmarkText()
+            editor.string = ""
+            field.stringValue = ""
+        }
+        text.value = ""
+    }
+}
+
+private let cinemaSearchDraftKey = FlayerSessionSlotKey<CinemaSearchDraft>("cinema.searchDraft")
 
 /// What the window, the menus and the key routing know of the cinema page. They call only these members, never `session.cinema`, so
 /// that a switched-off or never-opened cinema is not created by asking about it.
 extension FlayerSession {
+    var cinemaSearchDraft: CinemaSearchDraft { slots.value(for: cinemaSearchDraftKey, orInsert: { CinemaSearchDraft() }) }
+
     /// The cinema switch changed. Off: the sources form, the detail layer and the full browse end and the service stops (only when it
     /// was loaded). Sources, lists and tags stay.
     func cinemaFeatureChanged(enabled: Bool) {
@@ -53,11 +77,54 @@ extension FlayerSession {
         cinemaPageStorage?.showsGridForJump = false
     }
 
+    /// The mode on screen, by the rules of the header's control; read without building the service (the menu ticks it). Without the
+    /// service there is no filter yet.
+    var cinemaSelectedMode: CinemaDisplayMode {
+        let state = hasCinemaLoaded ? CinemaPageRules.shownState(CinemaFilterState(of: cinema), creatorOn: creatorOn) : CinemaFilterState()
+        let displayMode = cinemaDisplayMode
+        let grid = CinemaPageRules.showsGrid(mode: displayMode, fullBrowse: isCinemaFullBrowse, state: state,
+                                             jumped: cinemaPageStorage?.showsGridForJump == true)
+        return CinemaPageRules.selectedMode(showsGrid: grid, displayMode: displayMode)
+    }
+
+    /// The two mode actions of the page, which the header's control and 以货架显示 both run.
+    func cinemaModeActions(_ cinema: CinemaService, page: CinemaPageState) -> CinemaPageActions {
+        var a = CinemaPageActions()
+        a.setMode = { [weak self] in self?.setCinemaDisplayMode($0) }
+        a.resetFilters = { [weak self] in
+            // A word not committed yet would bring the grid back.
+            self?.cinemaSearchDraft.clear(in: self?.window)
+            cinema.resetFilters()
+            page.showsGridForJump = false
+            page.openedShelf = nil
+        }
+        return a
+    }
+
+    /// A choice of mode from the menu, by the path of the header's control (the shelves also reset the filters). Not while browsing
+    /// full screen, where there is no control, and not before the cinema page has built the service.
+    func selectCinemaMode(_ mode: CinemaDisplayMode) {
+        guard cinemaOn, hasCinemaLoaded, !isCinemaFullBrowse else { return }
+        cinemaModeActions(cinema, page: cinemaPage).selectMode(mode)
+    }
+
     var isCinemaDetailOpen: Bool { cinemaStorage?.selectedTitle != nil }
 
     func closeCinemaDetail() {
         guard hasCinemaLoaded else { return }
         cinema.closeDetail()
+    }
+
+    /// A shelf stands open as a wall of its own: the page has the button back to the shelves then.
+    var isCinemaShelfOpen: Bool {
+        guard cinemaOn, hasCinemaLoaded else { return false }
+        return cinemaPageStorage?.openedShelf != nil || CinemaPageRules.shownState(CinemaFilterState(of: cinema), creatorOn: creatorOn).shelfScope != nil
+    }
+
+    /// What that button does.
+    func closeCinemaShelf() {
+        guard isCinemaShelfOpen else { return }
+        cinemaModeActions(cinema, page: cinemaPage).resetFilters()
     }
 
     /// The second click of a double-click that opened a title's detail layer: plays that title. False when nothing was armed.
@@ -210,5 +277,13 @@ extension FlayerSession {
         case .localFolder(let url): return cinemaSource(for: target)?.name ?? url.lastPathComponent
         case .remoteFolder(_, let url, _, let name): return cinemaSource(for: target)?.name ?? name ?? url.lastPathComponent
         }
+    }
+}
+
+extension CinemaFilterState {
+    /// The filter the service holds now.
+    @MainActor init(of cinema: CinemaService) {
+        self.init(filter: cinema.filter, sourceFilterID: cinema.sourceFilterID, myListOnly: cinema.myListOnly,
+                  unwatchedOnly: cinema.unwatchedOnly, shelfScope: cinema.shelfScope)
     }
 }

@@ -23,6 +23,7 @@ struct VodSettingsPane: View {
     /// The control another window asked to bring into view; the page takes it.
     var focus: Binding<FlayerSettingsFocus?> = .constant(nil)
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.roomFrame) private var roomFrame
     @StateObject private var recommendedFailure = FlayerLocal(false)
 
     // The older source-manager snapshots don't carry preferences. Keep them isolated, too.
@@ -36,6 +37,7 @@ struct VodSettingsPane: View {
 
     var body: some View {
         let snapshot = sample
+        let anchor = FlayerSettingsLayout.revealAnchor(viewportHeight: roomFrame?.size.height)
         let p = snapshot?.preferences ?? FlayerPreferencesStore.shared.value
         let error = snapshot == nil ? FlayerPreferencesStore.shared.lastApplyError : snapshot?.saveError
         let sources = fixture ?? snapshot.map { VodSourceManagerFixture(sources: [], vodEnabled: $0.preferences.vodEnabled) }
@@ -83,15 +85,8 @@ struct VodSettingsPane: View {
                 }
                 .id(VodSettingsAnchor.privacy)
             }
-            .onAppear { reveal(vodEnabled: p.vodEnabled) { proxy.scrollTo($0, anchor: .top) } }
-            .onChange(of: focus.wrappedValue) { reveal(vodEnabled: p.vodEnabled) { proxy.scrollTo($0, anchor: .top) } }
-        }
-    }
-
-    private var recommendation: some View {
-        VStack(alignment: .leading) {
-            Text(FL("推荐功能"))
-            Text(FL("一次开启“先到先显示搜索结果”“显示选线理由”“按剧跳过片头片尾”“按剧记住倍速”四项。不会添加任何源，也不会关闭你已开启的功能。")).settingsCaption()
+            .onAppear { reveal(vodEnabled: p.vodEnabled) { target in DispatchQueue.main.async { proxy.scrollTo(target, anchor: anchor) } } }
+            .onChange(of: focus.wrappedValue) { reveal(vodEnabled: p.vodEnabled) { proxy.scrollTo($0, anchor: anchor) } }
         }
     }
 
@@ -134,12 +129,9 @@ struct VodSettingsPane: View {
     }
 
     private func recommendationContent(_ p: FlayerPreferences) -> some View {
-        ViewThatFits(in: .horizontal) {
-            LabeledContent { recommendationAction(p) } label: { recommendation.frame(idealWidth: 340) }
-            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                recommendation
-                recommendationAction(p)
-            }
+        FlayerSettingsActionRow(title: FL("推荐功能"),
+                                subtitle: FL("一次开启“先到先显示搜索结果”“显示选线理由”“按剧跳过片头片尾”“按剧记住倍速”四项。不会添加任何源，也不会关闭你已开启的功能。")) {
+            recommendationAction(p)
         }
     }
 

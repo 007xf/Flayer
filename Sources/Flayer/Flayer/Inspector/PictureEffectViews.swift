@@ -57,11 +57,14 @@ struct PictureEffectInspectorSection: View {
                 }
             }
             if effects.mode == .sharp {
-                FlayerFormRow(FL("锐化强度"), layout: .stacked) {
+                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                    PlayerListTitle(FL("锐化强度"))
                     FlayerFittingSegmented(label: FL("锐化强度"), selection: Binding(get: { effects.sharpenLevel }, set: { store.value.pictureEffects.sharpenLevel = $0 }),
                                     items: ShaderSharpenLevel.allCases.map { FlayerSegmentItem(value: $0, title: $0.title) },
                                     compact: true)
                 }
+                .padding(.vertical, FlayerSpace.xs)
+                .accessibilityElement(children: .contain)
             }
             if effects.mode == .custom {
                 if let video { InspectorShaderChainSummary(video: video) }
@@ -109,6 +112,7 @@ struct PictureEffectSettingsSection: View {
             Picker(FL("默认模式"), selection: $store.value.pictureEffects.mode) {
                 ForEach(PictureEffectMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
             }
+            .roomPopUpValue()
             Toggle(FL("使用电池时限制画面效果"), isOn: $store.value.pictureEffects.limitOnBattery)
             LabeledContent(FL("已记忆的降档")) {
                 SettingsButton(FL("清除（\(remembered)）")) {

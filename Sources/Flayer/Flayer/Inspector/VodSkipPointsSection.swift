@@ -181,7 +181,7 @@ struct VodSkipPointsBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-            FlayerSectionHeader(title: data.title, trailing: data.canClear ? AnyView(
+            PlayerListHead(title: data.title, trailing: data.canClear ? AnyView(
                 FlayerPillButton(title: FL("清除"), style: .ghost, size: .compact, action: actions.clear)
                     .accessibilityLabel(data.clearAccessibilityLabel)) : nil)
                 .inspectorEntryProbe(.skipPoints)
@@ -232,10 +232,9 @@ struct VodSkipPointsBody: View {
         .help(label).accessibilityLabel(label).accessibilityHint(row.title)
         if let time = row.seekTime {
             let jump = FL("跳到这里")
-            FlayerRow(title: row.title, subtitle: row.detail, symbol: "forward.end.fill") {
+            PlayerListRow(title: row.title, subtitle: row.detail, symbol: "forward.end.fill") {
                 actions.seek(time)
             } accessory: { accessory }
-            .secondarySubtitle()
             .contextMenu {
                 Button(jump) { actions.seek(time) }
                 Button(label, action: remove)
@@ -245,8 +244,8 @@ struct VodSkipPointsBody: View {
         } else {
             // The draft has no destination. Keep its remove button enabled and separately focusable.
             HStack(spacing: FlayerSpace.xs) {
-                FlayerRow(title: row.title, subtitle: row.detail, symbol: "ellipsis") {}
-                    .secondarySubtitle().disabled(true).accessibilityRemoveTraits(.isButton)
+                PlayerListRow(title: row.title, subtitle: row.detail, symbol: "ellipsis") {}
+                    .disabled(true).accessibilityRemoveTraits(.isButton)
                     .accessibilityLabel(row.title).accessibilityValue(row.detail)
                 accessory
             }

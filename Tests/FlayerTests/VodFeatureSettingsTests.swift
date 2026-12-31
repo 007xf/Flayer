@@ -170,7 +170,7 @@ struct VodFeatureSettingsTests {
     func creatorHelpNamesTheActualTab(_ language: FlayerL10n.Language) throws {
         try FlayerL10n.$override.withValue(language) {
             let help = try #require(Rules.rows.first { $0.id == .vod(.creatorSubscriptions) }?.help)
-            #expect(help.contains(FL("关注")))
+            #expect(help.contains(VodModeWords.title(.creators, charts: true)))
         }
     }
 
@@ -529,7 +529,7 @@ struct VodFeatureSettingsTests {
         "系统设置中已关闭 Flayer 的通知，剧集更新仍会显示在首页。", // l10n-ignore
         "当前无法使用系统通知，剧集更新仍会显示在首页。", // l10n-ignore
         "在“追更偏好…”里为每部剧指定偏好的源、线路和最低清晰度；漏掉的集补上时也会提醒。", // l10n-ignore
-        "追更的剧出现更清晰的线路时，下一集起自动改用，并在播放时提示一次。只换线路，不下载。", // l10n-ignore
+        "打开后，可在“追更偏好…”里让某部剧从下一集起自动改用更清晰的线路：因清晰度更高而排到第一时，播放时提示一次；测速后本来就排第一时直接使用，不提示。只换线路，不下载。", // l10n-ignore
         "可以追更还没有开播的剧，源里一出现就提醒。", // l10n-ignore
         "播放影视时识别并跳过插在正片里的广告片段。只在能确定是广告时跳过，拿不准时不跳。", // l10n-ignore
         "播放影视时，在“跳过”菜单里标记片头结束和片尾开始的位置，同一部剧的其他集会自动跳过；跳过时左上角会提示，可以撤销。", // l10n-ignore
@@ -543,10 +543,10 @@ struct VodFeatureSettingsTests {
         "播放历史已关闭，这项设置暂时不起作用。", // l10n-ignore
         "“跳过片中段”关闭时，导出的文件不含片中段。", // l10n-ignore
         "文件里的剧会替换本机已有的同剧跳过点，其他剧不变。", // l10n-ignore
-        "在影视详情按片名搜索你自己部署的 PanSou 服务，只列出夸克分享。Flayer 不会写入你的网盘：选中的分享交给夸克 App 保存，文件出现在 Flayer 正在留意的网盘文件夹里后，由你确认再播放。", // l10n-ignore
+        "在影视详情按片名搜索你自己部署的 PanSou 服务，只列出夸克分享。装有 QuarkFS 并允许播放器转存时，经你确认后可以存到你的夸克网盘并直接播放；也可以交给夸克 App 自己保存。", // l10n-ignore
         "填写你自己部署的 PanSou 服务地址。只支持 HTTPS；本机上的服务可以用 http://127.0.0.1。", // l10n-ignore
         "用户名和密码只发送给这个 PanSou 服务。Flayer 不保存密码，只把服务返回的凭据存在钥匙串里。", // l10n-ignore
-        "影视页出现“关注”，可以记录创作者的主页，并订阅任意 RSS 或 Atom 链接。刷新时只连接你添加的地址；Flayer 不预置任何订阅。", // l10n-ignore
+        "影视页出现“创作者”，可以记录创作者的主页，并订阅任意 RSS 或 Atom 链接。刷新时只连接你添加的地址；Flayer 不预置任何订阅。", // l10n-ignore
         "侧栏出现“影院”，把本地文件夹、外接磁盘和已连接的网盘文件夹里的影片放在一起浏览。扫描只读取文件，不会改动它们。", // l10n-ignore
         "外接磁盘断开后，它上面的影片仍留在影院里并标为离线。", // l10n-ignore
         "每次打开影院都重新扫描来源，会列出已连接网盘里的文件夹。", // l10n-ignore

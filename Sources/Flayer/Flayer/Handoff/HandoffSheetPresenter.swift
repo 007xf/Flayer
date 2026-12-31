@@ -124,15 +124,17 @@ final class HandoffSheetPresenter {
             let height = Self.openingHeight(items: items, candidates: candidates, preselected: preselected, services: services,
                                             designed: designed, screenHeight: Self.visibleScreenHeight(of: window()), origin: origin, panSou: panSou)
             let decision: HandoffSheetDecision? = await FlayerDialog.run(window: window(), width: width) { finish in
-                HandoffConfirmSheet(items: items, candidates: candidates, preselected: preselected, services: services, origin: origin, panSou: panSou, finish: finish)
-                    .tint(FlayerPalette.accent)
-                    .frame(height: height)
+                Self.sheet(HandoffConfirmSheet(items: items, candidates: candidates, preselected: preselected, services: services, origin: origin, panSou: panSou, finish: finish),
+                           height: height)
             }
             await answer(decision, request: request, shown: shown, unhandled: unhandled)
             isPresenting = false
             present()
         }
     }
+
+    /// The sheet as it is shown, at the height it opens at.
+    static func sheet(_ sheet: HandoffConfirmSheet, height: CGFloat) -> some View { sheet.roomDialogHeight(least: height) }
 
     func answer(_ decision: HandoffSheetDecision?, request: HandoffRequest, shown: [UUID], unhandled: Bool) async {
         let isPanSou = request.isPanSou

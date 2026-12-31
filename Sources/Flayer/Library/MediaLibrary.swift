@@ -397,17 +397,7 @@ public final class MediaLibrary: ObservableObject {
     }
 
     public func refreshHistory(limit: Int = 200) {
-        history = (try? database?.query("""
-            SELECT * FROM history ORDER BY played_at DESC LIMIT ?
-            """, [.integer(Int64(limit))]))?.compactMap { row in
-            guard let path = row["path"]?.stringValue else { return nil }
-            var entry = LibraryHistoryEntry(url: Self.url(fromStored: path), title: row["title"]?.stringValue ?? "")
-            entry.id = row["id"]?.intValue ?? 0
-            entry.mediaID = row["media_id"]?.intValue
-            entry.playedAt = Self.date(row["played_at"]) ?? Date()
-            entry.position = row["position"]?.doubleValue ?? 0
-            return entry
-        } ?? []
+        history = historyEntries(limit: limit)
     }
 
     public func refreshStatistics() {
@@ -532,9 +522,10 @@ public final class MediaLibrary: ObservableObject {
 
     /// The resume source is sanitized before it reaches the library. The existing history rules still
     /// apply when an open has no resume identity (for example, a platform's live-room page).
-    func notePlaybackOpened(source: MediaSource, resumeSource: MediaSource?) {
-        guard let resumeSource else { noteOpened(source: source); return }
-        recordOpened(resumeSource)
+    @discardableResult
+    func notePlaybackOpened(source: MediaSource, resumeSource: MediaSource?, liveRoom: LiveRoomInfo? = nil) -> LiveHistoryVisit? {
+        guard let saved = resumeSource ?? MediaPersistence.source(source) else { return nil }
+        return recordOpened(saved, liveRoom: liveRoom)
     }
 
     /// Saves the embedded track counts reported by the engine for an opened local or drive file.
@@ -556,8 +547,11 @@ public final class MediaLibrary: ObservableObject {
         }
     }
 
-    private func recordOpened(_ source: MediaSource) {
-        guard let database else { return }
+    @discardableResult
+    private func recordOpened(_ source: MediaSource, liveRoom: LiveRoomInfo? = nil) -> LiveHistoryVisit? {
+        guard let database else { return nil }
+        let room = liveRoom.flatMap { $0.isLive == true && Self.isLiveHistoryPage(source.url) ? $0 : nil }
+        let freshTitle = room == nil ? source.displayTitle : MediaSource(url: source.url).displayTitle
         let requestedPath = Self.playbackPath(for: source)
         let now = Date().timeIntervalSince1970
         // Filesystem metadata is only a best-effort hint for a new row, not its identity.
@@ -570,7 +564,7 @@ public final class MediaLibrary: ObservableObject {
             modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? now
         }
         do {
-            let record = try database.transaction { () -> (id: Int64, isNew: Bool) in
+            let record = try database.transaction { () -> (id: Int64, isNew: Bool, visit: LiveHistoryVisit?) in
                 let path = try CloudDriveAddress.existingLibraryPath(for: requestedPath, in: database)
                 // The lookup that decides UPDATE vs INSERT must occur in this write transaction.
                 let existingID = try database.scalarInt("SELECT id FROM media WHERE path = ? LIMIT 1", [.text(path)])
@@ -583,23 +577,35 @@ public final class MediaLibrary: ObservableObject {
                     try database.run("""
                         INSERT INTO media (path, title, kind, container, file_size, date_added, date_modified, last_played, play_count)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-                        """, [.text(path), .text(source.displayTitle), .text(source.kind.rawValue),
+                        """, [.text(path), .text(freshTitle), .text(source.kind.rawValue),
                              .text(source.url.pathExtension.lowercased()), .integer(fileSize),
                              .real(now), .real(modified), .real(now)])
                     recordID = database.lastInsertRowID
                 }
                 try database.run("INSERT INTO history (media_id, path, title, played_at, position) VALUES (?, ?, ?, ?, 0)",
                                  [.integer(recordID), .text(requestedPath), .text(source.displayTitle), .real(now)])
+                let historyID = database.lastInsertRowID
+                var visit: LiveHistoryVisit?
+                if let room {
+                    let title = room.titleIsFallback ? nil : Self.safeRoomText(room.title, source: source)
+                    let artist = Self.safeRoomText(room.streamer, source: source)
+                    if title != nil || artist != nil {
+                        try database.run("UPDATE media SET title=COALESCE(?,title), artist=COALESCE(?,artist) WHERE id=?",
+                                         [title.map(SQLiteValue.text) ?? .null, artist.map(SQLiteValue.text) ?? .null, .integer(recordID)])
+                    }
+                    visit = LiveHistoryVisit(id: recordID, historyID: historyID, path: path, revision: historyRevision)
+                }
                 // Read the existing chronological index and delete only the surplus (usually zero or one),
                 // rather than checking every row against a materialized set of 1,000 retained IDs.
                 try database.run("DELETE FROM history WHERE id IN (SELECT id FROM history ORDER BY played_at DESC LIMIT -1 OFFSET 1000)")
-                return (recordID, existingID == nil)
+                return (recordID, existingID == nil, visit)
             }
             // Publish and launch asynchronous metadata work only after a successful COMMIT.
             refreshRecent()
             refreshHistory()
             refreshStatistics()
             notifyWatchStateChanged()
+            if record.visit != nil { refreshFavorites() }
             if source.url.isFileURL, record.id > 0 {
                 let tracksMissing = !tracksWereProbed(mediaID: record.id)
                 let needsMetadata = record.isNew || duration(for: source.url) <= 0
@@ -609,9 +615,11 @@ public final class MediaLibrary: ObservableObject {
                     chapterBackfill.enqueue(mediaID: record.id, in: self)
                 }
             }
+            return record.visit
         } catch {
             lastError = error.localizedDescription
             Log.library.error("Library noteOpened failed: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
@@ -957,6 +965,7 @@ public final class MediaLibrary: ObservableObject {
                 }
                 try database.run("DELETE FROM media WHERE id = ?", [.integer(mediaID)])
             }
+            removeOwnedRoomPicture(path)
             onVodPathsRemoved?([path])
         } catch {
             lastError = error.localizedDescription
@@ -1024,6 +1033,7 @@ public final class MediaLibrary: ObservableObject {
                 if storesChapterCount {
                     try database.run("DELETE FROM media_chapter_counts WHERE media_id IN (SELECT id FROM media WHERE path NOT LIKE '/%' AND instr(path, '://') > 0)")
                 }
+                _ = try resetLiveRoomRows(try database.query("SELECT id,path FROM media WHERE path LIKE 'https://%' OR path LIKE 'http://%'"), in: database)
                 try database.run("UPDATE media SET last_played = NULL, resume_position = 0, watched = 0, play_count = 0, thumbnail_path = NULL")
             }
         } catch {
@@ -1092,8 +1102,9 @@ public final class MediaLibrary: ObservableObject {
                     let chunk = ids[start..<min(start + 500, ids.count)]
                     let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
                     let values = chunk.map(SQLiteValue.integer)
-                    removedPaths += try database.query("SELECT path FROM media WHERE id IN (\(marks))", values)
-                        .compactMap { $0["path"]?.stringValue }
+                    let rows = try database.query("SELECT id,path FROM media WHERE id IN (\(marks))", values)
+                    removedPaths += rows.compactMap { $0["path"]?.stringValue }
+                    _ = try resetLiveRoomRows(rows, in: database)
                     try database.run("DELETE FROM history WHERE media_id IN (\(marks))", values)
                     if hasVod {
                         try database.run("DELETE FROM vod_item WHERE path IN (SELECT path FROM media WHERE id IN (\(marks)))", values)
@@ -1106,8 +1117,10 @@ public final class MediaLibrary: ObservableObject {
             return
         }
         for id in ids { trackProbes.removeValue(forKey: id)?.task.cancel() }
+        removedPaths.forEach(removeOwnedRoomPicture)
         if !removedPaths.isEmpty { onVodPathsRemoved?(removedPaths) }
         artworkStore?.forget(mediaIDs: mediaIDs, titleKeys: titleKeys)
+        refreshFavorites()
         refreshRecent()
         refreshHistory()
         refreshStatistics()
@@ -1120,8 +1133,20 @@ public final class MediaLibrary: ObservableObject {
         webResolutionCache.clear()
         liveRecents.clear()
         // An organizer tombstone retains a local file's history for Undo; it is not a network address.
-        try? database?.run("DELETE FROM history WHERE path LIKE '%://%' AND path NOT LIKE 'flayer-organizer-trash:%'")
-        refreshHistory()
+        guard let database else { return }
+        do {
+            let paths = try database.transaction {
+                let rows = try database.query("SELECT id,path FROM media WHERE path LIKE 'https://%' OR path LIKE 'http://%'")
+                let paths = try resetLiveRoomRows(rows, in: database)
+                try database.run("DELETE FROM history WHERE path LIKE '%://%' AND path NOT LIKE 'flayer-organizer-trash:%'")
+                return paths
+            }
+            paths.forEach(removeOwnedRoomPicture)
+            if !paths.isEmpty {
+                refreshRecent(); refreshFavorites(); refreshStatistics(); notifyWatchStateChanged()
+            }
+            refreshHistory()
+        } catch { lastError = error.localizedDescription }
     }
 
     // MARK: Search
@@ -1154,6 +1179,30 @@ public final class MediaLibrary: ObservableObject {
               AND (title LIKE ? ESCAPE '\' OR path LIKE ? ESCAPE '\' OR artist LIKE ? ESCAPE '\' OR album LIKE ? ESCAPE '\')
             ORDER BY last_played DESC, date_added DESC LIMIT ?
             """#, [.text(pattern), .text(pattern), .text(pattern), .text(pattern), .integer(Int64(limit))])
+    }
+
+    /// Indexed descendant range, bounded and read-only. Opaque cloud item IDs carry no folder ancestry.
+    func newestStillItems(in folder: URL, limit: Int = 60) -> [LibraryItem] {
+        guard limit > 0, folder.user == nil, folder.password == nil, folder.query == nil, folder.fragment == nil,
+              folder.isFileURL || (["http", "https"].contains(folder.scheme?.lowercased() ?? "") && folder.host != nil)
+        else { return [] }
+        let path = folder.isFileURL ? folder.standardizedFileURL.path : folder.absoluteString
+        let root = path.hasSuffix("/") ? String(path.dropLast()) : path
+        // Audio files are left out before the limit. LIKE ignores the case of ASCII letters.
+        let audio = LibraryItem.audioExtensions.sorted()
+        let videosOnly = String(repeating: " AND path NOT LIKE ?", count: audio.count)
+        // In the BINARY collation '0' is the immediate successor of '/': underscores and % are literal.
+        guard let database, let rows = try? database.query("""
+            SELECT * FROM media WHERE path >= ? AND path < ?\(videosOnly)
+            ORDER BY date_added DESC,id LIMIT ?
+            """, [.text(root + "/"), .text(root + "0")] + audio.map { .text("%." + $0) }
+                + [.integer(Int64(min(limit, 60)))]) else { return [] }
+        return rows.compactMap { row in
+            guard var item = Self.item(fromRow: row), let added = row["date_added"]?.doubleValue, added.isFinite else { return nil }
+            // A legacy zero is an old row, not "now". Keep the stored order across the cinema and listing merge.
+            item.dateAdded = Date(timeIntervalSince1970: added)
+            return item
+        }
     }
 
     public func allItems(limit: Int = 500) -> [LibraryItem] {
@@ -1581,11 +1630,17 @@ public final class MediaLibrary: ObservableObject {
     // MARK: History
 
     public func historyEntries(limit: Int = 100) -> [LibraryHistoryEntry] {
-        guard let rows = try? database?.query("SELECT * FROM history ORDER BY played_at DESC LIMIT ?",
-                                              [.integer(Int64(limit))]) else { return [] }
+        guard let rows = try? database?.query("""
+            SELECT h.*,m.title AS latest_title FROM history h LEFT JOIN media m
+                ON m.id=h.media_id AND m.path=h.path AND m.last_played=h.played_at
+            ORDER BY h.played_at DESC LIMIT ?
+            """, [.integer(Int64(limit))]) else { return [] }
         return rows.compactMap { row in
             guard let path = row["path"]?.stringValue else { return nil }
-            var entry = LibraryHistoryEntry(url: Self.url(fromStored: path), title: row["title"]?.stringValue ?? "")
+            let url = Self.url(fromStored: path)
+            // Quick Search reads this projection. Older events retain their original label; no duplicate metadata is stored.
+            let liveTitle = row["latest_title"]?.stringValue.flatMap { Self.isLiveHistoryPage(url) && !$0.isEmpty ? $0 : nil }
+            var entry = LibraryHistoryEntry(url: url, title: liveTitle ?? row["title"]?.stringValue ?? "")
             entry.id = row["id"]?.intValue ?? 0
             entry.mediaID = row["media_id"]?.intValue
             entry.playedAt = Self.date(row["played_at"]) ?? Date()

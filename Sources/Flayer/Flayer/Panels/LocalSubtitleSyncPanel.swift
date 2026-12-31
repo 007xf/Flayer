@@ -31,7 +31,7 @@ enum LocalSubtitleSyncPanel {
         FlayerUtilityWindows.present(id: windowID, title: FL("语音对齐字幕"),
                                      size: NSSize(width: FlayerMetrics.utilitySubtitleSyncSize.width, height: FlayerMetrics.utilitySubtitleSyncSize.height),
                                      minSize: NSSize(width: FlayerMetrics.utilitySubtitleSyncMinimum.width, height: FlayerMetrics.utilitySubtitleSyncMinimum.height),
-                                     sizingOptions: [], parent: session.window, onClose: {
+                                     sizingOptions: [], parent: session.window, stage: session.ui.stage, onClose: {
             controller.stopWatching()
             controller.cancel()
             if LocalSubtitleSyncRegistry.controller === controller { LocalSubtitleSyncRegistry.controller = nil }
@@ -80,25 +80,23 @@ struct LocalToolRunBar: View {
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.hairlineWidth)
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: FlayerSpace.md) {
-                        statusView.frame(maxWidth: .infinity, alignment: .leading)
-                        buttons
-                    }
-                    VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                        statusView
-                        buttons.frame(maxWidth: .infinity, alignment: .trailing)
-                    }
+        VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: FlayerSpace.md) {
+                    statusView.frame(maxWidth: .infinity, alignment: .leading)
+                    // The row was chosen because the buttons fit side by side: they must not be offered half of it and stack.
+                    buttons(mayStack: false)
                 }
-                if let note { Text(note).settingsCaption().fixedSize(horizontal: false, vertical: true) }
+                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                    statusView
+                    buttons(mayStack: true).frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
-            .padding(.horizontal, FlayerMetrics.transcriptionRunBarInset)
-            .padding(.vertical, FlayerSpace.md)
+            if let note { Text(note).settingsCaption().fixedSize(horizontal: false, vertical: true) }
         }
-        .background(FlayerPalette.Surface.background)
+        .padding(.horizontal, RoomMetrics.toolInset)
+        .padding(.top, RoomMetrics.toolFooterGap)
+        .padding(.bottom, RoomMetrics.toolFooterBottom)
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isBusy)
         .accessibilityElement(children: .contain)
     }
@@ -109,7 +107,7 @@ struct LocalToolRunBar: View {
             if let status {
                 Text(status)
                     .flayerFont(.cardCaption)
-                    .foregroundStyle(statusIsWarning ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(FlayerPalette.textSecondary))
+                    .foregroundStyle(statusIsWarning ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.textSecondary))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.updatesFrequently)
@@ -117,21 +115,43 @@ struct LocalToolRunBar: View {
         }
     }
 
-    @ViewBuilder private var buttons: some View {
-        HStack(spacing: FlayerSpace.sm) {
-            if isBusy {
-                if let cancel { SettingsButton(FL("取消"), isCancel: true, action: cancel) }
+    @ViewBuilder private func buttons(mayStack: Bool) -> some View {
+        if isBusy {
+            if let cancel { FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true, action: cancel) }
+        } else if let secondary, let primary {
+            if mayStack {
+                // Long titles stand one above the other; a row that cannot shrink would widen the whole window's content.
+                ViewThatFits(in: .horizontal) {
+                    buttonRow(secondary, primary)
+                    VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
+                        secondaryButton(secondary)
+                        primaryButton(primary)
+                    }
+                }
             } else {
-                if let secondary {
-                    SettingsButton(secondary.title, isCancel: secondary.isCancel, action: secondary.action)
-                        .disabled(!secondary.enabled)
-                }
-                if let primary {
-                    SettingsButton(primary.title, prominent: true, isDefault: primary.isDefault, action: primary.action).disabled(!primary.enabled)
-                }
+                buttonRow(secondary, primary)
             }
+        } else if let secondary {
+            secondaryButton(secondary)
+        } else if let primary {
+            primaryButton(primary)
+        }
+    }
+
+    private func buttonRow(_ secondary: Action, _ primary: Action) -> some View {
+        HStack(spacing: RoomMetrics.heroActionGap) {
+            secondaryButton(secondary)
+            primaryButton(primary)
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func secondaryButton(_ action: Action) -> some View {
+        FlayerPillButton(title: action.title, style: .secondary, isEnabled: action.enabled, isCancel: action.isCancel, action: action.action)
+    }
+
+    private func primaryButton(_ action: Action) -> some View {
+        FlayerPillButton(title: action.title, style: .prominent, isEnabled: action.enabled, isDefault: action.isDefault, action: action.action)
     }
 }
 
@@ -393,7 +413,7 @@ struct LocalSubtitleSyncView: View {
     private static let otherTag = "\u{0}other"
 
     var body: some View {
-        UtilityPanelPage(title: FL("语音对齐字幕"), form: { form }, footer: { runBar })
+        UtilityPanelPage(title: FL("语音对齐字幕"), inRoom: true, form: { form }, footer: { runBar })
             .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.phase)
             .accessibilityElement(children: .contain)
     }
@@ -432,7 +452,6 @@ struct LocalSubtitleSyncView: View {
                                        actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissNotice)],
                                        status: .warning, title: lines.first.map(String.init))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, -FlayerSpace.control)
                 }
             }
             if case .failed(let copy) = data.phase {
@@ -441,7 +460,6 @@ struct LocalSubtitleSyncView: View {
                     FlayerInlineNotice(text: copy.message, actions: [FlayerNoticeAction(title: FL("知道了"), action: actions.dismissNotice)],
                                        status: .warning, title: copy.title)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, -FlayerSpace.control)
                 }
             }
             fileSection(video)
@@ -481,7 +499,7 @@ struct LocalSubtitleSyncView: View {
 
     private func fileSection(_ video: String) -> some View {
         Section(FL("文件")) {
-            LabeledContent(FL("视频")) {
+            UtilityValueRow(title: FL("视频")) {
                 Text(verbatim: video).lineLimit(1).truncationMode(.middle).help(video)
             }
             Picker(FL("字幕文件"), selection: subtitleBinding) {
@@ -503,7 +521,7 @@ struct LocalSubtitleSyncView: View {
                 .pickerStyle(.menu)
                 .disabled(data.isAnalyzing)
             } else if let only = data.audioTracks.first {
-                LabeledContent(FL("音轨")) { Text(verbatim: only.title).lineLimit(1).truncationMode(.tail) }
+                UtilityValueRow(title: FL("音轨")) { Text(verbatim: only.title).lineLimit(1).truncationMode(.tail) }
             }
             Text(FL("只支持 UTF-8 编码的 .srt 字幕，最大 2 MB、6000 条。")).settingsCaption().fixedSize(horizontal: false, vertical: true)
         }
@@ -514,17 +532,17 @@ struct LocalSubtitleSyncView: View {
     private func resultSection(_ summary: Rules.PreviewSummary, saved: Rules.SavedSummary?) -> some View {
         Section(FL("结果")) {
             let offset = Rules.offsetText(summary.offsetSeconds)
-            LabeledContent(FL("整体偏移")) { Text(verbatim: offset).monospacedDigit() }
+            UtilityValueRow(title: FL("整体偏移")) { Text(verbatim: offset).monospacedDigit() }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(FL("整体偏移"))
                 .accessibilityValue(offset)
             let correlation = Rules.correlationText(summary.correlation)
-            LabeledContent(FL("相关度")) { Text(verbatim: correlation).monospacedDigit() }
+            UtilityValueRow(title: FL("相关度")) { Text(verbatim: correlation).monospacedDigit() }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(FL("相关度"))
                 .accessibilityValue(FL("\(correlation)，不是准确率"))
             Text(FL("表示声音与字幕时间的吻合程度，不是准确率。")).settingsCaption().fixedSize(horizontal: false, vertical: true)
-            LabeledContent(FL("依据片段")) { Text(FL("\(summary.supportingRegions) 段")).monospacedDigit() }
+            UtilityValueRow(title: FL("依据片段")) { Text(FL("\(summary.supportingRegions) 段")).monospacedDigit() }
             if let saved {
                 HStack(spacing: FlayerSpace.md) {
                     Text(FL("已保存为 \(saved.fileName)")).lineLimit(2).truncationMode(.middle).help(saved.fileName)
@@ -960,7 +978,9 @@ final class LocalSubtitleSyncController: ObservableObject {
         panel.nameFieldStringValue = name
         panel.directoryURL = folder
         panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window) { response in done(response == .OK ? panel.url : nil) }
+        panel.attachInSystemAppearance {
+            panel.beginSheetModal(for: window) { response in done(response == .OK ? panel.url : nil) }
+        }
     }
 
     private func runOpenPanel(_ folder: URL?, _ done: @escaping (URL?) -> Void) {
@@ -970,7 +990,9 @@ final class LocalSubtitleSyncController: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.directoryURL = folder
-        panel.beginSheetModal(for: window) { response in done(response == .OK ? panel.url : nil) }
+        panel.attachInSystemAppearance {
+            panel.beginSheetModal(for: window) { response in done(response == .OK ? panel.url : nil) }
+        }
     }
 }
 

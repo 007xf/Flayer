@@ -47,9 +47,9 @@ struct FlayerOverlaySurfaceTests {
     }
 
     @Test func listRowsAreSingleLineAt34() {
-        #expect(FlayerMetrics.paletteRowHeightSingleLine == FlayerMetrics.rowHeight)
         #expect(FlayerMetrics.rowHeight == 34)
-        #expect(FlayerMetrics.overlaySearchText == FlayerTextStyle.title.baseSize)
+        // The lines of search and of the palette are the room's.
+        #expect(RoomMetrics.lineHeight == 44)
     }
 
     @Test func theLaneFilesUseOnlyTheSurfaceTypeStylesAndNamedRadii() {

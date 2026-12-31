@@ -189,17 +189,7 @@ struct TranslateSheet: View {
     private func wholeScrollableSheet(width: CGFloat, activeJob: FlayerTranslationJob?, tracks: [FlayerTrack]) -> some View {
         TranslateCappedScroll {
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
-                HStack(spacing: FlayerSpace.sm) {
-                    Image(systemName: "character.bubble")
-                        .flayerFont(size: FlayerMetrics.sheetTitleGlyph, weight: .semibold)
-                        .foregroundStyle(FlayerPalette.accent)
-                    Text(FL("翻译字幕"))
-                        .flayerFont(.sectionTitle)
-                        .foregroundStyle(FlayerPalette.textPrimary)
-                    Spacer()
-                    FlayerIconButton(symbol: "xmark", label: FL("关闭", context: "close"),
-                                     size: FlayerMetrics.inspectorHeaderButton) { session.ui.overlay = .none }
-                }
+                RoomSheetTitle(title: FL("翻译字幕"), close: { session.ui.overlay = .none })
                 if let job = activeJob {
                     JobView(job: job, session: session)
                 }
@@ -210,8 +200,6 @@ struct TranslateSheet: View {
             .frame(width: width, alignment: .leading)
         }
         .frame(width: width)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.panel)
     }
 
     @ViewBuilder
@@ -219,17 +207,17 @@ struct TranslateSheet: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: FlayerSpace.sm) {
                 Spacer(minLength: 0)
-                FlayerPillButton(title: FL("取消"), style: .secondary) { session.ui.overlay = .none }
+                FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero) { session.ui.overlay = .none }
                     .fixedSize(horizontal: true, vertical: false)
-                FlayerPillButton(title: FL("开始翻译"), symbol: "sparkles", style: .prominent,
+                FlayerPillButton(title: FL("开始翻译"), symbol: "sparkles", style: .prominent, size: .hero,
                                  isEnabled: canStart(tracks)) { start(tracks) }
                     .fixedSize(horizontal: true, vertical: false)
             }
             VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
-                FlayerPillButton(title: FL("开始翻译"), symbol: "sparkles", style: .prominent,
+                FlayerPillButton(title: FL("开始翻译"), symbol: "sparkles", style: .prominent, size: .hero,
                                  isEnabled: canStart(tracks)) { start(tracks) }
                     .fixedSize(horizontal: true, vertical: false)
-                FlayerPillButton(title: FL("取消"), style: .secondary) { session.ui.overlay = .none }
+                FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero) { session.ui.overlay = .none }
                     .fixedSize(horizontal: true, vertical: false)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -479,7 +467,7 @@ struct JobView: View {
                 }
             }
             ProgressView(value: Double(job.completedSegments), total: Double(max(job.totalSegments, 1)))
-                .tint(FlayerPalette.accent)
+                .tint(FlayerPalette.mark)
             progressLines
             if case .failed(let error) = job.state {
                 Text(error.message).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warning).fixedSize(horizontal: false, vertical: true)
@@ -489,8 +477,7 @@ struct JobView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(FlayerSpace.lg)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+        .padding(.vertical, FlayerSpace.xs)
     }
 }
 

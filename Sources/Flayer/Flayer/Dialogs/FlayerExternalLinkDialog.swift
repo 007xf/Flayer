@@ -47,65 +47,34 @@ struct FlayerExternalLinkDialog: View {
     @Environment(\.flayerTextScale) private var textScale
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            header
-            FlayerForm(minimumColumn: FlayerMetrics.formLabelColumn * max(textScale, 1)) {
-                FlayerFormLabelRow(label: FL("来源"), labelAtTop: true) {
-                    Text(request.sourceLabel)
-                        .flayerFont(.surfaceBody)
-                        .foregroundStyle(FlayerPalette.textPrimary)
-                        .lineLimit(1).truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+        RoomDialogColumn(title: FlayerExternalOpenService.Labels.title, message: Self.originNote) {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                FlayerForm(minimumColumn: FlayerMetrics.formLabelColumn * max(textScale, 1)) {
+                    FlayerFormLabelRow(label: FL("来源"), labelAtTop: true) {
+                        Text(request.sourceLabel)
+                            .flayerFont(.surfaceBody)
+                            .foregroundStyle(FlayerPalette.textPrimary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    FlayerFormLabelRow(label: FL("目标"), labelAtTop: true) {
+                        FlayerLinkTargetText(text: Self.targetText(for: request))
+                    }
                 }
-                FlayerFormLabelRow(label: FL("目标"), labelAtTop: true) {
-                    FlayerLinkTargetText(text: Self.targetText(for: request))
+                if let host = request.rememberableHost {
+                    Text(Self.rememberNote(host: host)).flayerFont(.roomNote).foregroundStyle(FlayerPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let host = request.rememberableHost {
-                FlayerDialogMessage(text: Self.rememberNote(host: host))
-            }
-            buttons
-        }
-        .padding(FlayerSpace.xl)
-    }
-
-    private var header: some View {
-        HStack(alignment: .top, spacing: FlayerSpace.md) {
-            Image(systemName: request.scheme == "file" ? "doc" : "link")
-                .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                .foregroundStyle(FlayerPalette.accent)
-                .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                FlayerShortText(text: FlayerExternalOpenService.Labels.title, style: .sectionTitle)
-                    .foregroundStyle(FlayerPalette.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                FlayerDialogMessage(text: Self.originNote)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    /// One row when the buttons fit, otherwise one under the other with the default on top (a narrow window or a long translation).
-    private var buttons: some View {
-        let choices = Self.choices(for: request)
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: FlayerSpace.sm) {
-                Spacer(minLength: 0)
-                ForEach(choices, id: \.decision) { button($0) }
-            }
-            VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
-                ForEach(choices.reversed(), id: \.decision) { button($0) }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+        } buttons: {
+            // One row when they fit, otherwise one under the other with the default on top (a narrow window or a long translation).
+            ForEach(Self.choices(for: request), id: \.decision) { button($0) }
         }
     }
 
     private func button(_ choice: Choice) -> some View {
-        FlayerPillButton(title: choice.title, style: choice.style == .prominent ? .prominent : .secondary,
+        FlayerPillButton(title: choice.title, style: choice.style == .prominent ? .prominent : .secondary, size: .hero,
                          isDefault: choice.isDefault, isCancel: choice.isCancel) { finish(choice.decision) }
             .fixedSize(horizontal: true, vertical: false)
     }

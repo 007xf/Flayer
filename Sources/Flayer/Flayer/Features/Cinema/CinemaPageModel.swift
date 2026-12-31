@@ -18,6 +18,8 @@ enum CinemaPagePhase: Equatable {
 /// A strip above the content (spec 1.2.3).
 enum CinemaNotice: Equatable, Identifiable {
     case error(String)
+    /// A source whose last scan did not reach everything; it is the only error on the page then.
+    case scan(CinemaScanReport)
     case organizer(String)
     case offlineRemote(Int)
     case notice(String)
@@ -25,6 +27,7 @@ enum CinemaNotice: Equatable, Identifiable {
     var id: String {
         switch self {
         case .error: "error"
+        case .scan(let report): "scan." + report.sourceID
         case .organizer: "organizer"
         case .offlineRemote: "offlineRemote"
         case .notice: "notice"
@@ -41,6 +44,8 @@ struct CinemaFocusID: Hashable {
 
     static func hero(_ title: String) -> Self { Self(shelf: nil, title: title, isHero: true) }
     static func tile(_ title: String, shelf: String? = nil) -> Self { Self(shelf: shelf, title: title) }
+    /// No poster: the page keeps the keyboard for one that was scrolled away (`RoomKeyHold`).
+    static let hold = Self(shelf: "hold", title: "")
 }
 
 /// What a click on a poster does (spec 1.4.2).
@@ -82,8 +87,33 @@ enum CinemaShelfJump: Equatable {
     case myList, unwatched, recentlyAdded
     case scope(CinemaShelfScope)
     case category(CinemaMediaCategory)
-    case genre(CinemaGenre)
-    case source(String)
+    case genre(CinemaGenre, name: String)
+    case source(String, name: String)
+
+    /// An entered shelf can fall out of the catalogue; its heading belongs to the jump, not the current rows.
+    var shelfTitle: String {
+        switch self {
+        case .myList: FL("我的片单")
+        case .unwatched: FL("未观看")
+        case .recentlyAdded: FL("最近添加")
+        case .scope(let scope): CinemaPageRules.scopeTitle(scope)
+        case .category(let category): category.shelfTitle
+        case .genre(_, let name), .source(_, let name): name
+        }
+    }
+
+    /// Shelf provenance is view-only; a later filter edit must not leave an unrelated shelf heading behind.
+    func isCurrent(in state: CinemaFilterState, jumpedToGrid: Bool) -> Bool {
+        switch self {
+        case .myList: state.myListOnly
+        case .unwatched: state.unwatchedOnly
+        case .recentlyAdded: jumpedToGrid && state.filter.sortOrder == .recentlyAdded
+        case .scope(let scope): state.shelfScope == scope
+        case .category(let category): state.filter.category == category
+        case .genre(let genre, _): state.filter.genre == genre
+        case .source(let id, _): state.sourceFilterID == id
+        }
+    }
 }
 
 /// The filter the service holds, as one value (so that a jump and a reset can be tested without a service).
@@ -125,6 +155,16 @@ enum CinemaPageRules {
     static func showsGrid(mode: CinemaDisplayMode, fullBrowse: Bool, state: CinemaFilterState, jumped: Bool = false) -> Bool {
         effectiveMode(displayMode: mode, fullBrowse: fullBrowse) == .posterWall || state.hasChanges || jumped
     }
+
+    /// The filter the page goes by: with creators switched off, their shelf's scope does not count.
+    static func shownState(_ state: CinemaFilterState, creatorOn: Bool) -> CinemaFilterState {
+        var state = state
+        if !creatorOn, state.shelfScope == .creatorPicks { state.shelfScope = nil }
+        return state
+    }
+
+    /// The mode on screen, which the header's control selects and the menu ticks: a grid is the wall whatever the preference says.
+    static func selectedMode(showsGrid: Bool, displayMode: CinemaDisplayMode) -> CinemaDisplayMode { showsGrid ? .posterWall : displayMode }
 
     /// Full browsing ends when the window is not full screen any more (the system left it: the green button, Esc outside the page).
     static func leavesFullBrowse(isFullscreen: Bool, browsing: Bool) -> Bool { browsing && !isFullscreen }
@@ -196,6 +236,21 @@ enum CinemaPageRules {
         parts.append(title.category.displayName)
         if (title.category == .series || title.category == .anime), title.episodeCount > 0 { parts.append(FL("\(title.episodeCount) 集")) }
         return parts.joined(separator: " · ")
+    }
+
+    /// The line under the hero's title: why it is there (the progress line says so for a film that was begun), the facts and the genres.
+    static func heroFacts(_ title: CinemaTitle) -> String {
+        let genres = title.genres.map(CinemaCategorizer.genreName).filter { !$0.isEmpty }
+        return ((hasProgress(title) ? [] : [heroEyebrow(title)]) + [heroMeta(title)]
+            + (genres.isEmpty ? [] : [genres.prefix(3).joined(separator: FL("、"))])).joined(separator: " · ")
+    }
+
+    /// 剩余 1 小时 52 分钟, for a file whose length is known; otherwise how much was watched.
+    static func heroRemaining(_ title: CinemaTitle) -> String? {
+        guard hasProgress(title), let entry = title.primaryEntry else { return nil }
+        if entry.resumePosition > 0, entry.resumePosition < entry.duration,
+           let text = HomeRules.remainingText(seconds: entry.duration - entry.resumePosition) { return text }
+        return CinemaDetailRules.progressLine(title)
     }
 
     static func caption(_ title: CinemaTitle) -> String? {
@@ -279,8 +334,8 @@ enum CinemaPageRules {
         case .series: .category(.series)
         case .anime: .category(.anime)
         case .collections: .category(.collection)
-        case .genre(let id, _): .genre(CinemaGenre(id))
-        case .source(let id, _, _): .source(id)
+        case .genre(let id, let name): .genre(CinemaGenre(id), name: name)
+        case .source(let id, let name, _): .source(id, name: name)
         case .continueWatching: .scope(.continueWatching)
         case .creatorPicks: creatorOn ? .scope(.creatorPicks) : nil
         case .vodPicks: .scope(.vodPicks)
@@ -313,8 +368,8 @@ enum CinemaPageRules {
         case .unwatched: next.unwatchedOnly = true
         case .recentlyAdded: next.filter.sortOrder = .recentlyAdded; opensGrid = true
         case .category(let category): next.filter.category = category
-        case .genre(let genre): next.filter.genre = genre
-        case .source(let id): next.sourceFilterID = id
+        case .genre(let genre, _): next.filter.genre = genre
+        case .source(let id, _): next.sourceFilterID = id
         }
         return (next, opensGrid)
     }
@@ -357,10 +412,12 @@ enum CinemaPageRules {
 
     // MARK: Notices (spec 1.2.3)
 
-    static func notices(phase: CinemaPagePhase, lastError: String?, organizerOn: Bool, organizerText: String?, sources: [CinemaSource],
+    static func notices(phase: CinemaPagePhase, lastError: String?, scanReport: CinemaScanReport? = nil, organizerOn: Bool, organizerText: String?, sources: [CinemaSource],
                         hasTitles: Bool, lastNotice: String?) -> [CinemaNotice] {
         var list: [CinemaNotice] = []
-        if let lastError, !isFailed(phase) { list.append(.error(lastError)) }
+        if !isFailed(phase) {
+            if let scanReport { list.append(.scan(scanReport)) } else if let lastError { list.append(.error(lastError)) }
+        }
         if organizerOn, let organizerText { list.append(.organizer(organizerText)) }
         let offline = sources.filter { $0.kind.isRemote && !$0.isOnline }.count
         if offline > 0, hasTitles { list.append(.offlineRemote(offline)) }
@@ -376,6 +433,7 @@ enum CinemaPageRules {
     static func noticeText(_ notice: CinemaNotice) -> String {
         switch notice {
         case .error(let text), .organizer(let text), .notice(let text): text
+        case .scan(let report): report.message
         case .offlineRemote(let count): FL("有 \(count) 个网盘来源暂时无法连接，显示的是上次扫描的结果。")
         }
     }
@@ -456,12 +514,42 @@ enum CinemaPageRules {
     }
 }
 
+// MARK: - Errors of the service
+
+extension CinemaService {
+    /// The scan the page has something to say about.
+    var pageScanReport: CinemaScanReport? {
+        if case .scan(let report) = currentError { return report }
+        return nil
+    }
+
+    /// An error that is not a scan's report. A report never stands for a library that could not be read.
+    var pageError: String? {
+        switch currentError {
+        case .action(let text), .other(let text): text
+        case .scan, nil: lastError == nil ? nil : undismissedLoadError
+        }
+    }
+
+    /// The answer to `pageError`. It takes nothing else with it: a report behind it has not been seen yet.
+    func dismissPageError() {
+        if actionError != nil { clearActionErrorIfNeeded() } else { dismissCurrentOrdinaryError() }
+    }
+
+    /// The error of something done to a title: the detail layer shows no other.
+    var actionError: String? {
+        if case .action(let text) = currentError { return text }
+        return nil
+    }
+}
+
 // MARK: - Data
 
 /// What the page reads of the service, as plain values.
 struct CinemaPageInput {
     var hasLoadedOnce = false
     var lastError: String?
+    var scanReport: CinemaScanReport?
     var lastNotice: String?
     var sources: [CinemaSource] = []
     var allTitles: [CinemaTitle] = []
@@ -480,6 +568,7 @@ struct CinemaPageInput {
     var organizerOn = false
     var organizerText: String?
     var jumpedToGrid = false
+    var openedShelf: CinemaShelfJump?
 }
 
 /// Everything the page body draws (spec 1.6).
@@ -505,6 +594,10 @@ struct CinemaPageData: Equatable {
     var openingTitleID: String?
     var historyOn: Bool
     var displayMode: CinemaDisplayMode
+    var openedShelfTitle: String?
+
+    var selectedMode: CinemaDisplayMode { CinemaPageRules.selectedMode(showsGrid: showsGrid, displayMode: displayMode) }
+    var shelfPageTitle: String? { openedShelfTitle ?? state.shelfScope.map(CinemaPageRules.scopeTitle) }
 
     var showsControls: Bool { CinemaPageRules.showsControls(phase) }
     var showsSegment: Bool { showsControls && !isFullBrowse }
@@ -515,8 +608,7 @@ struct CinemaPageData: Equatable {
     var showsGridMode: Bool { displayMode == .posterWall }
 
     static func make(_ input: CinemaPageInput) -> CinemaPageData {
-        var state = input.state
-        if !input.creatorOn, state.shelfScope == .creatorPicks { state.shelfScope = nil }
+        let state = CinemaPageRules.shownState(input.state, creatorOn: input.creatorOn)
         let all = CinemaPageRules.visible(input.allTitles, creatorOn: input.creatorOn)
         let matches = CinemaPageRules.visible(input.filteredTitles, creatorOn: input.creatorOn)
         let grid = CinemaPageRules.showsGrid(mode: input.displayMode, fullBrowse: input.fullBrowse, state: state, jumped: input.jumpedToGrid)
@@ -525,9 +617,16 @@ struct CinemaPageData: Equatable {
             scanningCount: input.scanningCount, allSourcesOffline: !input.sources.isEmpty && input.sources.allSatisfy { !$0.isOnline },
             showsGrid: grid, matchCount: matches.count)
         let hero = CinemaPageRules.visibleHero(input.hero, creatorOn: input.creatorOn)
+        let enteredShelf = input.openedShelf.flatMap { jump -> String? in
+            guard grid, jump.isCurrent(in: state, jumpedToGrid: input.jumpedToGrid) else { return nil }
+            return jump.shelfTitle
+        }
         var seenShelves = Set<String>()
         let rawShelves = grid ? [] : CinemaPageRules.visibleShelves(input.shelves, creatorOn: input.creatorOn)
-            .filter { seenShelves.insert($0.id).inserted }
+            .filter { shelf in
+                guard seenShelves.insert(shelf.id).inserted else { return false }
+                return !(shelf.kind == .continueWatching && shelf.titles.count == 1 && shelf.titles.first?.id == hero.first?.id)
+            }
         let shelfTotalCounts = Dictionary(rawShelves.map { ($0.id, $0.titles.count) }, uniquingKeysWith: { first, _ in first })
         let shelves = rawShelves.map { shelf in
             shelf.titles.count > CinemaPageRules.shelfCarouselLimit
@@ -544,11 +643,11 @@ struct CinemaPageData: Equatable {
             state: state,
             filterMenu: CinemaPageRules.filterMenu(titles: all, sources: input.sources, state: state, narrow: input.isNarrow),
             sources: input.sources, scanningCount: input.scanningCount,
-            notices: CinemaPageRules.notices(phase: phase, lastError: input.lastError, organizerOn: input.organizerOn,
+            notices: CinemaPageRules.notices(phase: phase, lastError: input.lastError, scanReport: input.scanReport, organizerOn: input.organizerOn,
                                              organizerText: input.organizerText, sources: input.sources, hasTitles: !all.isEmpty,
                                              lastNotice: input.lastNotice),
             isFullBrowse: input.fullBrowse, isNarrow: input.isNarrow, openingTitleID: input.openingTitleID, historyOn: input.historyOn,
-            displayMode: input.displayMode)
+            displayMode: input.displayMode, openedShelfTitle: enteredShelf)
     }
 }
 
@@ -566,6 +665,12 @@ struct CinemaPageActions {
     var setUnwatchedOnly: (Bool) -> Void = { _ in }
     var setSort: (CinemaSortOrder) -> Void = { _ in }
     var resetFilters: () -> Void = {}
+
+    func selectMode(_ mode: CinemaDisplayMode) {
+        if mode == .shelves { resetFilters() }
+        setMode(mode)
+    }
+
     var jump: (CinemaShelfJump) -> Void = { _ in }
     var toggleMyList: (CinemaTitle) -> Void = { _ in }
     var markWatched: (CinemaTitle, Bool) -> Void = { _, _ in }
@@ -577,6 +682,8 @@ struct CinemaPageActions {
     var toggleFullBrowse: () -> Void = {}
     var dismissNotice: (CinemaNotice) -> Void = { _ in }
     var noticeAction: (CinemaNotice) -> Void = { _ in }
+    /// Scans one source again (the notice about its last scan).
+    var rescan: (_ sourceID: String) -> Void = { _ in }
     var heroPage: (Int) -> Void = { _ in }
     var focusChanged: (String?) -> Void = { _ in }
     var scrolled: (Bool) -> Void = { _ in }
@@ -588,6 +695,8 @@ struct CinemaPageActions {
 struct CinemaArtwork {
     var start: (CinemaTitle) -> HomeArt.Start = { _ in .init(art: HomeArt(), showsPlaceholder: true, transitions: false) }
     var updates: (CinemaTitle, _ backdrop: Bool) -> AsyncStream<HomeArt> = { _, _ in AsyncStream { $0.finish() } }
+    /// Where the window's ground takes the title's picture from: the service when there is one, a fixture's own picture otherwise.
+    var ground: (CinemaTitle) -> RoomSubject.Source = { .cinema($0) }
 
     /// The symbol of the still placeholder of a title without a picture.
     static func placeholderSymbol(for title: CinemaTitle) -> String { CinemaArtworkService.placeholder(for: title).symbolName }

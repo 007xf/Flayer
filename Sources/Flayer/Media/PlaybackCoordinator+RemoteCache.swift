@@ -83,7 +83,7 @@ extension PlaybackCoordinator {
             if let prefetchedVersion {
                 version = prefetchedVersion
             } else if let versionTask {
-                version = await versionTask.value
+                version = await withTaskCancellationHandler { await versionTask.value } onCancel: { versionTask.cancel() }
             } else if let cached = resolver.cachedVersion(of: stable) {
                 version = cached
             } else {
@@ -227,6 +227,11 @@ extension PlaybackCoordinator {
             model.capabilities.supportsThumbnails = true
         }
         bufferStatus.setPersistentCache(canExtendBufferAheadOnDisk)
+        if bufferStatus.generation == route.generation {
+            bufferStatus.configureReadMeter(enabled: true,
+                                            fetcher: remoteCacheFetcherGeneration == route.generation ? remoteCacheFetcher : nil,
+                                            byteCacheRoute: true, localURL: route.source.url)
+        }
         syncRemoteCacheReadAheadForCurrentItem()
         observeRemoteCacheProgress(route)
     }
@@ -234,6 +239,11 @@ extension PlaybackCoordinator {
     /// The item is closed, replaced or plays a source that does not go through the cache.
     func dropRemoteCacheRoute() {
         remoteCacheProgressTask?.cancel(); remoteCacheProgressTask = nil
+        if let previous = remoteCacheRoute, bufferStatus.generation == previous.generation {
+            // A quality switch may drop the cache yet continue the same network item directly.
+            let stillPlaying = originalSource != nil && generation == previous.generation && model.engine == .mpv
+            bufferStatus.configureReadMeter(enabled: stillPlaying, fetcher: nil, byteCacheRoute: false)
+        }
         releaseRemoteCacheRoute(remoteCacheRoute)
         remoteCacheRoute = nil
         remoteCacheFetcher = nil
@@ -262,9 +272,14 @@ extension PlaybackCoordinator {
                     await thumbnails.clearRemote(identity: identity.key)
                 }
                 hadCachedBytes = !ranges.isEmpty
+                let measurement = await fetcher?.readMeasurement(for: route.source.url)
                 guard let self, !Task.isCancelled else { break }
                 self.remoteCacheStatus.update(generation: item, coveredRanges: ranges, progress: progress)
-                self.bufferStatus.updateRemoteCache(generation: item, upstreamBytesPerSecond: progress.bytesPerSecond, leadBytes: lead)
+                if let measurement {
+                    self.bufferStatus.updateRemoteCache(generation: item, measurement: measurement, leadBytes: lead)
+                } else {
+                    self.bufferStatus.updateByteCacheAhead(generation: item, leadBytes: lead)
+                }
             }
         }
     }

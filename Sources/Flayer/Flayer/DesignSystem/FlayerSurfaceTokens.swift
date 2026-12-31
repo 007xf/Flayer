@@ -110,6 +110,9 @@ extension FlayerMetrics {
     /// A prominent capsule button under the pointer.
     static let capsuleHoverOpacity: Double = 0.88
     static let posterProgressHeight: CGFloat = 3
+    static let posterProgressInset: CGFloat = 8
+    static let posterProgressGradientHeight: CGFloat = 28
+    static let posterProgressControlClearance = posterProgressInset + posterProgressHeight + FlayerSpace.xs
     static let posterBadge: CGFloat = 18
     static let posterBadgeInset: CGFloat = 7
     static let posterBadgeGlyph: CGFloat = 10
@@ -136,17 +139,14 @@ extension FlayerMetrics {
 
     /// The simplified cut of the mark is used up to this size (points), the full cut above it.
     static let brandSimplifiedMaxSize: CGFloat = 28
-    static let sidebarBrandMark: CGFloat = 40
-    static let sidebarBrandGap: CGFloat = 6
-    static let sidebarBrandTop: CGFloat = 20
-    static let sidebarBrandBottom: CGFloat = 18
-    /// The sidebar wordmark is set at the height of 27 pt type.
-    static let sidebarWordmarkType: CGFloat = 27
+    static let sidebarBrandMark: CGFloat = 32
+    static let sidebarBrandGap: CGFloat = 5
+    static let sidebarBrandBottom: CGFloat = 16
+    /// The sidebar wordmark is set at the height of 25 pt type.
+    static let sidebarWordmarkType: CGFloat = 25
     static let firstLaunchMark: CGFloat = 104
-    /// The launch moment's wordmark is set at the height of this type size.
+    /// The large cut in the offscreen design picture is set at the height of this type size; the launch moment flies the small cut.
     static let launchWordmarkType: CGFloat = 52
-    /// The mark starts the launch moment at this scale and settles at 1.
-    static let launchMarkStartScale: CGFloat = 0.96
 }
 
 extension FlayerShadow {

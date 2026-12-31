@@ -146,6 +146,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fputs("The classic UI does not support isolated GUI test startup.\n", stderr)
             exit(78)
         }
+        let requestedOptions: FlayerUITestOptions
+        do { requestedOptions = try FlayerUITestOptions(environment: ProcessInfo.processInfo.environment) }
+        catch {
+            fputs("Unknown FLAYER_UI_TEST_SEED or FLAYER_UI_TEST_PAGE value.\n", stderr)
+            exit(78)
+        }
         NSApp.setActivationPolicy(.regular)
         let persistHistory = FlayerPreferencesStore.shared.value.persistHistory
         let coordinator = PlaybackCoordinator(configuration: .init(audioEnabled: false, persistHistory: persistHistory, playbackRangeStorageURL: root.appendingPathComponent("04 区间.json")),  // l10n-ignore
@@ -178,10 +184,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         external.handoff = session.handoff
         session.startHandoffWatching()
         externalOpenService = external; NSApp.servicesProvider = external
+        // Sample content goes in before the window exists, so that its first frame already shows it.
+        if requestedOptions.seedsPages {
+            do {
+                let layout = try FlayerUITestPageSeed.writeMedia(under: root.deletingLastPathComponent())
+                try await FlayerUITestPageSeed.install(into: session, preferences: .shared, layout: layout)
+            } catch {
+                fputs("Flayer GUI test seed failed: \(error)\n", stderr)
+                exit(78)
+            }
+        }
+        if let page = requestedOptions.page { FlayerUITestPageSeed.show(page, in: session) }
         let window = FlayerWindowController(session: session)
         flayerWindowController = window
         window.showWindow(nil)
         FlayerUITestSupport.start(session: session)
+        if requestedOptions.page == .settings { FlayerSettingsWindowController.show(pane: .general, session: session) }
         let options = CLIParser.parse(arguments: arguments)
         session.applyLaunchActions(options, openedMedia: session.openLaunchFiles(options) || hasPendingDirectOpens)
         NSApp.activate(ignoringOtherApps: true)
@@ -332,6 +350,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
+            // A dialog over a window holds the quit as a sheet does; the system knows only of sheets.
+            if FlayerDialog.refusesQuit() {
+                FlayerLanguageChoice.cancelPendingRelaunch()
+                return .terminateCancel
+            }
             guard let session = flayerSession else { return .terminateNow }
             if FlayerPreferencesStore.shared.value.confirmQuitWhilePlaying, session.isPlaybackRunning {
                 let alert = NSAlert()
@@ -587,6 +610,10 @@ public extension FlayerPlatformActions {
 
     static func isApplicationRunning(bundleID: String) -> Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    }
+
+    static func runningProcessIDs(bundleID: String) -> [Int32] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier).filter { $0 > 0 }
     }
 
     static func launchApplicationInBackground(bundleID: String) async {

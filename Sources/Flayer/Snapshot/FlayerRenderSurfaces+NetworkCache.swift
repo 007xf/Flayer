@@ -22,13 +22,9 @@ extension FlayerRenderSurfaces {
         note: String
     ) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: networkSettingsSize) { env in
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: networkSettingsSize) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .pane(.network)
-                    state.networkCacheFixture = environment
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: networkSettingsSize) { state in
+                state.selection = .pane(.network)
+                state.networkCacheFixture = environment
             }
             built.notes.append("Fake usage provider injected; no real cache folder was read.")
             built.notes.append(note)
@@ -57,11 +53,7 @@ extension FlayerRenderSurfaces {
             FlayerPreferencesStore.shared.value.webDAVServers = [
                 FlayerWebDAVServer(name: "Home WebDAV", baseURL: URL(string: "https://dav.example.com/")!, userName: "fixture"),
             ]
-            let content = Form { NASSettingsSection() }.formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = CGSize(width: 640, height: 520)
-            built.titled = true
-            built.title = FL("Flayer 设置")
+            var built = settingsForm(env, size: CGSize(width: 640, height: 520)) { NASSettingsSection() }
             built.notes.append("The NAS / cloud-drive section of the Network pane with one fixture WebDAV drive so the per-drive frame-reading switch and its cache/scope note are visible.")
             return built
         },

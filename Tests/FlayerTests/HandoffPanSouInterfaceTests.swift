@@ -553,7 +553,7 @@ struct HandoffPanSouInterfaceTests {
                     let fixture = try FlayerRenderFixture(work: work)
                     defer { fixture.library.close(); fixture.homeFixtureStorage?.library.close() }
                     let names = FlayerRenderExpected.shellHome
-                    #expect(Set(names).count == 12)
+                    #expect(Set(names).count == 14)
                     #expect(Set(names) == Set(FlayerRenderSurfaces.shellHome.map(\.name)))
                     for name in names {
                         let surface = try #require(FlayerRenderSurfaces.all.first { $0.name == name }, "\(name)")

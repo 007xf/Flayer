@@ -3,7 +3,7 @@ import SwiftUI
 
 // The consent / progress / failure dialog for Whisper model downloads.
 //
-// How a caller uses it (see lab/impl/ai-10-models.md):
+// Present this dialog when a run needs a download, or when the person asks to download models:
 //
 //     switch WhisperProvisioning.decideOnDisk(chosen: modelURL) {
 //     case .ready(let model, let vad): run(model, vad)
@@ -325,9 +325,9 @@ enum WhisperModelDownloadDialog {
 
 // MARK: - View
 
-/// The dialog's content: the consent page (with the model list, the tall one), or the progress and failure pages, which lie over each
-/// other so that they are one height. The dialog is as tall as the page it shows; the presenter resizes the window when the page
-/// changes (`WhisperModelDownloadDialog.present`). The buttons are one row under the page.
+/// The dialog's content, a column of the room: the consent page (with the model list, the tall one), or the progress and failure pages,
+/// whose contents lie over each other so that they are one height. The dialog is as tall as the page it shows; the presenter resizes the
+/// window when the page changes (`WhisperModelDownloadDialog.present`). The buttons are one row under the page.
 struct WhisperModelDownloadView: View {
     @ObservedObject var model: WhisperModelDownloadModel
     /// Snapshots only: the grouped list is drawn scrolled to its end.
@@ -345,39 +345,33 @@ struct WhisperModelDownloadView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+        RoomDialogColumn(title: title(visible), message: message(visible)) {
             if visible == .consent {
-                pageView(.consent)
+                consentBody.flayerLayoutProbe("whisper.page")
             } else {
-                // The two pages after the click lie over each other, so that a failed run does not change the dialog's height.
-                ZStack(alignment: .topLeading) {
-                    ForEach([Page.progress, .failure], id: \.self) { page in
-                        pageView(page)
-                            .opacity(visible == page ? 1 : 0)
-                            .allowsHitTesting(visible == page)
-                            .accessibilityHidden(visible != page)
+                // One view for the column: it puts its margin above each view it is given.
+                VStack(alignment: .leading, spacing: 0) {
+                    // The two pages after the click lie over each other, so that a failed run does not change the dialog's height.
+                    ZStack(alignment: .topLeading) {
+                        progressBody.modifier(WhisperPageShown(isOn: visible == .progress))
+                        failureBody.modifier(WhisperPageShown(isOn: visible == .failure))
                     }
+                    .flayerLayoutProbe("whisper.page")
+                    WhisperTitleRoom {
+                        ForEach(visible == .progress ? [Page.progress, .failure] : [.failure, .progress], id: \.self) { page in
+                            Text(title(page)).flayerFont(.roomDialogTitle).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .hidden().accessibilityHidden(true)
                 }
             }
+        } buttons: {
             buttons
         }
-        .padding(FlayerSpace.xl)
         .onChange(of: visible) { _, _ in model.onPageChange?() }
     }
 
     // MARK: Pages
-
-    private func pageView(_ page: Page) -> some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            header(title: title(page), message: message(page), failed: page == .failure)
-            switch page {
-            case .consent: consentBody
-            case .progress: progressBody
-            case .failure: failureBody
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
 
     private func title(_ page: Page) -> String {
         let item = model.current ?? model.selectedModel ?? WhisperModelCatalog.vad
@@ -401,25 +395,6 @@ struct WhisperModelDownloadView: View {
         return model.requirement.needsModel ? FL("转写在这台 Mac 上离线进行。选择一个模型：") : FL("语音检测模型能让转写跳过没有人声的片段。")
     }
 
-    /// The badge square, the title and the description, as in `FlayerDialogFrame`.
-    private func header(title: String, message: String?, failed: Bool = false) -> some View {
-        HStack(alignment: message == nil ? .center : .top, spacing: FlayerSpace.md) {
-            Image(systemName: failed ? "exclamationmark.triangle" : "arrow.down.circle")
-                .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                .foregroundStyle(failed ? FlayerPalette.warning : FlayerPalette.accent)
-                .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                FlayerBalancedTitle(text: title, style: .sectionTitle, leading: true).foregroundStyle(FlayerPalette.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                if let message { FlayerDialogMessage(text: message) }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
     /// 大小, 来源 and 保存到: what is being fetched and where it goes, on every page; 许可 only on the consent page, where the person
     /// agrees to the licence (the progress and failure pages are as they were).
     @ViewBuilder private func detailRows(showsLicence: Bool = false) -> some View {
@@ -432,7 +407,7 @@ struct WhisperModelDownloadView: View {
     }
 
     private var consentBody: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
             if model.requirement.needsModel {
                 WhisperModelGroupedList(model: model, scrolledToEnd: scrolledToEnd)
             }
@@ -477,19 +452,38 @@ struct WhisperModelDownloadView: View {
 
     /// Cancel in every state; 下载 in the consent state and 重新下载 in the failure state. The row is as tall in each, so the dialog
     /// does not change height.
-    private var buttons: some View {
-        HStack(spacing: FlayerSpace.sm) {
-            Spacer()
-            FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true) { model.cancel() }
-            switch model.phase {
-            case .consent:
-                FlayerPillButton(title: FL("下载"), style: .prominent, isDefault: true) { model.start() }
-            case .failed:
-                FlayerPillButton(title: FL("重新下载"), style: .prominent, isDefault: true) { model.start() }
-            case .downloading:
-                EmptyView()
-            }
+    @ViewBuilder private var buttons: some View {
+        FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero, isCancel: true) { model.cancel() }
+        switch model.phase {
+        case .consent:
+            FlayerPillButton(title: FL("下载"), style: .prominent, size: .hero, isDefault: true) { model.start() }
+        case .failed:
+            FlayerPillButton(title: FL("重新下载"), style: .prominent, size: .hero, isDefault: true) { model.start() }
+        case .downloading:
+            EmptyView()
         }
+    }
+}
+
+/// The one of two pages that lie over each other which is seen.
+private struct WhisperPageShown: ViewModifier {
+    let isOn: Bool
+
+    func body(content: Content) -> some View {
+        content.opacity(isOn ? 1 : 0).allowsHitTesting(isOn).accessibilityHidden(!isOn)
+    }
+}
+
+/// The room a dialog leaves under its content when the title of its other page has more lines than the one that is shown: the first view
+/// is the title in sight, the second the other one. Nothing of it is drawn.
+private struct WhisperTitleRoom: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)).height }
+        return CGSize(width: proposal.width ?? 0, height: heights.count == 2 ? max(heights[1] - heights[0], 0) : 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews { subview.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil)) }
     }
 }
 
@@ -503,6 +497,9 @@ struct WhisperModelGroupedList: View {
     var scrolledToEnd = false
     @FocusState private var focused: Bool
 
+    /// The list scrolls by itself inside the dialog, so it has a height of its own.
+    private static let height: CGFloat = 260
+
     /// The row id the list is scrolled to (centred) when it appears: the selected row, so that the selection is in view. nil for the
     /// snapshot that shows the end of the list, and when the selection is not a row of the list.
     static func initialScrollTarget(model: WhisperModelDownloadModel, scrolledToEnd: Bool) -> String? {
@@ -513,31 +510,23 @@ struct WhisperModelGroupedList: View {
     var body: some View {
         ScrollViewReader { proxy in
             FlayerScrollView {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) {
+                RoomBeamList(selection: model.selectableIDs.contains(model.selectedID) ? model.selectedID : nil) {
                     ForEach(model.listGroups) { group in
-                        Text(WhisperModelGroupedList.title(group.group)).flayerFont(.groupLabel).foregroundStyle(FlayerPalette.textSecondary)
-                            .padding(.horizontal, FlayerSpace.sm).padding(.vertical, FlayerSpace.xs)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(FlayerPalette.quietFill)
+                        Text(WhisperModelGroupedList.title(group.group)).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                            .padding(.leading, RoomMetrics.beamLead)
+                            .frame(maxWidth: .infinity, minHeight: RoomMetrics.finderHead, alignment: .leading)
                             .accessibilityAddTraits(.isHeader)
-                        ForEach(group.entries) { entry in
-                            ModelChoiceRow(entry: entry, isSelected: model.selectedID == entry.id && model.isSelectable(entry),
-                                           isSelectable: model.isSelectable(entry), verification: model.onDisk[entry.id],
-                                           bundledVADVersion: entry == WhisperModelCatalog.vadEntries.last ? model.bundledVADVersion : nil) {
-                                model.selectedID = entry.id
-                                focused = true
-                            }
-                            .id(entry.id)
-                        }
+                        ForEach(group.entries) { entry in row(entry).id(entry.id) }
                     }
                 }
+                .padding(.bottom, RoomMetrics.dialogListFade)
             }
+            .roomListEnd()
             .defaultScrollAnchor(scrolledToEnd ? .bottom : nil)
             .onAppear { if let target = Self.initialScrollTarget(model: model, scrolledToEnd: scrolledToEnd) { proxy.scrollTo(target, anchor: .center) } }
-            .frame(minHeight: 200, maxHeight: 280)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.field))
-            .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.hairlineWidth))
+            .frame(height: Self.height)
+            // The band of light begins left of the names, which stand under the title.
+            .padding(.leading, -RoomMetrics.beamLead)
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
@@ -546,6 +535,18 @@ struct WhisperModelGroupedList: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(FL("模型"))
         }
+    }
+
+    /// A file that cannot be chosen is not lit under the pointer.
+    @ViewBuilder private func row(_ entry: WhisperModelEntry) -> some View {
+        let selectable = model.isSelectable(entry)
+        let row = ModelChoiceRow(entry: entry, isSelected: model.selectedID == entry.id && selectable, isSelectable: selectable,
+                                 verification: model.onDisk[entry.id],
+                                 bundledVADVersion: entry == WhisperModelCatalog.vadEntries.last ? model.bundledVADVersion : nil) {
+            model.selectedID = entry.id
+            focused = true
+        }
+        if selectable { row.roomBeamRow(entry.id) } else { row }
     }
 
     /// The group titles of the list.
@@ -561,7 +562,7 @@ struct WhisperModelGroupedList: View {
 }
 
 /// One file of the grouped list: name and "publisher · licence · languages", the size, and a badge (推荐, 已验证 / 未验证 for a file
-/// already on this Mac, 已内置 for the add-on whose older version ships inside Flayer). The selected row has the system selection look.
+/// already on this Mac, 已内置 for the add-on whose older version ships inside Flayer). The band of light of the list marks the selected row.
 struct ModelChoiceRow: View {
     let entry: WhisperModelEntry
     let isSelected: Bool
@@ -574,28 +575,25 @@ struct ModelChoiceRow: View {
         Button(action: action) {
             HStack(spacing: FlayerSpace.sm) {
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    Text(verbatim: entry.displayName).foregroundStyle(isSelected ? AnyShapeStyle(Color.white) : AnyShapeStyle(FlayerPalette.textPrimary))
+                    Text(verbatim: entry.displayName).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary)
                         .lineLimit(1).truncationMode(.middle)
-                    Text(WhisperModelDownloadModel.captionText(entry)).flayerFont(.cardCaption)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(FlayerPalette.textSecondary))
+                    Text(WhisperModelDownloadModel.captionText(entry)).flayerFont(.roomNote).foregroundStyle(FlayerPalette.textSecondary)
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: FlayerSpace.sm)
-                Text(verbatim: WhisperModelCatalog.sizeText(entry.bytes)).monospacedDigit()
-                    .foregroundStyle(isSelected ? AnyShapeStyle(Color.white) : AnyShapeStyle(FlayerPalette.textSecondary))
+                Text(verbatim: WhisperModelCatalog.sizeText(entry.bytes)).flayerFont(.roomCaption).monospacedDigit()
+                    .foregroundStyle(FlayerPalette.textSecondary)
                 badge
             }
-            .padding(.horizontal, FlayerSpace.sm)
-            .padding(.vertical, FlayerSpace.xs)
+            .padding(.leading, RoomMetrics.beamLead)
+            .padding(.trailing, FlayerSpace.sm)
+            .padding(.vertical, FlayerSpace.sm)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.xs, style: .continuous)
-                .fill(isSelected ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(Color.clear))
-                .padding(2))
             .contentShape(Rectangle())
         }
         // The list is one focus stop (arrow keys move the selection), so a row never takes focus itself; the style is the
         // project's plain style all the same, never the system one.
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.xs))).focusEffectDisabled()
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
         .focusable(false)
         .disabled(!isSelectable)
         .opacity(verification != nil ? 0.6 : 1)

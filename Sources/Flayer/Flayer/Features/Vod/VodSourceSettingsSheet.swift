@@ -367,6 +367,15 @@ struct VodSourceSettingsActions {
     var clear: () -> Void = {}
 }
 
+private struct VodSourceFieldWarningMotion: ViewModifier {
+    let showsWarning: Bool
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsWarning)
+    }
+}
+
 /// A column of outlined fields in the source manager or the per-source network card. The layout
 /// decides once from the visible labels and minimum widths; editing cannot move the fields.
 struct VodSourceNetworkFieldLayout: Layout {
@@ -386,18 +395,19 @@ struct VodSourceNetworkFieldLayout: Layout {
     }
 
     /// An empty prompt uses the standard minimum. The two add fields reserve the longer hint together.
-    @MainActor init(column: [(label: String, prompt: String)]) {
-        labelWidth = ceil(SettingsFieldRow.labelColumnWidth(label: column.first?.label ?? "", column: column.dropFirst().map { ($0.label, nil) }))
+    @MainActor init(column: [(label: String, prompt: String)], labelFont: NSFont = .systemFont(ofSize: NSFont.systemFontSize)) {
+        labelWidth = ceil(SettingsFieldRow.labelColumnWidth(label: column.first?.label ?? "", column: column.dropFirst().map { ($0.label, nil) }, font: labelFont))
         fieldMinimum = column.map { SettingsFieldRow.fieldMinimum(prompt: $0.prompt) }.max() ?? SettingsFieldRow.minimumFieldWidth
     }
 
-    @MainActor func row(_ label: String, invalid: Bool = false, @ViewBuilder input: () -> some View) -> some View {
+    @MainActor func row(_ label: String, invalid: Bool = false, warning: String? = nil, @ViewBuilder input: () -> some View) -> some View {
         self {
-            Text(label).flayerDisabledLabel().fixedSize(horizontal: false, vertical: true)
+            Text(label).flayerDisabledLabel().roomFormTitle().fixedSize(horizontal: false, vertical: true)
+                .flayerLayoutProbe("vod.source.field.label.\(label)")
             input()
                 .labelsHidden()
                 .multilineTextAlignment(.leading)
-                .textFieldStyle(.roundedBorder)
+                .roomFormField()
                 .overlay {
                     if invalid {
                         RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
@@ -406,7 +416,21 @@ struct VodSourceNetworkFieldLayout: Layout {
                 }
                 .accessibilityLabel(label)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .flayerLayoutProbe("vod.source.field.\(label)")
+            if let warning {
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.gap) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(FlayerGlyph.xs))
+                        .foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+                    Text(verbatim: warning).flayerFont(.cardCaption)
+                        .foregroundStyle(FlayerPalette.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .flayerLayoutProbe("vod.source.warning.\(label)")
+                .transition(.opacity)
+            }
         }
+        .modifier(VodSourceFieldWarningMotion(showsWarning: warning != nil))
     }
 
     func fieldLeading(available: CGFloat) -> CGFloat {
@@ -414,7 +438,7 @@ struct VodSourceNetworkFieldLayout: Layout {
         return available >= offset + fieldMinimum ? offset : 0
     }
 
-    private func frames(_ subviews: Subviews, width: CGFloat?) -> (label: CGRect, field: CGRect) {
+    private func frames(_ subviews: Subviews, width: CGFloat?) -> [CGRect] {
         let ideal = labelWidth + FlayerSpace.md + fieldMinimum
         let available = max(0, width.flatMap { $0.isFinite ? $0 : nil } ?? ideal)
         let x = fieldLeading(available: available)
@@ -423,18 +447,23 @@ struct VodSourceNetworkFieldLayout: Layout {
         let middle = max(label.height, field.height) / 2
         let labelY = x == 0 ? 0 : middle - label.height / 2
         let fieldY = x == 0 ? label.height + FlayerSpace.xs : middle - field.height / 2
-        return (CGRect(x: 0, y: labelY, width: x == 0 ? available : labelWidth, height: label.height),
-                CGRect(x: x, y: fieldY, width: available - x, height: field.height))
+        let fieldRect = CGRect(x: x, y: fieldY, width: available - x, height: field.height)
+        var result = [CGRect(x: 0, y: labelY, width: x == 0 ? available : labelWidth, height: label.height), fieldRect]
+        if subviews.count > 2 {
+            let warning = subviews[2].sizeThatFits(.init(width: fieldRect.width, height: nil))
+            result.append(CGRect(x: x, y: fieldRect.maxY + FlayerSpace.xs, width: fieldRect.width, height: warning.height))
+        }
+        return result
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let row = frames(subviews, width: proposal.width)
-        return CGSize(width: row.field.maxX, height: max(row.label.maxY, row.field.maxY))
+        return CGSize(width: row.map(\.maxX).max() ?? 0, height: row.map(\.maxY).max() ?? 0)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let row = frames(subviews, width: bounds.width)
-        for (view, frame) in zip(subviews, [row.label, row.field]) {
+        for (view, frame) in zip(subviews, row) {
             view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                        anchor: .topLeading, proposal: ProposedViewSize(frame.size))
         }
@@ -471,7 +500,7 @@ struct VodSourceSettingsForm: View {
     private var routesLocked: Bool { context.restrictsRoutes }
 
     var body: some View {
-        UtilityPanelPage(title: VodSourceSettingsRules.pageTitle, status: statusLine) {
+        VodSourcePanelPage(title: VodSourceSettingsRules.pageTitle, status: statusLine) {
             identity
             if context.sections.search { searchSection }
             if context.sections.content { contentSection }

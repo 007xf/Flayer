@@ -14,6 +14,7 @@ struct TranscriptionStepList: View {
     }
 
     @Environment(\.transcriptionRunBarGeometry) private var geometryRecorder
+    @Environment(\.flayerFamily) private var family
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.sm) {
@@ -75,7 +76,7 @@ struct TranscriptionStepList: View {
                         .padding(.leading, indent)
                 }
                 if let runningFraction {
-                    FlayerProgressBar(fraction: runningFraction)
+                    RoomRunProgressBar(fraction: runningFraction)
                         .accessibilityHidden(true)
                         .padding(.leading, indent)
                         .padding(.top, FlayerSpace.xs)
@@ -175,12 +176,14 @@ struct TranscriptionStepList: View {
         let glyph: String
         switch status {
         case .done: fill = AnyShapeStyle(FlayerPalette.success); glyph = "✓"
-        case .running: fill = AnyShapeStyle(FlayerPalette.accent); glyph = "\(number)"
+        case .running: fill = AnyShapeStyle(FlayerPalette.mark); glyph = "\(number)"
         case .failed: fill = AnyShapeStyle(FlayerPalette.warning); glyph = "!"
         case .cancelled: fill = AnyShapeStyle(FlayerPalette.textTertiary); glyph = "–"
         case .waiting: fill = AnyShapeStyle(FlayerPalette.quietFill); glyph = "\(number)"
         }
-        let onFill: AnyShapeStyle = status == .waiting ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(Color.white)
+        // The fills of the room are white or bright, so what stands on them is dark.
+        let onFill: AnyShapeStyle = status == .waiting ? AnyShapeStyle(FlayerPalette.textSecondary)
+            : family == .room ? AnyShapeStyle(FlayerPalette.onProminent) : AnyShapeStyle(Color.white)
         return Text(glyph).flayerFont(.micro, emphasized: true).foregroundStyle(onFill)
             .frame(width: Self.markerSize, height: Self.markerSize).background(Circle().fill(fill))
             .accessibilityHidden(true)
@@ -323,7 +326,10 @@ struct TranscriptionRunNotice: View {
         }
         .padding(.vertical, FlayerMetrics.noticePaddingVertical)
         .padding(.horizontal, FlayerMetrics.noticePaddingHorizontal)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(failed ? AnyShapeStyle(FlayerPalette.warning.opacity(0.10)) : AnyShapeStyle(FlayerPalette.quietFill)))
+        // A notice of the room: no plate, a line at its left that says what kind it is.
+        .overlay(alignment: .leading) {
+            Rectangle().fill(failed ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(RoomPalette.noticeRule)).frame(width: RoomMetrics.noticeRule)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(summary.map { message + "\n" + $0.parts.joined(separator: " · ") } ?? message)
     }
@@ -344,7 +350,7 @@ struct TranscriptionStoredSection: View {
         Section(FL("已有识别结果")) {
             HStack(alignment: .top, spacing: FlayerSpace.sm) {
                 Image(systemName: info.inUse ? "checkmark.circle.fill" : "text.bubble")
-                    .foregroundStyle(info.inUse ? AnyShapeStyle(FlayerPalette.success) : AnyShapeStyle(FlayerPalette.accent))
+                    .foregroundStyle(info.inUse ? AnyShapeStyle(FlayerPalette.success) : AnyShapeStyle(FlayerPalette.mark))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
                     Text(verbatim: info.name).lineLimit(2).truncationMode(.middle).help(info.name)
@@ -662,6 +668,7 @@ struct TranscriptionRunBarButton: Equatable, Identifiable {
 enum TranscriptionRunBarModel {
     static let primaryIdentifier = "transcription.runBar.primary"
     static let secondaryIdentifier = "transcription.runBar.secondary"
+    static let closeIdentifier = "transcription.runBar.close"
 
     enum StatusKind: Equatable {
         case none, installationNotice, steppedRun, nonSteppedProgress, nonSteppedPreparing, pageStatus
@@ -835,6 +842,8 @@ struct TranscriptionRunBar: View {
     let buttons: [TranscriptionRunBarButton]
     let focusedButton: FocusState<TranscriptionRunBarButton.Kind?>.Binding
     let onAction: (TranscriptionRunBarButton.Kind) -> Void
+    /// Closes the window; nil where there is no window to close.
+    var close: (() -> Void)? = nil
 
     @Environment(\.utilityPanelBodyHeight) private var bodyHeight
     @Environment(\.flayerReduceMotion) private var reduceMotion
@@ -859,8 +868,8 @@ struct TranscriptionRunBar: View {
     private var statusMaxHeight: CGFloat? {
         guard let bodyHeight else { return nil }
         let barCap = bodyHeight * 0.5
-        let actionPart = hasActionRow ? (max(actionRowHeight.value, FlayerMetrics.chipHeight) + FlayerSpace.md) : 0
-        let chrome = FlayerMetrics.outlineWidth + FlayerSpace.md + FlayerSpace.lg + actionPart
+        let actionPart = hasActionRow ? (max(actionRowHeight.value, FlayerMetrics.capsuleHeight) + FlayerSpace.md) : 0
+        let chrome = RoomMetrics.toolFooterGap + RoomMetrics.toolFooterBottom + actionPart
         return max(barCap - chrome, 44)
     }
 
@@ -891,7 +900,6 @@ struct TranscriptionRunBar: View {
 
     var body: some View {
         let bar = VStack(spacing: 0) {
-            Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.outlineWidth)
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
                 if hasStatusBlock {
                     statusContainer
@@ -904,11 +912,10 @@ struct TranscriptionRunBar: View {
                         }
                 }
             }
-            .padding(.horizontal, FlayerMetrics.transcriptionRunBarInset)
-            .padding(.top, FlayerSpace.md)
-            .padding(.bottom, FlayerSpace.lg)
+            .padding(.horizontal, RoomMetrics.toolInset)
+            .padding(.top, RoomMetrics.toolFooterGap)
+            .padding(.bottom, RoomMetrics.toolFooterBottom)
         }
-        .background(FlayerPalette.Surface.background)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(FL("识别进度"))
         .onChange(of: hasStatusBlock) { _, visible in
@@ -992,7 +999,7 @@ struct TranscriptionRunBar: View {
                             .flayerFont(.cardCaption)
                             .foregroundStyle(FlayerPalette.textSecondary)
                             .monospacedDigit()
-                        FlayerProgressBar(fraction: progress)
+                        RoomRunProgressBar(fraction: progress)
                     }
                 }
             case .nonSteppedPreparing:
@@ -1027,7 +1034,7 @@ struct TranscriptionRunBar: View {
         }
         .padding(.vertical, FlayerMetrics.noticePaddingVertical)
         .padding(.horizontal, FlayerMetrics.noticePaddingHorizontal)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.warning.opacity(0.10)))
+        .overlay(alignment: .leading) { Rectangle().fill(FlayerPalette.warning).frame(width: RoomMetrics.noticeRule) }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(text)
     }
@@ -1038,18 +1045,40 @@ struct TranscriptionRunBar: View {
                 HStack(alignment: .center, spacing: FlayerSpace.md) {
                     captionView(caption)
                     Spacer(minLength: FlayerSpace.md)
-                    buttonCluster
+                    actionButtons
                 }
                 VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
                     captionView(caption).frame(maxWidth: .infinity, alignment: .leading)
-                    buttonCluster
+                    actionButtons
                 }
             }
         } else {
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
+            actionButtons.frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    /// Close and the buttons of the run: side by side, or one above the other when the titles do not fit.
+    private var actionButtons: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: RoomMetrics.heroActionGap) {
+                closeButton
                 buttonCluster
             }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
+                closeButton
+                buttonCluster
+            }
+        }
+    }
+
+    /// 关闭 beside 开始识别 while the window only waits to be told to start.
+    @ViewBuilder private var closeButton: some View {
+        if let close, !isRunning, buttons.count == 1, buttons[0].kind == .start {
+            FlayerPillButton(title: FL("关闭", context: "close"), style: .secondary, action: close)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    geometryRecorder?.buttonFrames[TranscriptionRunBarModel.closeIdentifier] = frame
+                }
         }
     }
 
@@ -1076,8 +1105,8 @@ struct TranscriptionRunBar: View {
     }
 
     @ViewBuilder private func barButton(_ descriptor: TranscriptionRunBarButton) -> some View {
-        let base = SettingsButton(descriptor.title, role: descriptor.role, prominent: descriptor.prominent,
-                                  isDefault: descriptor.isDefault, isCancel: descriptor.isCancel) {
+        let base = FlayerPillButton(title: descriptor.title, style: SettingsButton.style(role: descriptor.role, prominent: descriptor.prominent),
+                                    isEnabled: descriptor.isEnabled, isDefault: descriptor.isDefault, isCancel: descriptor.isCancel) {
             onAction(descriptor.kind)
         }
         .disabled(!descriptor.isEnabled)

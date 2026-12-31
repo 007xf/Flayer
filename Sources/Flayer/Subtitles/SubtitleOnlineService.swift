@@ -91,12 +91,18 @@ public enum SubtitleOnlineService {
 
     // MARK: - Current OpenSubtitles REST transport
 
-    /// User-provided keys are stored in org.flayer.subtitles Keychain service.
+    // Scoped transport injection still exercises the public entry point used by the classic window.
+    @TaskLocal static var openSubtitlesClient: (@Sendable (OpenSubtitlesRESTConfiguration) throws -> OpenSubtitlesRESTClient)? = nil
+
+    /// The REST client chooses the release application key or, in a build without it, the user’s saved key.
     public static func searchOpenSubtitles(mediaURL: URL,
                                            userAgent: String = SubtitleOnlineService.defaultUserAgent,
-                                           languages: [String] = []) async throws -> [OnlineSubtitleHit] {
+                                           languages: [String] = [],
+                                           onExpiry: @MainActor () -> Void = {}) async throws -> [OnlineSubtitleHit] {
         let agent = userAgent == "TemporaryUserAgent" ? defaultUserAgent : userAgent
-        return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).search(mediaURL: mediaURL, languages: languages)
+        let configuration = OpenSubtitlesRESTConfiguration(userAgent: agent)
+        let client = try openSubtitlesClient?(configuration) ?? OpenSubtitlesRESTClient(configuration: configuration)
+        return try await client.searchDetails(mediaURL: mediaURL, languages: languages, onExpiry: onExpiry).hits
     }
 
     /// Preserve classic's unrestricted search in other interface languages. A Chinese
@@ -109,7 +115,9 @@ public enum SubtitleOnlineService {
     @MainActor public static func download(_ hit: OnlineSubtitleHit,
                                 userAgent: String = SubtitleOnlineService.defaultUserAgent) async throws -> Data {
         let agent = userAgent == "TemporaryUserAgent" ? defaultUserAgent : userAgent
-        return try await OpenSubtitlesRESTClient(configuration: .init(userAgent: agent)).download(hit)
+        let configuration = OpenSubtitlesRESTConfiguration(userAgent: agent)
+        let client = try openSubtitlesClient?(configuration) ?? OpenSubtitlesRESTClient(configuration: configuration)
+        return try await client.download(hit)
     }
 
     // MARK: - Translation

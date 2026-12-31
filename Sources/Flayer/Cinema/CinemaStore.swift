@@ -253,13 +253,28 @@ final class CinemaStore: @unchecked Sendable {
         try db.withLock {
             try db.transaction {
                 if let snapshot {
+                    try Task.checkCancellation()
                     guard let current = try storedSource(id: sourceID), sameScan(current, snapshot) else {
                         throw CinemaError.staleSource
                     }
                 }
                 guard try db.run("UPDATE cinema_source SET online=? WHERE id=?", [.integer(online ? 1 : 0), .text(sourceID)]) == 1
                 else { throw CinemaError.staleSource }
+                // Matching-snapshot updates are part of a scan and must roll back on cancellation.
+                if snapshot != nil { try Task.checkCancellation() }
             }
+        }
+    }
+
+    /// Count of visible (not excluded), non-manual entries belonging to `sourceID`.
+    func visibleScannedEntryCount(for sourceID: String) throws -> Int {
+        try db.withLock {
+            let count = try db.scalarInt("""
+                SELECT count(*) FROM cinema_entry e
+                WHERE e.source_id=? AND e.manual=0
+                AND NOT EXISTS(SELECT 1 FROM cinema_exclusion x WHERE x.entry_id=e.id)
+                """, [.text(sourceID)])
+            return Int(count ?? 0)
         }
     }
 
@@ -448,28 +463,122 @@ final class CinemaStore: @unchecked Sendable {
 
     /// A complete generation is substituted atomically. Failed, cancelled and
     /// ambiguous empty network/USB scans never prune the last successful listing.
-    func commit(_ entries: [CinemaEntry], for source: CinemaSource, requiringUnchangedScan: Bool = false) throws {
+    /// Reconcile one generation; preserve missed subtrees, unrepresentable paths and their known source-scoped IDs.
+    @discardableResult
+    func commit(_ result: CinemaScanResult, for source: CinemaSource, requiringUnchangedScan: Bool = false) throws -> CinemaCommitOutcome {
         try Task.checkCancellation()
         try CinemaPath.validate(source)
-        guard entries.count <= CinemaScanner.hardEntryLimit else { throw CinemaError.scanLimitExceeded }
-        guard source.kind == .localFolder || !entries.isEmpty else { throw CinemaError.emptyScan }
+        guard result.entries.count <= CinemaScanner.hardEntryLimit else { throw CinemaError.scanLimitExceeded }
+        // An empty path among the missed ones is an error, never "keep all".
+        guard result.missedPaths.allSatisfy({ !$0.components.isEmpty }),
+              result.preservedSkippedPaths.allSatisfy({ !$0.isEmpty }), result.preservedDescendantsOf.allSatisfy({ !$0.isEmpty }) else {
+            throw CinemaError.invalidEntry
+        }
+        if result.entries.isEmpty && result.missedPaths.isEmpty && source.kind != .localFolder {
+            throw CinemaError.emptyScan
+        }
+        // Build once before taking the database lock; stale rows probe only their component prefixes.
+        let missedPrefixes = Set(result.missedPaths.map(\.components))
+        let skippedPrefixes = Set(result.preservedSkippedPaths)
+        let hasProtection = !missedPrefixes.isEmpty || !skippedPrefixes.isEmpty || !result.preservedSkippedIDs.isEmpty || !result.preservedDescendantsOf.isEmpty
+        let onlineValue: Int64 = result.sourceIsOnline ? 1 : 0
         let generation = UUID().uuidString
+        var keptEntries = 0
         try db.withLock {
             try db.transaction {
                 guard var current = try storedSource(id: source.id), sameRoot(current, source),
                       !requiringUnchangedScan || sameScan(current, source) else {
                     throw CinemaError.staleSource
                 }
-                try write(entries, source: current, manual: false, generation: generation)
+                // Nothing found and paths missed on non-local sources: nothing is written and nothing removed.
+                // The outcome is partial either way; the online flag still reflects the drive at the end.
+                if result.entries.isEmpty && !result.missedPaths.isEmpty && source.kind != .localFolder {
+                    let rows = try db.prepare("""
+                        SELECT e.payload,
+                               EXISTS(SELECT 1 FROM cinema_exclusion x WHERE x.entry_id=e.id) AS excluded
+                        FROM cinema_entry e
+                        WHERE e.source_id=? AND e.manual=0
+                        """)
+                    try rows.bind([.text(source.id)])
+                    while try rows.step() {
+                        try Task.checkCancellation()
+                        guard rows.row["excluded"]?.boolValue != true,
+                              let record = try? decode(rows.row, as: CinemaRecord.self) else { continue }
+                        let comps = CinemaPath.scalarComponents(record.relativePath)
+                        if CinemaPath.containsProtectedPrefix(comps, in: missedPrefixes) {
+                            keptEntries += 1
+                        }
+                    }
+                    // Advance the source's scan fence even when no catalogue row is written or removed.
+                    current.lastScannedAt = nextScanDate(after: current.lastScannedAt)
+                    try db.run("UPDATE cinema_source SET online=?,payload=? WHERE id=?",
+                               [.integer(onlineValue), try payload(current), .text(source.id)])
+                    try Task.checkCancellation()
+                    return
+                }
+
+                try write(result.entries, source: current, manual: false, generation: generation)
                 try Task.checkCancellation()
-                try db.run("DELETE FROM cinema_entry WHERE source_id=? AND manual=0 AND generation<>?",
-                           [.text(source.id), .text(generation)])
+
+                if !hasProtection {
+                    // Without missed paths: exactly the statements of today.
+                    try db.run("DELETE FROM cinema_entry WHERE source_id=? AND manual=0 AND generation<>?",
+                               [.text(source.id), .text(generation)])
+                } else {
+                    let stale = try db.prepare("""
+                        SELECT e.id, e.payload,
+                               EXISTS(SELECT 1 FROM cinema_exclusion x WHERE x.entry_id=e.id) AS excluded
+                        FROM cinema_entry e
+                        WHERE e.source_id=? AND e.manual=0 AND e.generation<>?
+                        """)
+                    try stale.bind([.text(source.id), .text(generation)])
+                    var toDelete: [String] = []
+                    while try stale.step() {
+                        try Task.checkCancellation()
+                        guard let id = stale.row["id"]?.stringValue else { throw CinemaError.invalidRecord }
+                        guard let record = try? decode(stale.row, as: CinemaRecord.self) else {
+                            // A row whose payload cannot be read is removed as today.
+                            toDelete.append(id)
+                            continue
+                        }
+                        let comps = CinemaPath.scalarComponents(record.relativePath)
+                        if CinemaPath.containsProtectedPrefix(comps, in: missedPrefixes) {
+                            if stale.row["excluded"]?.boolValue != true { keptEntries += 1 }
+                        } else if result.preservedSkippedIDs.contains(id)
+                            || CinemaPath.containsProtectedPrefix(comps, in: skippedPrefixes)
+                            || CinemaPath.containsProtectedPrefix(comps, in: result.preservedDescendantsOf, strict: true) {
+                            // Individually skipped rows are retained, not counted as a failed folder.
+                        } else {
+                            toDelete.append(id)
+                        }
+                    }
+                    if !toDelete.isEmpty {
+                        let deleteStmt = try db.prepare("DELETE FROM cinema_entry WHERE id=? AND source_id=? AND manual=0 AND generation<>?")
+                        for id in toDelete {
+                            try Task.checkCancellation()
+                            try deleteStmt.bind([.text(id), .text(source.id), .text(generation)])
+                            _ = try deleteStmt.step()
+                        }
+                    }
+                }
+
                 try checkCapacity("cinema_entry", key: "id")
-                current.lastScannedAt = Date()
-                try db.run("UPDATE cinema_source SET online=1,payload=? WHERE id=?", [try payload(current), .text(source.id)])
+                current.lastScannedAt = nextScanDate(after: current.lastScannedAt)
+                try db.run("UPDATE cinema_source SET online=?,payload=? WHERE id=?",
+                           [.integer(onlineValue), try payload(current), .text(source.id)])
                 try Task.checkCancellation()
             }
         }
+        return CinemaCommitOutcome(keptEntries: keptEntries)
+    }
+
+    private func nextScanDate(after previous: Date?) -> Date {
+        let now = Date()
+        // The durable scan fence must advance even when a wall-clock adjustment repeats an old timestamp.
+        if let previous, now <= previous {
+            return Date(timeIntervalSinceReferenceDate: previous.timeIntervalSinceReferenceDate.nextUp)
+        }
+        return now
     }
 
     private func write(_ entries: [CinemaEntry], source: CinemaSource?, manual: Bool, generation: String) throws {
@@ -501,16 +610,96 @@ final class CinemaStore: @unchecked Sendable {
         }
     }
 
+    /// Inspect only stored ownership: no resolver, mount probe, drive listing, artwork or frame reads.
+    /// For providers with opaque item IDs only membership in an exactly registered folder is knowable.
+    func newestStillEntries(in folder: URL, limit: Int = 60, sourceID: String? = nil) throws -> [CinemaEntry] {
+        guard limit > 0, folder.user == nil, folder.password == nil, folder.query == nil, folder.fragment == nil else { return [] }
+        let path = folder.isFileURL ? folder.standardizedFileURL.path : folder.absoluteString
+        let root = path.hasSuffix("/") ? String(path.dropLast()) : path
+        // Resolve removable sources once, using the cinema's UUID-based mount snapshot. Never
+        // use a previously stored absolute alias. As in loadCatalog, take the mount snapshot
+        // outside the database lock. The transient roots map is never written to disk.
+        let removableSources = folder.isFileURL ? try sources().filter { $0.kind == .removableVolume } : []
+        let volumes = removableSources.isEmpty ? [] : resolver.mountedVolumes()
+        var mountedRoots: [String: String] = [:]
+        for source in removableSources {
+            if let resolved = try? resolver.resolve(source, volumes: volumes) {
+                mountedRoots[source.id] = resolved.standardizedFileURL.path
+            }
+        }
+        let rootsJSON = String(decoding: try JSONEncoder().encode(mountedRoots), as: UTF8.self)
+        let kinds: String
+        let predicate: String
+        var args: [SQLiteValue]
+        if folder.isFileURL {
+            kinds = "('localFolder','mountedShare','removableVolume')"
+            // NULL for any absent/ambiguous UUID: instr(NULL, ...) cannot pass the predicate.
+            predicate = "instr(rtrim(CASE WHEN kind='removableVolume' THEN mounted_root ELSE source_path END,'/') || '/' || relative_path, ?) = 1"
+            args = [.text(root + "/")]
+        } else if ["http", "https"].contains(folder.scheme?.lowercased() ?? ""), folder.host != nil {
+            kinds = "('webDAV','quarkFS')"
+            predicate = "(instr(remote_url, ?) = 1 OR rtrim(source_path,'/') = ?)"
+            args = [.text(root + "/"), .text(root)]
+        } else if [CloudService.googleDrive.urlScheme, CloudService.oneDrive.urlScheme].contains(folder.scheme ?? "") {
+            kinds = "('googleDrive','oneDrive')"
+            predicate = "rtrim(source_path,'/') = ?"
+            args = [.text(root)]
+        } else { return [] }
+        let ownerFilter = sourceID == nil ? "" : " AND share_id = ?"
+        if let sourceID { args.append(.text(sourceID)) }
+        args.insert(.text(rootsJSON), at: 0)
+        args.append(.integer(Int64(min(limit, 60))))
+        return try db.withLock {
+            let rows = try db.query("""
+                SELECT * FROM (
+                    SELECT e.id,e.added_at,e.payload,s.id AS sid,s.payload AS sp,s.online,m.value AS mounted_root,
+                           json_extract(CAST(s.payload AS TEXT),'$.kind') AS kind,
+                           json_extract(CAST(s.payload AS TEXT),'$.path') AS source_path,
+                           json_extract(CAST(s.payload AS TEXT),'$.shareID') AS share_id,
+                           json_extract(CAST(e.payload AS TEXT),'$.relativePath') AS relative_path,
+                           json_extract(CAST(e.payload AS TEXT),'$.remoteURL') AS remote_url
+                      FROM cinema_entry e JOIN cinema_source s ON s.id=e.source_id
+                      LEFT JOIN json_each(?) m ON m.key=s.id
+                     WHERE NOT EXISTS (SELECT 1 FROM cinema_exclusion x WHERE x.entry_id=e.id)
+                    ) WHERE kind IN \(kinds) AND \(predicate)\(ownerFilter)
+                ORDER BY added_at DESC,id LIMIT ?
+                """, args)
+            return try rows.compactMap { row in
+                guard let id = row["id"]?.stringValue, let added = row["added_at"]?.doubleValue,
+                      let sid = row["sid"], let payload = row["sp"], let online = row["online"] else { throw CinemaError.invalidRecord }
+                var owner = try source(["id": sid, "payload": payload, "online": online])
+                let record = try decode(row, as: CinemaRecord.self)
+                let directory: URL?
+                if owner.kind == .removableVolume {
+                    // Re-materialize from the actual row under the same volume snapshot. A source
+                    // replaced between snapshot and query must not inherit another source's root.
+                    guard let resolved = try? resolver.resolve(owner, volumes: volumes),
+                          resolved.standardizedFileURL.path == row["mounted_root"]?.stringValue else { return nil }
+                    directory = resolved
+                    owner.isOnline = true
+                } else {
+                    directory = folder.isFileURL ? try CinemaPath.localRoot(owner.path) : nil
+                }
+                return try record.materialize(id: id, addedAt: Date(timeIntervalSince1970: added), source: owner, folder: directory)
+            }
+        }
+    }
+
     /// A read snapshot spans entries, preferences and only those library rows that
     /// have matching cinema paths. Never initialize, migrate or write library tables.
-    func loadCatalog(persistHistory: Bool) throws -> CinemaCatalogInput {
+    func loadCatalog(persistHistory: Bool, readiness: [String: CinemaSourceReading]? = nil,
+                     mountedVolumes: [CinemaVolume]? = nil) throws -> CinemaCatalogInput {
         try Task.checkCancellation()
-        let needsVolumes = try db.withLock { try allSources().contains { $0.kind == .removableVolume } }
-        let volumes = needsVolumes ? resolver.mountedVolumes() : []
+        let volumes: [CinemaVolume]
+        if let mountedVolumes { volumes = mountedVolumes }
+        else {
+            let needsVolumes = try db.withLock { try allSources().contains { $0.kind == .removableVolume } }
+            volumes = needsVolumes ? resolver.mountedVolumes() : []
+        }
         return try db.withLock {
             try db.execute("SAVEPOINT cinema_read")
             do {
-                let result = try read(volumes: volumes, persistHistory: persistHistory)
+                let result = try read(volumes: volumes, readiness: readiness, persistHistory: persistHistory)
                 try db.execute("RELEASE cinema_read")
                 return result
             } catch {
@@ -520,7 +709,7 @@ final class CinemaStore: @unchecked Sendable {
         }
     }
 
-    private func read(volumes: [CinemaVolume], persistHistory: Bool) throws -> CinemaCatalogInput {
+    private func read(volumes: [CinemaVolume], readiness: [String: CinemaSourceReading]?, persistHistory: Bool) throws -> CinemaCatalogInput {
         var result = CinemaCatalogInput()
         var folders: [String: URL] = [:], owners: [String: CinemaSource] = [:]
         for var source in try allSources() {
@@ -528,6 +717,10 @@ final class CinemaStore: @unchecked Sendable {
                 let url = try? resolver.resolve(source, volumes: volumes)
                 folders[source.id] = url
                 if source.kind == .removableVolume { source.isOnline = url != nil }
+            }
+            if let readiness, source.kind.isRemote || source.kind == .mountedShare {
+                let reading = readiness[source.id]
+                source.isOnline = reading?.stamp.registration == source.registrationID && reading?.state.shownOnline == true
             }
             owners[source.id] = source
             result.sources.append(source)

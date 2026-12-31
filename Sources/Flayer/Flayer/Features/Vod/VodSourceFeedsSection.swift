@@ -368,16 +368,19 @@ struct VodSourceFeedForm: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        UtilityPanelPage(title: VodSourceFeedRules.formTitle, isBusy: draft.isBusy,
+        VodSourcePanelPage(title: VodSourceFeedRules.formTitle, isBusy: draft.isBusy,
                          status: draft.isBusy ? VodSourceFeedRules.formBusyStatus : draft.error) {
             Section {
-                SettingsFieldRow(label: FL("列表地址"), text: $draft.address, prompt: "https://example.invalid/tvbox.json", outlined: true,
-                                 isInvalid: VodSourceFeedRules.addressIsInvalid(draft))
-                    .focused($focused)
-                    // A Return that confirms an input-method candidate must not also subscribe.
-                    .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.subscribe() } }
+                let label = FL("列表地址")
+                let prompt = "https://example.invalid/tvbox.json"
+                let invalid = VodSourceFeedRules.addressIsInvalid(draft)
+                VodSourceNetworkFieldLayout(column: [(label, prompt)])
+                    .row(label, invalid: invalid, warning: invalid ? FL("这不是一个网址。示例：https://example.invalid") : nil) {
+                        TextField(label, text: $draft.address, prompt: Text(verbatim: prompt))
+                            .focused($focused)
+                            .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.subscribe() } }
+                    }
                     .disabled(draft.isBusy)
-                if VodSourceFeedRules.addressIsInvalid(draft) { SettingsNote(text: FL("这不是一个网址。示例：https://example.invalid")) }
                 LabeledContent(FL("更新间隔")) {
                     HStack(spacing: FlayerSpace.sm) {
                         Text(VodSourceFeedRules.intervalText(draft.days)).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)

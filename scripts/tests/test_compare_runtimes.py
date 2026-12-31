@@ -1532,14 +1532,14 @@ class Environment(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------------------------
-# Real runs. They need the two runtimes at their default places (the folder that holds wt/, runtime/ and lab/ of the build machine).
+# Real runs. They need the two local runtimes and the scratch folder under the folder two levels above the repository root.
 
 LAB = REPO.parent.parent
 R2, R3 = LAB / "runtime" / "r2", LAB / "runtime" / "r3"
 SCRATCH = LAB / "lab" / "final" / "rtdiff"
 SOFA = REPO / cr.SURROUND_DATA_FILE
 REAL = R2.joinpath("prefix/opt/ffmpeg/bin/ffmpeg").is_file() and R3.joinpath("prefix/opt/ffmpeg/bin/ffmpeg").is_file() and SCRATCH.is_dir()
-SKIP_REASON = "the two runtimes (runtime/r2 and runtime/r3) and the scratch folder lab/final/rtdiff are not at their default places beside this checkout"
+SKIP_REASON = "the two local runtimes (runtime/r2 and runtime/r3) and the scratch folder are not under the folder two levels above the repository root"
 
 
 class MpvRounding(unittest.TestCase):

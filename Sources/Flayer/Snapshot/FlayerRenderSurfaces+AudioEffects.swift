@@ -148,6 +148,13 @@ extension FlayerRenderSurfaces {
 
     static let audioEffects: [FlayerRenderSurface] = [
         audioInspector("inspector-audio") { fixture(AudioEffectFixtureSource.airPods, AudioEffectFixtureSource.film51) },
+        // Same device and target, with the measured value respectively below and above both target ticks.
+        audioInspector("inspector-audio-loudness-low", tall: true) {
+            fixture(AudioEffectFixtureSource.airPods, AudioEffectFixtureSource.film51) { $0.measured = AudioMeasuredLoudness(shortTerm: -32, spread: 3) }
+        },
+        audioInspector("inspector-audio-loudness-high", tall: true) {
+            fixture(AudioEffectFixtureSource.airPods, AudioEffectFixtureSource.film51) { $0.measured = AudioMeasuredLoudness(shortTerm: -9, spread: 3) }
+        },
         audioInspector("inspector-audio-effects-smart-speakers") { fixture(AudioEffectFixtureSource.speakers, .stereo) },
         audioInspector("inspector-audio-effects-smart-speakers-live") {
             fixture(AudioEffectFixtureSource.speakers, AudioContentFacts(channelCount: 2, layoutName: "stereo", isLive: true, isOnlineVideo: true)) {

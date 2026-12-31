@@ -49,15 +49,23 @@ private final class PanGateClock: @unchecked Sendable {
 }
 
 private actor PanFixtureWriter: VodPanSouAuthorizedWriter {
-    private(set) var calls: [(VodPanSouShare, VodPanSouDestination)] = []
-    var next: Result<VodPanSouSavedItem, VodPanSouError>?
+    private(set) var calls: [VodPanSouSaveRequest] = []
+    var next: Result<VodPanSouSavedShare, any Error>?
     var loseNextAcknowledgement = false
     func loseAcknowledgement() { loseNextAcknowledgement = true }
-    func configure(_ result: Result<VodPanSouSavedItem, VodPanSouError>?) { next = result }
-    func save(_ share: VodPanSouShare, to dest: VodPanSouDestination) async throws -> VodPanSouSavedItem {
-        calls.append((share,dest))
+    func configure(_ result: Result<VodPanSouSavedShare, any Error>?) { next = result }
+    func save(_ request: VodPanSouSaveRequest) async throws -> VodPanSouSavedShare {
+        calls.append(request)
         if loseNextAcknowledgement { loseNextAcknowledgement = false; throw URLError(.networkConnectionLost) }
-        return try next?.get() ?? .init(accountID: dest.accountID, destinationFolderID: dest.folderID, path: dest.folderPath + "/fixture.mkv")
+        let dest = request.destination
+        return try next?.get() ?? .fixture(accountID: dest.accountID, folderID: dest.folderID, paths: [dest.pathPrefix + "fixture.mkv"])
+    }
+}
+
+private extension VodPanSouSavedShare {
+    static func fixture(accountID: String, folderID: String, paths: [String], skipped: Int = 0, listing: Listing = .complete) -> Self {
+        .init(accountID: accountID, destinationFolderID: folderID, items: paths.map { .init(path: $0, sizeBytes: 1, isVideo: true) },
+              skippedItems: skipped, listing: listing, directoryRefreshed: true)
     }
 }
 
@@ -313,7 +321,7 @@ struct VodPanSouClientTests {
     func transferWarningsAndHTTPStatusUseTheSelectedLanguage(language: FlayerL10n.Language) throws {
         let table = FlayerL10n.table(for: language)
         let readOnly = try #require(table["当前夸克连接只读，不支持转存"])
-        let unknown = try #require(table["转存结果未知，请先检查目标文件夹，不要直接重试"])
+        let unknown = try #require(table["无法确认是否已保存，请到网盘查看"])
         let server = try #require(table["服务返回错误（HTTP %@）"])
         #expect(readOnly != unknown)
         #expect(FlayerL10n.placeholderCount(server) == 1)
@@ -343,10 +351,10 @@ struct VodPanSouClientTests {
             await #expect(throws: error) { try await c.transferAfterUserConfirmation(intent,reviewedShare:sel.id,reviewedDestination:dest) }
             await #expect(throws: VodPanSouError.confirmationRequired) { try await c.transferAfterUserConfirmation(intent,reviewedShare:sel.id,reviewedDestination:dest) }
         }
-        await writer.configure(.success(.init(accountID:"different",destinationFolderID:dest.folderID,path:"/影视/file")))
+        await writer.configure(.success(.fixture(accountID:"different",folderID:dest.folderID,paths:["/影视/file"])))
         let a = try await c.prepareTransfer(sel,to:dest)
         await #expect(throws: VodPanSouError.writeOutcomeUnknown) { try await c.transferAfterUserConfirmation(a,reviewedShare:sel.id,reviewedDestination:dest) }
-        await writer.configure(.success(.init(accountID:dest.accountID,destinationFolderID:dest.folderID,path:"/影视2/file")))
+        await writer.configure(.success(.fixture(accountID:dest.accountID,folderID:dest.folderID,paths:["/影视2/file"])))
         let b = try await c.prepareTransfer(sel,to:dest)
         await #expect(throws: VodPanSouError.writeOutcomeUnknown) { try await c.transferAfterUserConfirmation(b,reviewedShare:sel.id,reviewedDestination:dest) }
         await writer.loseAcknowledgement()
@@ -379,13 +387,83 @@ struct VodPanSouClientTests {
         let taskA = Task { try? await c.transferAfterUserConfirmation(once,reviewedShare:s.id,reviewedDestination:dest) }
         let taskB = Task { try? await c.transferAfterUserConfirmation(once,reviewedShare:s.id,reviewedDestination:dest) }
         let (savedA,savedB) = await (taskA.value,taskB.value)
-        #expect([savedA,savedB].compactMap { $0 }.map(\.path) == ["/Movies/fixture.mkv"])
+        #expect([savedA,savedB].compactMap { $0 }.flatMap(\.items).map(\.path) == ["/Movies/fixture.mkv"])
         let calls = await writer.calls
-        #expect(calls.count == 1 && calls.first?.0.extractionCode == "only" && calls.first?.1 == dest)
+        #expect(calls.count == 1 && calls.first?.share.extractionCode == "only" && calls.first?.destination == dest)
         let revoked = try await c.prepareTransfer(s,to:dest)
         await c.deactivate()
         await #expect(throws: VodPanSouError.confirmationRequired) { try await c.transferAfterUserConfirmation(revoked,reviewedShare:s.id,reviewedDestination:dest) }
         #expect(server.requests.count == 1)
+    }
+
+    /// The writer's answer is believed only if every file lies in the confirmed folder of the confirmed account.
+    @Test func everyReturnedFileIsCheckedAndAnIncompleteListIsStillASave() async throws {
+        let server = try LoopbackHTTPServer { _ in .text(Self.searchRow,type:"application/json") }
+        let e = try await VodPanSouEndpoint(server.start().absoluteString); defer { server.stop() }
+        let writer = PanFixtureWriter()
+        let c = VodPanSouClient(endpoint:e,gate:enabled,vault:PanFixtureVault(),writer:writer)
+        let s = try #require(try await c.search(title:"Fixture").results.first)
+        let dest = try VodPanSouDestination(accountID:"user",folderID:"folder-1",folderPath:"/影视")
+        let root = try VodPanSouDestination(accountID:"user",folderID:"0",folderPath:"/")
+        func transfer(_ answer: Result<VodPanSouSavedShare, any Error>, to folder: VodPanSouDestination? = nil) async throws -> VodPanSouSavedShare {
+            await writer.configure(answer)
+            let folder = folder ?? dest, intent = try await c.prepareTransfer(s,to:folder)
+            return try await c.transferAfterUserConfirmation(intent,reviewedShare:s.id,reviewedDestination:folder)
+        }
+        for bad in ["/影视", "/影视/", "/影视2/b.mkv", "/别处/b.mkv", "影视/b.mkv", "/影视/../别处/b.mkv", "/影视/a%2fb.mkv", "/影视/a\u{202E}b.mkv", ""] {
+            await #expect(throws: VodPanSouError.writeOutcomeUnknown, "\(bad)") {
+                try await transfer(.success(.fixture(accountID:"user",folderID:"folder-1",paths:["/影视/a.mkv",bad,"/影视/c.mkv"])))
+            }
+        }
+        await #expect(throws: VodPanSouError.writeOutcomeUnknown) {
+            try await transfer(.success(.fixture(accountID:"user",folderID:"folder-2",paths:["/影视/a.mkv"])))
+        }
+        await #expect(throws: VodPanSouError.writeOutcomeUnknown, "the folder itself is not a file") {
+            try await transfer(.success(.fixture(accountID:"user",folderID:"0",paths:["/"])),to:root)
+        }
+        let top = VodPanSouSavedShare.fixture(accountID:"user",folderID:"0",paths:["/a.mkv"])
+        #expect(try await transfer(.success(top),to:root) == top)
+        let whole = VodPanSouSavedShare.fixture(accountID:"user",folderID:"folder-1",paths:["/影视/星环战记/1.mkv","/影视/星环战记/2.mkv"])
+        #expect(try await transfer(.success(whole)) == whole)
+        for unlisted in [VodPanSouSavedShare.fixture(accountID:"user",folderID:"folder-1",paths:[],listing:.unavailable),
+                         .fixture(accountID:"user",folderID:"folder-1",paths:["/影视/a.mkv"],skipped:3,listing:.truncated)] {
+            #expect(try await transfer(.success(unlisted)) == unlisted)
+        }
+    }
+
+    /// A combining mark after a slash or a backslash forms one character with it; Quark goes by the bytes.
+    @Test(arguments: ["/\u{301}时轨之门.mkv": true, "/影视/\u{FE0F}时轨之门.mkv": true, "/影视/../\u{301}": false, "/影视/./\u{301}": false,
+                      "/影视//\u{301}": false, "/影视\\\u{301}": false, "/影视/a%2F\u{301}": false, "/影视/%2e\u{FE0F}": false, "/影视/100%": true]) func pathsAreReadByteByByte(path: String, isValid: Bool) {
+        #expect(VodPanSouDestination.validPath(path) == isValid)
+    }
+
+    @Test func aRefusalByQuarkFSKeepsItsReasonAndAnythingElseIsUnknown() async throws {
+        let server = try LoopbackHTTPServer { _ in .text(Self.searchRow,type:"application/json") }
+        let e = try await VodPanSouEndpoint(server.start().absoluteString); defer { server.stop() }
+        let writer = PanFixtureWriter()
+        let c = VodPanSouClient(endpoint:e,gate:enabled,vault:PanFixtureVault(),writer:writer)
+        let s = try #require(try await c.search(title:"Fixture").results.first)
+        let dest = try VodPanSouDestination(accountID:"user",folderID:"0",folderPath:"/")
+        for refusal in [QuarkFSSaveError.unavailable(.disabled), .refused(.shareNotSaveable(.nameConflict)), .notSent] {
+            await writer.configure(.failure(refusal))
+            let intent = try await c.prepareTransfer(s,to:dest)
+            await #expect(throws: refusal) { try await c.transferAfterUserConfirmation(intent,reviewedShare:s.id,reviewedDestination:dest) }
+        }
+        for unclear: any Error in [QuarkFSSaveError.outcomeUnknown, QuarkFSSaveError.noAnswer, CancellationError()] as [any Error] {
+            await writer.configure(.failure(unclear))
+            let intent = try await c.prepareTransfer(s,to:dest)
+            await #expect(throws: VodPanSouError.writeOutcomeUnknown) { try await c.transferAfterUserConfirmation(intent,reviewedShare:s.id,reviewedDestination:dest) }
+        }
+        await writer.configure(nil)
+        let calls = await writer.calls.count, genuine = try await c.prepareTransfer(s,to:dest,expectedTopLevelItems:3)
+        let altered = VodPanSouTransferIntent(id:genuine.id,shareURL:genuine.shareURL,title:genuine.title,destination:genuine.destination,
+                                              expectedTopLevelItems:nil,expiresAt:genuine.expiresAt)
+        await #expect(throws: VodPanSouError.confirmationRequired) { try await c.transferAfterUserConfirmation(altered,reviewedShare:s.id,reviewedDestination:dest) }
+        #expect(await writer.calls.count == calls)
+        let intent = try await c.prepareTransfer(s,to:dest,expectedTopLevelItems:3)
+        _ = try await c.transferAfterUserConfirmation(intent,reviewedShare:s.id,reviewedDestination:dest)
+        let last = try #require(await writer.calls.last)
+        #expect(last.id == intent.id && last.expectedTopLevelItems == 3 && last.share == s.share && last.destination == dest)
     }
 
     @Test func checkTTLIsNotShareExpiryAndLatestBadStatePreventsConfirmedWrite() async throws {

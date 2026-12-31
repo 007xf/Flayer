@@ -1,5 +1,17 @@
 import SwiftUI
 
+extension RoomMetrics {
+    /// The list's lines end here, so that the buttons of a row stay near its words in a wide window.
+    static let creatorListWidth: CGFloat = 860
+    /// What the newest post of a feed gets beside the name and the state, at least; with less the facts go under the name.
+    static let creatorLatestWidth: CGFloat = 150
+    static let creatorPostHeight: CGFloat = 36
+    static let creatorUnreadDot: CGFloat = 6
+    /// The place of the unread dot before a post's title; the lines of an opened feed that are not posts begin after it too.
+    static let creatorPostIndent: CGFloat = 16
+    static let creatorButtonGap: CGFloat = 4
+}
+
 struct CreatorRowModel: Equatable, Identifiable {
     let id: UUID
     let name: String
@@ -32,7 +44,14 @@ struct CreatorFeedRowModel: Equatable, Identifiable {
     var isRefreshing = false
     var isExpanded = false
     var items: CreatorItemsState = .unloaded
+    /// The title of the newest stored post while the posts themselves are not read into the row.
+    var newest: String?
 
+    /// The newest post, whether the row is open or not.
+    var latest: String? {
+        if case .loaded(let all, _) = items { return all.first?.title }
+        return newest
+    }
     var unread: Int? {
         if case .loaded(let all, _) = items { return all.lazy.filter { !$0.isRead }.count }
         return nil
@@ -130,6 +149,8 @@ enum CreatorFollowRules {
     static func canOfferCinema(_ preferences: FlayerPreferences) -> Bool {
         preferences.allowsVod(.creatorSubscriptions) && preferences.allowsLocal(.cinema)
     }
+    /// With ⌘: the row goes, as with 删除….
+    static let removeKeys = KeyEquivalent.backspaces
     static var creatorMenu: [[CreatorCommand]] { [[.homepage, .edit], [.remove]] }
 
     static func message(for error: CreatorFeedError) -> String? {
@@ -286,61 +307,119 @@ struct CreatorFollowActions {
     var reload: () -> Void = {}
 }
 
+/// What a press on a row does, as a button at its end. A row without an action keeps the place, so that the dates before it line up.
 struct CreatorRowButtons: View {
     let command: CreatorCommand?
-    let compact: Bool
+    var probe = ""
     let perform: (CreatorCommand) -> Void
-
-    private func activate() { if let command { perform(command) } }
 
     var icon: FlayerIconButton {
         let symbol = command == .homepage ? "safari" : (command == .original ? "arrow.up.right.square" : "play.fill")
-        return FlayerIconButton(symbol: symbol, label: command?.title ?? "", size: FlayerMetrics.rowButton,
-                                monochrome: command == .homepage, action: activate)
-    }
-
-    @ViewBuilder private var button: some View {
-        if compact {
-            icon
-        } else {
-            // The date before this slot ends at the same x for both localized actions.
-            let reserved = command == .homepage ? [] : [CreatorCommand.play.title, CreatorCommand.original.title]
-            let title = command?.title ?? ""
-            FlayerPillButton(title: title, style: .secondary, size: .compact, reservedTitles: reserved, action: activate)
-                .accessibilityLabel(title)
-        }
+        return FlayerIconButton(symbol: symbol, label: command?.title ?? "", size: RoomMetrics.rowButton,
+                                monochrome: command == .homepage, action: { if let command { perform(command) } })
     }
 
     var body: some View {
         if command == nil {
-            button.hidden().disabled(true).accessibilityHidden(true).allowsHitTesting(false)
+            icon.hidden().disabled(true).accessibilityHidden(true).allowsHitTesting(false)
         } else {
-            button
+            icon.flayerLayoutProbe(probe)
         }
     }
 }
 
+/// The words of a feed's row: its name, its newest post, and how many posts there are and since when. A feed that is paused or has a
+/// problem says that instead, after a sign, so that colour is not the only mark of it, and under the name in every width: there it has
+/// the whole row, however long the longest name of the list is.
 struct CreatorFeedLabel: View {
     let row: CreatorFeedRowModel
     let subtitle: String
     let problem: CreatorFeedProblem?
+    let columns: RoomRowColumns
     let action: () -> Void
 
-    // The disclosure button, the gap, then the row's padding, single glyph slot and gap.
-    static var titleInset: CGFloat {
-        FlayerMetrics.rowButton + FlayerSpace.sm + FlayerMetrics.rowGlyph + 2 * FlayerSpace.control
-    }
+    var warns: Bool { row.enabled && problem != nil }
+    /// nil: nothing to point out.
+    var symbol: String? { !row.enabled ? "pause.circle" : (warns ? "exclamationmark.triangle" : nil) }
+    /// The newest post, unless the row has something more important to say.
+    var latest: String? { symbol == nil ? row.latest : nil }
 
-    var body: FlayerRow<EmptyView> {
-        let warning = row.enabled && problem != nil
-        let symbol = !row.enabled ? "pause.circle" : (warning ? "exclamationmark.triangle" : "dot.radiowaves.up.forward")
-        var value = AttributedString(subtitle)
-        if warning { value.foregroundColor = FlayerPalette.warningText }
-        return FlayerRow(title: row.name, subtitle: subtitle, symbol: symbol, action: action)
-            .symbolTint(warning ? FlayerPalette.warningText : nil)
-            .secondarySubtitle().attributedSubtitle(value)
+    var body: some View {
+        let stacked = columns.stacked || symbol != nil
+        CreatorRowLabel(title: row.name, columns: columns, stacked: stacked, action: action) {
+            if let symbol {
+                HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.gap) {
+                    Image(systemName: symbol).flayerFont(.roomCaption).accessibilityHidden(true)
+                    CreatorFact(text: subtitle, lines: 2)
+                }
+                .foregroundStyle(warns ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.textSecondary))
+            } else if stacked {
+                // A line each: a long title must not push out how many posts are unread and when the feed was read.
+                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                    if let latest { CreatorFact(text: latest) }
+                    CreatorFact(text: subtitle, lines: 2)
+                }
+                .foregroundStyle(FlayerPalette.textSecondary)
+            } else {
+                HStack(spacing: 0) {
+                    CreatorFact(text: latest ?? "").padding(.trailing, RoomMetrics.rowColumnGap)
+                    CreatorFact(text: subtitle).frame(width: columns.facts.first, alignment: .leading)
+                }
+                .foregroundStyle(FlayerPalette.textSecondary)
+            }
+        }
     }
 }
+
+private struct CreatorFact: View {
+    let text: String
+    var lines = 1
+
+    var body: some View {
+        Text(verbatim: text).flayerFont(.roomCaption).monospacedDigit().lineLimit(lines).truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .flayerLayoutProbe("creator.text." + text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The part of a row that is pressed: the big name, and the facts beside it or under it.
+private struct CreatorRowLabel<Facts: View>: View {
+    let title: String
+    let columns: RoomRowColumns
+    /// The facts stand under the name.
+    let stacked: Bool
+    let action: () -> Void
+    @ViewBuilder let facts: Facts
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if stacked {
+                    VStack(alignment: .leading, spacing: FlayerSpace.xxs) { name; facts }.padding(.vertical, FlayerSpace.sm)
+                } else {
+                    HStack(spacing: 0) {
+                        name.padding(.trailing, RoomMetrics.rowColumnGap).frame(width: columns.title, alignment: .leading)
+                        facts
+                    }
+                }
+            }
+            .padding(.leading, RoomMetrics.beamLead)
+            .frame(maxWidth: .infinity, minHeight: RoomMetrics.folderHeight, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+    }
+
+    private var name: some View {
+        Text(FlayerDisplayText.sanitized(title)).flayerFont(.roomFolder).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
+            .flayerFullText(title)
+            .flayerLayoutProbe("creator.text." + title)
+    }
+}
+
+/// Where the rows stand, for the keyboard. A plain object: a row that moves must not draw the list again.
+private final class CreatorRowPlaces { var rects: [CreatorSelection: CGRect] = [:] }
 
 private struct CreatorListLine: View {
     enum Model {
@@ -356,7 +435,7 @@ private struct CreatorListLine: View {
     }
 
     let model: Model
-    let compact: Bool
+    let columns: RoomRowColumns
     let now: Date
     let actions: CreatorFollowActions
     let focus: FocusState<CreatorFocus?>.Binding
@@ -392,19 +471,26 @@ private struct CreatorListLine: View {
     }
     private func menu(_ name: String) -> some View {
         FlayerIconButton(symbol: "ellipsis", label: FL("“\(verbatim: name)”的更多操作"),
-                         size: FlayerMetrics.rowButton) { showMenu(returnToMore: true) }
+                         size: RoomMetrics.rowButton) { showMenu(returnToMore: true) }
             .focused(focus, equals: .more(model.selection))
+            .flayerLayoutProbe(model.selection.probe + ".menu")
             .background(HomeMenuAnchorView(anchor: anchor))
     }
 
+    /// The row is one stop of the keyboard whether or not the system's keyboard navigation reaches buttons.
+    private func stop(_ row: some View) -> some View {
+        row.focusable(false).focusable().focused(focus, equals: .item(model.selection)).focusEffectDisabled()
+            .overlay { FlayerFocusRing(shape: .rounded(RoomMetrics.beamRadius), isFocused: focus.wrappedValue == .item(model.selection)) }
+    }
+
     private func creatorLine(_ row: CreatorRowModel) -> some View {
-        HStack(spacing: FlayerSpace.sm) {
-            FlayerRow(title: row.name, subtitle: row.host, symbol: "person.2") { run(.homepage) }
-                .focused(focus, equals: .item(model.selection))
-                .accessibilityLabel(row.name).accessibilityValue(row.host ?? "")
-                .accessibilityHint(FL("在浏览器中打开主页"))
-            CreatorRowButtons(command: .homepage, compact: compact, perform: { run($0) })
-                .fixedSize()
+        HStack(spacing: RoomMetrics.creatorButtonGap) {
+            stop(CreatorRowLabel(title: row.name, columns: columns, stacked: columns.stacked, action: { run(.homepage) }) {
+                if row.host != nil || !columns.stacked { CreatorFact(text: row.host ?? "").foregroundStyle(FlayerPalette.textSecondary) }
+            }
+            .accessibilityLabel(row.name).accessibilityValue(row.host ?? "")
+            .accessibilityHint(FL("在浏览器中打开主页")))
+            CreatorRowButtons(command: .homepage, probe: model.selection.probe + ".homepage", perform: { run($0) })
             menu(row.name)
         }
     }
@@ -413,28 +499,32 @@ private struct CreatorListLine: View {
         let subtitle = CreatorFollowRules.feedSubtitle(row, now: now)
         let problem = row.problem(at: now)
         let toggle = row.isExpanded ? FL("收起") : FL("展开")
-        let spoken = row.isExpanded ? [subtitle, FL("已展开")].joined(separator: " · ") : subtitle
         let refresh = FL("刷新“\(verbatim: row.name)”")
-        return HStack(spacing: FlayerSpace.sm) {
-            FlayerIconButton(symbol: "chevron.right", label: toggle, size: FlayerMetrics.rowButton) { run(.toggle) }
-                .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
-                .animation(reduceMotion ? nil : FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: false), value: row.isExpanded)
-            CreatorFeedLabel(row: row, subtitle: subtitle, problem: problem) { run(.toggle) }
-                .focused(focus, equals: .item(model.selection))
-                .help(subtitle)
+        let label = CreatorFeedLabel(row: row, subtitle: subtitle, problem: problem, columns: columns) { run(.toggle) }
+        let said = [label.latest, subtitle].compactMap { $0 }.joined(separator: " · ")
+        let spoken = row.isExpanded ? [said, FL("已展开")].joined(separator: " · ") : said
+        return HStack(spacing: RoomMetrics.creatorButtonGap) {
+            stop(label
+                .help(said)
                 .accessibilityLabel(row.name).accessibilityValue(spoken)
                 .accessibilityAddTraits(.isButton)
-                .accessibilityAction(named: Text(toggle)) { run(.toggle) }
+                .accessibilityAction(named: Text(toggle)) { run(.toggle) })
             if problem == .replacement {
                 FlayerPillButton(title: FL("查看…"), size: .compact) { run(.review) }
                     .fixedSize().accessibilityLabel(FL("查看…"))
+                    .flayerLayoutProbe(model.selection.probe + ".review")
             }
             if row.isRefreshing {
-                VodBusySpinner().frame(width: FlayerMetrics.rowButton).accessibilityLabel(FL("正在刷新，请稍候。"))
+                VodBusySpinner().frame(width: RoomMetrics.rowButton).accessibilityLabel(FL("正在刷新，请稍候。"))
             } else {
-                FlayerIconButton(symbol: "arrow.clockwise", label: refresh, size: FlayerMetrics.rowButton,
+                FlayerIconButton(symbol: "arrow.clockwise", label: refresh, size: RoomMetrics.rowButton,
                                  isEnabled: row.canRefresh(at: now)) { run(.refresh) }
+                    .flayerLayoutProbe(model.selection.probe + ".refresh")
             }
+            FlayerIconButton(symbol: "chevron.right", label: toggle, size: RoomMetrics.rowButton) { run(.toggle) }
+                .flayerLayoutProbe(model.selection.probe + ".toggle")
+                .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
+                .animation(reduceMotion ? nil : FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: false), value: row.isExpanded)
             menu(row.name)
         }
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: row.isRefreshing)
@@ -446,48 +536,39 @@ private struct CreatorListLine: View {
             .compactMap { $0 }.joined(separator: " · ")
         let primary = CreatorFollowRules.itemPrimaryAction(item)
         let hint = primary == .play ? FL("播放这一条") : (primary == .original ? FL("在浏览器中打开") : "")
-        return HStack(spacing: FlayerSpace.sm) {
-            Button {
+        return HStack(spacing: RoomMetrics.creatorButtonGap) {
+            stop(Button {
                 if let primary { run(primary) }
             } label: {
-                HStack(spacing: FlayerSpace.sm) {
-                    Image(systemName: item.hasMedia ? "play.circle" : "doc.text")
-                        .font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
-                        .foregroundStyle(FlayerPalette.textSecondary)
-                        .frame(width: FlayerMetrics.rowGlyph).accessibilityHidden(true)
-                    Group {
-                        if item.isRead { Color.clear }
-                        else {
-                            Image(systemName: "circle.fill").resizable().scaledToFit()
-                                .font(.flayerGlyph(FlayerGlyph.xs)).foregroundStyle(FlayerPalette.accent)
-                        }
-                    }
-                    .frame(width: FlayerMetrics.vodUnreadDot, height: FlayerMetrics.vodUnreadDot)
-                    .accessibilityHidden(true)
-                    Text(verbatim: item.title).flayerFont(size: FlayerTextStyle.rowLabel.baseSize, weight: item.isRead ? .regular : .medium)
-                        .foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle).flayerFullText(item.title)
-                    Spacer(minLength: FlayerSpace.xs)
+                HStack(spacing: 0) {
+                    Circle().fill(FlayerPalette.mark).opacity(item.isRead ? 0 : 1)
+                        .frame(width: RoomMetrics.creatorUnreadDot, height: RoomMetrics.creatorUnreadDot)
+                        .frame(width: RoomMetrics.creatorPostIndent, alignment: .leading)
+                        .accessibilityHidden(true)
+                    Text(verbatim: item.title).flayerFont(size: FlayerTextStyle.roomMeta.baseSize, weight: item.isRead ? .regular : .semibold)
+                        .foregroundStyle(item.isRead ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
+                        .lineLimit(1).truncationMode(.middle).flayerFullText(item.title)
+                    Spacer(minLength: RoomMetrics.rowColumnGap)
                     if let date {
-                        Text(date).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).fixedSize()
+                        Text(date).flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary).fixedSize()
                     }
                 }
-                .padding(.horizontal, FlayerSpace.control)
-                .frame(maxWidth: .infinity, minHeight: FlayerMetrics.rowHeight, alignment: .leading)
+                .padding(.leading, RoomMetrics.beamLead)
+                .padding(.trailing, FlayerSpace.sm)
+                .frame(maxWidth: .infinity, minHeight: RoomMetrics.creatorPostHeight, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-            .focused(focus, equals: .item(model.selection))
-            .accessibilityLabel(item.title).accessibilityValue(spoken).accessibilityHint(hint)
+            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+            .accessibilityLabel(item.title).accessibilityValue(spoken).accessibilityHint(hint))
             .background(HomeMenuAnchorView(anchor: anchor))
-            CreatorRowButtons(command: primary, compact: compact, perform: { run($0) })
-                .fixedSize()
+            CreatorRowButtons(command: primary, probe: model.selection.probe + ".action", perform: { run($0) })
         }
     }
 
     private func handle(_ press: KeyPress) -> KeyPress.Result {
         guard focus.wrappedValue == .item(model.selection) else { return .ignored }
         if press.key == .space { showMenu(); return .handled }
-        if press.key == .delete, press.modifiers.contains(.command) {
+        if CreatorFollowRules.removeKeys.contains(press.key), press.modifiers.contains(.command) {
             if case .item = model { return .ignored }
             run(.remove)
             return .handled
@@ -515,12 +596,15 @@ private struct CreatorListLine: View {
             case .item(_, let item): itemLine(item)
             }
         }
+        .roomBeamRow(model.selection)
         .accessibilityElement(children: .contain)
         .contextMenu { VodFollowContextMenu(sections: sections(fromMore: false)) }
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .space, .return, .delete], action: handle)
+        .onKeyPress(keys: CreatorFollowRules.removeKeys.union([.leftArrow, .rightArrow, .space, .return]), phases: .down, action: handle)
     }
 }
 
+/// The creators and the feeds, one line each. The list scrolls by itself under the words of the page, and what scrolls away there fades
+/// out. A notice stands above it and does not scroll: what failed may have been a row far down the list.
 struct CreatorFollowBody: View {
     let data: CreatorFollowData
     var actions = CreatorFollowActions()
@@ -529,42 +613,28 @@ struct CreatorFollowBody: View {
     var requestedFocus: CreatorFocusRequest?
     @FocusState private var focused: CreatorFocus?
     @FocusState private var focusAddCreator: Bool
+    @StateObject private var places = FlayerLocal(CreatorRowPlaces())
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerTextScale) private var textScale
+
+    private static let space = "creatorFollowList"
+    /// What scrolls away under the words or a notice fades out over this height.
+    private static let fadeHeight = RoomMetrics.scrollFadeStart - RoomMetrics.scrollFadeEnd
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+        VStack(alignment: .leading, spacing: 0) {
             if let message = data.notice {
                 FlayerInlineNotice(text: message, actions: [.init(title: FL("知道了"), action: actions.dismiss)])
+                    .frame(maxWidth: RoomMetrics.creatorListWidth)
+                    .flayerLayoutProbe("creator.notice")
+                    .padding(.top, FlayerSpace.sm)
             }
-            if let start = data.loadingSince {
-                let reveal = start.addingTimeInterval(0.6)
-                TimelineView(.explicit([start, reveal])) { context in
-                    if context.date >= reveal { skeleton }
-                }
-            } else if data.loadFailed {
-                FlayerPillButton(title: FL("重试"), action: actions.reload).accessibilityLabel(FL("重试"))
-            } else if data.creators.isEmpty && data.feeds.isEmpty {
-                FlayerEmptyState(symbol: "person.2", title: FL("还没有关注的创作者或订阅链接"),
-                                 message: FL("创作者是你常看的人或频道的主页；订阅链接是任何 RSS 或 Atom 地址。Flayer 不带任何内置地址。"),
-                                 actionTitle: FL("添加创作者…"), action: actions.addCreator, scale: .adaptive,
-                                 secondActionTitle: FL("添加订阅链接…"), secondAction: actions.addFeed)
-                    .focused($focusAddCreator)
-            } else {
-                GeometryReader { geometry in
-                    let narrow = VodPageRules.isNarrow(width: geometry.size.width)
-                    if let referenceDate { list(narrow: narrow, now: referenceDate) }
-                    else {
-                        TimelineView(.explicit(([Date()] + data.feeds.flatMap(\.deadlines)).sorted())) { context in
-                            list(narrow: narrow, now: context.date)
-                        }
-                    }
-                }
-            }
+            rows
         }
-        .padding(.top, FlayerSpace.lg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: data.order) { old, new in
             guard let focused, let i = old.firstIndex(of: focused.selection), !new.contains(focused.selection) else { return }
+            // The posts of a creator were folded away: the keyboard stays with that creator.
+            if case .item(let feed, _) = focused.selection, new.contains(.feed(feed)) { self.focused = .item(.feed(feed)); return }
             self.focused = new.isEmpty ? nil : .item(new[min(i, new.count - 1)])
         }
         .onChange(of: requestedFocus, initial: true) { _, request in
@@ -580,112 +650,197 @@ struct CreatorFollowBody: View {
         }
     }
 
-    private var skeleton: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.xl) {
-            ForEach(0..<2, id: \.self) { _ in
-                VStack(spacing: FlayerSpace.sm) {
-                    ForEach(0..<3, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: FlayerRadius.control).fill(FlayerPalette.quietFill)
-                            .frame(height: FlayerMetrics.rowHeight)
+    private var rows: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                FlayerScrollView {
+                    content(size: geometry.size)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    // At rest nothing stands in the fade.
+                    .padding(.top, Self.fadeHeight)
+                    .padding(.bottom, FlayerMetrics.homeBottomInset)
+                    // The band of light begins left of the words; the scroll view is that much wider, or it would cut the band.
+                    .padding(.horizontal, RoomMetrics.beamLead)
+                }
+                .coordinateSpace(name: Self.space)
+                .mask { fade }
+                .onChange(of: focused) { _, target in
+                    guard let selection = target?.selection else { return }
+                    guard let rect = places.value.rects[selection] else { return proxy.scrollTo(selection) }
+                    if rect.minY < Self.fadeHeight, geometry.size.height > rect.height + Self.fadeHeight {
+                        // Below the fade, not in it.
+                        proxy.scrollTo(selection, anchor: UnitPoint(x: 0, y: Self.fadeHeight / (geometry.size.height - rect.height)))
+                    } else {
+                        proxy.scrollTo(selection)
                     }
                 }
             }
+            .padding(.horizontal, -RoomMetrics.beamLead)
         }
-        .frame(maxWidth: FlayerMetrics.vodListMaxWidth, alignment: .leading)
+    }
+
+    private var fade: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Self.fadeHeight)
+            Rectangle()
+        }
+    }
+
+    @ViewBuilder private func content(size: CGSize) -> some View {
+        if let start = data.loadingSince {
+            let reveal = start.addingTimeInterval(0.6)
+            TimelineView(.explicit([start, reveal])) { context in
+                if context.date >= reveal { skeleton }
+            }
+        } else if data.loadFailed {
+            FlayerPillButton(title: FL("重试"), action: actions.reload).accessibilityLabel(FL("重试"))
+        } else if data.creators.isEmpty && data.feeds.isEmpty {
+            FlayerEmptyState(symbol: "person.2", title: FL("还没有关注的创作者或订阅链接"),
+                             message: FL("创作者是你常看的人或频道的主页；订阅链接是任何 RSS 或 Atom 地址。Flayer 不带任何内置地址。"),
+                             actionTitle: FL("添加创作者…"), action: actions.addCreator, scale: .adaptive,
+                             secondActionTitle: FL("添加订阅链接…"), secondAction: actions.addFeed)
+                .focused($focusAddCreator)
+                .frame(maxWidth: .infinity, minHeight: max(size.height - FlayerMetrics.homeBottomInset
+                    - RoomMetrics.folderHeight, RoomMetrics.emptyStateMinimum), alignment: .topLeading)
+        } else if let referenceDate {
+            list(width: size.width, now: referenceDate)
+        } else {
+            TimelineView(.explicit(([Date()] + data.feeds.flatMap(\.deadlines)).sorted())) { context in
+                list(width: size.width, now: context.date)
+            }
+        }
+    }
+
+    /// Lines where the names will be.
+    private var skeleton: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(0..<5, id: \.self) { row in
+                Capsule().fill(FlayerPalette.quietFill)
+                    .frame(width: RoomMetrics.rowTitleWidth * (row.isMultiple(of: 2) ? 0.9 : 0.65), height: FlayerSpace.lg)
+                    .frame(height: RoomMetrics.folderHeight)
+            }
+        }
         .accessibilityHidden(true)
     }
 
-    private func list(narrow: Bool, now: Date) -> some View {
-        ScrollViewReader { proxy in
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: FlayerSpace.xl) {
-                    VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                        VodFollowSectionHeading(title: FL("创作者"), button: FL("添加创作者…"), narrow: narrow, add: actions.addCreator)
-                        if data.creators.isEmpty { caption(FL("还没有创作者。")) }
-                        VStack(spacing: 0) {
-                            ForEach(data.creators) { creator in
-                                if creator.id != data.creators.first?.id { Divider() }
-                                CreatorListLine(model: .creator(creator), compact: narrow, now: now, actions: actions, focus: $focused)
-                                    .id(CreatorSelection.creator(creator.id))
-                            }
-                        }
-                    }
-                    .focusSection()
-                    VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                        VodFollowSectionHeading(title: FL("订阅链接"), button: FL("添加订阅链接…"), narrow: narrow, add: actions.addFeed)
-                        if data.feeds.isEmpty { caption(FL("还没有订阅链接。")) }
-                        VStack(spacing: 0) {
-                            ForEach(data.feeds) { row in
-                                if row.id != data.feeds.first?.id { Divider() }
-                                CreatorListLine(model: .feed(row), compact: narrow, now: now, actions: actions, focus: $focused)
-                                    .id(CreatorSelection.feed(row.id))
-                                if row.isExpanded {
-                                    expanded(row, narrow: narrow, now: now)
-                                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                                }
-                            }
-                        }
-                        Text(FL("订阅链接不会自动刷新。点刷新按钮获取最新条目。"))
-                            .flayerFont(.caption).foregroundStyle(FlayerPalette.textTertiary)
-                            .fixedSize(horizontal: false, vertical: true).padding(.top, FlayerSpace.xs)
-                    }
-                    .focusSection()
-                }
-                .frame(maxWidth: FlayerMetrics.vodListMaxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(.bottom, FlayerSpace.xl)
-                .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.feeds.map(\.isExpanded))
-                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                    let keys = data.order
-                    guard let focused, let i = keys.firstIndex(of: focused.selection), let arrow = VodFocusMove.arrow(of: press.key),
-                          let target = VodFocusMove.target(from: i, arrow: arrow, count: keys.count, columns: 1) else { return .ignored }
-                    self.focused = .item(keys[target])
-                    return .handled
-                }
+    /// One set of columns for both groups, so that the names and the facts stand under each other down the page.
+    private func columns(width: CGFloat, now: Date) -> RoomRowColumns {
+        let buttons = 3 * (RoomMetrics.rowButton + RoomMetrics.creatorButtonGap)
+        let states = data.feeds.filter { $0.enabled && $0.problem(at: now) == nil }.map { CreatorFollowRules.feedSubtitle($0, now: now) }
+        return RoomRowColumns.fit(titles: data.creators.map(\.name) + data.feeds.map(\.name), facts: [states],
+                                  available: min(width, RoomMetrics.creatorListWidth) - buttons - RoomMetrics.creatorLatestWidth, textScale: textScale,
+                                  minimumTitle: RoomMetrics.rowTitleWidth, minimumFact: RoomMetrics.rowFactWidth)
+    }
+
+    private func list(width: CGFloat, now: Date) -> some View {
+        let columns = columns(width: width, now: now)
+        return VStack(alignment: .leading, spacing: FlayerSpace.xl) {
+            VStack(alignment: .leading, spacing: 0) {
+                CreatorGroupHead(title: FL("创作者"), button: FL("添加创作者…"), add: actions.addCreator)
+                if data.creators.isEmpty { caption(FL("还没有创作者。")) }
+                ForEach(data.creators) { creator in line(.creator(creator), columns: columns, now: now) }
             }
-            .onChange(of: focused) { _, target in if let target { proxy.scrollTo(target.selection) } }
+            .focusSection()
+            VStack(alignment: .leading, spacing: 0) {
+                CreatorGroupHead(title: FL("订阅链接"), button: FL("添加订阅链接…"), add: actions.addFeed)
+                if data.feeds.isEmpty { caption(FL("还没有订阅链接。")) }
+                ForEach(data.feeds) { row in
+                    line(.feed(row), columns: columns, now: now)
+                    if row.isExpanded {
+                        expanded(row, columns: columns, now: now)
+                            .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                    }
+                }
+                Text(FL("订阅链接不会自动刷新。点刷新按钮获取最新条目。"))
+                    .flayerFont(.roomNote).foregroundStyle(FlayerPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, FlayerSpace.lg)
+            }
+            .focusSection()
         }
+        .frame(maxWidth: RoomMetrics.creatorListWidth, alignment: .leading)
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.feeds.map(\.isExpanded))
+        .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+            let keys = data.order
+            guard let focused, let i = keys.firstIndex(of: focused.selection), let arrow = VodFocusMove.arrow(of: press.key),
+                  let target = VodFocusMove.target(from: i, arrow: arrow, count: keys.count, columns: 1) else { return .ignored }
+            self.focused = .item(keys[target])
+            return .handled
+        }
+    }
+
+    private func line(_ model: CreatorListLine.Model, columns: RoomRowColumns, now: Date) -> some View {
+        let places = places.value, id = model.selection
+        return CreatorListLine(model: model, columns: columns, now: now, actions: actions, focus: $focused)
+            .padding(.leading, -RoomMetrics.beamLead)
+            .id(id)
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(Self.space)) }, action: { places.rects[id] = $0 })
+            .onDisappear { places.rects[id] = nil }
+            .flayerLayoutProbe(id.probe)
     }
 
     private func caption(_ text: String) -> some View {
-        Text(text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+        Text(text).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func expanded(_ row: CreatorFeedRowModel, narrow: Bool, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-            ForEach(CreatorFollowRules.statusLines(row, now: now), id: \.self) {
-                caption($0).padding(.leading, CreatorFeedLabel.titleInset)
+    private func expanded(_ row: CreatorFeedRowModel, columns: RoomRowColumns, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            let lines = CreatorFollowRules.statusLines(row, now: now)
+            if !lines.isEmpty {
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) { ForEach(lines, id: \.self) { caption($0) } }
+                    .padding(.leading, RoomMetrics.creatorPostIndent).padding(.bottom, FlayerSpace.xs)
             }
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                itemRows(row, narrow: narrow, now: now)
-            }
-            .padding(.leading, FlayerMetrics.vodItemIndent)
+            itemRows(row, columns: columns, now: now)
         }
+        .padding(.bottom, FlayerSpace.md)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func itemRows(_ row: CreatorFeedRowModel, narrow: Bool, now: Date) -> some View {
+    @ViewBuilder private func itemRows(_ row: CreatorFeedRowModel, columns: RoomRowColumns, now: Date) -> some View {
         switch row.items {
         case .unloaded, .loading:
-            VodBusySpinner().accessibilityLabel(FL("正在读取…"))
+            VodBusySpinner().accessibilityLabel(FL("正在读取…")).padding(.leading, RoomMetrics.creatorPostIndent)
         case .failed(let reason):
             FlayerInlineNotice(text: FL("无法读取条目：\(reason)"), actions: [
                 .init(title: FL("重试"), action: { actions.invoke(.feed(row.id), .retry, false) })
             ])
+            .padding(.leading, RoomMetrics.creatorPostIndent)
         case .loaded(let items, let shown):
-            if items.isEmpty { caption(FL("还没有条目。点刷新按钮获取。")) }
-            ForEach(row.items.visible) { item in
-                CreatorListLine(model: .item(row.listing, item), compact: narrow, now: now, actions: actions, focus: $focused)
-                    .id(CreatorSelection.item(row.id, item.id))
-            }
+            if items.isEmpty { caption(FL("还没有条目。点刷新按钮获取。")).padding(.leading, RoomMetrics.creatorPostIndent) }
+            ForEach(row.items.visible) { item in line(.item(row.listing, item), columns: columns, now: now) }
             if items.count > shown {
                 let left = items.count - shown
                 let title = FL("显示更多（还有 \(left) 条）")
                 FlayerPillButton(title: title, style: .ghost, size: .compact) { actions.invoke(.feed(row.id), .more, false) }
-                    .accessibilityLabel(title)
+                    .accessibilityLabel(title).padding(.top, FlayerSpace.xs)
             }
         }
+    }
+}
+
+private extension CreatorSelection {
+    /// The name a test finds the row under.
+    var probe: String {
+        switch self {
+        case .creator(let id): "creator.\(id)"
+        case .feed(let id): "feed.\(id)"
+        case .item(let id, let item): "feed.\(id).\(item)"
+        }
+    }
+}
+
+/// The head of a group with its 添加 beside it.
+private struct CreatorGroupHead: View {
+    let title: String
+    let button: String
+    let add: () -> Void
+
+    var body: some View {
+        HStack(spacing: FlayerSpace.md) {
+            Text(title).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).accessibilityAddTraits(.isHeader)
+            FlayerPillButton(title: button, symbol: "plus", style: .ghost, size: .compact, action: add).accessibilityLabel(button)
+        }
+        .frame(minHeight: RoomMetrics.rowGroupHead, alignment: .leading)
     }
 }
 
@@ -717,6 +872,11 @@ final class CreatorFollowDriver: ObservableObject {
 
     var current: Bool { active && authorized() && !Task.isCancelled }
     func dismiss() { data.notice = nil }
+    /// Shows a notice and has VoiceOver say it: nothing else tells that it is there.
+    private func notify(_ message: String) {
+        data.notice = message
+        announce(message)
+    }
     func row(_ id: UUID) -> CreatorFeedRowModel? { data.feeds.first { $0.id == id } }
     private func update(_ id: UUID, _ change: (inout CreatorFeedRowModel) -> Void) {
         guard current, let i = data.feeds.firstIndex(where: { $0.id == id }) else { return }
@@ -757,6 +917,9 @@ final class CreatorFollowDriver: ObservableObject {
                 guard current, token == listToken else { return }
                 var entry = CreatorFeedRowModel(listing: feed)
                 entry.update(status)
+                // Stored posts only: nothing is fetched for this line.
+                entry.newest = try await store.items(for: feed.id).first?.title
+                guard current, token == listToken else { return }
                 if status.enabled, status.lastError == .reviewCandidate {
                     let preview = try await store.replacementCandidate(for: feed.id)
                     guard current, token == listToken else { return }
@@ -794,9 +957,9 @@ final class CreatorFollowDriver: ObservableObject {
     func failure(_ error: Error, opening: Bool = false, readingList: Bool = false) {
         guard current, !(error is CancellationError) else { return }
         let reason = (error as? CreatorFeedError) ?? .storage
-        if readingList, reason == .storage { data.notice = CreatorFollowRules.listReadNotice; return }
+        if readingList, reason == .storage { return notify(CreatorFollowRules.listReadNotice) }
         guard let message = CreatorFollowRules.message(for: reason) else { return }
-        data.notice = opening && reason != .storage ? FL("无法打开这一条：\(message)") : message
+        notify(opening && reason != .storage ? FL("无法打开这一条：\(message)") : message)
     }
 
     func read(_ id: UUID, items: Bool) async {
@@ -821,10 +984,11 @@ final class CreatorFollowDriver: ObservableObject {
                 row.lastError = transient ?? status.lastError
                 row.reviewUntil = deadline
             }
-            guard readItems else { return }
             let all = try await store.items(for: id)
             guard current, reads[id] == token else { return }
             update(id) { row in
+                row.newest = all.first?.title
+                guard readItems else { return }
                 let count = max(row.items.visible.count, CreatorFollowRules.pageSize)
                 row.items = .loaded(all, shown: min(count, all.count))
                 row.listing = .init(id: id, name: row.name, itemCount: all.count)
@@ -919,7 +1083,7 @@ final class CreatorFollowDriver: ObservableObject {
             recentErrors[id] = nil
             announce(enabled ? FL("已恢复“\(verbatim: before.name)”", context: "feed") : FL("已暂停“\(verbatim: before.name)”"))
         } catch CreatorFeedError.authorizationRequired {
-            if current { data.notice = CreatorFollowRules.sourceToggleMessage(for: .authorizationRequired) }
+            if current, let message = CreatorFollowRules.sourceToggleMessage(for: .authorizationRequired) { notify(message) }
         } catch { failure(error) }
         await read(id, items: false)
     }
@@ -977,8 +1141,8 @@ final class CreatorFollowDriver: ObservableObject {
             update(id) { $0.isRefreshing = false }
             await load()
             await read(id, items: row(id)?.items != .unloaded)
-            if current, row(id) != nil, needsHomepage {
-                data.notice = CreatorFollowRules.sourceToggleMessage(for: .authorizationRequired)
+            if current, row(id) != nil, needsHomepage, let message = CreatorFollowRules.sourceToggleMessage(for: .authorizationRequired) {
+                notify(message)
             }
             await refresh(id)
         case .settings(let id):
@@ -994,7 +1158,7 @@ final class CreatorFollowDriver: ObservableObject {
         guard current else { return }
         guard let preview, let until = row(id)?.reviewUntil, until > Date(), until == preview.discovered.addingTimeInterval(86_400) else {
             recentErrors[id] = nil
-            data.notice = FL("这个建议已过期，请重新刷新。")
+            notify(FL("这个建议已过期，请重新刷新。"))
             await read(id, items: false)
             return
         }

@@ -46,6 +46,43 @@ struct MPVRemotePlaybackOptionsTests {
         return coordinator
     }
 
+    /// A film played through the byte cache delivers one natural finish, even if its header overstates its duration.
+    @Test(.enabled(if: MPVRemotePlaybackOptionsTests.hasLibMPV), arguments: [false, true])
+    func aFilmThroughTheByteCacheEndsOnce(shorterThanHeader: Bool) async throws {
+        let dir = try makeTempDir("stall-normal-end")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let nominal = Self.makeSilentWAV(seconds: shorterThanHeader ? 30 : 2, sampleRate: 48_000)
+        let wav = shorterThanHeader ? Data(nominal.prefix(44 + 13 * 48_000 * 2)) : nominal
+        let server = try LoopbackHTTPServer { _ in
+            .init(status: 200, headers: ["Content-Type": "audio/wav", "ETag": "\"normal-eof\""], body: wav)
+        }
+        defer { server.stop() }
+        let origin = try await server.start()
+        let url = origin.appendingPathComponent("fixture.wav")
+        let cache = RemoteMediaCache(root: dir.appendingPathComponent("bytes"), capacity: 16 << 20,
+                                     blockSize: 64 << 10, minimumFreeSpace: 0, freeSpace: { _ in 1 << 30 })
+        let c = makeCoordinator(in: dir, persistHistory: false, cache: cache)
+        defer { c.library.close() }
+        let stable = URL(string: "https://drive.example.invalid/fixture.wav")!
+        c.drives = CacheDrive(stable: stable, target: url, version: .init(size: Int64(wav.count), etag: "\"normal-eof\""), includesAuthorization: false)
+        var finishes = 0
+        c.onPlaybackFinished = { _ in finishes += 1; return true }
+        do {
+            try await c.open(.init(source: .url(stable), autoplay: false, enginePreference: .mpv))
+            _ = try #require(c.remoteCacheRoute)
+            c.setRate(8); c.play()
+            let deadline = ContinuousClock.now + .seconds(20)
+            while ContinuousClock.now < deadline && c.model.phase != .ended {
+                if case .failed = c.model.phase { break }
+                await Task.yield()
+            }
+            for _ in 0..<64 { await Task.yield() }
+            print("normal EOF: short-header=\(shorterThanHeader), phase=\(c.model.phase), position=\(c.model.position), duration=\(String(describing: c.model.duration)), finishes=\(finishes)")
+            #expect(c.model.phase == .ended && finishes == 1)
+            await c.shutdown()
+        } catch { await c.shutdown(); throw error }
+    }
+
     // MARK: Local baseline pins
 
     @Test(.enabled(if: MPVRemotePlaybackOptionsTests.hasLibMPV))

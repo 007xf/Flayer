@@ -274,7 +274,7 @@ struct VodFollowPreferencesForm: View {
                 observed(choiceLabel(title), .title(.line))
                 observed(Picker(title, selection: lineBinding) {
                     ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(item.title).tag(item.name) }
-                }.labelsHidden().pickerStyle(.menu).accessibilityLabel(title), .control(.line))
+                }.labelsHidden().pickerStyle(.menu).roomPopUpValue().accessibilityLabel(title), .control(.line))
             }
         } else {
             VodFollowPreferenceRowLayout(fit: .fillControl) {
@@ -302,7 +302,7 @@ struct VodFollowPreferencesForm: View {
             observed(choiceLabel(title), .title(.height))
             observed(ViewThatFits(in: .horizontal) {
                 picker.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
-                picker.pickerStyle(.menu).fixedSize(horizontal: true, vertical: false)
+                picker.pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).roomPopUpValue()
             }, .control(.height))
         }
     }

@@ -44,7 +44,7 @@ import Testing
         state.download(hit, current: { self.current }, fetch: { _ in
             self.fetched += 1
             if let pause { await pause.pause() }
-            return Data("synthetic subtitle".utf8)
+            return Osub073Payload.srt()
         }, persist: { data, target in
             #expect(!data.isEmpty); self.written.append(target)
             return URL(fileURLWithPath: "/fixture/subtitle.srt")

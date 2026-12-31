@@ -9,6 +9,8 @@ import Foundation
 /// The picture of one file as the page uses it.
 struct DriveDetailFrame: Sendable {
     var image: NSImage?
+    /// Where the picture is from: it need not be a frame of the file. nil: not known.
+    var kind: DrivePictureKind?
     /// The drive sent headers and no data for this file (spec 3.4, 5.3).
     var noData = false
 }

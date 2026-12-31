@@ -498,6 +498,99 @@ struct AudioExtractorTests {
     }
 }
 
+@Suite struct LoopbackAudioRelayCancellationTests {
+    private enum StartOutcome: Sendable, Equatable {
+        case completed, cancelled, failed
+    }
+
+    private struct Lifecycle: Sendable {
+        var reachedReady = false
+        var cancelStarted = false
+        var cancelReturned = false
+        var startOutcome: StartOutcome?
+        var closeReturned = false
+    }
+
+    private static func startOutcome(_ relay: LoopbackAudioRelay) async -> StartOutcome {
+        do {
+            _ = try await relay.start()
+            return .completed
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .failed
+        }
+    }
+
+    private static func poll(until deadline: ContinuousClock.Instant,
+                             finished: @Sendable () -> Bool) async throws {
+        while !finished(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test func readyCancellationReturnsWithinDeadline() async throws {
+        // Startup alone: no request is sent to the upstream fixture address.
+        let ready = DispatchSemaphore(value: 0)
+        let cancelling = DispatchSemaphore(value: 0)
+        let lifecycle = OSAllocatedUnfairLock(initialState: Lifecycle())
+        let deadline = ContinuousClock.now + .seconds(5)
+        let upstream = try #require(URL(string: "https://example.invalid/source.wav"))
+        let relay = try LoopbackAudioRelay.$beforeReadyResumeForTesting.withValue({
+            lifecycle.withLock { $0.reachedReady = true }
+            ready.signal()
+            if cancelling.wait(timeout: .now() + .seconds(5)) == .success {
+                // The sheet explicitly calls for a short overlap window; this callback must
+                // remain on the real relay queue until cancellation has had a chance to enter.
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }) {
+            try LoopbackAudioRelay(upstream: upstream, headers: [:])
+        }
+        let starter = Task {
+            let outcome = await Self.startOutcome(relay)
+            lifecycle.withLock { $0.startOutcome = outcome }
+            relay.close()
+            lifecycle.withLock { $0.closeReturned = true }
+        }
+        Thread.detachNewThread {
+            guard ready.wait(timeout: .now() + .seconds(5)) == .success else { return }
+            lifecycle.withLock { $0.cancelStarted = true }
+            cancelling.signal()
+            starter.cancel()
+            lifecycle.withLock { $0.cancelReturned = true }
+        }
+        // An old-handler failure must not strand this test waiting for task.value or close().
+        // Cleanup belongs to the starter; the observer never takes the relay queue's lock.
+        try await Self.poll(until: deadline) {
+            lifecycle.withLock { $0.cancelReturned && $0.startOutcome != nil && $0.closeReturned }
+        }
+        let state = lifecycle.withLock { $0 }
+        #expect(state.reachedReady, "Listener never reached the ready branch")
+        #expect(state.cancelStarted, "Cancellation thread never entered")
+        #expect(state.cancelReturned, "cancel() did not return within 5 seconds")
+        #expect(state.startOutcome == .completed || state.startOutcome == .cancelled,
+                "start() did not complete or acknowledge cancellation within 5 seconds")
+        #expect(state.closeReturned, "Synchronous cleanup did not return within 5 seconds")
+    }
+
+    @Test func cancelledBeforeStartReturnsCancellationError() async throws {
+        let upstream = try #require(URL(string: "https://example.invalid/source.wav"))
+        let relay = try LoopbackAudioRelay(upstream: upstream, headers: [:])
+        let outcome = OSAllocatedUnfairLock(initialState: Optional<StartOutcome>.none)
+        let deadline = ContinuousClock.now + .seconds(5)
+        Task {
+            // Self-cancel BEFORE start installs its cancellation handler or continuation.
+            withUnsafeCurrentTask { $0?.cancel() }
+            let result = await Self.startOutcome(relay)
+            relay.close()
+            outcome.withLock { $0 = result }
+        }
+        try await Self.poll(until: deadline) { outcome.withLock { $0 != nil } }
+        #expect(outcome.withLock { $0 } == .cancelled)
+    }
+}
+
 @Suite("Owned subprocess cancellation")
 struct OwnedBackendProcessTests {
     @Test func cancellationKillsAnAlreadyRunningDescendant() async throws {

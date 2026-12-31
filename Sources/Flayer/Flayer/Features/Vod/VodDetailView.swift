@@ -12,6 +12,8 @@ enum VodDetailWatchSelection {
 struct VodDetailActions {
     /// A button of the card: the episode and where to start.
     var play: (VodPlayAction) -> Void = { _ in }
+    /// The play button of the top row, which reads what the page is about when it is pressed; nil: `play` with what was drawn.
+    var playShown: (() -> Void)?
     /// Explicit fallback playback when every line failed pre-probing.
     var forcePlay: (VodPlayAction) -> Void = { _ in }
     /// Force-refresh line probing for this title (clears cached failures).
@@ -28,6 +30,8 @@ struct VodDetailActions {
     var searchAgain: () -> Void = {}
     /// The card's buttons have scrolled under the top row (or back).
     var sticky: (Bool) -> Void = { _ in }
+    /// The scroll view has moved beyond the resting threshold; independent of the hero controls.
+    var scrolled: (Bool) -> Void = { _ in }
     /// 追更 (or 开播提醒, `followUpcoming`) of the card's third slot, and the items of its menu.
     var follow: () -> Void = {}
     var followUpcoming: () -> Void = {}
@@ -39,32 +43,101 @@ struct VodDetailActions {
     var panSou = VodPanSouActions()
 }
 
+/// The home grade brings the average brightness to a target. Bound any remaining highlights before
+/// the shared scrim, so every pixel keeps enough contrast for white type even on a mostly dark poster.
+private enum VodDetailPosterBackdrop {
+    static func prepare(from poster: NSImage) -> NSImage? {
+        HomeBackdrop.prepare(from: poster).flatMap(limitingHighlights)?.image
+    }
+
+    private nonisolated static func limitingHighlights(_ graded: HomeBackdrop.Result) -> HomeBackdrop.Result? {
+        guard let image = graded.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: sRGB,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let ceiling = Int(FlayerMetrics.vodHeroHighlightCeiling * 255)
+        var changed = false
+        for y in 0..<image.height {
+            for x in 0..<image.width {
+                let pixel = bytes + y * context.bytesPerRow + x * 4
+                let peak = max(Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+                let cap = Int(pixel[3]) * ceiling / 255
+                if peak > cap {
+                    // Scale the three premultiplied channels together to preserve the poster's hue and transparency.
+                    for channel in 0..<3 { pixel[channel] = UInt8(Int(pixel[channel]) * cap / peak) }
+                    changed = true
+                }
+            }
+        }
+        if !changed { return graded }
+        guard let capped = context.makeImage() else { return nil }
+        return .init(image: NSImage(cgImage: capped, size: NSSize(width: image.width, height: image.height)), gain: graded.gain)
+    }
+}
+
 /// Snapshots only: the layer as `FlayerSession.snapshotVodDetail` fixes it, in place of the store.
 struct VodDetailFixture {
     var data: VodDetailData
-    var poster: NSImage?
+    var poster: NSImage? {
+        didSet { backdrop = poster.flatMap(VodDetailPosterBackdrop.prepare(from:)) }
+    }
+    private(set) var backdrop: NSImage?
+
+    init(data: VodDetailData, poster: NSImage?) {
+        self.data = data
+        self.poster = poster
+        backdrop = poster.flatMap(VodDetailPosterBackdrop.prepare(from:))
+    }
     /// The episode page shown (0-based); nil: the page the primary button leads to.
     var episodePage: Int?
     var linesExpanded = false
     /// The card's buttons have scrolled under the top row.
     var sticky = false
+    var scrolled = false
     /// The values of the follow preferences popover (the pictures of the popover itself use `VodFollowPreferencesPopover` directly).
     var followPreferences: VodFollowPreferencesModel?
     var tab: VodDetailTab = .lines
     var reasonsExpanded = false
     var panSou: VodPanSouTabData?
+    /// The layer draws its top row itself, also inside the home window.
+    var ownRow = false
 }
 
-extension FlayerMetrics {
-    /// What the card's text column gives up on its right while the corner button is there: the button (32) and the gap beside it (12).
-    static let vodCardCornerReserve: CGFloat = 44
+extension RoomMetrics {
+    /// In a window with the room for it the head of the page stands this much higher than on a title page of the library, so that the
+    /// first rows of episodes are on the first screen.
+    static let vodHeroLift: CGFloat = 62
+    static let vodHeroLiftFrom: CGFloat = 600
+    /// Narrower than this the plot does not make way for the poster beside it.
+    static let vodWordsMinimum: CGFloat = 280
+    /// One cell of the field of episodes.
+    static let episodeCell = CGSize(width: 52, height: 40)
+    static let episodeBeam: Double = 1.5
+    static let episodeHoverBeam: Double = 0.6
+    static let episodeProgressWidth: CGFloat = 22
+    static let episodeProgressBottom: CGFloat = 4
+    static let episodeSkeleton = CGSize(width: 24, height: 12)
+    /// The picture quality and the speed of a line, in columns after its name.
+    static let vodLineQualityWidth: CGFloat = 72
+    static let vodLineSpeedWidth: CGFloat = 100
+}
+
+/// The ground can appear while the hero's real controls are still visible.
+struct VodDetailHeaderState: Equatable {
+    let scrolled: Bool
+    let heroButtonsOffscreen: Bool
+    var showsGround: Bool { scrolled || heroButtonsOffscreen }
+    var showsControls: Bool { heroButtonsOffscreen }
 }
 
 // MARK: - The live layer
 
 /// The detail layer of the 影视 section (UI spec 1.3): over the page while `session.vod.selectedTitle` is set. It draws the column's top
-/// row itself (back pill; once the card's buttons have scrolled away, the title and a compact play button), as the drive browser's detail
-/// level does. Every rule it applies is in `VodDetailRules`.
+/// row (back pill; once the page's own buttons have scrolled away, the title and a compact play button) through `roomBar`. The poster of the
+/// title is the ground of the window. Every rule it applies is in `VodDetailRules`.
 struct VodDetailLayer: View {
     let session: FlayerSession
     let layout: HomeLayout.Frame
@@ -72,9 +145,20 @@ struct VodDetailLayer: View {
     let selectPage: (HomePage) -> Void
     /// 管理源 of the notice: opens the source manager the section hosts.
     var manageSources: () -> Void = {}
+    /// How clear the ground is while the layer is open. The stage takes only what changes, so the page underneath asks for the same
+    /// and names no film meanwhile; when the layer has gone it asks for its own again, and the ground is its again:
+    ///
+    ///     @StateObject private var detailFocus = FlayerLocal(RoomFocus.clear)
+    ///     page.roomSubject(isOpen ? nil : own).roomFocus(isOpen ? detailFocus.value : ownFocus)
+    ///     if isOpen { VodDetailLayer(…, focus: detailFocus) }
+    ///     // on the whole: .onChange(of: isOpen) { detailFocus.value = .clear }
+    var focus: FlayerLocal<RoomFocus>?
 
     @StateObject private var sticky = FlayerLocal(false)
     @StateObject private var poster = FlayerLocal<NSImage?>(nil)
+    /// The poster is still on its way: until then the ground stays as it is.
+    @StateObject private var awaitsPoster = FlayerLocal(true)
+    @StateObject private var scrolled = FlayerLocal(false)
     @StateObject private var watch = FlayerLocal(VodTitleWatchSummary.empty)
     @StateObject private var watchTitleKey = FlayerLocal<String?>(nil)
     @StateObject private var followGeneration = FlayerLocal(UUID())
@@ -89,14 +173,14 @@ struct VodDetailLayer: View {
 
     var body: some View {
         if let fixture {
-            frame(data: fixture.data, poster: fixture.poster, sticky: fixture.sticky, fixture: fixture, actions: VodDetailActions(),
+            frame(data: fixture.data, poster: fixture.poster, sticky: fixture.sticky, scrolled: fixture.scrolled, fixture: fixture, actions: VodDetailActions(),
                   followPreferences: fixture.followPreferences, panSou: fixture.panSou)
         } else if let title = session.vod.selectedTitle {
             let store = session.vod
             let live = liveData(store: store, title: title)
             let scope = live.data.showsPanSouTab ? VodPanSouScope(titleKey: title.titleKey, revision: live.data.panSouRevision) : nil
             let resources = scope.map { cloud.value.model(session: session, key: $0, query: title.title) }
-            frame(data: live.data, poster: poster.value, sticky: sticky.value, fixture: nil, actions: liveActions(store: store, title: title, scope: scope),
+            frame(data: live.data, poster: poster.value, awaitsPoster: awaitsPoster.value && title.posterURL != nil, sticky: sticky.value, scrolled: scrolled.value, fixture: nil, actions: liveActions(store: store, title: title, scope: scope),
                   followPreferences: live.preferences, panSou: resources)
                 .onChange(of: scope) { _, key in
                     if cloud.value.scope != key { cloud.value.reset() }
@@ -113,10 +197,12 @@ struct VodDetailLayer: View {
                 }
                 .task(id: title.posterURL) {
                     poster.value = nil
-                    if let url = title.posterURL {
-                        let loaded = await VodPosterCache.shared.image(for: url)
-                        if !Task.isCancelled, store.selectedTitle?.posterURL == url { poster.value = loaded }
-                    }
+                    awaitsPoster.value = true
+                    guard let url = title.posterURL else { awaitsPoster.value = false; return }
+                    let loaded = await VodPosterCache.shared.image(for: url)
+                    guard !Task.isCancelled, store.selectedTitle?.posterURL == url else { return }
+                    poster.value = loaded
+                    awaitsPoster.value = false
                 }
                 .task(id: "\(title.titleKey)|\(title.maxEpisodeCount)") {
                     guard !Task.isCancelled, store.selectedTitle?.titleKey == title.titleKey else { return }
@@ -131,6 +217,7 @@ struct VodDetailLayer: View {
                 }
                 .onChange(of: title.titleKey) {
                     sticky.value = false
+                    scrolled.value = false
                     watch.value = .empty
                     watchTitleKey.value = nil
                     followGeneration.value = UUID()
@@ -173,27 +260,39 @@ struct VodDetailLayer: View {
         return (data, preferences)
     }
 
-    private func frame(data: VodDetailData, poster: NSImage?, sticky showsSticky: Bool, fixture: VodDetailFixture?, actions: VodDetailActions,
-                       followPreferences: VodFollowPreferencesModel?, panSou: VodPanSouTabData?) -> some View {
+    private func frame(data: VodDetailData, poster: NSImage?, awaitsPoster: Bool = false, sticky: Bool, scrolled: Bool, fixture: VodDetailFixture?,
+                       actions: VodDetailActions, followPreferences: VodFollowPreferencesModel?, panSou: VodPanSouTabData?) -> some View {
+        let header = VodDetailHeaderState(scrolled: scrolled, heroButtonsOffscreen: sticky)
+        let row = topRow(data: data, header: header, actions: actions)
+        return VodDetailBody(data: data, poster: poster, awaitsPoster: awaitsPoster, session: session, actions: actions, episodePage: fixture?.episodePage,
+                             linesExpanded: fixture?.linesExpanded ?? false, followPreferences: followPreferences, panSou: panSou, initialTab: fixture?.tab,
+                             reasonsExpanded: fixture?.reasonsExpanded ?? false, reasons: VodLineReasonRules.model(for: data), isSoft: header.showsControls,
+                             softened: { out in if let focus, focus.value != (out ? .soft : .clear) { focus.value = out ? .soft : .clear } })
+            .id(data.title.titleKey)
+            .roomBar(RoomBarItems(page: page, detail: row.detail, scrolled: header.showsGround)) {
+                row.animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: header)
+            }
+            .transformEnvironment(\.roomBar) { if fixture?.ownRow == true { $0 = nil } }
+            .onChange(of: data.title.titleKey) { focus?.value = .clear }
+    }
+
+    func topRow(data: VodDetailData, header: VodDetailHeaderState, actions: VodDetailActions) -> HomeTopRow {
         let buttons = VodDetailRules.buttons(data)
         let bar = HomeTopRow.DetailBar(
             backTitle: FL("影视"), backLabel: FL("返回影视"), back: { session.vod.closeDetail() },
-            stickyTitle: showsSticky ? data.title.title : nil,
-            play: showsSticky ? HomeTopRow.DetailBar.Play(title: buttons.primary.title, isEnabled: buttons.isEnabled) { actions.play(buttons.primary) } : nil)
-        return ZStack(alignment: .top) {
-            VodDetailBody(data: data, poster: poster, actions: actions, episodePage: fixture?.episodePage, linesExpanded: fixture?.linesExpanded ?? false,
-                          followPreferences: followPreferences, panSou: panSou, initialTab: fixture?.tab, reasonsExpanded: fixture?.reasonsExpanded ?? false,
-                          reasons: VodLineReasonRules.model(for: data))
-                .id(data.title.titleKey)
-            HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky, page: page, selectPage: selectPage,
-                       openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
-                .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
-        }
+            stickyTitle: header.showsControls ? data.title.title : nil,
+            play: header.showsControls ? HomeTopRow.DetailBar.Play(title: buttons.primary.title, isEnabled: buttons.isEnabled) {
+                if let playShown = actions.playShown { playShown() } else { actions.play(buttons.primary) }
+            } : nil)
+        return HomeTopRow(compact: layout.compactTopRow, scrolled: header.showsGround, page: page, selectPage: selectPage,
+                          openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette },
+                          openAction: { $0.run(session: session) }, detail: bar)
     }
 
     private func liveActions(store: VodStore, title: VodTitle, scope: VodPanSouScope?) -> VodDetailActions {
         var actions = VodDetailActions()
         actions.play = { VodDetailPlayback.play($0, title: title, session: session) }
+        actions.playShown = { playShown(store: store) }
         actions.forcePlay = { VodDetailPlayback.forcePlay($0, title: title, session: session) }
         actions.reprobe = { store.probeLines(for: title, forceRefresh: true) }
         actions.findMoreSources = { store.findMoreSources(for: title) }
@@ -210,9 +309,18 @@ struct VodDetailLayer: View {
             store.search(query)
         }
         actions.sticky = { if sticky.value != $0 { sticky.value = $0 } }
+        actions.scrolled = { if scrolled.value != $0 { scrolled.value = $0 } }
         if let scope { actions.panSou = cloud.value.actions(session: session, key: scope, query: title.title) }
         addFollowActions(to: &actions, store: store, title: title)
         return actions
+    }
+
+    /// Plays what the first button of the page stands for now. The top row keeps its closures while nothing of it looks different
+    /// (`RoomBarItems`), and meanwhile the title can have got another source and another line.
+    private func playShown(store: VodStore) {
+        guard let title = store.selectedTitle else { return }
+        let buttons = VodDetailRules.buttons(liveData(store: store, title: title).data)
+        if buttons.isEnabled { VodDetailPlayback.play(buttons.primary, title: title, session: session) }
     }
 
     /// The record of the open title, read now (an action acts on what the store holds at the moment, not on what was drawn).
@@ -445,11 +553,15 @@ private struct VodSectionKeyboardTarget: NSViewRepresentable {
 
 // MARK: - The body
 
-/// The layer's content under the top row, drawn from plain values: the card, the lines and the episodes. The live layer, the panel over
-/// the video's sibling and the render fixtures all feed it.
+/// The layer's content, drawn from plain values: the title over its own poster, then the episodes and the lines (or what the drives
+/// have). The live layer and the render fixtures both feed it.
 struct VodDetailBody: View {
     let data: VodDetailData
+    /// The picture of the window's ground.
     var poster: NSImage?
+    var awaitsPoster = false
+    /// Where a failed opening is told; nil: nowhere.
+    var session: FlayerSession?
     var actions: VodDetailActions
     /// Snapshots: the episode page and the state of the line list the picture fixes.
     var episodePage: Int?
@@ -460,6 +572,9 @@ struct VodDetailBody: View {
     var initialTab: VodDetailTab?
     var reasonsExpanded = false
     var reasons: VodLineReasonsModel?
+    /// The head has scrolled away: the ground is out of focus whatever the scroll view says.
+    var isSoft = false
+    var softened: (Bool) -> Void = { _ in }
 
     @StateObject private var chosenTab = FlayerLocal<VodDetailTab?>(nil)
     @StateObject private var showReasons = FlayerLocal<Bool?>(nil)
@@ -468,37 +583,50 @@ struct VodDetailBody: View {
     @StateObject private var preferencesOpen = FlayerLocal(false)
     @StateObject private var allLines = FlayerLocal(false)
     @StateObject private var page = FlayerLocal<Int?>(nil)
+    @StateObject private var position = FlayerLocal(ScrollPosition())
+    @StateObject private var soft = FlayerLocal(false)
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     private static let scrollSpace = "vodDetailScroll"
 
     var body: some View {
-        GeometryReader { proxy in
-            let inner = max(proxy.size.width - FlayerMetrics.homeMargin * 2, 0)
-            let compact = VodDetailRules.isCompact(innerWidth: inner)
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
+        RoomPage(page: data.title.titleKey, focus: soft.value || isSoft ? .soft : .clear, subject: subject, scroll: RoomPageScroll(
+            position: Binding(get: { position.value }, set: { position.value = $0 }), moved: { offset in
+                actions.scrolled(HomeLayout.isScrolled(contentOffsetY: offset))
+                let out = HomeLayout.isSoft(offset: offset)
+                if soft.value != out { soft.value = out }
+            })) { frame in
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                    if let session { RoomOpenFailure(session: session) }
                     if let notice = VodDetailRules.originNotice(data) {
                         FlayerInlineNotice(text: notice, actions: [FlayerNoticeAction(title: FL("重新搜索"), action: actions.searchAgain),
                                                                   FlayerNoticeAction(title: FL("管理源"), action: actions.manageSources)])
+                            .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
                     }
-                    VodDetailCard(data: data, poster: poster, compact: compact, scrollSpace: Self.scrollSpace, expanded: overviewExpanded.value,
+                    Spacer(minLength: 0)
+                    VodDetailCard(data: data, wordsWidth: poster == nil ? nil : VodDetailRules.wordsWidth(beside: frame), scrollSpace: Self.scrollSpace,
+                                  expanded: overviewExpanded.value,
                                   toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { overviewExpanded.value.toggle() } },
                                   actions: actions, followPreferences: followPreferences, preferencesOpen: $preferencesOpen.value)
-                    sections(compact: compact)
-                        .frame(maxWidth: FlayerMetrics.detailContentMaxWidth, alignment: .leading)
                 }
-                .padding(.horizontal, FlayerMetrics.homeMargin)
-                .padding(.top, FlayerSpace.xs)
-                .padding(.bottom, FlayerMetrics.homeBottomInset)
-                .frame(maxWidth: .infinity, minHeight: max(proxy.size.height - FlayerMetrics.homeTopRowHeight, 0), alignment: .topLeading)
+                .frame(minHeight: VodDetailRules.headHeight(frame), alignment: .bottomLeading)
+                sections(compact: VodDetailRules.isCompact(innerWidth: frame.innerWidth))
+                    .frame(maxWidth: FlayerMetrics.detailContentMaxWidth, alignment: .leading)
+                    .padding(.top, RoomMetrics.heroShelfGap)
             }
-            // The scroll view starts under the top row, so nothing that has scrolled above it shows through the row's scrim.
-            .coordinateSpace(.named(Self.scrollSpace))
-            .padding(.top, FlayerMetrics.homeTopRowHeight)
-            .clipped()
+            .padding(.bottom, FlayerMetrics.homeBottomInset)
         }
+        .coordinateSpace(.named(Self.scrollSpace))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The same as the page itself asks for, or the two would leave the stage with different answers.
+        .onChange(of: soft.value || isSoft, initial: true) { _, out in softened(out) }
+    }
+
+    /// The title's poster. While it is on its way the ground stays as it is (nil); a title without one stands on the bare ground.
+    private var subject: RoomSubject? {
+        if let poster { return RoomSubject(id: data.title.titleKey, source: .pictures(still: nil, poster: poster)) }
+        return awaitsPoster ? nil : .empty
     }
 
     private var tab: VodDetailTab { VodDetailTabRules.effectiveTab(chosenTab.value ?? initialTab ?? .lines, data) }
@@ -524,23 +652,25 @@ struct VodDetailBody: View {
     }
 
     private var linesAndEpisodes: some View {
-        VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
+        let series = VodDetailRules.showsEpisodes(data)
+        return VStack(alignment: .leading, spacing: series ? FlayerMetrics.detailSectionGap : FlayerSpace.sm) {
+            if series {
+                VodEpisodesSection(data: data, page: pageBinding, actions: actions, headingStyle: .roomShelf, style: .room)
+                    .flayerLayoutProbe("vod.detail.episodes")
+            }
+            lines.flayerLayoutProbe("vod.detail.lines")
             if let reasons {
-                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                    lines
-                    VodLineReasonsSection(model: reasons, expanded: showReasons.value ?? reasonsExpanded) {
-                        showReasons.value = !(showReasons.value ?? reasonsExpanded)
-                    }
-                }
-            } else { lines }
-            if VodDetailRules.showsEpisodes(data) {
-                VodEpisodesSection(data: data, page: pageBinding, actions: actions)
+                VodLineReasonsSection(model: reasons, expanded: showReasons.value ?? reasonsExpanded, toggle: {
+                    showReasons.value = !(showReasons.value ?? reasonsExpanded)
+                }, style: .room)
+                .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
+                .flayerLayoutProbe("vod.detail.reasons")
             }
         }
     }
 
     private var lines: some View {
-        VodLinesSection(data: data, expanded: allLines.value || linesExpanded, toggle: { allLines.value.toggle() }, actions: actions)
+        VodLinesSection(data: data, expanded: allLines.value || linesExpanded, toggle: { allLines.value.toggle() }, actions: actions, headingStyle: .roomShelf, style: .room)
     }
 
     private var pageBinding: Binding<Int> {
@@ -550,14 +680,14 @@ struct VodDetailBody: View {
     }
 }
 
-// MARK: - The card
+// MARK: - The head of the page
 
-/// The dark card (UI spec 1.3): poster, eyebrow, title, overview, buttons and the line that says which line plays. The poster, blurred,
-/// is its ground (the panel colour alone while there is no poster).
+/// The words over the title's own poster: what it is, the plot, which line plays, the state of the follow, how far it was watched, and
+/// the buttons.
 struct VodDetailCard: View {
     let data: VodDetailData
-    var poster: NSImage?
-    let compact: Bool
+    /// What the poster of the ground leaves for the plot; nil where nothing stands beside it.
+    var wordsWidth: CGFloat? = nil
     let scrollSpace: String
     let expanded: Bool
     let toggleExpanded: () -> Void
@@ -567,125 +697,87 @@ struct VodDetailCard: View {
     var preferencesOpen: Binding<Bool> = .constant(false)
 
     @FocusState private var focus: Focus?
-    @Environment(\.flayerReduceMotion) private var reduceMotion
     private enum Focus { case primary }
 
     var body: some View {
-        let title = data.title
-        let width = compact ? FlayerMetrics.posterWidth : FlayerMetrics.vodDetailPosterWidth
-        let face = HomePosterFace(image: poster, width: width, progress: nil, finished: false, shadow: .heroPoster).accessibilityHidden(true)
-        Group {
-            if compact {
-                VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-                    face
-                    texts(title)
-                }
-            } else {
-                HStack(alignment: .center, spacing: FlayerMetrics.detailCardGap) {
-                    face
-                    texts(title)
-                }
-            }
+        let progress = VodDetailRules.heroProgress(data.watch)
+        RoomHero(title: data.title.title, meta: VodDetailRules.eyebrow(data.title), progress: progress?.fraction, remaining: progress?.remaining,
+                 isLarge: true, detail: hasDetail ? AnyView(detail) : nil) {
+            // The buttons too end before the poster: what does not fit goes into a second row.
+            FlayerFlowLayout(spacing: RoomMetrics.heroActionGap) { buttonRow }.frame(maxWidth: wordsWidth, alignment: .leading)
         }
-        .padding(FlayerSpace.xl)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VodDetailGround(poster: poster))
-        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.hero, style: .continuous))
-        .overlay(alignment: .topTrailing) {
-            if let inCinema = data.inCinema {
-                CinemaAddButton(isInCinema: inCinema, isBusy: data.cinemaIsBusy, action: actions.toggleCinema).padding(FlayerSpace.md)
-            }
-        }
-        .flayerFamilyRoot(.onVideo)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(VodDetailRules.cardLabel(title))
+            .accessibilityLabel(VodDetailRules.cardLabel(data.title))
     }
 
-    private func texts(_ title: VodTitle) -> some View {
+    private var followLine: Bool { data.follow.flatMap { VodFollowRules.statusLine($0) } != nil }
+    private var usingText: String? { VodDetailRules.usingText(VodDetailRules.usingLine(data)) }
+    private var hasDetail: Bool {
+        VodDetailRules.overview(data.title) != nil || VodDetailRules.showsOverviewSkeleton(data) || usingText != nil || followLine
+    }
+
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.md) {
+            if let text = VodDetailRules.overview(data.title) {
+                TitleDetailOverview(text: text, expanded: expanded, toggle: toggleExpanded)
+            } else if VodDetailRules.showsOverviewSkeleton(data) {
+                VodOverviewSkeleton()
+            }
+            if usingText != nil || followLine {
+                VStack(alignment: .leading, spacing: FlayerSpace.gap) {
+                    VodUsingLineView(using: VodDetailRules.usingLine(data))
+                    if let follow = data.follow { VodFollowStatusLine(model: follow) }
+                }
+            }
+        }
+        .frame(maxWidth: wordsWidth, alignment: .leading)
+        .flayerLayoutProbe("vod.detail.words")
+        .padding(.top, RoomMetrics.heroOverviewTop)
+    }
+
+    @ViewBuilder private var buttonRow: some View {
         let buttons = VodDetailRules.buttons(data)
-        let using = VodDetailRules.usingLine(data)
-        let eyebrow = VodDetailRules.eyebrow(title)
-        return VStack(alignment: .leading, spacing: 0) {
-            if !eyebrow.isEmpty {
-                Text(eyebrow).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
-            }
-            Text(title.title).flayerFont(.heroTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2).truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true).help(title.title)
-                .padding(.top, eyebrow.isEmpty ? 0 : FlayerSpace.gap)
-            overview(title).padding(.top, FlayerSpace.md)
-            buttonRow(buttons)
-                .padding(.top, FlayerSpace.pill)
-                .onGeometryChange(for: Bool.self, of: { VodDetailRules.showsStickyPlay(buttonsBottom: $0.frame(in: .named(scrollSpace)).maxY + FlayerMetrics.homeTopRowHeight) },
-                                  action: { actions.sticky($0) })
-            if let follow = data.follow {
-                VodFollowStatusLine(model: follow).padding(.top, VodDetailRules.followStatusGap)
-            }
-            VodUsingLineView(using: using).padding(.top, VodDetailRules.usingLineTopGap(after: data.follow))
-            if VodDetailRules.canFallbackPlay(data) {
-                HStack(spacing: FlayerSpace.sm) {
-                    FlayerCapsuleButton(title: FL("仍尝试播放"), symbol: "play.fill", style: .onImageSecondary, isEnabled: true) {
-                        actions.forcePlay(buttons.primary)
-                    }
-                    FlayerCapsuleButton(title: FL("重新测速"), symbol: "arrow.clockwise", style: .onImageSecondary, isEnabled: true) {
-                        actions.reprobe()
-                    }
-                }
-                .padding(.top, FlayerSpace.sm)
-            }
+        FlayerPillButton(title: buttons.primary.title, symbol: "play.fill", style: .prominent, size: .hero, isEnabled: buttons.isEnabled) {
+            actions.play(buttons.primary)
         }
-        .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
-        .padding(.trailing, data.inCinema == nil ? 0 : FlayerMetrics.vodCardCornerReserve)
-    }
-
-    @ViewBuilder private func overview(_ title: VodTitle) -> some View {
-        if let text = VodDetailRules.overview(title) {
-            TitleDetailOverview(text: text, expanded: expanded, toggle: toggleExpanded)
-        } else if VodDetailRules.showsOverviewSkeleton(data) {
-            VodOverviewSkeleton()
+        .focused($focus, equals: .primary)
+        .task(id: buttons.isEnabled) { if buttons.isEnabled { focus = .primary } }
+        .flayerLayoutProbe("vod.detail.play")
+        .onGeometryChange(for: Bool.self, of: { VodDetailRules.showsStickyPlay(buttonsBottom: $0.frame(in: .named(scrollSpace)).maxY) },
+                          action: { actions.sticky($0) })
+        if let secondary = buttons.secondary {
+            FlayerPillButton(title: secondary.title, size: .hero, isEnabled: buttons.isEnabled) { actions.play(secondary) }
         }
-    }
-
-    private func buttonRow(_ buttons: VodButtons) -> some View {
-        DriveHeroButtons {
-            FlayerCapsuleButton(title: buttons.primary.title, symbol: "play.fill", style: .onImagePrimary, isEnabled: buttons.isEnabled) {
-                actions.play(buttons.primary)
-            }
-            .focused($focus, equals: .primary)
-            .task(id: buttons.isEnabled) { if buttons.isEnabled { focus = .primary } }
-        } second: {
-            if let secondary = buttons.secondary {
-                FlayerCapsuleButton(title: secondary.title, style: .onImageSecondary, isEnabled: buttons.isEnabled) { actions.play(secondary) }
-            }
-        } third: {
-            if let follow = data.follow {
-                VodFollowButton(model: follow, actions: actions, preferences: followPreferences, preferencesOpen: preferencesOpen)
-            }
+        if VodDetailRules.canFallbackPlay(data) {
+            FlayerPillButton(title: FL("仍尝试播放"), symbol: "play.fill", size: .hero) { actions.forcePlay(buttons.primary) }
+                .flayerLayoutProbe("vod.detail.force")
+            FlayerPillButton(title: FL("重新测速"), symbol: "arrow.clockwise", size: .hero) { actions.reprobe() }
+                .flayerLayoutProbe("vod.detail.reprobe")
+        }
+        if let follow = data.follow {
+            VodFollowButton(model: follow, actions: actions, preferences: followPreferences, preferencesOpen: preferencesOpen)
+                .flayerLayoutProbe("vod.detail.follow")
+        }
+        if let inCinema = data.inCinema {
+            FlayerIconButton(symbol: inCinema ? "checkmark" : "plus", label: CinemaMenuItems.title(isInCinema: inCinema), size: RoomMetrics.heroButton,
+                             isOn: inCinema, isEnabled: !data.cinemaIsBusy, action: actions.toggleCinema)
+                .accessibilityValue(inCinema ? FL("已在影院") : "")
+                .help(CinemaAddRules.help(isInCinema: inCinema))
+                .flayerLayoutProbe("vod.detail.cinema")
         }
     }
 }
 
-/// The card's ground: the poster, scaled up and blurred, under the panel fill; the solid panel while there is no poster (and under Reduce
-/// Transparency).
+/// A small, already graded poster under the home hero scrim, or a solid ground for Reduce Transparency.
 struct VodDetailGround: View {
-    var poster: NSImage?
+    var backdrop: NSImage?
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                FlayerPalette.OnVideo.solidPanel
-                if let poster, !reduceTransparency {
-                    Image(nsImage: poster).resizable().aspectRatio(contentMode: .fill)
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .scaleEffect(FlayerMetrics.vodDetailBackdropScale)
-                        .blur(radius: FlayerMetrics.vodDetailBackdropBlur)
-                        .clipped()
-                    FlayerPalette.OnVideo.panelFill
-                }
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+        if let backdrop, !reduceTransparency {
+            HomeHeroGround(art: HomeArt(backdrop: backdrop), stripShown: true)
+        } else {
+            FlayerPalette.OnVideo.solidPanel
         }
-        .clipped()
     }
 }
 
@@ -705,9 +797,9 @@ struct VodUsingLineView: View {
                     EmptyView()
                 }
                 if using == .unavailable {
-                    Text(text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
+                    Text(text).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text(text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail).flayerFullText(text)
+                    Text(text).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail).flayerFullText(text)
                 }
             }
             .accessibilityElement(children: .combine)
@@ -722,7 +814,7 @@ struct VodOverviewSkeleton: View {
             bar(1)
             bar(0.6)
         }
-        .frame(maxWidth: FlayerMetrics.detailOverviewMaxWidth, alignment: .leading)
+        .frame(maxWidth: RoomMetrics.overviewWidth, alignment: .leading)
         .accessibilityHidden(true)
     }
 
@@ -736,16 +828,21 @@ struct VodOverviewSkeleton: View {
 
 // MARK: - Sections
 
+/// The title page lays its parts on the window's ground; the panel over the video has plates of its own.
+enum VodSectionStyle { case panel, room }
+
 /// A section's title with its small summary beside it.
 struct VodSectionHeading: View {
     let title: String
     var caption: String?
+    var titleStyle: FlayerTextStyle = .sectionTitle
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerMetrics.sectionHeaderGap) {
-            Text(title).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1)
+            Text(title).flayerFont(titleStyle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1)
             if let caption {
-                Text(caption).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail).help(caption)
+                Text(caption).flayerFont(titleStyle == .roomShelf ? .roomCaption : .cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    .lineLimit(1).truncationMode(.tail).help(caption)
             }
         }
         .accessibilityElement(children: .combine)
@@ -759,22 +856,25 @@ struct VodLinesSection: View {
     let expanded: Bool
     let toggle: () -> Void
     var actions: VodDetailActions
+    var headingStyle: FlayerTextStyle = .sectionTitle
+    var style = VodSectionStyle.panel
 
     @FocusState private var focusedRow: String?
 
-    /// The rows the up and down arrows move among, top to bottom: 自动, the lines, and the row that opens or closes the long list.
-    private func focusOrder(_ section: VodLineSection) -> [(id: String, enabled: Bool)] {
+    /// The rows the up and down arrows move among, top to bottom: 自动, the lines, the expand/collapse row, and find-more-sources.
+    static func focusOrder(_ section: VodLineSection, data: VodDetailData) -> [(id: String, enabled: Bool)] {
         var order: [(id: String, enabled: Bool)] = [(Self.autoRowID, true)]
         for group in section.groups { for row in group.rows { order.append((row.id, row.isEnabled)) } }
         if section.hiddenCount > 0 || section.canCollapse { order.append((Self.toggleRowID, true)) }
+        if VodDetailRules.canFindMoreSources(data) { order.append((Self.findMoreRowID, !data.isFindingMoreSources)) }
         return order
     }
 
-    private static let autoRowID = "auto", toggleRowID = "toggle"
+    static let autoRowID = "auto", toggleRowID = "toggle", findMoreRowID = "findMore"
 
     private func move(_ press: KeyPress, in section: VodLineSection) -> KeyPress.Result {
         guard press.modifiers.isEmpty, let arrow = VodFocusMove.arrow(of: press.key) else { return .ignored }
-        let order = focusOrder(section)
+        let order = Self.focusOrder(section, data: data)
         guard let current = focusedRow, let index = order.firstIndex(where: { $0.id == current }) else { return .ignored }
         guard let next = VodFocusMove.target(from: index, arrow: arrow, count: order.count, columns: 1, isEnabled: { order[$0].enabled }) else { return .handled }
         focusedRow = order[next].id
@@ -784,8 +884,13 @@ struct VodLinesSection: View {
     var body: some View {
         if let section = VodDetailRules.lineSection(data, expanded: expanded) {
             VStack(alignment: .leading, spacing: 0) {
-                VodSectionHeading(title: FL("线路", context: "section")).padding(.bottom, FlayerSpace.xs)
-                if section.showsNoOtherSource {
+                VodSectionHeading(title: FL("线路", context: "section"), titleStyle: headingStyle)
+                    .flayerLayoutProbe("vod.heading.lines")
+                    // On the page the band behind 自动 starts at the top of its row, so the title needs more air than a plain row leaves.
+                    .padding(.bottom, style == .room ? FlayerSpace.control : FlayerSpace.xs)
+                if style == .room {
+                    VodRoomLines(data: data, section: section, toggle: toggle, actions: actions)
+                } else if section.showsNoOtherSource {
                     FlayerRow(title: FL("没有其他源有这部片"), symbol: "exclamationmark.triangle") {}.disabled(true)
                 } else {
                     autoRow(section.auto)
@@ -807,6 +912,7 @@ struct VodLinesSection: View {
                         ) {
                             if data.isFindingMoreSources { ProgressView().controlSize(.small).accessibilityHidden(true) }
                         }
+                        .focused($focusedRow, equals: Self.findMoreRowID)
                         .disabled(data.isFindingMoreSources)
                     }
                 }
@@ -837,16 +943,47 @@ struct VodLinesSection: View {
                 RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill)
                     .frame(height: FlayerMetrics.rowHeightTwoLines).accessibilityHidden(true)
             case .failed(let reason)?:
-                FlayerRow(title: FL("打不开"), subtitle: reason, symbol: "exclamationmark.triangle") {}.disabled(true).help(reason)
+                VodUnavailableLineRow(title: FL("打不开"), reason: reason, symbol: "exclamationmark.triangle", spokenValue: reason)
+                    .help(reason)
             case nil:
                 EmptyView()
             }
         }
     }
 
-    /// The source's name, and beside it the health mark of the source while 源健康度 is on and the source has a record.
     @ViewBuilder private func groupHeader(_ group: VodLineGroup) -> some View {
-        let name = Text(group.sourceName).flayerFont(.groupLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
+        VodLineGroupHeader(group: group, data: data)
+    }
+
+    @ViewBuilder private func lineRow(_ row: VodLineRowModel) -> some View {
+        if row.isEnabled {
+            FlayerRow(title: row.title, subtitle: row.subtitle, symbol: "network", isSelected: row.isSelected, showsCheckmark: true, action: { actions.selectLine(row.selection) }) {
+                if row.state == .probing { ProgressView().controlSize(.small).accessibilityHidden(true) }
+            }
+            .secondarySubtitle()
+            .attributedSubtitle(row.warnings.isEmpty ? nil : VodDetailRules.attributedStatus(row.subtitle, warnings: row.warnings))
+            .focused($focusedRow, equals: row.id)
+            .frame(minHeight: FlayerMetrics.rowHeightTwoLines)
+            .help(row.help)
+            .accessibilityLabel(row.title)
+            .accessibilityValue(row.spokenValue)
+            .flayerLayoutProbe("vod.line.row.\(row.id)")
+        } else {
+            VodUnavailableLineRow(row: row)
+                .help(row.help)
+                .flayerLayoutProbe("vod.line.row.\(row.id)")
+        }
+    }
+}
+
+/// The source's name, and beside it the health mark of the source while 源健康度 is on and the source has a record.
+private struct VodLineGroupHeader: View {
+    let group: VodLineGroup
+    let data: VodDetailData
+    var style = FlayerTextStyle.groupLabel
+
+    var body: some View {
+        let name = Text(group.sourceName).flayerFont(style).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
         if let id = group.sourceID, let model = VodSourceHealthModel.make(data.sourceHealth[id], probing: data.probingSourceIDs.contains(id)) {
             HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
                 name.flayerFullText(group.sourceName)
@@ -857,19 +994,226 @@ struct VodLinesSection: View {
             name
         }
     }
+}
 
-    private func lineRow(_ row: VodLineRowModel) -> some View {
-        FlayerRow(title: row.title, subtitle: row.subtitle, symbol: "network", isSelected: row.isSelected, showsCheckmark: true, action: { actions.selectLine(row.selection) }) {
-            if row.state == .probing { ProgressView().controlSize(.small).accessibilityHidden(true) }
+// MARK: - The lines on the title page
+
+/// The lines as rows of text over one band of light, which lies on the choice (自动 or a line). A small play mark stands before the line
+/// that plays.
+private struct VodRoomLines: View {
+    let data: VodDetailData
+    let section: VodLineSection
+    let toggle: () -> Void
+    let actions: VodDetailActions
+
+    private var selection: String? {
+        section.auto.isSelected ? VodLinesSection.autoRowID : section.groups.flatMap(\.rows).first(where: \.isSelected)?.id
+    }
+
+    var body: some View {
+        if section.showsNoOtherSource {
+            Text(FL("没有其他源有这部片")).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            let facts = Dictionary(uniqueKeysWithValues: section.groups.flatMap(\.rows).map { ($0.id, VodDetailRules.lineFacts($0, result: data.probes[$0.selection])) })
+            let columns = VodRoomLineRow.Columns(quality: facts.values.contains { $0.quality != nil }, speed: facts.values.contains { $0.speed != nil })
+            RoomBeamList(selection: selection) {
+                VodRoomLineRow(title: FL("自动"), status: section.auto.subtitle ?? "", spokenValue: section.auto.spokenValue) { actions.selectLine(nil) }
+                    .roomBeamRow(VodLinesSection.autoRowID) { actions.selectLine(nil) }
+                    .flayerLayoutProbe("vod.line.row.auto")
+                ForEach(section.groups) { group in
+                    VodLineGroupHeader(group: group, data: data, style: .roomCaption)
+                        .padding(.leading, RoomMetrics.beamLead).padding(.top, FlayerSpace.md).padding(.bottom, FlayerSpace.xxs)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(group.rows) { row in line(row, facts: facts[row.id], columns: columns) }
+                    placeholder(group.placeholder)
+                }
+                if section.hiddenCount > 0 {
+                    command(VodDetailRules.showAllText(count: section.totalCount), symbol: "chevron.down", id: VodLinesSection.toggleRowID, perform: toggle)
+                } else if section.canCollapse {
+                    command(FL("收起"), symbol: "chevron.up", id: VodLinesSection.toggleRowID, perform: toggle)
+                }
+                if VodDetailRules.canFindMoreSources(data) { findMore }
+            }
+            .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
+            .padding(.leading, -RoomMetrics.beamLead)
         }
-        .secondarySubtitle()
-        .attributedSubtitle(row.warnings.isEmpty ? nil : VodDetailRules.attributedStatus(row.subtitle, warnings: row.warnings))
-        .focused($focusedRow, equals: row.id)
-        .frame(minHeight: FlayerMetrics.rowHeightTwoLines)
-        .disabled(!row.isEnabled)
-        .help(row.help)
-        .accessibilityLabel(row.title)
-        .accessibilityValue(row.spokenValue)
+    }
+
+    @ViewBuilder private func line(_ row: VodLineRowModel, facts: VodLineFacts?, columns: VodRoomLineRow.Columns) -> some View {
+        let action = { actions.selectLine(row.selection) }
+        if row.isEnabled {
+            VodRoomLineRow(title: row.title, facts: facts ?? VodLineFacts(), columns: columns, status: row.subtitle, warnings: row.warnings,
+                           isCurrent: data.chosen == row.selection, isBusy: row.state == .probing, tip: row.help, spokenValue: row.spokenValue, id: row.id, action: action)
+                .roomBeamRow(row.id, perform: action)
+                .flayerLayoutProbe("vod.line.row.\(row.id)")
+        } else {
+            let failed = VodUnavailableLineRow(row: row)
+            VodRoomLineRow(title: row.title, status: failed.reason, tip: row.help, spokenValue: failed.spokenValue, id: row.id, action: nil)
+                .roomBeamRow(row.id)
+                .environment(\.flayerHoverOverride, false)
+                .flayerLayoutProbe("vod.line.row.\(row.id)")
+        }
+    }
+
+    @ViewBuilder private func placeholder(_ placeholder: VodLinePlaceholder?) -> some View {
+        switch placeholder {
+        case .loading?:
+            Capsule().fill(FlayerPalette.quietFill).frame(width: RoomMetrics.lineTitleWidth, height: RoomMetrics.episodeSkeleton.height)
+                .padding(.leading, RoomMetrics.beamLead + RoomMetrics.lineGlyphWidth).frame(height: RoomMetrics.lineHeight).accessibilityHidden(true)
+        case .failed(let reason)?:
+            VodRoomLineRow(title: FL("打不开"), status: reason, tip: reason, spokenValue: reason, action: nil)
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func command(_ title: String, symbol: String, id: String, perform: @escaping () -> Void) -> some View {
+        RoomLine(title: title, symbol: symbol, action: perform).roomBeamRow(id, perform: perform)
+    }
+
+    private var findMore: some View {
+        let busy = data.isFindingMoreSources
+        return RoomLine(title: busy ? FL("正在其他源中查找…") : FL("从其他 \(data.otherEnabledSourceCount) 个源查找线路"), symbol: "magnifyingglass", action: actions.findMoreSources)
+            .overlay(alignment: .trailing) { if busy { VodBusySpinner().padding(.trailing, FlayerSpace.md) } }
+            .disabled(busy)
+            .roomBeamRow(VodLinesSection.findMoreRowID, perform: busy ? nil : actions.findMoreSources)
+    }
+}
+
+/// One line: its name, then quality, speed and the rest in columns, words that warn in their own colour. Where the columns do not fit the
+/// whole status goes under the name. Without an action the line cannot be chosen, and says why.
+struct VodRoomLineRow: View {
+    /// Which columns the rows of the list have, so that they line up.
+    struct Columns: Equatable { var quality = false, speed = false }
+
+    let title: String
+    var facts: VodLineFacts?
+    var columns = Columns()
+    var status: String
+    var warnings: [String] = []
+    var isCurrent = false
+    var isBusy = false
+    var tip = ""
+    var spokenValue: String
+    /// Names the parts of the row for `flayerLayoutProbe`.
+    var id = VodLinesSection.autoRowID
+    let action: (() -> Void)?
+
+    @Environment(\.flayerTextScale) private var textScale
+
+    var body: some View {
+        if let action {
+            Button(action: action) { label }
+                .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+                .help(help)
+                .accessibilityLabel(title)
+                .accessibilityValue(spokenValue)
+        } else {
+            label.help(help).accessibilityRepresentation {
+                Button(title, action: {}).disabled(true).accessibilityLabel(title).accessibilityValue(spokenValue)
+            }
+        }
+    }
+
+    private var help: String { [title, tip.isEmpty ? status : tip].filter { !$0.isEmpty }.joined(separator: "\n") }
+
+    private var label: some View {
+        HStack(spacing: 0) {
+            Image(systemName: action == nil ? "exclamationmark.triangle" : "play.fill").flayerFont(size: RoomMetrics.linePlayGlyph, weight: .medium)
+                .foregroundStyle(action == nil ? FlayerPalette.textTertiary : FlayerPalette.textPrimary)
+                .opacity(isCurrent || action == nil ? 1 : 0)
+                .frame(width: RoomMetrics.lineGlyphWidth, alignment: .leading)
+                .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                inColumns
+                stacked
+            }
+            Spacer(minLength: FlayerSpace.sm)
+            if isBusy { VodBusySpinner() }
+        }
+        .padding(.leading, RoomMetrics.beamLead)
+        .padding(.trailing, FlayerSpace.md)
+        .padding(.vertical, FlayerSpace.xs)
+        .frame(maxWidth: .infinity, minHeight: RoomMetrics.lineHeight, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var name: some View {
+        Text(title).flayerFont(.roomLine).foregroundStyle(action == nil ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
+    }
+
+    private func fact(_ text: String) -> some View {
+        Text(VodDetailRules.attributedStatus(text, warnings: warnings)).flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
+    }
+
+    private var inColumns: some View {
+        let scale = max(textScale, 1)
+        return HStack(alignment: .firstTextBaseline, spacing: 0) {
+            name.lineLimit(1).truncationMode(.middle).padding(.trailing, FlayerSpace.sm).frame(width: RoomMetrics.lineTitleWidth * scale, alignment: .leading)
+            if let facts, facts.isMeasured {
+                if columns.quality { fact(facts.quality ?? "").lineLimit(1).flayerLayoutProbe("vod.line.quality.\(id)").frame(width: RoomMetrics.vodLineQualityWidth * scale, alignment: .leading) }
+                if columns.speed { fact(facts.speed ?? "").lineLimit(1).flayerLayoutProbe("vod.line.speed.\(id)").frame(width: RoomMetrics.vodLineSpeedWidth * scale, alignment: .leading) }
+                fact(facts.rest).lineLimit(1).fixedSize().flayerLayoutProbe("vod.line.status.\(id)")
+            } else {
+                fact(status).lineLimit(1).fixedSize().flayerLayoutProbe("vod.line.status.\(id)")
+            }
+        }
+    }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+            name.lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            if !status.isEmpty { fact(status).fixedSize(horizontal: false, vertical: true).flayerLayoutProbe("vod.line.status.\(id)") }
+        }
+    }
+}
+
+/// No visible button or keyboard target. The accessibility representation is explicitly disabled,
+/// without letting the system's disabled button style wash out the explanation.
+struct VodUnavailableLineRow: View {
+    let title: String
+    let reason: String
+    let symbol: String
+    let spokenValue: String
+    var isSelected = false
+
+    var body: some View {
+        HStack(spacing: FlayerSpace.control) {
+            Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
+                .foregroundStyle(FlayerPalette.textTertiary)
+                .frame(width: FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph)
+            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                Text(title).flayerFont(.rowLabel, emphasized: isSelected).foregroundStyle(FlayerPalette.textTertiary)
+                    .lineLimit(1).truncationMode(.middle)
+                Text(reason).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .flayerLayoutProbe("vod.unavailable.reason.\(reason)")
+            }
+            Spacer(minLength: FlayerSpace.xs)
+            if isSelected {
+                Image(systemName: "checkmark").flayerFont(size: FlayerMetrics.rowCheckmarkSize, weight: .bold)
+                    .foregroundStyle(FlayerPalette.textSecondary)
+            }
+        }
+        .padding(.horizontal, FlayerSpace.control)
+        .padding(.vertical, FlayerSpace.xxs)
+        .frame(maxWidth: .infinity, minHeight: FlayerMetrics.rowHeightTwoLines, alignment: .leading)
+        .background {
+            if isSelected { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.selectedFill) }
+        }
+        .accessibilityRepresentation {
+            Button(title, action: {}).disabled(true)
+                .accessibilityLabel(title).accessibilityValue(spokenValue)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+        }
+    }
+}
+
+extension VodUnavailableLineRow {
+    init(row: VodLineRowModel) {
+        let hasCause = !row.help.isEmpty && row.help != row.subtitle
+        let reason = hasCause ? row.subtitle + " · " + row.help : row.subtitle
+        self.init(title: row.title, reason: reason, symbol: "network", spokenValue: hasCause ? reason : row.spokenValue, isSelected: row.isSelected)
     }
 }
 
@@ -878,18 +1222,28 @@ struct VodEpisodesSection: View {
     let data: VodDetailData
     @Binding var page: Int
     var actions: VodDetailActions
+    var headingStyle: FlayerTextStyle = .sectionTitle
+    var style = VodSectionStyle.panel
 
     @FocusState private var focusedEpisode: Int?
     @StateObject private var gridWidth = FlayerLocal<CGFloat>(0)
     /// The episodes of the page shown, for the arrow keys.
     @StateObject private var shown = FlayerLocal<[VodEpisodeModel]>([])
+    @Environment(\.roomFrame) private var roomFrame
+    @Environment(\.flayerTextScale) private var textScale
+
+    /// The cells of the title page's field, for the episodes given.
+    private func field(_ episodes: [VodEpisodeModel]) -> VodEpisodeField {
+        let column = min(roomFrame?.innerWidth ?? RoomMetrics.textColumn, RoomMetrics.textColumn)
+        return .fit(episodes.map(\.text), available: column + RoomMetrics.beamLead, textScale: textScale)
+    }
 
     private func move(_ press: KeyPress) -> KeyPress.Result {
         guard press.modifiers.isEmpty, let arrow = VodFocusMove.arrow(of: press.key) else { return .ignored }
         let episodes = shown.value
         guard let current = focusedEpisode, let index = episodes.firstIndex(where: { $0.number == current }) else { return .ignored }
-        // Named episodes flow like text: any arrow steps through them one by one.
-        let columns = episodes.contains(where: \.isNamed) ? 1
+        // Named episodes of the panel flow like text: any arrow steps through them one by one.
+        let columns = style == .room ? field(episodes).columns : episodes.contains(where: \.isNamed) ? 1
             : VodFocusMove.columns(width: gridWidth.value, minimum: FlayerMetrics.vodEpisodeButtonMinWidth, spacing: FlayerSpace.sm)
         guard let next = VodFocusMove.target(from: index, arrow: arrow, count: episodes.count, columns: columns,
                                              isEnabled: { episodes[$0].isEnabled }) else { return .handled }
@@ -902,9 +1256,15 @@ struct VodEpisodesSection: View {
         let skeleton = VodDetailRules.showsEpisodeSkeleton(data)
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
             HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.md) {
-                VodSectionHeading(title: FL("选集"), caption: skeleton ? nil : VodDetailRules.episodeSummary(data))
+                VodSectionHeading(title: FL("选集"), caption: skeleton ? nil : VodDetailRules.episodeSummary(data), titleStyle: headingStyle)
+                    .flayerLayoutProbe("vod.heading.episodes")
                 Spacer(minLength: FlayerSpace.md)
-                if !skeleton, VodEpisodePaging.isPaged(total: total) { pager(total: total) }
+                if style == .panel, !skeleton, VodEpisodePaging.isPaged(total: total) { pager(total: total) }
+            }
+            if style == .room, !skeleton, VodEpisodePaging.isPaged(total: total) {
+                pages(total: total)
+                    .frame(maxWidth: RoomMetrics.textColumn, alignment: .leading)
+                    .flayerLayoutProbe("vod.detail.episodePages")
             }
             if skeleton {
                 skeletonGrid
@@ -919,6 +1279,22 @@ struct VodEpisodesSection: View {
         .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { move($0) }
     }
 
+    static func pageWords(total: Int) -> [RoomWord<Int>] {
+        (0..<VodEpisodePaging.pageCount(total: total)).map { RoomWord(id: $0, title: VodEpisodePaging.title(page: $0, total: total)) }
+    }
+
+    /// The pages as words while they fit in one line. A series of many hundred episodes gets them as a menu, which leads to every page
+    /// at once: a line that scrolls does not show that it goes on to the left.
+    @ViewBuilder private func pages(total: Int) -> some View {
+        let words = Self.pageWords(total: total)
+        let column = min(roomFrame?.innerWidth ?? RoomMetrics.textColumn, RoomMetrics.textColumn)
+        if RoomWords.naturalWidth(words, style: .small, scale: textScale) <= column {
+            RoomWords(items: words, selection: $page, style: .small, label: FL("选集"))
+        } else {
+            VodEpisodePagesMenu(words: words, selection: $page)
+        }
+    }
+
     private func pager(total: Int) -> some View {
         let items = (0..<VodEpisodePaging.pageCount(total: total)).map {
             FlayerSegmentItem(value: $0, title: VodEpisodePaging.title(page: $0, total: total))
@@ -927,7 +1303,17 @@ struct VodEpisodesSection: View {
     }
 
     @ViewBuilder private func grid(_ episodes: [VodEpisodeModel]) -> some View {
-        if episodes.contains(where: \.isNamed) {
+        if style == .room {
+            let field = field(episodes)
+            LazyVGrid(columns: field.gridItems, alignment: .leading, spacing: 0) {
+                ForEach(episodes) { episode in
+                    VodRoomEpisode(model: episode) { actions.playEpisode(episode.number) }
+                        .focused($focusedEpisode, equals: episode.number)
+                        .flayerLayoutProbe("vod.episode.cell.\(episode.number)")
+                }
+            }
+            .padding(.leading, -RoomMetrics.beamLead)
+        } else if episodes.contains(where: \.isNamed) {
             FlayerFlowLayout(spacing: FlayerSpace.sm, lineSpacing: FlayerSpace.sm) {
                 ForEach(episodes) { episode in VodEpisodeButton(model: episode) { actions.playEpisode(episode.number) }.focused($focusedEpisode, equals: episode.number) }
             }
@@ -938,7 +1324,21 @@ struct VodEpisodesSection: View {
         }
     }
 
-    private var skeletonGrid: some View {
+    @ViewBuilder private var skeletonGrid: some View {
+        if style == .room {
+            LazyVGrid(columns: field([]).gridItems, alignment: .leading, spacing: 0) {
+                ForEach(0..<FlayerMetrics.vodSkeletonCount, id: \.self) { _ in
+                    Capsule().fill(FlayerPalette.quietFill).frame(width: RoomMetrics.episodeSkeleton.width, height: RoomMetrics.episodeSkeleton.height)
+                        .frame(height: RoomMetrics.episodeCell.height)
+                }
+            }
+            .accessibilityHidden(true)
+        } else {
+            skeletonPlates
+        }
+    }
+
+    private var skeletonPlates: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: FlayerMetrics.vodEpisodeButtonMinWidth), spacing: FlayerSpace.sm)], alignment: .leading, spacing: FlayerSpace.sm) {
             ForEach(0..<FlayerMetrics.vodSkeletonCount, id: \.self) { _ in
                 RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill)
@@ -946,6 +1346,106 @@ struct VodEpisodesSection: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// The pages of a very long series: the one shown as a word with an arrow, all of them in its menu.
+struct VodEpisodePagesMenu: View {
+    let words: [RoomWord<Int>]
+    @Binding var selection: Int
+
+    /// The page shown; the last one while the series has fewer pages than were asked for.
+    var current: RoomWord<Int>? { words.first { $0.id == selection } ?? words.last }
+
+    var body: some View {
+        Menu {
+            Picker(FL("选集"), selection: $selection) {
+                ForEach(words) { word in Text(verbatim: word.title).tag(word.id) }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: {
+            HStack(spacing: FlayerSpace.gap) {
+                Text(verbatim: current?.title ?? "").flayerFont(.roomButton).monospacedDigit().lineLimit(1)
+                Image(systemName: "chevron.down").flayerFont(size: FlayerMetrics.handoffMenuChevronPointSize, weight: .semibold)
+                    .foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
+            }
+            .foregroundStyle(FlayerPalette.textPrimary)
+            .padding(.vertical, FlayerSpace.xs)
+            .contentShape(Rectangle())
+            .flayerLayoutProbe("vod.detail.episodePagesMenu")
+        }
+        .menuStyle(.button).menuIndicator(.hidden)
+        .buttonStyle(FlayerPressStyle(focusShape: .rounded(RoomMetrics.fieldRadius))).focusEffectDisabled()
+        .fixedSize()
+        .accessibilityLabel(FL("选集"))
+        .accessibilityValue(current?.title ?? "")
+    }
+}
+
+// MARK: - The field of episodes on the title page
+
+/// Cells of one width, as many beside each other as fit. The width is that of a number, or of the longest name: no name is cut. Names
+/// that leave no room for a second column stand one under the other and may wrap. Pure.
+struct VodEpisodeField: Equatable {
+    var cellWidth: CGFloat
+    var columns: Int
+
+    static func fit(_ texts: [String], available: CGFloat, textScale: CGFloat) -> VodEpisodeField {
+        let longest = texts.map { FlayerFit.textWidth($0, font: font(textScale)) }.max() ?? 0
+        let width = max(ceil(longest) + RoomMetrics.beamLead + FlayerSpace.xs, RoomMetrics.episodeCell.width * max(textScale, 1))
+        let columns = Int((available / width).rounded(.down))
+        return columns < 2 ? VodEpisodeField(cellWidth: available, columns: 1) : VodEpisodeField(cellWidth: width, columns: columns)
+    }
+
+    /// The cells draw digits of one width: a 1 takes more room there than in the plain font.
+    static func font(_ textScale: CGFloat) -> NSFont {
+        let plain = FlayerFit.nsFont(.roomButton, scale: textScale)
+        let digits: [NSFontDescriptor.FeatureKey: Int] = [.typeIdentifier: kNumberSpacingType, .selectorIdentifier: kMonospacedNumbersSelector]
+        return NSFont(descriptor: plain.fontDescriptor.addingAttributes([.featureSettings: [digits]]), size: plain.pointSize) ?? plain
+    }
+
+    var gridItems: [GridItem] { Array(repeating: GridItem(.fixed(cellWidth), spacing: 0, alignment: .leading), count: columns) }
+}
+
+/// One episode in the field: a step darker once watched, a thin line under it while it is half watched, a band of light on the one the
+/// first button plays.
+struct VodRoomEpisode: View {
+    let model: VodEpisodeModel
+    let action: () -> Void
+
+    @StateObject private var hovering = FlayerLocal(false)
+    @Environment(\.flayerHoverOverride) private var hoverOverride
+    @Environment(\.flayerTextScale) private var textScale
+
+    /// How bright the band behind the cell is.
+    static func beam(isTarget: Bool, hovering: Bool) -> Double { isTarget ? RoomMetrics.episodeBeam : hovering ? RoomMetrics.episodeHoverBeam : 0 }
+
+    var body: some View {
+        let beam = Self.beam(isTarget: model.isTarget, hovering: (hoverOverride ?? hovering.value) && model.isEnabled)
+        Button(action: action) {
+            Text(model.text).flayerFont(.roomButton).monospacedDigit()
+                .foregroundStyle(model.isWatched ? FlayerPalette.textTertiary : FlayerPalette.textPrimary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, RoomMetrics.beamLead).padding(.trailing, FlayerSpace.xs).padding(.vertical, FlayerSpace.sm)
+                .frame(maxWidth: .infinity, minHeight: RoomMetrics.episodeCell.height * max(textScale, 1), alignment: .leading)
+                .overlay(alignment: .bottomLeading) {
+                    if let progress = model.progress {
+                        RoomProgressLine(fraction: progress, width: RoomMetrics.episodeProgressWidth)
+                            .padding(.leading, RoomMetrics.beamLead).padding(.bottom, RoomMetrics.episodeProgressBottom)
+                    }
+                }
+                .background { if beam > 0 { RoomBeam(strength: beam) } }
+                .opacity(model.isEnabled ? 1 : FlayerMetrics.vodEpisodeDisabledOpacity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FlayerPressStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+        .disabled(!model.isEnabled)
+        .onHover { hovering.value = $0 }
+        .help(model.help)
+        .accessibilityLabel(model.spokenLabel)
+        .accessibilityValue(model.spokenValue)
+        .modifier(OptionalHint(hint: model.spokenHint))
     }
 }
 
@@ -1027,16 +1527,19 @@ private struct VodEpisodeBody<Label: View>: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                // The progress line lies inside the accent outline of the episode the primary button leads to (which is usually the one
-                // in progress): the outline must not paint over it.
                 if let progress = model.progress {
-                    let inset = VodDetailRules.progressInset(isTarget: model.isTarget)
                     GeometryReader { proxy in
-                        Rectangle().fill(FlayerPalette.played).frame(width: max(proxy.size.width - inset * 2, 0) * min(max(progress, 0), 1),
-                                                                    height: FlayerMetrics.vodEpisodeProgressHeight)
-                            .padding(.leading, inset).padding(.bottom, inset)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(FlayerPalette.trackBackground)
+                                .flayerLayoutProbe("vod.episode.track.\(model.number)")
+                            Capsule().fill(FlayerPalette.played)
+                                .frame(width: proxy.size.width * min(max(progress, 0), 1))
+                                .flayerLayoutProbe("vod.episode.played.\(model.number)")
+                        }
                     }
+                    .frame(height: FlayerMetrics.vodEpisodeProgressHeight)
+                    .padding(.horizontal, VodDetailRules.progressInset(isTarget: model.isTarget))
+                    .padding(.bottom, FlayerSpace.gap)
                     .accessibilityHidden(true)
                 }
             }

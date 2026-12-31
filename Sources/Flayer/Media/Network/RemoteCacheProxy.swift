@@ -139,6 +139,9 @@ actor RemoteCacheProxy {
         }
         guard let url else { return nil }
         registrations[url] = entry
+        if descriptor.options.priority == .player && !descriptor.options.cacheOnly {
+            await fetcher.registerReadMeter(entry.id, for: url)
+        }
         if descriptor.isExclusivePlayer {
             // Hold the origin between HTTP reads, including while paused on already-buffered data.
             transport.registerPlayer(entry.id, at: upstream, exclusive: true)

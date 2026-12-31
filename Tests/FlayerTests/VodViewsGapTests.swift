@@ -321,9 +321,9 @@ struct VodFocusTests {
     }
 
     @Test func theProgressLineLiesInsideTheOutlineOfTheTargetEpisode() {
-        #expect(VodDetailRules.progressInset(isTarget: false) == 0)
-        #expect(VodDetailRules.progressInset(isTarget: true) >= FlayerMetrics.selectionOutlineWidth,
-                "the 2 pt accent outline would paint over a line at the very edge")
+        #expect(VodDetailRules.progressInset(isTarget: false) == 10)
+        #expect(VodDetailRules.progressInset(isTarget: true) == 10,
+                "selection changes the outline, not the progress track")
         #expect(FlayerMetrics.vodEpisodeProgressHeight == 2)
     }
 

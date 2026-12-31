@@ -31,7 +31,7 @@ struct ExternalLinkSourcesRows: View {
 
     var body: some View {
         let content = Self.content(for: store.value.rememberedLinkHosts)
-        LabeledContent(FlayerExternalOpenService.Labels.rememberedSources) {
+        FlayerSettingsActionRow(title: FlayerExternalOpenService.Labels.rememberedSources) {
             SettingsButton(FlayerExternalOpenService.Labels.clearRemembered) { store.clearRememberedLinkHosts() }
                 .disabled(!Self.isClearEnabled(for: store.value.rememberedLinkHosts))
         }
@@ -60,7 +60,7 @@ private extension FlayerUpdateLine.Tone {
         switch self {
         case .neutral, .quiet: return AnyShapeStyle(FlayerPalette.textSecondary)
         case .success: return AnyShapeStyle(FlayerPalette.success)
-        case .newer: return AnyShapeStyle(FlayerPalette.accent)
+        case .newer: return AnyShapeStyle(FlayerPalette.mark)
         case .failure: return AnyShapeStyle(FlayerPalette.warning)
         }
     }
@@ -81,7 +81,7 @@ struct FlayerUpdateSettingsRows: View {
     var body: some View {
         let line = model.line
         // One row like its neighbours: what is known leads, the buttons trail.
-        LabeledContent {
+        FlayerSettingsActionRow(title: FlayerUpdateChecker.Labels.check, customLabel: AnyView(status(line))) {
             HStack(spacing: FlayerSpace.sm) {
                 if let release = line?.release {
                     SettingsButton(FlayerUpdateChecker.Labels.releasePage) { model.openReleasePage(release) }
@@ -89,8 +89,6 @@ struct FlayerUpdateSettingsRows: View {
                 SettingsButton(FlayerUpdateChecker.Labels.check) { Task { @MainActor in await model.check() } }
                     .disabled(model.isChecking)
             }
-        } label: {
-            status(line)
         }
         if let line, !line.notes.isEmpty { notes(line.notes) }
         Toggle(FlayerUpdateChecker.Labels.automaticCheck, isOn: $store.value.appUpdateWeeklyCheck)
@@ -140,7 +138,7 @@ struct FlayerUpdateAboutRow: View {
     var body: some View {
         let line = model.line
         VStack(spacing: FlayerSpace.sm) {
-            FlayerPillButton(title: FlayerUpdateChecker.Labels.check, style: .secondary, size: .compact, isEnabled: !model.isChecking) {
+            FlayerPillButton(title: FlayerUpdateChecker.Labels.check, style: .secondary, isEnabled: !model.isChecking) {
                 Task { @MainActor in await model.check() }
             }
             .fixedSize()
@@ -156,7 +154,7 @@ struct FlayerUpdateAboutRow: View {
                 .accessibilityElement(children: .combine)
                 if let release = line.release {
                     // The result and the button on one row when they fit, one under the other otherwise.
-                    let page = FlayerPillButton(title: FlayerUpdateChecker.Labels.releasePage, style: .secondary, size: .compact) { model.openReleasePage(release) }
+                    let page = FlayerPillButton(title: FlayerUpdateChecker.Labels.releasePage, style: .secondary) { model.openReleasePage(release) }
                         .fixedSize()
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: FlayerSpace.sm) { text; page }

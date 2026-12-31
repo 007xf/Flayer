@@ -340,10 +340,10 @@ enum CinemaCatalogBuilder {
         append("continueWatching", FL("继续观看"), live)
         append("myList", FL("我的片单"), titles.filter(\.inMyList))
         append("recentlyAdded", FL("最近添加"), titles)
-        append("movies", FL("电影"), titles.filter { $0.category == .movie })
-        append("series", FL("剧集", context: "series"), titles.filter { $0.category == .series })
+        append("movies", CinemaMediaCategory.movie.shelfTitle, titles.filter { $0.category == .movie })
+        append("series", CinemaMediaCategory.series.shelfTitle, titles.filter { $0.category == .series })
         append("anime", FL("动漫"), titles.filter { $0.category == .anime })
-        append("collections", FL("合集"), titles.filter { $0.category == .collection })
+        append("collections", CinemaMediaCategory.collection.shelfTitle, titles.filter { $0.category == .collection })
         append("creatorPicks", FL("创作者精选"), titles.filter { matches($0, scope: .creatorPicks) })
         append("vodPicks", FL("点播精选"), titles.filter { matches($0, scope: .vodPicks) })
         append("unwatched", FL("未观看"), titles.filter { title in

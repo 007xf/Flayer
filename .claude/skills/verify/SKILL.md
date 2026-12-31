@@ -179,6 +179,36 @@ mpv 日志里有 OpenGL 报错时这一步失败：画到空处的画面也会�
 - 测的是打包的 App 时：窗口位置这类 AppKit 标准偏好按 bundle id 存，隔离目录管不到。`smoke.py` 会在启动前记下
   该 bundle id 下所有 `NSWindow Frame …` 的值，退出后恢复原样。
 
+### 示例窗口（走查界面用）
+
+```sh
+python3 -I .claude/skills/verify/smoke.py --gui --seed pages --page home --hold --work <新目录>
+screencapture -x -o -l"$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["mainWindowNumber"])' <新目录>/state.json)" <截图>.png
+python3 -I .claude/skills/verify/smoke.py --release <新目录>
+```
+
+`--seed pages` 不带片段参数启动：应用自己在测试根里放示例片子（同一段无声片段的副本）、用代码画的海报和剧照，打开影院和影视，
+NAS 是一个本地文件夹。`--page` 取 `home`、`recents`、`cinema`、`vod`、`drives`、`settings`、`detail`（`settings` 截图取
+`settingsWindowNumber`）。这一步通过只说明停在了那一页、库里有条目、没有在播放；样子要看截图。影视页是固定的示例数据，
+只能看，点了不动。启动动画默认跳过，要看就在调用前设 `FLAYER_UI_TEST_LAUNCH=1` 走下面的走查包（`smoke.py` 不继承 `FLAYER_*`）。
+
+computer-use 只认应用包：先构建，再跑 `room-walk-app.sh`（只在开发仓的本地脚本里，不随公开源码发布），得到
+`work/room-walk.noindex/Flayer Walk.app`（`app.flayer.RoomWalk`，启动脚本自带隔离目录和示例数据，数据在旁边的 `data/`，
+状态文件 `data/state.json`，`isolatedDataRoot` 必须为真）。用 `open` 打开，`--env FLAYER_UI_TEST_PAGE=…`、
+`--env FLAYER_UI_TEST_LAUNCH=1` 可选；看完从菜单退出，`--remove` 删掉。
+
+**推近和拉回的流畅度。** 调试构建的数字没有意义：先 `swift build -c release`，再 `room-walk-app.sh --release`，用
+`open --env FLAYER_UI_TEST_PACE=<绝对路径.jsonl>` 打开走查包，然后：
+
+```sh
+open -g -a "work/room-walk.noindex/Flayer Walk.app" work/room-walk.noindex/data/media/示例影音库/电影/*/*.mkv   # 推近；只给一个文件
+echo leave > work/room-walk.noindex/data/state.json.command                                                  # 拉回
+```
+
+每次推近（`in`）、拉回（`out`）写一行：帧时间、最差帧、迟到帧（间隔超过一帧半）、主线程超过 8 毫秒的每一段和里面有名字的工作。
+第一行 `in` 是第一次播放，单独看。窗口要看得见（状态里 `mainWindowOccluded` 为假），被遮住时镜头直接切换，不会有记录。
+推近途中状态文件不写。命令文件（状态文件名加 `.command`）只认三个词：`leave`（回到房间）、`cover`（最大化并盖住菜单栏）、`zoom`（缩放）；只在有隔离目录时读，读完就删。状态文件里 `filmFrame` 是画面视图在窗口里的位置，停稳时应与 `mainWindowFrame` 一样大；`keysHost` 是拿着键盘的宿主。
+
 ## 5. 驱动：让 App 走一条用户路径
 
 能用的手段，按可靠程度排：

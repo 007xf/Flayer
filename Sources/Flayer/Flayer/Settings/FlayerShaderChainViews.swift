@@ -48,7 +48,7 @@ struct ShaderChainSettingsSection: View {
     @Bindable var store: FlayerPreferencesStore
 
     var body: some View {
-        Section(FL("GPU 着色器")) {
+        Section {
             if let video = session.controller.commandRuntime?.videoService {
                 let _ = video.changes.count
                 let current = Self.presetTag(for: video.preferences.preShaders)
@@ -60,22 +60,25 @@ struct ShaderChainSettingsSection: View {
                 }), items: [("", FL("无"))] + MPVShaderLibrary.presets.filter { !$0.shaderIDs.isEmpty }.map { ($0.id, $0.name) }
                                   + (current == Self.customTag ? [(Self.customTag, FL("自定义"))] : []))
                 let editable = session.controller.state(of: ShaderChainCommands.editPre)
-                LabeledContent(FL("缩放前")) {
-                    Text(ShaderChainSummary.describe(video.preferences.preShaders, enabled: video.preferences.preShadersEnabled)).lineLimit(2)
+                FlayerSettingsActionRow(title: FL("缩放前"),
+                                        value: ShaderChainSummary.describe(video.preferences.preShaders, enabled: video.preferences.preShadersEnabled)) {
                     SettingsButton(FL("编辑…")) { edit(ShaderChainCommands.editPre) }.disabled(!editable.isEnabled)
                 }
-                LabeledContent(FL("缩放后")) {
-                    Text(ShaderChainSummary.describe(video.preferences.postShaders, enabled: video.preferences.postShadersEnabled)).lineLimit(2)
+                FlayerSettingsActionRow(title: FL("缩放后"),
+                                        value: ShaderChainSummary.describe(video.preferences.postShaders, enabled: video.preferences.postShadersEnabled)) {
                     SettingsButton(FL("编辑…")) { edit(ShaderChainCommands.editPost) }.disabled(!editable.isEnabled)
                 }
                 if !editable.isEnabled, let reason = editable.disabledReason {
                     SettingsNote(text: FL("现在不能编辑：\(reason)。打开视频后再试。"))
                 }
-                LabeledContent(FL("我的着色器")) {
+                FlayerSettingsActionRow(title: FL("我的着色器")) {
                     SettingsButton(FL("打开着色器文件夹")) { session.perform(ShaderChainCommands.openFolder) }
                 }
             }
-            SettingsNote(text: FL("仅 mpv 内核可用。两条链依次交给 mpv；放进着色器文件夹的 mpv GLSL 文件（.glsl）会出现在“我的着色器”中。"))
+        } header: {
+            Text(FL("GPU 着色器"))
+        } footer: {
+            SettingsSectionFooter(id: "engine.shaders") { SettingsNote(text: FL("仅 mpv 内核可用。两条链依次交给 mpv；放进着色器文件夹的 mpv GLSL 文件（.glsl）会出现在“我的着色器”中。")) }
         }
     }
 

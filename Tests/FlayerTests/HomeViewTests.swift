@@ -9,7 +9,7 @@ struct HomeViewTests {
 
     @Test func theDefaultWindowGivesSixColumnsOfTilesWithinTheDesignRange() {
         let frame = HomeLayout.frame(windowWidth: 1180)
-        #expect(frame.sidebarVisible && frame.contentWidth == 972 && frame.innerWidth == 908)
+        #expect(frame.sidebarVisible && frame.contentWidth == 964 && frame.innerWidth == 900)
         #expect(frame.columns == 6)
         #expect(frame.tileWidth >= 132 && frame.tileWidth <= 168)
         #expect(frame.showsContinueStrip && !frame.heroStacked)
@@ -21,11 +21,11 @@ struct HomeViewTests {
         let w520 = HomeLayout.frame(windowWidth: 520)
         #expect(!w520.sidebarVisible && w520.heroStacked && w520.columns >= 2)
         // The sidebar shows from the width at which the content beside it is 760 pt.
-        #expect(!HomeLayout.frame(windowWidth: 967).sidebarVisible)
-        #expect(HomeLayout.frame(windowWidth: 968).sidebarVisible)
+        #expect(!HomeLayout.frame(windowWidth: 975).sidebarVisible)
+        #expect(HomeLayout.frame(windowWidth: 976).sidebarVisible)
         // The strip needs a content column of 860.
-        #expect(!HomeLayout.frame(windowWidth: 1067).showsContinueStrip)
-        #expect(HomeLayout.frame(windowWidth: 1068).showsContinueStrip)
+        #expect(!HomeLayout.frame(windowWidth: 1075).showsContinueStrip)
+        #expect(HomeLayout.frame(windowWidth: 1076).showsContinueStrip)
     }
 
     @Test func tilesNeverGetNarrowerThanTheMinimumOrWiderThanTheMaximumUnlessTwoColumnsForceIt() {
@@ -37,13 +37,6 @@ struct HomeViewTests {
         }
     }
 
-    @Test func theFewLayoutPutsTheCardsBesideTheWallOnlyWhenTheyFit() {
-        let frame = HomeLayout.frame(windowWidth: 1180)
-        #expect(HomeLayout.cardsBesideWall(innerWidth: frame.innerWidth, wallCount: 3, tileWidth: frame.tileWidth))
-        #expect(!HomeLayout.cardsBesideWall(innerWidth: 456, wallCount: 3, tileWidth: 138))
-        #expect(!HomeLayout.cardsBesideWall(innerWidth: 900, wallCount: 0, tileWidth: 134))
-    }
-
     @Test func arrowKeysMoveByTileAndByRowAndStopAtTheEdges() {
         // 7 tiles in 3 columns: rows 0-2, 3-5, 6.
         func go(_ index: Int, _ direction: HomeLayout.Direction) -> Int? { HomeLayout.neighbor(of: index, count: 7, columns: 3, direction: direction) }
@@ -52,28 +45,6 @@ struct HomeViewTests {
         #expect(go(4, .down) == 6, "down from a short last row lands on the last tile")
         #expect(go(6, .down) == nil && go(6, .right) == nil && go(5, .right) == 6)
         #expect(HomeLayout.neighbor(of: 0, count: 0, columns: 3, direction: .down) == nil)
-    }
-
-    @MainActor @Test func homeFixtureWidthsExerciseTheStripAndTheWrappingCaption() throws {
-        let strip = try #require(FlayerRenderSurfaces.all.first { $0.name == "home-strip-3" }?.size)
-        for sidebar in [FlayerMetrics.homeSidebarWidth, FlayerFit.SidebarMaximum.home] {
-            let layout = HomeLayout.frame(windowWidth: strip.width, sidebarWidth: sidebar)
-            #expect(layout.showsContinueStrip && layout.stripCount == 3)
-        }
-
-        let launch = try #require(FlayerRenderSurfaces.all.first { $0.name == "home-first-launch-wrap" }?.size)
-        let width = HomeLayout.frame(windowWidth: launch.width).innerWidth
-        #expect(width >= FlayerMetrics.homeFirstLaunchCardsWidth * 0.75)
-        let cardWidth = FlayerEqualHeightRow.childWidth(total: min(width, FlayerMetrics.homeFirstLaunchCardsWidth),
-                                                      count: HomeOpenAction.cards.count, spacing: FlayerMetrics.homeCardRowGap)
-        try FlayerL10n.$override.withValue(.zhHans) {
-            let caption = try #require(HomeOpenAction.url.card?.caption)
-            let text = FlayerShortText(text: caption, style: .cardCaption).fixedSize(horizontal: false, vertical: true)
-            let tight = text.frame(width: cardWidth - 2 * FlayerMetrics.actionCardPaddingStacked)
-            let wrapped = NSHostingView(rootView: tight.flayerTextScaleRoot().flayerHostedRoot()).fittingSize
-            let single = NSHostingView(rootView: text.fixedSize().flayerTextScaleRoot().flayerHostedRoot()).fittingSize
-            #expect(wrapped.height > single.height)
-        }
     }
 
     // MARK: Home control edges
@@ -96,29 +67,6 @@ struct HomeViewTests {
         }
     }
 
-    @MainActor @Test func hidingTheSidebarPinsBothGroupsAndCentresOnlyTheCappedField() {
-        for form in [HomeTopRow.CompactForm.fieldAndSwitch, .iconAndSwitch, .iconAndMenu] {
-            let wide = form == .fieldAndSwitch
-            let width: CGFloat = wide ? 1280 : 520
-            let left = NSView(), right = NSView(), field = NSView()
-            let row = HomeTopRow.compactLayout(form, showsSidebarButton: wide) {
-                Color.clear.frame(width: wide ? 68 : 28, height: 28).background(EdgeProbe(marker: left))
-            } field: {
-                Color.clear.frame(maxWidth: FlayerMetrics.homeSearchWidth).frame(height: 28).background(EdgeProbe(marker: field))
-            } trailing: {
-                Color.clear.frame(width: 288, height: 28).background(EdgeProbe(marker: right))
-            }
-            let positions = frames(row.padding(.horizontal, FlayerSpace.md), width: width, markers: wide ? [left, right, field] : [left, right])
-            #expect(abs(positions[0].minX - FlayerMetrics.trafficLightClearance) <= 0.5)
-            #expect(abs(width - positions[1].maxX - (wide ? FlayerMetrics.homeMargin : FlayerSpace.md)) <= 0.5)
-            if wide {
-                let middle = (positions[0].maxX + positions[1].minX) / 2
-                #expect(abs(positions[2].width - 420) <= 0.5)
-                #expect(abs(positions[2].midX - middle) <= 0.5)
-            }
-        }
-    }
-
     @MainActor @Test func stackedHeroButtonsWithDifferentWidthsShareTheirLeadingEdge() {
         let first = NSView(), second = NSView()
         let buttons = HomeHeroButtons {
@@ -131,16 +79,45 @@ struct HomeViewTests {
         #expect(abs(positions[0].minX - positions[1].minX) <= 0.5)
     }
 
-    @MainActor @Test func theAllSeriesLinkTextEndsAtTheDismissButtonColumn() {
-        let data = FlayerRenderSurfaces.shellHomeFollowRows(count: 5)
-        #expect(data.totalRows > data.rows.count)
-        let section = HomeFollowUpdatesSection(data: data, layout: HomeLayout.frame(windowWidth: 1180))
-        let flush = FlayerPillButton(title: FL("全部 \(data.totalRows) 部"), style: .ghost, size: .compact) {}
-            .environment(\.flayerGhostPillAlignsText, true)
-        let button = NSHostingView(rootView: section.showAllButton.fixedSize().flayerTextScaleRoot().flayerHostedRoot())
-        let reference = NSHostingView(rootView: flush.fixedSize().flayerTextScaleRoot().flayerHostedRoot())
-        let inset = button.fittingSize.width - reference.fittingSize.width
-        #expect(abs(inset - FlayerMetrics.homeLiveRowPadding) <= 0.5)
+    /// With more followed series than rows the heading itself is the way to all of them.
+    @MainActor @Test func theHeadingOfTheFollowedSeriesOpensAllOfThemWhenThereAreMoreThanRows() {
+        var opened = 0
+        let many = HomeFollowUpdatesSection(data: FlayerRenderSurfaces.shellHomeFollowRows(count: 5), actions: .init(showAll: { opened += 1 }))
+        #expect(many.header.count == FL("全部 \(5) 部"))
+        many.header.more?()
+        #expect(opened == 1)
+        let few = HomeFollowUpdatesSection(data: FlayerRenderSurfaces.shellHomeFollowRows(count: 2))
+        #expect(few.header.count == nil && few.header.more == nil)
+    }
+
+    // MARK: The film of the first screen
+
+    @MainActor @Test func theChosenStillStaysUntilSomethingElseIsPlayed() {
+        let keys = ["a", "b", "c"]
+        #expect(HomeSelection.current(nil, in: keys) == "a" && HomeSelection.current(nil, in: []) == nil)
+        let chosen = HomeSelection(key: "b", newest: "a")
+        #expect(HomeSelection.current(chosen, in: keys) == "b")
+        #expect(HomeSelection.current(chosen, in: ["b", "a", "c"]) == "b", "it was played: it leads the row and is still the current one")
+        #expect(HomeSelection.current(chosen, in: ["c", "a", "b"]) == "c", "another film was played since")
+        #expect(HomeSelection.current(chosen, in: ["a", "c"]) == "a", "it was watched to the end and left the row")
+    }
+
+    @MainActor @Test func theFirstScreenIsAboutTheCurrentStillOrTheFilmWatchedLast() {
+        let open = HomeFixtures.title("Night Shift S02E05.mkv", position: 1500), done = HomeFixtures.title("Harbor Lights (2021).mkv", watched: true)
+        #expect(HomeHero.playTitle(open) == FL("继续播放") && HomeHero.playTitle(done) == FL("重新播放"))
+        let finished = HomeModel(hero: nil, continueWatching: [], wall: [done], allTitles: [done])
+        #expect(HomeView.stills(finished).isEmpty && HomeView.current(finished, selection: nil) == done)
+        var next = open
+        next.key = "next"
+        let model = HomeModel(hero: open, continueWatching: [next], wall: [next, done], allTitles: [open, next, done])
+        #expect(HomeView.stills(model).map(\.key) == [open.key, "next"])
+        #expect(HomeView.current(model, selection: HomeSelection(key: "next", newest: open.key))?.key == "next")
+        #expect(open.metaLine.hasPrefix(open.factsLine) && !open.factsLine.contains(open.remainingText ?? "?"))
+        #expect(HomeView.current(.empty, selection: nil) == nil)
+    }
+
+    @Test func theGroundGoesOutOfFocusAfterEightyPoints() {
+        #expect(!HomeLayout.isSoft(offset: -20) && !HomeLayout.isSoft(offset: 80) && HomeLayout.isSoft(offset: 81))
     }
 
     // MARK: Title menu
@@ -256,7 +233,7 @@ struct HomeViewTests {
         #expect(HomeLayout.stripCount(contentWidth: 860) == 3 && HomeLayout.stripCount(contentWidth: 999) == 3)
         #expect(HomeLayout.stripCount(contentWidth: 1000) == 4 && HomeLayout.stripCount(contentWidth: 1139) == 4)
         #expect(HomeLayout.stripCount(contentWidth: 1140) == 5 && HomeLayout.stripCount(contentWidth: 2000) == 5)
-        #expect(HomeLayout.frame(windowWidth: 1068).stripCount == 3 && HomeLayout.frame(windowWidth: 1208).stripCount == 4 && HomeLayout.frame(windowWidth: 1348).stripCount == 5)
+        #expect(HomeLayout.frame(windowWidth: 1076).stripCount == 3 && HomeLayout.frame(windowWidth: 1216).stripCount == 4 && HomeLayout.frame(windowWidth: 1356).stripCount == 5)
         #expect(HomeLayout.frame(windowWidth: 700).stripCount == 0)
     }
 

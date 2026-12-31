@@ -10,7 +10,7 @@ extension FlayerRenderSurfaces {
         .init(name: name, group: "settings", size: openAISize) { env in
             env.fixture.apply(.playing)
             let seeded = model()
-            let content = Form {
+            var built = settingsForm(env, size: openAISize) {
                 Section(FL("默认")) {
                     SettingsPickerRow(title: FL("翻译引擎"), selection: .constant("openAICompatible"), items: [
                         ("apple", FL("Apple 翻译（本机，离线）")),
@@ -20,11 +20,6 @@ extension FlayerRenderSurfaces {
                 }
                 OpenAICompatibleSettingsSection(session: env.session, model: seeded)
             }
-            .formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = openAISize
-            built.titled = true
-            built.title = FL("Flayer 设置")
             built.notes.append("The engine row and the OpenAI-compatible section of the subtitle-translation pane. The model is seeded and does not persist; a stored key is shown as dots, none is read.")
             built.notes.append(note)
             return built

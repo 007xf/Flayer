@@ -14,11 +14,8 @@ struct GeneralSettingsPane: View {
     var body: some View {
         Form {
             Section(FL("语言")) {
-                Picker(selection: Binding(get: { language.value }, set: { chooseLanguage($0) })) {
-                    ForEach(FlayerLanguageChoice.allCases) { choice in
-                        Text(verbatim: choice.endonym).tag(choice)
-                    }
-                } label: {
+                SettingsPickerRow(label: FL("界面语言"), selection: Binding(get: { language.value }, set: { chooseLanguage($0) }),
+                                  items: FlayerLanguageChoice.allCases.map { ($0, $0.endonym) }) {
                     SettingsHelpLabel(FL("界面语言"), help: SettingsHelpText.interfaceLanguage)
                 }
                 .disabled(!FlayerLanguageChoice.isAvailable)
@@ -36,7 +33,7 @@ struct GeneralSettingsPane: View {
                 Toggle(FL("在菜单栏中显示 Flayer"), isOn: $store.value.showMenuBarItem)
             }
             Section(FL("默认播放器")) {
-                LabeledContent(FL("常见视频与音频格式")) {
+                FlayerSettingsActionRow(title: FL("常见视频与音频格式")) {
                     if isDefault.value {
                         Label(FL("Flayer 已是默认播放器"), systemImage: "checkmark.circle.fill").foregroundStyle(FlayerPalette.success)
                     } else {
@@ -167,12 +164,13 @@ struct EngineSettingsPane: View {
                     ("auto", FL("自动（推荐）")),
                     ("mpv", FL("mpv（libmpv + VideoToolbox）")),
                     ("avfoundation", FL("AVFoundation（系统）")),
-                ])
-                SettingsNote(text: FL("自动：本机可硬解的 HDR 与杜比视界 MP4/MOV 使用系统内核（AVFoundation）输出 HDR，其余使用 mpv。下次打开媒体时生效。"))
+                ], caption: FL("自动：本机可硬解的 HDR 与杜比视界 MP4/MOV 使用系统内核（AVFoundation）输出 HDR，其余使用 mpv。下次打开媒体时生效。"))
             }
             Section(FL("解码")) {
-                Toggle(FL("硬件解码（VideoToolbox）"), isOn: $store.value.hardwareDecoding)
-                SettingsNote(text: FL("关闭后使用软件解码，兼容性更好但更耗电。打开下一个媒体时生效，无需重启。"))
+                Toggle(isOn: $store.value.hardwareDecoding) {
+                    Text(FL("硬件解码（VideoToolbox）"))
+                    Text(FL("关闭后使用软件解码，兼容性更好但更耗电。打开下一个媒体时生效，无需重启。")).settingsExplanation("engine.hardware")
+                }
                 SettingsPickerRow(label: FL("画质预设"), selection: $store.value.videoQuality, items: [
                     ("high", FL("画质优先（默认）")),
                     ("balanced", FL("均衡")),
@@ -187,7 +185,7 @@ struct EngineSettingsPane: View {
     }
 }
 
-/// The EDR headroom of the screen the settings window is on.
+/// The EDR headroom of the screen the window is on.
 private struct HDRDisplayNote: View {
     var body: some View {
         let display = HDRDisplayCapability.current(for: NSApp.keyWindow?.screen)
@@ -261,9 +259,9 @@ struct VideoSettingsPane: View {
                     SettingsSlider(title: FL("峰值亮度"), value: Binding(get: { store.value.targetPeakNits ?? 500 }, set: { store.value.targetPeakNits = $0 }),
                                    range: 100...2000, step: 50) { "\(Int($0)) nit" }
                 }
-                LabeledContent(FL("ICC 配置文件")) {
+                FlayerSettingsActionRow(title: FL("ICC 配置文件"),
+                                        value: store.value.iccProfilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? FL("未使用")) {
                     HStack {
-                        Text(store.value.iccProfilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? FL("未使用")).foregroundStyle(FlayerPalette.textSecondary)
                         SettingsButton(FL("选择…")) { chooseICC() }
                         if store.value.iccProfilePath != nil { SettingsButton(FL("清除")) { store.value.iccProfilePath = nil } }
                     }
@@ -317,7 +315,7 @@ struct AudioSettingsPane: View {
             AudioSurroundSettingsSection(store: store, status: environment.surround())
             AudioSystemSpatialSettingsSection(store: store)
             AudioRememberedDevicesSection(environment: environment)
-            Section(FL("音频处理")) {
+            Section {
                 SettingsPickerRow(title: FL("声道"), selection: $store.value.audioProcessing.channels, items: [
                     (AdvancedAudioChannels.automatic, FL("自动")),
                     (AdvancedAudioChannels.mono, FL("单声道")),
@@ -342,7 +340,10 @@ struct AudioSettingsPane: View {
                     (AdvancedReplayGain.album, FL("按专辑")),
                 ])
                 SettingsButton(FL("恢复默认音频处理")) { store.value.audioProcessing = AdvancedAudioProcessingSettings() }
-                SettingsNote(text: FL("这里的处理在任何音效模式下都生效。"))
+            } header: {
+                Text(FL("音频处理"))
+            } footer: {
+                SettingsSectionFooter(id: "audio.processing") { SettingsNote(text: FL("这里的处理在任何音效模式下都生效。")) }
             }
             .disabled(store.value.audio.passthrough)
             if let video = session.controller.commandRuntime?.videoService { VisualizationSettingsSection(video: video) }
@@ -363,14 +364,20 @@ struct SubtitleSettingsPane: View {
             Section {
                 SubtitleStylePreview(style: store.value.subtitleStyle).frame(height: FlayerMetrics.subtitlePreviewHeight).listRowInsets(EdgeInsets())
             }
-            Section(FL("自动选择")) {
+            Section {
                 Toggle(FL("文件没有默认字幕时自动选择字幕轨"), isOn: $store.value.autoSelectSubtitles)
                 FlayerArrangementGroup {
-                    SettingsFieldRow(label: FL("首选字幕语言"), text: $store.value.subtitleLanguages, prompt: "zh, chi, en")
-                    SettingsFieldRow(label: FL("首选音轨语言"), text: $store.value.audioLanguages, prompt: FL("ja, jpn（留空保持文件默认）"))
+                    let column: [(label: String, prompt: String?)] = [(FL("首选字幕语言"), nil), (FL("首选音轨语言"), nil)]
+                    SettingsFieldRow(label: FL("首选字幕语言"), text: $store.value.subtitleLanguages, prompt: "zh, chi, en", column: column)
+                    SettingsFieldRow(label: FL("首选音轨语言"), text: $store.value.audioLanguages, prompt: FL("ja, jpn（留空保持文件默认）"), column: column)
                 }
-                SettingsNote(text: FL("按顺序匹配 ISO 639 语言代码，逗号分隔；手动选择的轨道不会被覆盖。"))
-                SettingsNote(text: FL("与视频同名、放在同一文件夹里的字幕文件总会自动载入。"))
+            } header: {
+                Text(FL("自动选择"))
+            } footer: {
+                SettingsSectionFooter(id: "subtitles.auto") {
+                    SettingsNote(text: FL("按顺序匹配 ISO 639 语言代码，逗号分隔；手动选择的轨道不会被覆盖。"))
+                    SettingsNote(text: FL("与视频同名、放在同一文件夹里的字幕文件总会自动载入。"))
+                }
             }
             Section(FL("文字")) {
                 SettingsPickerRow(title: FL("字体"), selection: Binding(get: { store.value.subtitleStyle.fontName ?? FL("系统默认") },
@@ -417,6 +424,9 @@ struct SubtitleStylePreview: View {
                 .background(RoundedRectangle(cornerRadius: FlayerRadius.previewCue, style: .continuous).fill(Color(rgba: style.backgroundRGBA)))
                 .padding(.bottom, FlayerSpace.sm + FlayerMetrics.subtitlePreviewHeight * style.bottomMarginPercent / 100)
         }
+        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.xs, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.xs, style: .continuous)
+            .strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.hairlineWidth))
     }
 }
 
@@ -604,7 +614,7 @@ struct LiveSettingsPane: View {
             Section(FL("直播浏览器登录数据")) {
                 SettingsNote(text: FL("每个平台使用独立的网页数据。在“设置 › 账号”中开启“使用浏览器中的登录状态”并按“读取”，可从浏览器登录这些平台。清除后需要重新登录该平台。"))
                 ForEach(session.liveDetector.supportedPlatforms, id: \.id) { platform in
-                    LabeledContent {
+                    FlayerSettingsActionRow(title: platform.displayName, brandHex: platform.brandColorHex) {
                         if cleared.value.contains(platform.id) {
                             Text(FL("已清除")).foregroundStyle(FlayerPalette.textSecondary)
                         } else {
@@ -614,11 +624,6 @@ struct LiveSettingsPane: View {
                                     cleared.value.insert(platform.id)
                                 }
                             }
-                        }
-                    } label: {
-                        HStack(spacing: FlayerSpace.sm) {
-                            FlayerBrandDot(hex: platform.brandColorHex)
-                            Text(platform.displayName)
                         }
                     }
                 }
@@ -647,10 +652,10 @@ struct LibrarySettingsPane: View {
             }
             QuickSearchSettingsSection(ui: ui)
             Section(FL("历史与缓存")) {
-                LabeledContent(FL("播放历史")) {
-                    SettingsButton(FL("清除播放历史…")) { clearHistory() }
+                FlayerSettingsActionRow(title: FL("播放历史")) {
+                    SettingsButton(FL("清除播放历史…"), role: .destructive) { clearHistory() }
                 }
-                LabeledContent(FL("缩略图缓存")) {
+                FlayerSettingsActionRow(title: FL("缩略图缓存")) {
                     SettingsButton(FL("清除缩略图缓存")) {
                         switch session.home.clearThumbnailCaches() {
                         case .success: note.value = FL("缩略图缓存已清除")
@@ -658,8 +663,8 @@ struct LibrarySettingsPane: View {
                         }
                     }
                 }
-                LabeledContent(FL("手动归类")) {
-                    SettingsButton(FL("清除手动归类…")) { clearManualPlacements() }
+                FlayerSettingsActionRow(title: FL("手动归类")) {
+                    SettingsButton(FL("清除手动归类…"), role: .destructive) { clearManualPlacements() }
                 }
                 SettingsNote(text: FL("清除播放历史时会保留手动归类记录；清除手动归类会删除全部手动归类并恢复自动判断。"))
                 if let text = note.value { SettingsNote(text: text) }
@@ -747,23 +752,114 @@ struct CaptureLocationRow: View {
         let labelWidth = ceil((label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width)
         let availableRowWidth: CGFloat? = rowWidth.value > 0 ? rowWidth.value : nil
         let idealCap: CGFloat? = rowWidth.value > 0 ? max(0, rowWidth.value - labelWidth - 28) : nil
-        LabeledContent(label) {
-            CaptureLocationTrailingLayout(spacing: FlayerSpace.sm, idealCap: idealCap, availableRowWidth: availableRowWidth) {
-                Text(verbatim: path)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(FlayerPalette.textSecondary)
-                    .flayerFullText(path)
-                SettingsButton(FL("选择…"), action: choose)
-                SettingsButton(FL("打开"), action: open)
-                if canReset {
-                    SettingsButton(FL("恢复默认"), action: reset)
-                }
+        FolderPathRow(label: label, probe: "capture.label",
+                      oneLine: CaptureLocationTrailingLayout(spacing: FlayerSpace.sm, idealCap: idealCap, availableRowWidth: availableRowWidth)) {
+            Text(verbatim: path)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(FlayerPalette.textSecondary)
+                .flayerFullText(path)
+                .flayerLayoutProbe("capture.path")
+            SettingsButton(FL("选择…"), action: choose).flayerLayoutProbe("capture.choose")
+            SettingsButton(FL("打开"), action: open).flayerLayoutProbe("capture.open")
+            if canReset {
+                SettingsButton(FL("恢复默认"), action: reset).flayerLayoutProbe("capture.reset")
             }
         }
         .background(GeometryReader { proxy in Color.clear.preference(key: CaptureLocationRowWidthKey.self, value: proxy.size.width) })
         .onPreferenceChange(CaptureLocationRowWidthKey.self) { width in
             if rowWidth.value != width { rowWidth.value = width }
+        }
+    }
+}
+
+/// A folder row: the label, then the path and its buttons, on one centre line and with the space of the shared rows around them.
+/// When the path would get less than `settingsFolderPathMinWidth`, the buttons go under the label and the path.
+/// Not `FlayerSettingsActionRow`, whose value cannot give way (rule D14), and not `LabeledContent`, which sets the buttons off centre.
+struct FolderPathRow<Trailing: View>: View {
+    let label: String
+    /// Names the label for layout tests.
+    let probe: String
+    /// Places the path and the buttons when the row has one line.
+    var oneLine = CaptureLocationTrailingLayout()
+    /// The path first, then the buttons, each a view of its own.
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        FolderPathRowLayout(oneLine: oneLine) {
+            Text(verbatim: label).roomFormTitle().flayerLayoutProbe(probe)
+            trailing
+        }
+        .flayerLayoutProbe(probe + ".row")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(verbatim: label))
+    }
+}
+
+/// Subview 0 is the label, subview 1 the path, the rest the buttons. One line: the label at the leading edge, `oneLine` for the
+/// others at the trailing edge, all centred. Otherwise the label and the path share a line, and the buttons follow at the
+/// trailing edge, on as many lines as they need. An unbounded offer gets the natural width of one line, never an infinite one.
+private struct FolderPathRowLayout: Layout {
+    let oneLine: CaptureLocationTrailingLayout
+
+    private struct FolderPathTwoLines {
+        var label: CGSize, path: CGSize, buttons: [CGSize], lines: [Range<Int>], firstHeight: CGFloat, size: CGSize
+    }
+
+    /// The two-line form in `width`, or nil when everything fits on one.
+    private func stacked(width: CGFloat?, subviews: Subviews) -> FolderPathTwoLines? {
+        guard let width, width.isFinite else { return nil }
+        let label = subviews[0].sizeThatFits(.unspecified)
+        let buttons = subviews.dropFirst(2).map { $0.sizeThatFits(.unspecified) }
+        let widths = buttons.map(\.width)
+        let pathNatural = subviews[1].sizeThatFits(.unspecified).width
+        let oneLineWidth = label.width + min(pathNatural, FlayerMetrics.settingsFolderPathMinWidth)
+            + widths.reduce(0, +) + CGFloat(widths.count + 1) * oneLine.spacing
+        guard oneLineWidth > width else { return nil }
+        let pathRoom = max(width - label.width - oneLine.spacing, 0)
+        var path = subviews[1].sizeThatFits(ProposedViewSize(width: pathRoom, height: nil))
+        path.width = min(path.width, pathRoom)
+        let lines = FlayerFlowLayout.breakLines(widths: widths, available: width, spacing: oneLine.spacing)
+        let firstHeight = max(label.height, path.height)
+        let buttonsHeight = lines.reduce(0) { $0 + (buttons[$1].map(\.height).max() ?? 0) + FlayerSpace.xs }
+        return FolderPathTwoLines(label: label, path: path, buttons: buttons, lines: lines, firstHeight: firstHeight,
+                       size: CGSize(width: max(width, label.width, widths.max() ?? 0), height: firstHeight + buttonsHeight))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        if let form = stacked(width: proposal.width, subviews: subviews) { return form.size }
+        let label = subviews[0].sizeThatFits(.unspecified)
+        let left = proposal.width.map { max($0 - label.width - oneLine.spacing, 0) }
+        var none: Void = ()
+        let trailing = oneLine.sizeThatFits(proposal: ProposedViewSize(width: left, height: nil), subviews: subviews.dropFirst(), cache: &none)
+        let natural = label.width + oneLine.spacing + trailing.width
+        let offered = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        return CGSize(width: offered ?? natural, height: max(label.height, trailing.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let form = stacked(width: bounds.width, subviews: subviews) else {
+            let label = subviews[0].sizeThatFits(.unspecified)
+            let left = max(bounds.width - label.width - oneLine.spacing, 0)
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(label))
+            var none: Void = ()
+            oneLine.placeSubviews(in: CGRect(x: bounds.maxX - left, y: bounds.minY, width: left, height: bounds.height),
+                                  proposal: ProposedViewSize(width: left, height: nil), subviews: subviews.dropFirst(), cache: &none)
+            return
+        }
+        let firstCentre = bounds.minY + form.firstHeight / 2
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: firstCentre), anchor: .leading, proposal: ProposedViewSize(form.label))
+        subviews[1].place(at: CGPoint(x: bounds.maxX, y: firstCentre), anchor: .trailing, proposal: ProposedViewSize(form.path))
+        var y = bounds.minY + form.firstHeight + FlayerSpace.xs
+        for line in form.lines {
+            let height = form.buttons[line].map(\.height).max() ?? 0
+            var x = bounds.maxX
+            for index in line.reversed() {
+                x -= form.buttons[index].width
+                subviews[index + 2].place(at: CGPoint(x: x, y: y + height / 2), anchor: .leading, proposal: ProposedViewSize(form.buttons[index]))
+                x -= oneLine.spacing
+            }
+            y += height + FlayerSpace.xs
         }
     }
 }
@@ -976,6 +1072,7 @@ struct AppearanceSettingsPane: View {
 struct ExtensionsSettingsPane: View {
     let session: FlayerSession
     var whisperModels: WhisperModelListModel? = nil
+    var bundledSubtitleKey: Bool = OnlineSubtitleSettingsKeyServices.isBundledBuild
 
     static var whisperAndSpeechNote: String {
         FL("Whisper 模型放在 ~/Library/Application Support/Flayer/Models；Apple 语音识别在本机运行。")
@@ -984,16 +1081,24 @@ struct ExtensionsSettingsPane: View {
     var body: some View {
         Form {
             Section(FL("在线字幕（OpenSubtitles）")) {
-                LabeledContent(FL("按文件指纹和名称搜索字幕")) { SettingsButton(FL("打开…")) { FlayerOnlineSubtitlePanel.show(session: session) } }
-                SettingsNote(text: FL("需要你自己的 OpenSubtitles API Key，保存在钥匙串。"))
+                let title = FL("搜索在线字幕")
+                FlayerSettingsActionRow(title: title, customLabel: AnyView(
+                    Text(verbatim: title).flayerLayoutProbe("osub.extensions.searchTitle:\(title)").accessibilityHidden(true))) {
+                    SettingsButton(FL("打开…")) { FlayerOnlineSubtitlePanel.show(session: session) }
+                }
+                .flayerLayoutProbe("osub.extensions.search")
+                if !bundledSubtitleKey {
+                    SettingsNote(text: FL("需要你自己的 OpenSubtitles API Key，保存在钥匙串。"))
+                        .flayerLayoutProbe("osub.extensions.sourceNote")
+                }
             }
             Section(FL("AI 字幕识别")) {
-                LabeledContent(FL("Whisper.cpp / Apple 语音识别")) { SettingsButton(FL("打开…")) { FlayerTranscriptionPanel.show(session: session) } }
+                FlayerSettingsActionRow(title: FL("Whisper.cpp / Apple 语音识别")) { SettingsButton(FL("打开…")) { FlayerTranscriptionPanel.show(session: session) } }
                 SettingsNote(text: Self.whisperAndSpeechNote)
             }
             WhisperModelsSettingsSection(model: whisperModels)
             Section(FL("弹弹play 弹幕")) {
-                LabeledContent(FL("为本地动画匹配弹幕")) { SettingsButton(FL("打开…")) { FlayerDandanplayPanel.show(session: session) } }
+                FlayerSettingsActionRow(title: FL("为本地动画匹配弹幕")) { SettingsButton(FL("打开…")) { FlayerDandanplayPanel.show(session: session) } }
                 SettingsNote(text: FL("需要你自己的弹弹play 开放平台 AppId / AppSecret，保存在钥匙串。"))
             }
         }
@@ -1010,16 +1115,16 @@ struct AdvancedSettingsPane: View {
     var body: some View {
         Form {
             Section(FL("设置文件")) {
-                LabeledContent(FL("导出 / 导入")) {
+                FlayerSettingsActionRow(title: FL("导出 / 导入")) {
                     HStack {
                         SettingsButton(FL("导出…")) { exportPreferences() }
                         SettingsButton(FL("导入…")) { importPreferences() }
                     }
                 }
-                LabeledContent(FL("位置")) {
+                FlayerSettingsActionRow(title: FL("位置")) {
                     SettingsButton(FL("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([FlayerPreferencesStore.fileURL]) }
                 }
-                LabeledContent(FL("恢复")) {
+                FlayerSettingsActionRow(title: FL("恢复")) {
                     SettingsButton(FL("全部恢复默认…"), role: .destructive) { reset() }
                 }
                 if let text = note.value { SettingsNote(text: text) }

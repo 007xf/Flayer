@@ -34,6 +34,72 @@ public enum RemoteDriveAvailability: Equatable, Sendable {
     case hidden
 }
 
+/// Why a passive scan listing of a remote folder (or one of its children) failed.
+public enum RemoteDriveScanReason: String, Sendable, CaseIterable {
+    case unreachable, timedOut, signInNeeded, forbidden, unreadable, tooLarge, vanished, serverBusy, notRunning, other
+}
+
+/// Typed failure thrown by passive scan listings so callers classify the cause without reading localized text.
+public struct RemoteDriveScanError: Error, Equatable, Sendable {
+    public let reason: RemoteDriveScanReason
+    public let httpStatus: Int?
+    public let posixErrno: Int32?
+
+    public init(reason: RemoteDriveScanReason, httpStatus: Int? = nil, posixErrno: Int32? = nil) {
+        self.reason = reason
+        self.httpStatus = httpStatus
+        self.posixErrno = posixErrno
+    }
+}
+
+/// A direct child named by a multi-status listing whose own status was not 2xx.
+public struct RemoteDriveRefusedChild: Equatable, Sendable {
+    public let name: String
+    public let isFolder: Bool
+    public let reason: RemoteDriveScanReason
+    public let httpStatus: Int?
+
+    public init(name: String, isFolder: Bool, reason: RemoteDriveScanReason, httpStatus: Int? = nil) {
+        self.name = name
+        self.isFolder = isFolder
+        self.reason = reason
+        self.httpStatus = httpStatus
+    }
+}
+
+/// One passive scan listing: accepted entries plus any direct children the server named and refused.
+public struct RemoteDriveScanListing: Equatable, Sendable {
+    public let entries: [NetworkShareEntry]
+    public let refusedChildren: [RemoteDriveRefusedChild]
+    public let skippedRows: Int
+    /// Untyped direct children already included in skippedRows; keep their old paths without a partial report.
+    public let preservedNames: [String]
+    /// An inferred media file may have been a folder: keep its unlisted children, not a duplicate file.
+    public let inferredMediaNames: [String]
+
+    public init(entries: [NetworkShareEntry], refusedChildren: [RemoteDriveRefusedChild] = [], skippedRows: Int = 0,
+                preservedNames: [String] = [], inferredMediaNames: [String] = []) {
+        self.entries = entries
+        self.refusedChildren = refusedChildren
+        self.skippedRows = skippedRows
+        self.preservedNames = preservedNames
+        self.inferredMediaNames = inferredMediaNames
+    }
+}
+
+/// Per-request limits for passive scan listings; nil keeps the provider's normal passive limit.
+public struct RemoteDriveScanOptions: Equatable, Sendable {
+    public let timeout: TimeInterval?
+    public let maximumRetryWait: TimeInterval?
+    public let isRetry: Bool
+
+    public init(timeout: TimeInterval? = nil, maximumRetryWait: TimeInterval? = nil, isRetry: Bool = false) {
+        self.timeout = timeout
+        self.maximumRetryWait = maximumRetryWait
+        self.isRetry = isRetry
+    }
+}
+
 /// Metadata of the stable drive file used to invalidate cached transcripts when it changes.
 public struct RemoteDriveVersion: Equatable, Sendable {
     /// Extra cache partition for a local helper. Kept out of the origin's HTTP validators.
@@ -56,6 +122,16 @@ public struct RemoteDriveVersion: Equatable, Sendable {
     }
 }
 
+/// A passive version lookup can say that this interactive open must first prepare its helper.
+enum RemoteDriveOpenVersion: Sendable {
+    case value(RemoteDriveVersion?)
+    case afterResolution
+}
+
+protocol RemoteDriveOpenVersionResolving: Sendable {
+    func versionForOpen(of source: MediaSource) async throws -> RemoteDriveOpenVersion
+}
+
 /// Subtitles in a source's folder and companion folders alongside the video URLs of the source's folder.
 public struct RemoteDriveSidecarListing: Equatable, Sendable {
     public let subtitles: [NetworkShareEntry]
@@ -75,6 +151,8 @@ public protocol RemoteDriveResolving: Sendable {
     func driveID(of url: URL) -> String?
     /// The display name of the provider that owns `url`, or nil when no registered drive owns it.
     func displayName(of url: URL) -> String?
+    /// Existing passive progress text while an interactive open starts its owning helper.
+    func preparingNote(for url: URL) -> String?
     /// The installed version reported by the provider owning `url` (or matching `driveID`), if any.
     func providerVersion(for url: URL, driveID: String?) -> String?
     /// Changes when the configured providers change, invalidating transient playback addresses.
@@ -127,6 +205,14 @@ public extension RemoteDriveResolving {
         throw URLError(.resourceUnavailable)
     }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
+    func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions = .init()) async throws -> RemoteDriveScanListing {
+        try Task.checkCancellation()
+        guard let entries = await listIfReady(folder) else {
+            try Task.checkCancellation()
+            throw RemoteDriveScanError(reason: .other)
+        }
+        return RemoteDriveScanListing(entries: entries)
+    }
     func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
     func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource? { await resolveIfReady(source) }
 }
@@ -134,6 +220,7 @@ public extension RemoteDriveResolving {
 public extension RemoteDriveResolving {
     var resolutionCacheRevision: UInt64 { 0 }
     func displayName(of url: URL) -> String? { nil }
+    func preparingNote(for url: URL) -> String? { nil }
     /// What to show under or beside a non-file media URL: the owning drive's display name when a drive
     /// serves the URL, otherwise the URL's host. Returns nil for local file URLs.
     func sourceLabel(for url: URL) -> String? {
@@ -195,6 +282,9 @@ public protocol RemoteDriveProvider: Sendable {
     /// Passive listing: lists `folder` only when already ready without launching helper processes or prompting.
     /// Returns nil when not ready or on any error.
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]?
+    /// Passive listing for library scans: never launches helpers or prompts, throws a typed `RemoteDriveScanError`,
+    /// and reports direct children named and refused by the server.
+    func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions) async throws -> RemoteDriveScanListing
     /// Passive resolution: resolves `source` only when already ready without launching helper processes or prompting.
     /// Returns nil when not ready or on any error.
     func resolveIfReady(_ source: MediaSource) async -> MediaSource?
@@ -236,6 +326,14 @@ public extension RemoteDriveProvider {
     var preparingNote: String? { nil }
     var providerVersion: String? { nil }
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { nil }
+    func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions = .init()) async throws -> RemoteDriveScanListing {
+        try Task.checkCancellation()
+        guard let entries = await listIfReady(folder) else {
+            try Task.checkCancellation()
+            throw RemoteDriveScanError(reason: .other)
+        }
+        return RemoteDriveScanListing(entries: entries)
+    }
     func resolveIfReady(_ source: MediaSource) async -> MediaSource? { nil }
     func resolveForPreviewIfReady(_ source: MediaSource) async throws -> MediaSource? { await resolveIfReady(source) }
     func stableSource(for entry: NetworkShareEntry) -> MediaSource {
@@ -349,28 +447,50 @@ extension RemoteDriveResolving {
 
 /// The providers that are currently registered. `live` starts empty: the app registers its groups at
 /// launch, so nothing reads drive files or settings before that (and tests never do).
-public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecarScheduling, RemoteDriveRetryPolicyProviding, @unchecked Sendable {
+public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecarScheduling, RemoteDriveRetryPolicyProviding, RemoteDriveOpenVersionResolving, @unchecked Sendable {
     public static let live = RemoteDriveRegistry()
 
     private let lock = NSLock()
     private var order: [RemoteDriveGroup] = []
     private var groups: [RemoteDriveGroup: [any RemoteDriveProvider]] = [:]
     private var revision: UInt64 = 0
+    private var readinessObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    /// Buffered invalidation only. The observer reads new, local facts; no network work is scheduled.
+    func readinessChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lock.withLock { readinessObservers[id] = continuation }
+        continuation.onTermination = { [weak self] _ in
+            guard let self else { return }
+            _ = self.lock.withLock { self.readinessObservers.removeValue(forKey: id) }
+        }
+        return stream
+    }
+
+    func notifyReadinessChanged() {
+        let observers = lock.withLock { Array(readinessObservers.values) }
+        for observer in observers { observer.yield(()) }
+    }
 
     public init() {}
 
     /// Replaces the providers of `group` and leaves every other group alone.
     public func setProviders(_ providers: [any RemoteDriveProvider], for group: RemoteDriveGroup) {
-        lock.lock(); defer { lock.unlock() }
-        if groups[group] == nil { order.append(group) }
-        groups[group] = providers
-        revision &+= 1
+        lock.withLock {
+            if groups[group] == nil { order.append(group) }
+            groups[group] = providers
+            revision &+= 1
+        }
+        notifyReadinessChanged()
     }
 
     public func removeProviders(for group: RemoteDriveGroup) {
-        lock.lock(); defer { lock.unlock() }
-        groups[group] = nil; order.removeAll { $0 == group }
-        revision &+= 1
+        lock.withLock {
+            groups[group] = nil; order.removeAll { $0 == group }
+            revision &+= 1
+        }
+        notifyReadinessChanged()
     }
 
     public var resolutionCacheRevision: UInt64 { lock.withLock { revision } }
@@ -396,6 +516,8 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
     public func owns(_ url: URL) -> Bool { owner(of: url) != nil }
 
     public func driveID(of url: URL) -> String? { owner(of: url)?.id }
+
+    public func preparingNote(for url: URL) -> String? { owner(of: url)?.preparingNote }
 
     public func displayName(of url: URL) -> String? { owner(of: url)?.displayName }
 
@@ -450,6 +572,14 @@ public final class RemoteDriveRegistry: RemoteDriveResolving, RemoteDriveSidecar
 
     public func version(of source: MediaSource) async throws -> RemoteDriveVersion? {
         try await owner(of: source.url)?.version(of: source)
+    }
+
+    func versionForOpen(of source: MediaSource) async throws -> RemoteDriveOpenVersion {
+        guard let provider = owner(of: source.url) else { return .value(nil) }
+        if let passive = provider as? any RemoteDriveOpenVersionResolving {
+            return try await passive.versionForOpen(of: source)
+        }
+        return .value(try await provider.version(of: source))
     }
 
     public func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry] {

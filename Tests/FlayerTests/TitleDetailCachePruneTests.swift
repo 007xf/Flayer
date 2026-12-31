@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import Flayer
 
@@ -168,5 +169,164 @@ struct TitleDetailCachePruneTests {
         let dirAttrs = try FileManager.default.attributesOfItem(atPath: directory.path)
         let dirPerms = try #require(dirAttrs[.posixPermissions] as? NSNumber).intValue & 0o777
         #expect(dirPerms == 0o700, "expected 0700, got \(String(dirPerms, radix: 8))")
+    }
+
+    @Test func clearCounterIsNotHeldDuringDirectoryListingOrTouchInWritePruneAndImageFile() async throws {
+        let root = try ArtworkTestSupport.scratchFolder("detail-cache-lock-free-io")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("details", isDirectory: true)
+        let counter = ClearCounter.shared(forPath: directory.path)
+        let initialGen = counter.value
+
+        func assertCounterReadableWhileHeld(_ action: @escaping @Sendable () -> Void,
+                                            entered: DispatchSemaphore,
+                                            release: DispatchSemaphore) async -> Bool {
+            let workDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                action()
+                workDone.signal()
+            }
+            let didEnter = entered.wait(timeout: .now() + .seconds(5)) == .success
+            #expect(didEnter)
+            let readDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = counter.value
+                readDone.signal()
+            }
+            let unblocked = readDone.wait(timeout: .now() + .milliseconds(250)) == .success
+            release.signal()
+            _ = workDone.wait(timeout: .now() + .seconds(5))
+            // A successful first wait used up the signal; only a late read is still to come.
+            if !unblocked { _ = readDone.wait(timeout: .now() + .seconds(5)) }
+            return unblocked
+        }
+
+        // 1. Seed a file, then hold `files.list` during `prune(generation:)`: counter must stay readable,
+        // and a clear occurring during `list` must stop subsequent removals.
+        let seedCache = TitleDetailCache(directory: directory, clears: counter,
+                                         policy: .init(maxAge: 30 * 86_400, maxBytes: 100), files: .live, clock: { Self.now })
+        let staleFile = try #require(seedCache.write(Data(count: 64), key: "stale", extension: "jpg", generation: initialGen))
+        try FileManager.default.setAttributes([.modificationDate: age(60)], ofItemAtPath: staleFile.path)
+
+        let listEntered = DispatchSemaphore(value: 0)
+        let listRelease = DispatchSemaphore(value: 0)
+        var heldListFiles = TitleDetailCacheFiles.live
+        heldListFiles.list = { dir in
+            listEntered.signal()
+            listRelease.wait()
+            return TitleDetailCacheFiles.live.list(dir)
+        }
+        let pruneCache = TitleDetailCache(directory: directory, clears: counter,
+                                          policy: .init(maxAge: 30 * 86_400, maxBytes: 100), files: heldListFiles, clock: { Self.now })
+        let pruneUnblocked = await assertCounterReadableWhileHeld(
+            { pruneCache.prune(generation: initialGen) },
+            entered: listEntered, release: listRelease
+        )
+        #expect(pruneUnblocked, "ClearCounter must not be held while listing directory in prune(generation:)")
+
+        // 2. Hold `files.list` during `write(..., generation:)`: ClearCounter must stay readable.
+        let writeListEntered = DispatchSemaphore(value: 0)
+        let writeListRelease = DispatchSemaphore(value: 0)
+        var writeHeldFiles = TitleDetailCacheFiles.live
+        writeHeldFiles.list = { dir in
+            writeListEntered.signal()
+            writeListRelease.wait()
+            return TitleDetailCacheFiles.live.list(dir)
+        }
+        let gen2 = counter.value
+        let writeCache = TitleDetailCache(directory: directory, clears: counter,
+                                          policy: .init(maxAge: 30 * 86_400, maxBytes: 10_000), files: writeHeldFiles, clock: { Self.now })
+        let writeUnblocked = await assertCounterReadableWhileHeld(
+            { _ = writeCache.write(Data(count: 256), key: "g3-write", extension: "jpg", generation: gen2) },
+            entered: writeListEntered, release: writeListRelease
+        )
+        #expect(writeUnblocked, "ClearCounter must not be held while listing directory during write()")
+
+        // 3. Hold `files.touch` during `imageFile(key:generation:)`: ClearCounter must stay readable.
+        let touchEntered = DispatchSemaphore(value: 0)
+        let touchRelease = DispatchSemaphore(value: 0)
+        var touchHeldFiles = TitleDetailCacheFiles.live
+        touchHeldFiles.touch = { url, date in
+            touchEntered.signal()
+            touchRelease.wait()
+            TitleDetailCacheFiles.live.touch(url, date)
+        }
+        let touchCache = TitleDetailCache(directory: directory, clears: counter,
+                                          policy: .init(maxAge: 30 * 86_400, maxBytes: 10_000), files: touchHeldFiles, clock: { Self.now })
+        let touchUnblocked = await assertCounterReadableWhileHeld(
+            { _ = touchCache.imageFile(key: "g3-write", generation: gen2) },
+            entered: touchEntered, release: touchRelease
+        )
+        #expect(touchUnblocked, "ClearCounter must not be held while touching file in imageFile()")
+    }
+
+    @Test func clearBetweenStagingWriteAndRenameLeavesNothingBehindAndClearDuringListStopsPrune() throws {
+        let root = try ArtworkTestSupport.scratchFolder("detail-cache-clear-race")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("details", isDirectory: true)
+        let counter = ClearCounter.shared(forPath: directory.path)
+        let gen = counter.value
+
+        // 1. Pause after writing the staging file and before acquiring the lock for rename.
+        let staged = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let cache = TitleDetailCache(directory: directory, clears: counter,
+                                     policy: .init(maxAge: 30 * 86_400, maxBytes: 10 * 1024 * 1024),
+                                     files: .live, clock: { Self.now },
+                                     beforeRename: {
+                                         staged.signal()
+                                         resume.wait()
+                                     })
+        let resultBox = OSAllocatedUnfairLock(initialState: Optional<URL>.none)
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let written = cache.write(Data(repeating: 0xAB, count: 2 * 1024 * 1024), key: "big-still", extension: "jpg", generation: gen)
+            resultBox.withLock { $0 = written }
+            finished.signal()
+        }
+        #expect(staged.wait(timeout: .now() + .seconds(5)) == .success)
+
+        // While paused after writing, `ClearCounter` is NOT held: clear runs immediately and retires any folder.
+        counter.increment {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        resume.signal()
+        #expect(finished.wait(timeout: .now() + .seconds(5)) == .success)
+
+        // The stale write must return nil, leave `directory` absent, and leave zero staging temp files in `root`.
+        #expect(resultBox.withLock { $0 } == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        let parentEntries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(!parentEntries.contains(where: { $0.contains(".tmp-") }), "staging temp file must be removed: \(parentEntries)")
+
+        // 2. A clear occurring while `prune(generation:)` is listing must prevent any subsequent removals.
+        let files = FakeDetailFiles()
+        let old1 = directory.appendingPathComponent(name("old1"))
+        let old2 = directory.appendingPathComponent(name("old2"))
+        files.add(old1, bytes: 100, modified: age(60))
+        files.add(old2, bytes: 100, modified: age(60))
+        let listEntered = DispatchSemaphore(value: 0)
+        let listResume = DispatchSemaphore(value: 0)
+        var seam = files.seam
+        let originalList = seam.list
+        seam.list = { dir in
+            listEntered.signal()
+            listResume.wait()
+            return originalList(dir)
+        }
+        let pruneGen = counter.value
+        let pruneCache = TitleDetailCache(directory: directory, clears: counter,
+                                          policy: .init(maxAge: 30 * 86_400, maxBytes: 50), files: seam, clock: { Self.now })
+        let pruneDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            pruneCache.prune(generation: pruneGen)
+            pruneDone.signal()
+        }
+        #expect(listEntered.wait(timeout: .now() + .seconds(5)) == .success)
+        counter.increment {}
+        listResume.signal()
+        #expect(pruneDone.wait(timeout: .now() + .seconds(5)) == .success)
+        #expect(files.removed.isEmpty, "generation changed during list; no removal may run")
     }
 }

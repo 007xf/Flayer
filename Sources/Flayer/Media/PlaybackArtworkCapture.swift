@@ -33,18 +33,19 @@ final class PlaybackArtworkCapture {
     private struct Request {
         let url: URL
         let storeGeneration: Int
+        let keepWholeFrame: Bool
         var window: Window
     }
 
     private var request: Request?
-    private var task: Task<Void, Never>?
+    private(set) var task: Task<Void, Never>?
     private var output: AVPlayerItemVideoOutput?
     private weak var item: AVPlayerItem?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func begin(url: URL, storeGeneration: Int, start: Double) {
+    func begin(url: URL, storeGeneration: Int, start: Double, keepWholeFrame: Bool = false) {
         reset()
-        request = Request(url: url, storeGeneration: storeGeneration, window: Window(start: start))
+        request = Request(url: url, storeGeneration: storeGeneration, keepWholeFrame: keepWholeFrame, window: Window(start: start))
     }
 
     func reset() {
@@ -57,11 +58,13 @@ final class PlaybackArtworkCapture {
     }
 
     @discardableResult
-    func observe(position: Double, playerItem: AVPlayerItem?,
+    func observe(position: Double, playerItem: AVPlayerItem?, samplingEnabled: Bool = true,
                  readMPV: @escaping @MainActor (Double) async -> RGBFrame?,
-                 offer: @escaping @MainActor (URL, RGBFrame, Int) -> Void) -> Task<Void, Never>? {
+                 offer: @escaping @MainActor (URL, RGBFrame, Int) -> Void,
+                 onExhausted: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         guard task == nil, var request else { return nil }
-        if request.window.isFinished(at: position) { reset(); return nil }
+        if request.window.isFinished(at: position) { reset(); onExhausted(); return nil }
+        guard samplingEnabled else { return nil }
         // Give the player output a chance to start delivering video before the first
         // capture opportunity. Rebind if a quality switch replaced the player item.
         if let playerItem, item !== playerItem {
@@ -85,7 +88,7 @@ final class PlaybackArtworkCapture {
             let picture = await Task.detached(priority: .utility) {
                 frame.flatMap { frame -> RGBFrame? in
                     let cropped = frame.croppingBlackBars()
-                    return PosterFrameScorer.score(cropped).isAcceptable ? cropped : nil
+                    return PosterFrameScorer.score(cropped).isAcceptable ? (request.keepWholeFrame ? frame : cropped) : nil
                 }
             }.value
             guard !Task.isCancelled else { return }
@@ -95,6 +98,7 @@ final class PlaybackArtworkCapture {
                 offer(request.url, picture, request.storeGeneration)
             } else if request.window.isFinished(at: position) {
                 self.reset()
+                onExhausted()
             }
         }
         return task
@@ -107,6 +111,18 @@ final class PlaybackArtworkCapture {
         guard time.seconds >= minimumPosition,
               let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &displayed),
               displayed.seconds + 0.25 >= minimumPosition else { return nil }
+        return rgbFrame(buffer)
+    }
+
+    /// Only during the existing capture window, borrow the displayed buffer before teardown.
+    /// After acceptance/expiry there is no attached output; never attach another for leaving.
+    func bufferedLeavingFrame(for playerItem: AVPlayerItem?) -> (@MainActor () -> RGBFrame?)? {
+        guard let playerItem, item === playerItem, let output,
+              let buffer = output.copyPixelBuffer(forItemTime: playerItem.currentTime(), itemTimeForDisplay: nil) else { return nil }
+        return { [weak self] in self?.rgbFrame(buffer) }
+    }
+
+    private func rgbFrame(_ buffer: CVPixelBuffer) -> RGBFrame? {
         let image = CIImage(cvPixelBuffer: buffer)
         let extent = image.extent
         let scale = min(1, CGFloat(Self.maximumEdge) / max(extent.width, extent.height))

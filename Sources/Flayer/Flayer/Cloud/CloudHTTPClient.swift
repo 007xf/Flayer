@@ -51,13 +51,15 @@ struct CloudRequest: Sendable {
     var maximumBytes = 4 * 1024 * 1024
     /// Statuses whose headers are enough (for example 200 on a one-byte Range probe).
     var discardBodyForStatuses: Set<Int> = []
+    /// Optional cap on total `Retry-After` / rate-limit sleep for this request (nil = uncapped).
+    var maximumRetryWait: TimeInterval? = nil
 
     init(url: URL, method: String = "GET", headers: [String: String] = [:], body: Data? = nil,
          authorization: Authorization = .bearer, redirects: Redirects = .sameOrigin, maximumBytes: Int = 4 * 1024 * 1024,
-         discardBodyForStatuses: Set<Int> = []) {
+         discardBodyForStatuses: Set<Int> = [], maximumRetryWait: TimeInterval? = nil) {
         self.url = url; self.method = method; self.headers = headers; self.body = body
         self.authorization = authorization; self.redirects = redirects; self.maximumBytes = maximumBytes
-        self.discardBodyForStatuses = discardBodyForStatuses
+        self.discardBodyForStatuses = discardBodyForStatuses; self.maximumRetryWait = maximumRetryWait
     }
 }
 
@@ -90,6 +92,11 @@ struct CloudHTTPClient: Sendable {
 
     /// The answer of a 2xx status; any other status throws.
     func send(_ request: CloudRequest) async throws -> CloudHTTPResponse {
+        var budget = request.maximumRetryWait
+        return try await send(request, remainingRetryWait: &budget)
+    }
+
+    func send(_ request: CloudRequest, remainingRetryWait: inout TimeInterval?) async throws -> CloudHTTPResponse {
         guard Self.isHTTPAddress(request.url) else { throw CloudError(.rejected, service: service) }
         var token: String? = request.authorization == .bearer ? try await tokens.accessToken() : nil
         var refreshed = false
@@ -110,6 +117,12 @@ struct CloudHTTPClient: Sendable {
                     throw CloudError(.rateLimited, status: response.status, service: service, retryAfter: retryAfter)
                 }
                 let wait = retryAfter ?? pow(2, Double(retries))
+                if let remaining = remainingRetryWait {
+                    guard wait <= remaining else {
+                        throw CloudError(.rateLimited, status: response.status, service: service, retryAfter: retryAfter)
+                    }
+                    remainingRetryWait = remaining - wait
+                }
                 retries += 1
                 try await clock.sleep(wait)
                 continue
@@ -124,7 +137,13 @@ struct CloudHTTPClient: Sendable {
 
     /// `send`, decoded as JSON.
     func json<T: Decodable>(_ type: T.Type, _ request: CloudRequest, decoder: JSONDecoder = JSONDecoder()) async throws -> T {
-        let response = try await send(request)
+        var budget = request.maximumRetryWait
+        return try await json(type, request, decoder: decoder, remainingRetryWait: &budget)
+    }
+
+    func json<T: Decodable>(_ type: T.Type, _ request: CloudRequest, decoder: JSONDecoder = JSONDecoder(),
+                            remainingRetryWait: inout TimeInterval?) async throws -> T {
+        let response = try await send(request, remainingRetryWait: &remainingRetryWait)
         do { return try decoder.decode(T.self, from: response.data) } catch { throw CloudError(.invalidResponse, status: response.status, service: service) }
     }
 

@@ -445,7 +445,7 @@ private actor DetailSearchTransport: VodPanSouTransporting {
 
     @Test func allPicturesAreRegisteredExactlyOnce() {
         let names = VodDetailSample.allCases.map(\.rawValue)
-        #expect(names.count == 41)
+        #expect(names.count == 69)
         #expect(names == FlayerRenderExpected.vodDetail070)
         #expect(names == FlayerRenderSurfaces.vodDetail070.map(\.name))
         #expect(Set(names).count == names.count)
@@ -468,7 +468,7 @@ private actor DetailSearchTransport: VodPanSouTransporting {
         case .detail(let fixture):
             session.snapshotVodDetail = fixture
             view = AnyView(VodDetailLayer(session: session, layout: HomeLayout.frame(windowWidth: sample.size.width), page: .vod, selectPage: { _ in }))
-        case .panel(let panel): view = panel
+        case .panel(let panel), .window(_, let panel): view = panel
         }
         let context = FlayerSnapshotContext(standInGlass: true, legacyMaterials: false, expandedControls: false, launchProgress: nil)
         let root = view.environment(\.flayerSnapshot, context).frame(width: sample.size.width, height: sample.size.height)

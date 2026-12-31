@@ -3,7 +3,8 @@ import Foundation
 import Testing
 @testable import Flayer
 
-/// F2 of the audio review (lab/impl/audio-01 section 6), shown on the real libmpv before it was fixed.
+/// Regression tests verifying voice enhancement keeps multichannel layouts and adds no content shift on the
+/// real libmpv.
 @Suite("Audio defect F2: dialogue enhancer and the channel layout", .serialized)
 struct AudioDefectF2Tests {
     // MARK: F2 - dialogue enhancer turned 5.1 into 3.0

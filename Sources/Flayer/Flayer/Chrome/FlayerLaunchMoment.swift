@@ -1,9 +1,9 @@
 import SwiftUI
 
-// The launch moment: on the home screen only, the brand mark fades and scales in (0.96 to 1) and the wordmark rises, then the
-// home content fades in. Only when the mark's artwork cannot be loaded is the vector mark stroked on instead. It runs purely in
-// the view layer, after the window is shown and the launch items are handed over, so it can never delay showing the window or
-// opening a file.
+// The launch moment: the window comes up with the last film's ground out of focus; the ribbon of the mark is drawn from the tip of its
+// flame, the word follows, and both fly to their place at the top left while the still gets sharp and the page comes up. It runs purely
+// in the view layer, after the window is shown and the launch items are handed over, so it can never delay showing the window or opening
+// a file. This file has the decision and the timeline; what is drawn is in `FlayerLaunchLayer.swift`.
 
 /// The rounded play triangle of the app icon, drawn as a shape (the outline of the mock-up's `i-mark` symbol).
 struct FlayerBrandMark: Shape {
@@ -77,51 +77,52 @@ enum FlayerLaunchMoment {
 
     // MARK: Timeline
 
-    /// Seconds. The mark settles in over `drawDuration`; the wordmark rises while it does; the cover fades
-    /// away over `settleDuration`, which is when the home content appears.
-    static let drawDuration = FlayerMotion.launchDraw.seconds
-    static let wordmarkStart = 0.45
-    static let wordmarkDuration = 0.5
-    static let holdUntil = 1.1
-    static let settleDuration = FlayerMotion.launchSettle.seconds
-    static let totalDuration = holdUntil + settleDuration
+    /// Seconds.
+    static let totalDuration = 1.3
+    /// From here on the ground is let go of its blur (`RoomStage` changes the focus in its own time).
+    static let focusAt = 0.50
+    /// The mark is this much larger in the middle of the window than in the sidebar.
+    static let startScale: CGFloat = 3.5
 
-    /// What is on screen at one instant of the moment.
+    /// What is on screen at one instant of the moment: every part from 0 (not begun) to 1 (at rest).
     struct Frame: Equatable {
-        /// How far the mark has come in, 0...1: its opacity, and its scale from 0.96 to 1. The vector fallback draws this
-        /// fraction of its outline instead.
-        var mark: Double
-        /// Wordmark rise and opacity, 0...1.
-        var wordmark: Double
-        /// Opacity of the cover that hides the home content.
-        var cover: Double
+        /// How much of the ribbon is drawn.
+        var draw: Double
+        /// The word: its opacity, and the last of its way to the right.
+        var word: Double
+        /// The way from the middle of the window to the place at the top left; the size follows it.
+        var fly: Double
+        /// The ground from out of focus to sharp (offscreen pictures only: the window has the ground do it).
+        var sharp: Double
+        var sidebar: Double
+        /// The page beside the sidebar and its top row.
+        var content: Double
 
-        /// Opacity of the home content under the cover.
-        var content: Double { 1 - cover }
+        /// The size of the mark and the word, in units of their size in the sidebar.
+        func scale(landing: CGFloat = 1) -> CGFloat { landing + (FlayerLaunchMoment.startScale - landing) * (1 - fly) }
 
-        static let start = Frame(mark: 0, wordmark: 0, cover: 1)
-        static let end = Frame(mark: 1, wordmark: 1, cover: 0)
+        static let start = Frame(draw: 0, word: 0, fly: 0, sharp: 0, sidebar: 0, content: 0)
+        static let end = Frame(draw: 1, word: 1, fly: 1, sharp: 1, sidebar: 1, content: 1)
     }
 
-    /// The frame at `seconds` after the moment starts. Used by the offscreen snapshot, which cannot run the
-    /// animation; the live moment animates the same three values with the `FlayerMotion` curves.
-    static func frame(at seconds: Double) -> Frame {
-        func eased(_ x: Double) -> Double {
-            let t = min(max(x, 0), 1)
-            return 1 - pow(1 - t, 3)
-        }
-        func smooth(_ x: Double) -> Double {
-            let t = min(max(x, 0), 1)
-            return t * t * (3 - 2 * t)
-        }
-        return Frame(mark: eased(seconds / drawDuration),
-                     wordmark: eased((seconds - wordmarkStart) / wordmarkDuration),
-                     cover: 1 - smooth((seconds - holdUntil) / settleDuration))
+    /// The frame at `seconds` after the moment starts, in the window as in the offscreen snapshot.
+    static func frame(at t: Double) -> Frame {
+        Frame(draw: ramp(t, 0.02, 0.52), word: out(t, 0.34, 0.34), fly: ramp(t, 0.62, 0.46), sharp: ramp(t, focusAt, 0.62),
+              sidebar: out(t, 0.78, 0.40), content: out(t, 0.86, 0.42))
     }
 
     /// The frame at a fraction of the whole moment (the snapshot's `--launch-progress`).
-    static func frame(atProgress progress: Double) -> Frame {
-        frame(at: min(max(progress, 0), 1) * totalDuration)
+    static func frame(atProgress progress: Double) -> Frame { frame(at: min(max(progress, 0), 1) * totalDuration) }
+
+    /// Slow at both ends.
+    static func ramp(_ t: Double, _ start: Double, _ duration: Double) -> Double {
+        let x = min(max((t - start) / duration, 0), 1)
+        return x * x * (3 - 2 * x)
+    }
+
+    /// Fast at first, then coming to rest.
+    static func out(_ t: Double, _ start: Double, _ duration: Double) -> Double {
+        1 - pow(1 - min(max((t - start) / duration, 0), 1), 3)
     }
 }
 
@@ -132,47 +133,13 @@ enum FlayerLaunchState {
     static var windowReopened = false
     private static var decided = false
 
-    /// Makes the decision for the first home screen of the process. Whatever it is, later screens skip.
-    static func takeDecision(hasMedia: Bool) -> FlayerLaunchMoment.Decision {
-        let decision = FlayerLaunchMoment.decide(.init(alreadyDecided: decided, launchCarriesItems: launchCarriesItems, hasMedia: hasMedia,
+    /// Makes the decision for the first home screen of the process. Whatever it is, later screens skip, and do not even ask `hasMedia`: the
+    /// screen that asks follows it, so the next film that starts would evaluate the whole page.
+    static func takeDecision(hasMedia: @autoclosure () -> Bool) -> FlayerLaunchMoment.Decision {
+        let decision = FlayerLaunchMoment.decide(.init(alreadyDecided: decided, launchCarriesItems: launchCarriesItems, hasMedia: !decided && hasMedia(),
                                                        isReopen: windowReopened, reduceMotion: FlayerAccessibility.reduceMotion,
-                                                       isAutomation: FlayerUITestEnvironment.requested))
+                                                       isAutomation: FlayerUITestEnvironment.requested && !FlayerUITestOptions.current.playsLaunch))
         decided = true
         return decision
-    }
-}
-
-/// The cover drawn over the home screen while the moment plays.
-struct FlayerLaunchCover: View {
-    let frame: FlayerLaunchMoment.Frame
-
-    var body: some View {
-        ZStack {
-            Rectangle().fill(FlayerPalette.Surface.background)
-            VStack(spacing: FlayerSpace.xl) {
-                mark
-                FlayerWordmark(cut: .large, capHeight: FlayerWordmark.capHeight(typeSize: FlayerMetrics.launchWordmarkType, cut: .large))
-                    .opacity(frame.wordmark)
-                    .offset(y: (1 - frame.wordmark) * FlayerSpace.lg)
-            }
-        }
-        .opacity(frame.cover)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// The owner's artwork fading and scaling in; the vector mark is stroked on only when the artwork cannot be loaded.
-    @ViewBuilder private var mark: some View {
-        if FlayerBrandImageStore.shared.isAvailable(.full) {
-            FlayerBrandImage(size: FlayerMetrics.launchMark)
-                .opacity(frame.mark)
-                .scaleEffect(FlayerMetrics.launchMarkStartScale + (1 - FlayerMetrics.launchMarkStartScale) * frame.mark)
-        } else {
-            FlayerBrandMark()
-                .trim(from: 0, to: frame.mark)
-                .stroke(FlayerPalette.flameGradient,
-                        style: StrokeStyle(lineWidth: FlayerMetrics.launchMark * 0.05, lineCap: .round, lineJoin: .round))
-                .frame(width: FlayerMetrics.launchMark, height: FlayerMetrics.launchMark)
-        }
     }
 }

@@ -13,6 +13,15 @@ final class CloudOneDriveProvider: RemoteDriveProvider, CloudDriveSearching {
     private static let versionFields = "id,size,eTag"
     private static let playbackFields = "id,name,size,eTag,@microsoft.graph.downloadUrl"
 
+    /// A scan accumulates an entire folder before publication. Bound raw rows (not the
+    /// scanner's 10k usable-row budget) and unique pages, including empty continuation pages.
+    /// 50k is above the catalogue's normal scan budget; 1,000 pages is four times the
+    /// number needed to list that many rows at the requested Graph page size (200).
+    struct ScanListingLimits: Sendable {
+        var rows = 50_000
+        var pages = 1_000
+    }
+
     private let address: CloudDriveAddress
     private let client: CloudHTTPClient
     private let apiBase: URL
@@ -20,6 +29,7 @@ final class CloudOneDriveProvider: RemoteDriveProvider, CloudDriveSearching {
     private let needsSignIn: @Sendable () -> Bool
     private let notice: @Sendable (String) -> Void
     private let downloadDirectory: @Sendable () -> URL
+    private let scanListingLimits: ScanListingLimits
 
     private struct PlaybackFacts: Sendable {
         let supportsRange: Bool
@@ -47,6 +57,7 @@ final class CloudOneDriveProvider: RemoteDriveProvider, CloudDriveSearching {
          },
          needsSignIn: @escaping @Sendable () -> Bool = { false },
          notice: @escaping @Sendable (String) -> Void = { _ in },
+         scanListingLimits: ScanListingLimits = .init(),
          downloadDirectory: @escaping @Sendable () -> URL = { WebDAVClient.runDirectory }) {
         address = CloudDriveAddress(service: .oneDrive, accountKey: accountKey)
         self.displayName = displayName
@@ -56,6 +67,8 @@ final class CloudOneDriveProvider: RemoteDriveProvider, CloudDriveSearching {
         self.needsSignIn = needsSignIn
         self.notice = notice
         self.downloadDirectory = downloadDirectory
+        self.scanListingLimits = ScanListingLimits(rows: min(50_000, max(1, scanListingLimits.rows)),
+                                                    pages: min(1_000, max(1, scanListingLimits.pages)))
     }
 
     static func identity(client: CloudHTTPClient, apiBase: URL = officialAPIBase) async throws
@@ -113,6 +126,94 @@ final class CloudOneDriveProvider: RemoteDriveProvider, CloudDriveSearching {
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
         guard availability == .ready else { return nil }
         return try? await list(folder)
+    }
+
+    func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions = .init()) async throws -> RemoteDriveScanListing {
+        try Task.checkCancellation()
+        guard state.withLock({ $0.active }), !needsSignIn() else {
+            throw RemoteDriveScanError(reason: .signInNeeded)
+        }
+        guard address.owns(folder.url) else {
+            throw RemoteDriveScanError(reason: .vanished)
+        }
+        let itemID = address.itemID(of: folder.url)
+        guard folder.itemID == nil || folder.itemID == itemID else {
+            throw RemoteDriveScanError(reason: .vanished)
+        }
+        let path = itemID.map { Self.itemPath($0) + "/children" } ?? "/root/children"
+        let start = Self.endpoint(apiBase, path: path,
+                                  query: [.init(name: "$select", value: Self.listingFields), .init(name: "$top", value: "200")])
+        var next: URL? = start
+        var seenPages = Set<URL>()
+        var seenIDs = Set<String>()
+        var entries: [NetworkShareEntry] = []
+        var retryWaitBudget = options.maximumRetryWait
+        var rawRows = 0
+        while let url = next {
+            try Task.checkCancellation()
+            guard state.withLock({ $0.active }), !needsSignIn() else {
+                throw RemoteDriveScanError(reason: .signInNeeded)
+            }
+            guard seenPages.count < scanListingLimits.pages else {
+                throw RemoteDriveScanError(reason: .tooLarge)
+            }
+            guard Self.cleanURL(url), Self.sameOrigin(url, apiBase), seenPages.insert(url).inserted,
+                  url.path.hasPrefix(Self.endpoint(apiBase, path: "").path + "/") else {
+                throw RemoteDriveScanError(reason: .unreadable)
+            }
+            let response: CloudHTTPResponse
+            do {
+                response = try await client.send(CloudRequest(url: url, maximumRetryWait: retryWaitBudget),
+                                                 remainingRetryWait: &retryWaitBudget)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as CloudError {
+                throw error.scanError
+            } catch {
+                throw RemoteDriveScanError(reason: .other)
+            }
+            // Graph children returns 200 for a full page. An unexpected 2xx (especially
+            // partial content 206) is not evidence that omitted children have vanished.
+            guard response.status == 200 else {
+                throw RemoteDriveScanError(reason: .unreadable, httpStatus: response.status)
+            }
+            let page: Page
+            do { page = try JSONDecoder().decode(Page.self, from: response.data) }
+            catch { throw RemoteDriveScanError(reason: .unreadable, httpStatus: response.status) }
+            guard page.value.count <= scanListingLimits.rows - rawRows else {
+                throw RemoteDriveScanError(reason: .tooLarge)
+            }
+            rawRows += page.value.count
+            for item in page.value {
+                try Task.checkCancellation()
+                // Browse may omit an unattributable row. A catalogue scan must not call
+                // that disappearance evidence: an unnamed folder's old descendants (or
+                // a file without a usable identity) cannot safely be matched to old rows.
+                guard let name = item.name, !name.isEmpty else {
+                    throw RemoteDriveScanError(reason: .unreadable, httpStatus: response.status)
+                }
+                if NetworkShareBrowser.isIgnored(name: name) { continue }
+                guard Self.isItemID(item.id) else {
+                    throw RemoteDriveScanError(reason: .unreadable, httpStatus: response.status)
+                }
+                if let entry = shareEntry(item), seenIDs.insert(item.id).inserted {
+                    entries.append(entry)
+                }
+            }
+            if let link = page.nextLink {
+                guard !link.isEmpty, let target = URL(string: link, relativeTo: url)?.absoluteURL else {
+                    throw RemoteDriveScanError(reason: .unreadable)
+                }
+                next = target
+            } else {
+                next = nil
+            }
+        }
+        try Task.checkCancellation()
+        guard state.withLock({ $0.active }), !needsSignIn() else {
+            throw RemoteDriveScanError(reason: .signInNeeded)
+        }
+        return RemoteDriveScanListing(entries: NetworkShareBrowser.sorted(entries))
     }
 
     /// Search is scoped to this account. Graph may also match content, so apply the name and type

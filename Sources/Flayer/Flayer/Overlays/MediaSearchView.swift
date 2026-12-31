@@ -119,7 +119,7 @@ enum MediaSearchRules {
     static func cinemaCategoryLabel(_ category: CinemaMediaCategory) -> String {
         switch category {
         case .movie: return FL("电影")
-        case .series: return FL("剧集")
+        case .series: return FL("剧集", context: "series")
         case .anime: return FL("动漫")
         case .collection: return FL("合集")
         case .documentary: return FL("纪录片")
@@ -138,23 +138,30 @@ enum MediaSearchRules {
 
 @MainActor private final class MediaSearchState: ObservableObject {
     let localIndex = MediaSearchIndex()
-    @Published var query = ""
+    @Published var query: String
+    init(query: String = "") { self.query = query }
     @Published var selection = 0
     @Published var navigated = false
 }
 
-/// Unified top-bar media search overlay: instant local matching across Private Cinema and
+/// The search the top row's field opens: the field in the same place, the results as lines of words under it.
+/// Instant local matching across Private Cinema and
 /// Recently Played / Library, on-demand in-place online VOD source search (when opted in),
 /// and inline `>` command search fallback.
 struct MediaSearchView: View {
     let session: FlayerSession
-    @StateObject private var state = MediaSearchState()
+    var bindings: FlayerKeyBindings
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @StateObject private var state: MediaSearchState
     @ObservedObject private var homeStore: FlayerHomeModelStore
     @FocusState private var focused: Bool
     @AppStorage("flayer.palette.recent") private var recentRaw = ""
 
-    init(session: FlayerSession) {
+    /// `initialQuery`: what the field holds when the panel opens (snapshots and tests).
+    init(session: FlayerSession, initialQuery: String = "", bindings: FlayerKeyBindings = .shared) {
         self.session = session
+        self.bindings = bindings
+        _state = StateObject(wrappedValue: MediaSearchState(query: initialQuery))
         _homeStore = ObservedObject(wrappedValue: session.home.model)
     }
 
@@ -210,31 +217,41 @@ struct MediaSearchView: View {
             : []
         let commandResults: [CommandPaletteIndex.Item] = {
             guard case .command(let cmdQuery) = parsed else { return [] }
-            return CommandPaletteIndex.search(cmdQuery, in: commandItems, recent: recentRaw.split(separator: "|").map(String.init))
+            return CommandPaletteIndex.search(cmdQuery, in: commandItems, recent: recentIDs)
         }()
 
-        VStack(spacing: 0) {
-            searchRow(parsed: parsed, sections: sections, commandResults: commandResults, commandTotal: commandItems.count)
-            Divider().overlay(FlayerPalette.hairline)
-            if case .command(let cmdQuery) = parsed {
-                commandResultList(commandResults, query: cmdQuery)
-            } else {
-                mediaResultList(parsed: parsed, sections: sections)
+        RoomListScreen(close: close) { frame in
+            VStack(alignment: .leading, spacing: 0) {
+                searchRow(frame: frame, parsed: parsed, sections: sections, commandResults: commandResults, commandTotal: commandItems.count)
+                Group {
+                    if case .command(let cmdQuery) = parsed {
+                        PaletteList(session: session, all: commandItems, results: commandResults, query: cmdQuery, recent: recentIDs,
+                                    selection: state.selection, bindings: bindings) { index in
+                            state.selection = index
+                            runCommand(commandResults)
+                        }
+                    } else {
+                        mediaResultList(parsed: parsed, sections: sections)
+                    }
+                    footerRow(parsed: parsed, vodCanSearch: sections.vodCanSearch, vodNeedsSearch: vodNeedsSearch(parsed: parsed, sections: sections))
+                }
+                .roomRise()
             }
-            Divider().overlay(FlayerPalette.hairline)
-            footerRow(parsed: parsed, vodCanSearch: sections.vodCanSearch, vodNeedsSearch: vodNeedsSearch(parsed: parsed, sections: sections))
+            .environment(\.roomFrame, frame)
+        } aside: { width in
+            if !parsed.isCommand, let row = sections.allRows[safe: state.selection] { picture(of: row, width: width) }
         }
-        .frame(minWidth: FlayerMetrics.paletteMinWidth, idealWidth: FlayerMetrics.paletteWidth, maxWidth: FlayerMetrics.paletteWidth)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.popover)
-        .padding(.horizontal, FlayerSpace.lg)
-        .defaultFocus($focused, true)
+        .flayerLayoutProbe("mediaSearch.panel")
+        .takesKeys($focused)
         .onAppear {
-            focused = true
             session.home.start()
             if cinemaEnabled { session.cinema.start() }
         }
     }
+
+    private func close() { session.ui.overlay = .none }
+
+    private var recentIDs: [String] { recentRaw.split(separator: "|").map(String.init) }
 
     private func vodNeedsSearch(parsed: MediaSearchQuery, sections: MediaSections) -> Bool {
         guard case .media(let text) = parsed else { return false }
@@ -245,6 +262,7 @@ struct MediaSearchView: View {
     // MARK: - Search row
 
     private func searchRow(
+        frame: RoomLayout.Frame,
         parsed: MediaSearchQuery,
         sections: MediaSections,
         commandResults: [CommandPaletteIndex.Item],
@@ -252,14 +270,9 @@ struct MediaSearchView: View {
     ) -> some View {
         let isCommand = parsed.isCommand
         let rowCount = isCommand ? commandResults.count : sections.allRows.count
-        return HStack(spacing: FlayerSpace.control) {
-            Image(systemName: isCommand ? "command" : "magnifyingglass")
-                .flayerFont(size: FlayerMetrics.overlaySearchGlyph, weight: .medium)
-                .foregroundStyle(FlayerPalette.style(isCommand, FlayerPalette.accent, else: FlayerPalette.textTertiary))
+        return RoomSearchBox(frame: frame, symbol: isCommand ? "command" : "magnifyingglass", isEmpty: state.query.isEmpty,
+                             clear: { state.query = ""; focused = true }, close: close) {
             TextField(FL("搜索影视，或输入 > 搜索命令"), text: $state.query)
-                .textFieldStyle(.plain)
-                .flayerFont(size: FlayerMetrics.overlaySearchText, weight: .regular)
-                .foregroundStyle(FlayerPalette.textPrimary)
                 .focused($focused)
                 .onSubmit {
                     guard !FlayerInputOwnership.composingForCurrentEvent else { return }
@@ -295,31 +308,15 @@ struct MediaSearchView: View {
                     state.selection = 0
                     state.navigated = false
                 }
-            if sections.vodSearching {
-                ProgressView().controlSize(.small)
-            }
-            if !state.query.isEmpty {
-                Button {
-                    state.query = ""
-                    focused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.flayerGlyph(FlayerGlyph.sm, weight: .regular))
-                        .foregroundStyle(FlayerPalette.textTertiary)
-                }
-                .buttonStyle(FlayerPlainButtonStyle(focusShape: .circle)).focusEffectDisabled()
-                .help(FL("清空搜索"))
-                .accessibilityLabel(FL("清空搜索"))
-            }
+        } extras: {
+            if sections.vodSearching { ProgressView().controlSize(.small) }
             if case .command(let cmdQuery) = parsed {
                 let shown = CommandPaletteView.shownCount(query: cmdQuery, resultCount: commandResults.count, total: commandTotal)
-                Text(FL("\(shown) 项")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
+                Text(FL("\(shown) 项"))
             } else if sections.titleCount > 0 {
-                Text(FL("\(sections.titleCount) 部")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
+                Text(FL("\(sections.titleCount) 部"))
             }
         }
-        .padding(.horizontal, FlayerSpace.lg)
-        .frame(minHeight: FlayerMetrics.paletteSearchHeight)
     }
 
     // MARK: - Section builder
@@ -392,159 +389,80 @@ struct MediaSearchView: View {
     private func mediaResultList(parsed: MediaSearchQuery, sections: MediaSections) -> some View {
         let allRows = sections.allRows
         let indexByID = MediaSearchRules.firstRowIndices(allRows.map(\.id))
-        return ScrollViewReader { proxy in
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                    if !sections.cinema.isEmpty {
-                        sectionHeader(title: FL("私人影院"), symbol: "popcorn")
-                        ForEach(sections.cinema) { row in
-                            let idx = indexByID[row.id] ?? 0
-                            mediaRowView(row, isSelected: idx == state.selection) {
-                                state.selection = idx
-                                activate(row)
-                            }
-                            .id(row.id)
-                        }
-                    }
-
-                    if !sections.library.isEmpty {
-                        sectionHeader(title: FL("最近播放与媒体库"), symbol: "clock")
-                        ForEach(sections.library) { row in
-                            let idx = indexByID[row.id] ?? 0
-                            mediaRowView(row, isSelected: idx == state.selection) {
-                                state.selection = idx
-                                activate(row)
-                            }
-                            .id(row.id)
-                        }
-                    }
-
-                    if vodEnabled, case .media(let text) = parsed {
-                        sectionHeader(title: FL("在线影视"), symbol: "film.stack")
-                        if sections.vodSearching && sections.vod.isEmpty {
-                            HStack(spacing: FlayerSpace.sm) {
-                                ProgressView().controlSize(.small)
-                                Text(FL("正在搜索 \(sections.vodSearchingCount) 个在线源…"))
-                                    .flayerFont(.cardCaption)
-                                    .foregroundStyle(FlayerPalette.textSecondary)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, FlayerSpace.control)
-                            .padding(.vertical, FlayerSpace.sm)
-                        } else if sections.vodLoadedEmpty {
-                            Text(FL("在线影视未找到“\(text)”"))
-                                .flayerFont(.cardCaption)
-                                .foregroundStyle(FlayerPalette.textTertiary)
-                                .padding(.horizontal, FlayerSpace.control)
-                                .padding(.vertical, FlayerSpace.sm)
-                        } else {
-                            ForEach(sections.vod) { row in
-                                let idx = indexByID[row.id] ?? 0
-                                mediaRowView(row, isSelected: idx == state.selection) {
-                                    state.selection = idx
-                                    activate(row)
-                                }
-                                .id(row.id)
-                            }
-                        }
-                    }
-
-                    if allRows.isEmpty && !sections.vodSearching && !sections.vodLoadedEmpty {
-                        switch parsed {
-                        case .empty:
-                            FlayerEmptyState(symbol: "film", title: FL("输入片名搜索影视"), minHeight: FlayerMetrics.paletteEmptyHeight)
-                        case .media(let text):
-                            FlayerEmptyState(symbol: "magnifyingglass", title: FL("没有找到“\(text)”"), minHeight: FlayerMetrics.paletteEmptyHeight)
-                        case .command:
-                            EmptyView()
-                        }
-                    }
+        let first = sections.cinema.isEmpty ? (sections.library.isEmpty ? 2 : 1) : 0
+        return RoomFinderList(selection: allRows[safe: state.selection]?.id) {
+            if !sections.cinema.isEmpty {
+                RoomFinderHead(title: FL("私人影院"), isFirst: first == 0)
+                lines(sections.cinema, indexByID)
+            }
+            if !sections.library.isEmpty {
+                RoomFinderHead(title: FL("最近播放与媒体库"), isFirst: first == 1)
+                lines(sections.library, indexByID)
+            }
+            if vodEnabled, case .media(let text) = parsed {
+                RoomFinderHead(title: FL("在线影视"), isFirst: first == 2)
+                if sections.vodSearching && sections.vod.isEmpty {
+                    RoomFinderNote(title: FL("正在搜索 \(sections.vodSearchingCount) 个在线源…"), isBusy: true)
+                } else if sections.vodLoadedEmpty {
+                    RoomFinderNote(title: FL("在线影视未找到“\(text)”"))
+                } else {
+                    lines(sections.vod, indexByID)
                 }
-                .padding(FlayerSpace.gap)
             }
-            .frame(maxHeight: FlayerMetrics.paletteListMaxHeight)
-            .onChange(of: state.selection) {
-                guard allRows.indices.contains(state.selection) else { return }
-                proxy.scrollTo(allRows[state.selection].id, anchor: .center)
+            if allRows.isEmpty && !sections.vodSearching && !sections.vodLoadedEmpty {
+                switch parsed {
+                case .empty: RoomFinderNote(title: FL("输入片名搜索影视"))
+                case .media(let text): RoomFinderNote(title: FL("没有找到“\(text)”"))
+                case .command: EmptyView()
+                }
             }
+        }
+        .padding(.top, RoomMetrics.finderListGap)
+        .flayerLayoutProbe("mediaSearch.mediaList")
+    }
+
+    private func lines(_ rows: [MediaRow], _ indexByID: [String: Int]) -> some View {
+        ForEach(rows) { row in
+            line(row) {
+                state.selection = indexByID[row.id] ?? 0
+                activate(row)
+            }
+            .id(row.id)
+            .roomBeamRow(row.id)
         }
     }
 
-    private func sectionHeader(title: String, symbol: String) -> some View {
-        HStack(spacing: FlayerSpace.xs) {
-            Image(systemName: symbol)
-                .font(.flayerGlyph(FlayerGlyph.xs, weight: .semibold))
-                .foregroundStyle(FlayerPalette.textTertiary)
-            Text(title)
-                .flayerFont(.cardCaption, emphasized: true)
-                .foregroundStyle(FlayerPalette.textTertiary)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, FlayerSpace.control)
-        .padding(.top, FlayerSpace.xs)
-    }
-
-    @ViewBuilder
-    private func mediaRowView(_ row: MediaRow, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func line(_ row: MediaRow, action: @escaping () -> Void) -> RoomFinderRow {
         switch row.kind {
         case .cinema(let title):
-            MediaSearchTitleRow(
-                title: title.title,
-                subtitle: cinemaSubtitle(title),
-                badge: FL("影院"),
-                isSelected: isSelected,
-                action: action
-            ) {
-                MediaSearchCinemaThumb(title: title, artwork: session.cinema.artwork)
-            }
+            return RoomFinderRow(title: title.title, detail: cinemaSubtitle(title), trailing: FL("影院"), action: action)
         case .home(let title):
-            MediaSearchTitleRow(
-                title: title.displayTitle,
-                subtitle: homeSubtitle(title),
-                badge: FL("媒体库"),
-                isSelected: isSelected,
-                action: action
-            ) {
-                MediaSearchHomeThumb(title: title, posters: session.home.posters)
-            }
+            return RoomFinderRow(title: title.displayTitle, detail: homeSubtitle(title), trailing: FL("媒体库"), action: action)
         case .vod(let title):
-            MediaSearchTitleRow(
-                title: title.title,
-                subtitle: vodSubtitle(title),
-                badge: FL("影视"),
-                isSelected: isSelected,
-                action: action
-            ) {
-                MediaSearchVodThumb(url: title.posterURL)
-            }
+            return RoomFinderRow(title: title.title, detail: vodSubtitle(title), trailing: FL("影视"), action: action)
         case .triggerVodSearch(let query, let sourceCount):
-            MediaSearchActionRow(
-                symbol: "magnifyingglass",
-                title: FL("按 ↩ 搜索在线影视“\(query)”"),
-                trailing: FL("\(sourceCount) 个源"),
-                accent: true,
-                isSelected: isSelected,
-                action: action
-            )
+            return RoomFinderRow(title: FL("按 ↩ 搜索在线影视“\(query)”"), trailing: FL("\(sourceCount) 个源"), symbol: "magnifyingglass", action: action)
         case .openVodResults(_, let total):
-            MediaSearchActionRow(
-                symbol: "arrow.up.right.square",
-                title: FL("在影视页查看全部 \(total) 部结果"),
-                trailing: FL("影视"),
-                accent: false,
-                isSelected: isSelected,
-                action: action
-            )
+            return RoomFinderRow(title: FL("在影视页查看全部 \(total) 部结果"), trailing: FL("影视"), symbol: "arrow.up.right.square", action: action)
         case .openVodSources:
-            MediaSearchActionRow(
-                symbol: "plus.circle",
-                title: FL("未启用在线影视源，前往影视页添加"),
-                trailing: FL("影视"),
-                accent: false,
-                isSelected: isSelected,
-                action: action
-            )
+            return RoomFinderRow(title: FL("未启用在线影视源，前往影视页添加"), trailing: FL("影视"), symbol: "plus.circle", action: action)
         }
+    }
+
+    /// The poster or the still of the chosen line, in the empty right of the window.
+    @ViewBuilder private func picture(of row: MediaRow, width: CGFloat) -> some View {
+        Group {
+            switch row.kind {
+            case .cinema(let title): MediaSearchCinemaPicture(title: title, artwork: session.cinema.artwork, width: width, caption: cinemaSubtitle(title))
+            case .home(let title): MediaSearchHomePicture(title: title, posters: session.home.posters, width: width, caption: homeSubtitle(title))
+            case .vod(let title): MediaSearchVodPicture(url: title.posterURL, width: width, caption: vodSubtitle(title))
+            case .triggerVodSearch, .openVodResults, .openVodSources: EmptyView()
+            }
+        }
+        .id(row.id)
+        .flayerLayoutProbe("mediaSearch.picture")
+        .transition(.opacity)
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: row.id)
     }
 
     private func cinemaSubtitle(_ title: CinemaTitle) -> String {
@@ -577,64 +495,15 @@ struct MediaSearchView: View {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - Inline Command Mode (`>`)
-
-    private func commandResultList(_ results: [CommandPaletteIndex.Item], query: String) -> some View {
-        ScrollViewReader { proxy in
-            FlayerScrollView {
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
-                        PaletteRow(item: item.entry, state: paletteState(item.id), isSelected: index == state.selection) {
-                            state.selection = index
-                            runCommand(results)
-                        }
-                        .id(item.id)
-                    }
-                    if results.isEmpty {
-                        FlayerEmptyState(symbol: "magnifyingglass", title: FL("没有找到“\(query)”"), minHeight: FlayerMetrics.paletteEmptyHeight)
-                    }
-                }
-                .padding(FlayerSpace.gap)
-            }
-            .frame(maxHeight: FlayerMetrics.paletteListMaxHeight)
-            .onChange(of: state.selection) {
-                guard results.indices.contains(state.selection) else { return }
-                proxy.scrollTo(results[state.selection].id, anchor: .center)
-            }
-        }
-    }
-
-    private func paletteState(_ id: FlayerCommandID) -> FlayerCommandState {
-        var s = session.controller.state(of: id)
-        if let checked = session.frontendChecked(id) { s.isChecked = checked }
-        return s
-    }
-
     // MARK: - Footer
 
     private func footerRow(parsed: MediaSearchQuery, vodCanSearch: Bool, vodNeedsSearch: Bool) -> some View {
-        HStack(spacing: FlayerSpace.sm) {
-            Text(footerHint(parsed: parsed, vodCanSearch: vodCanSearch, vodNeedsSearch: vodNeedsSearch))
-                .flayerFont(.cardCaption)
-                .foregroundStyle(FlayerPalette.textTertiary)
-                .lineLimit(1)
-            Spacer(minLength: FlayerSpace.sm)
+        RoomFinderFoot(hint: footerHint(parsed: parsed, vodCanSearch: vodCanSearch, vodNeedsSearch: vodNeedsSearch)) {
             if !parsed.isCommand {
-                Button {
-                    session.ui.overlay = .palette
-                } label: {
-                    HStack(spacing: FlayerSpace.xxs) {
-                        Image(systemName: "command").font(.flayerGlyph(FlayerGlyph.xs, weight: .medium))
-                        Text(FL("命令面板")).flayerFont(.cardCaption)
-                    }
-                    .foregroundStyle(FlayerPalette.textSecondary)
-                }
-                .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-                .help(FL("切换到命令面板"))
+                FlayerPillButton(title: FL("命令面板"), symbol: "command", style: .ghost, size: .compact) { session.ui.overlay = .palette }
+                    .help(FL("切换到命令面板"))
             }
         }
-        .padding(.horizontal, FlayerSpace.lg)
-        .frame(height: 30)
     }
 
     private func footerHint(parsed: MediaSearchQuery, vodCanSearch: Bool, vodNeedsSearch: Bool) -> String {
@@ -729,7 +598,7 @@ struct MediaSearchView: View {
         guard results.indices.contains(state.selection) else { return }
         let item = results[state.selection]
         guard session.controller.state(of: item.id).isEnabled else { NSSound.beep(); return }
-        var recent = recentRaw.split(separator: "|").map(String.init).filter { $0 != item.id.rawValue }
+        var recent = recentIDs.filter { $0 != item.id.rawValue }
         recent.insert(item.id.rawValue, at: 0)
         recentRaw = recent.prefix(12).joined(separator: "|")
         if !keepOpen { session.ui.overlay = .none }
@@ -744,186 +613,105 @@ private extension MediaSearchQuery {
     }
 }
 
-// MARK: - Row & Thumbnail Views
-
-private struct MediaSearchTitleRow<Thumb: View>: View {
-    let title: String
-    let subtitle: String
-    let badge: String
-    let isSelected: Bool
-    let action: () -> Void
-    @ViewBuilder let thumb: () -> Thumb
-    @StateObject private var hovering = FlayerLocal(false)
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: FlayerSpace.control) {
-                thumb()
-                    .frame(width: 28, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: 0.5))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .flayerFont(.rowLabel, emphasized: isSelected)
-                        .foregroundStyle(FlayerPalette.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .flayerFont(.cardCaption)
-                            .foregroundStyle(FlayerPalette.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-                Spacer(minLength: FlayerSpace.sm)
-                Text(badge)
-                    .flayerFont(.cardCaption)
-                    .foregroundStyle(FlayerPalette.style(isSelected, FlayerPalette.accent, else: FlayerPalette.textTertiary))
-                    .padding(.horizontal, FlayerSpace.sm)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(FlayerPalette.quietFill))
-            }
-            .padding(.horizontal, FlayerSpace.control)
-            .padding(.vertical, FlayerSpace.xs)
-            .background(
-                RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-                    .fill(isSelected ? AnyShapeStyle(FlayerPalette.selectedFill) : (hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-    }
+private extension Array {
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
 
-private struct MediaSearchActionRow: View {
-    let symbol: String
-    let title: String
-    let trailing: String
-    let accent: Bool
-    let isSelected: Bool
-    let action: () -> Void
-    @StateObject private var hovering = FlayerLocal(false)
+// MARK: - The picture beside the lines
+
+/// A poster 2:3, or a still 16:9, with one line of facts under it. Nothing is drawn while there is no picture.
+private struct MediaSearchPicture: View {
+    let image: NSImage?
+    let width: CGFloat
+    let caption: String
+    @Environment(\.flayerIncreaseContrast) private var increaseContrast
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: FlayerSpace.control) {
-                Image(systemName: symbol)
-                    .font(.flayerGlyph(FlayerMetrics.rowSymbolSize, weight: .medium))
-                    .foregroundStyle(FlayerPalette.style(isSelected || accent, FlayerPalette.accent, else: FlayerPalette.textSecondary))
-                    .frame(width: 28, height: 28)
-                Text(title)
-                    .flayerFont(.rowLabel, emphasized: isSelected || accent)
-                    .foregroundStyle(FlayerPalette.style(accent, FlayerPalette.accent, else: FlayerPalette.textPrimary))
-                    .lineLimit(1)
-                Spacer(minLength: FlayerSpace.sm)
-                if !trailing.isEmpty {
-                    Text(trailing).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+        if let image {
+            let isWide = image.size.width > image.size.height
+            let shape = RoundedRectangle(cornerRadius: RoomMetrics.asideRadius, style: .continuous)
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                Color.clear
+                    .overlay { Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill) }
+                    .frame(width: width, height: isWide ? width * 9 / 16 : width / FlayerMetrics.posterAspect)
+                    .clipShape(shape)
+                    .overlay { if increaseContrast { shape.strokeBorder(RoomPalette.pictureOutline, lineWidth: FlayerMetrics.outlineWidth) } }
+                    .flayerShadow(.roomStillCurrent)
+                if !caption.isEmpty {
+                    Text(caption).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(2)
                 }
             }
-            .padding(.horizontal, FlayerSpace.control)
-            .frame(minHeight: FlayerMetrics.paletteRowHeightSingleLine)
-            .background(
-                RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-                    .fill(isSelected ? AnyShapeStyle(FlayerPalette.selectedFill) : (hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-    }
-}
-
-private struct MediaSearchThumbPlaceholder: View {
-    var body: some View {
-        ZStack {
-            Rectangle().fill(FlayerPalette.quietFill)
-            Image(systemName: "film")
-                .font(.flayerGlyph(FlayerGlyph.xs, weight: .regular))
-                .foregroundStyle(FlayerPalette.textTertiary)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 }
 
-private struct MediaSearchHomeThumb: View {
+private struct MediaSearchHomePicture: View {
     let title: HomeTitle
     let posters: FlayerPosterStore
+    let width: CGFloat
+    let caption: String
     @StateObject private var image: FlayerLocal<NSImage?>
 
-    init(title: HomeTitle, posters: FlayerPosterStore) {
+    init(title: HomeTitle, posters: FlayerPosterStore, width: CGFloat, caption: String) {
         self.title = title
         self.posters = posters
+        self.width = width
+        self.caption = caption
         _image = StateObject(wrappedValue: FlayerLocal(HomeArt.start(for: title, posters: posters).art.image))
     }
 
     var body: some View {
-        Group {
-            if let nsImage = image.value {
-                Image(nsImage: nsImage).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
-            } else {
-                MediaSearchThumbPlaceholder()
+        // The container is there without a picture too: it is what waits for one.
+        ZStack(alignment: .topLeading) { MediaSearchPicture(image: image.value, width: width, caption: caption) }
+            .task(id: title.key) {
+                for await update in posters.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth) {
+                    if Task.isCancelled { break }
+                    image.value = update.image
+                }
             }
-        }
-        .task(id: title.key) {
-            if image.value == nil, let cached = HomeArt.start(for: title, posters: posters).art.image {
-                image.value = cached
-            }
-            for await update in posters.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth) {
-                if Task.isCancelled { break }
-                image.value = update.image
-            }
-        }
     }
 }
 
-private struct MediaSearchCinemaThumb: View {
+private struct MediaSearchCinemaPicture: View {
     let title: CinemaTitle
     let artwork: CinemaArtworkService
+    let width: CGFloat
+    let caption: String
     @StateObject private var image: FlayerLocal<NSImage?>
 
-    init(title: CinemaTitle, artwork: CinemaArtworkService) {
+    init(title: CinemaTitle, artwork: CinemaArtworkService, width: CGFloat, caption: String) {
         self.title = title
         self.artwork = artwork
+        self.width = width
+        self.caption = caption
         _image = StateObject(wrappedValue: FlayerLocal(artwork.start(for: title).art.image))
     }
 
     var body: some View {
-        Group {
-            if let nsImage = image.value {
-                Image(nsImage: nsImage).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
-            } else {
-                MediaSearchThumbPlaceholder()
+        ZStack(alignment: .topLeading) { MediaSearchPicture(image: image.value, width: width, caption: caption) }
+            .task(id: title.id) {
+                for await update in artwork.updates(for: title, includeBackdrop: false) {
+                    if Task.isCancelled { break }
+                    if let next = update.image { image.value = next }
+                }
             }
-        }
-        .task(id: title.id) {
-            if image.value == nil, let cached = artwork.start(for: title).art.image {
-                image.value = cached
-            }
-            for await update in artwork.updates(for: title, includeBackdrop: false) {
-                if Task.isCancelled { break }
-                image.value = update.image
-            }
-        }
     }
 }
 
-private struct MediaSearchVodThumb: View {
+private struct MediaSearchVodPicture: View {
     let url: URL?
+    let width: CGFloat
+    let caption: String
     @StateObject private var image = FlayerLocal<NSImage?>(nil)
 
     var body: some View {
-        Group {
-            if let nsImage = image.value {
-                Image(nsImage: nsImage).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
-            } else {
-                MediaSearchThumbPlaceholder()
+        ZStack(alignment: .topLeading) { MediaSearchPicture(image: image.value, width: width, caption: caption) }
+            .task(id: url) {
+                guard let url else { image.value = nil; return }
+                let loaded = await VodPosterCache.shared.image(for: url)
+                if !Task.isCancelled { image.value = loaded }
             }
-        }
-        .task(id: url) {
-            guard let url else { image.value = nil; return }
-            let loaded = await VodPosterCache.shared.image(for: url)
-            if !Task.isCancelled { image.value = loaded }
-        }
     }
 }

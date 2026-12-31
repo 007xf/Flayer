@@ -44,6 +44,8 @@ struct flayer_mpv {
     int (*render_create)(mpv_render_context **, mpv_handle *, mpv_render_param *);
     void (*render_set_update)(mpv_render_context *, mpv_render_update_fn, void *);
     uint64_t (*render_update)(mpv_render_context *);
+    int (*render_info)(mpv_render_context *, mpv_render_param);
+    int64_t (*time_ns)(mpv_handle *), (*time_us)(mpv_handle *);
     int (*render_frame)(mpv_render_context *, mpv_render_param *);
     void (*render_swap)(mpv_render_context *);
     void (*render_free)(mpv_render_context *);
@@ -59,6 +61,9 @@ struct flayer_mpv {
     uint8_t *front, *back;
     int64_t frame_generation, skipped_frames;
     int pending_frame, pending_display;
+    /* Protected by CGL: first observation of a queued target and the deadline of
+     * a frame already consumed by PiP/readback but not submitted by the layer. */
+    int64_t queued_target_raw, queued_deadline_ns, readback_deadline_ns;
     /* GL_RGBA8, or GL_RGBA16F when a float pixel format was granted (EDR output). */
     int fbo_format, float_fb;
     /* Persistent offscreen target of the headless shader harness only (not used by the player path). */
@@ -108,6 +113,9 @@ flayer_mpv *flayer_mpv_open(const char *path, char *error, size_t error_size) {
     LOAD(error_string, "mpv_error_string"); LOAD(free, "mpv_free"); LOAD(free_node, "mpv_free_node_contents");
     LOAD(render_create, "mpv_render_context_create"); LOAD(render_set_update, "mpv_render_context_set_update_callback");
     LOAD(render_update, "mpv_render_context_update"); LOAD(render_frame, "mpv_render_context_render");
+    LOAD(render_info, "mpv_render_context_get_info");
+    *(void **)(&p->time_ns) = dlsym(p->library, "mpv_get_time_ns");
+    if (!p->time_ns) LOAD(time_us, "mpv_get_time_us");
     LOAD(render_swap, "mpv_render_context_report_swap"); LOAD(render_free, "mpv_render_context_free");
     p->handle = p->create();
     if (!p->handle) { snprintf(error, error_size, "mpv_create failed"); goto failed; }
@@ -204,7 +212,11 @@ int flayer_mpv_initialize_gl_ex(flayer_mpv *p, int flags) {
     p->gl_library = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_NOW | RTLD_LOCAL);
     if (!p->gl_library) return MPV_ERROR_UNSUPPORTED;
     CGLContextObj prev_ctx = CGLGetCurrentContext();
-    CGLLockContext(p->gl_context); CGLSetCurrentContext(p->gl_context); active_gl_owner = p;
+    if (CGLLockContext(p->gl_context) != kCGLNoError) return MPV_ERROR_UNSUPPORTED;
+    if (CGLSetCurrentContext(p->gl_context) != kCGLNoError) {
+        CGLSetCurrentContext(prev_ctx); CGLUnlockContext(p->gl_context); return MPV_ERROR_UNSUPPORTED;
+    }
+    active_gl_owner = p;
     char api[] = MPV_RENDER_API_TYPE_OPENGL;
     mpv_opengl_init_params gl = {.get_proc_address = get_gl_proc, .get_proc_address_ctx = p};
     /* The layer performs all rendering independent of client calls. Advanced
@@ -255,13 +267,91 @@ static int gl_pending(flayer_mpv *p, int display) {
 }
 int flayer_mpv_gl_needs_frame(flayer_mpv *p) { return gl_pending(p, 0); }
 int flayer_mpv_gl_needs_display(flayer_mpv *p) { return gl_pending(p, 1); }
-static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int height, int flip, int force,
-                          int display, int *submitted) {
+
+/* Both candidates and now are nonnegative, so their absolute difference fits
+ * in int64_t. Ignore an unrepresentable microsecond candidate. */
+int64_t flayer_mpv_target_delay_ns(int64_t raw_target, int64_t now_ns) {
+    if (raw_target <= 0 || now_ns < 0) return 0;
+    int64_t target = raw_target;
+    if (raw_target <= INT64_MAX / 1000) {
+        int64_t from_us = raw_target * 1000;
+        if (llabs(from_us - now_ns) < llabs(raw_target - now_ns)) target = from_us;
+    }
+    if (target <= now_ns) return 0;
+    int64_t delay = target - now_ns;
+    return delay > 150000000 ? 150000000 : delay;
+}
+
+static int64_t render_now_ns(flayer_mpv *p) {
+    if (p->time_ns) return p->time_ns(p->handle);
+    int64_t us = p->time_us(p->handle);
+    return us <= 0 ? 0 : (us > INT64_MAX / 1000 ? INT64_MAX : us * 1000);
+}
+
+int64_t flayer_mpv_time_ns(flayer_mpv *p) {
+    return p && p->handle ? render_now_ns(p) : -1;
+}
+
+/* get_info is a read, including when a general update was already consumed.
+ * libmpv 0.41 returns ns, despite the header specifying us. Use mpv's own
+ * clock for both. A clamp belongs to a frame, not to each query of that frame. */
+static int64_t display_wait_locked(flayer_mpv *p, int capture_for_readback) {
+    mpv_render_frame_info next = {0};
+    mpv_render_param query = {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &next};
+    int status = p->render_info(p->render, query);
+    int64_t now = render_now_ns(p);
+    int64_t deadline = p->readback_deadline_ns;
+    if (status >= 0 && (next.flags & MPV_RENDER_FRAME_INFO_PRESENT)) {
+        p->pending_display = p->pending_frame = 1;
+        int same_image = (next.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT)) != 0;
+        if (!same_image && !(next.flags & MPV_RENDER_FRAME_INFO_BLOCK_VSYNC) && next.target_time > 0) {
+            if (p->queued_target_raw != next.target_time) {
+                p->queued_target_raw = next.target_time;
+                p->queued_deadline_ns = now + flayer_mpv_target_delay_ns(next.target_time, now);
+            }
+            deadline = p->queued_deadline_ns;
+        } else {
+            p->queued_target_raw = p->queued_deadline_ns = 0;
+            /* A redraw of a frame captured early must still respect that frame's
+             * deadline. Ordinary paused redraws/repeats have no wait. */
+            if (!same_image) deadline = 0;
+        }
+        if (capture_for_readback) p->readback_deadline_ns = deadline;
+    } else {
+        p->queued_target_raw = p->queued_deadline_ns = 0;
+    }
+    return now >= 0 && deadline > now ? deadline - now : 0;
+}
+
+int flayer_mpv_gl_peek_display(flayer_mpv *p, flayer_mpv_display_timing *out) {
+    if (!out) return MPV_ERROR_INVALID_PARAMETER;
+    *out = (flayer_mpv_display_timing){0};
+    CGLContextObj prev = NULL;
+    if (!p || !gl_begin(p, &prev)) return MPV_ERROR_UNINITIALIZED;
     update_pending_locked(p);
-    // Timed GPU presentation runs off the client executor. Honor mpv's target
-    // time for normal frames; diagnostic readbacks/forced resizes do not wait.
+    out->wait_ns = display_wait_locked(p, 0);
+    out->needs_display = p->pending_display;
+    gl_end(p, prev);
+    return 0;
+}
+
+static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int height, int flip, int force,
+                          int display, int *submitted, int64_t lead_ns, int64_t *retry_ns) {
+    update_pending_locked(p);
+    if (!display) {
+        /* render pops the next frame even for readback; remember its deadline
+         * before the pop so that a forced layer redraw cannot show it early. */
+        display_wait_locked(p, 1);
+    } else if (retry_ns) {
+        int64_t wait_ns = display_wait_locked(p, 0);
+        int64_t lead = lead_ns < 0 ? 0 : (lead_ns > 25000000 ? 25000000 : lead_ns);
+        if (wait_ns > lead) {
+            *retry_ns = wait_ns - lead;
+            return 0; /* Leave the frame, GL state and swap obligation untouched. */
+        }
+    }
     int had_frame = p->pending_frame;
-    int block = had_frame && !force && width > 0 && height > 0;
+    int block = 0;
     int pending = display ? p->pending_display : had_frame;
     int skip = (!pending && !force) || width <= 0 || height <= 0;
     // FBO 0 is valid only with a drawable. Consume an otherwise stranded frame
@@ -269,7 +359,7 @@ static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int hei
     if (!skip && fbo == 0) {
         GLint drawable = 0;
         if (CGLGetParameter(p->gl_context, kCGLCPHasDrawable, &drawable) == kCGLNoError && !drawable) {
-            skip = 1; block = 0;
+            skip = 1;
         }
     }
     mpv_opengl_fbo framebuffer = {.fbo = fbo, .w = width, .h = height, .internal_format = format};
@@ -282,8 +372,11 @@ static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int hei
     int result = p->render_frame(p->render, params);
     if (check_draw && glGetError() != GL_NO_ERROR) gl_error = 1;
     p->pending_frame = 0;
+    p->queued_target_raw = p->queued_deadline_ns = 0;
+    if (result >= 0 && skip && had_frame) p->readback_deadline_ns = 0;
     if (result >= 0 && check_draw) {
         p->pending_display = 0;
+        p->readback_deadline_ns = 0;
         if (submitted) *submitted = 1;
     }
     pthread_mutex_lock(&p->mutex);
@@ -293,14 +386,40 @@ static int gl_draw_locked(flayer_mpv *p, int fbo, int format, int width, int hei
     pthread_mutex_unlock(&p->mutex);
     return result;
 }
-int flayer_mpv_gl_submit(flayer_mpv *p, int fbo, int w, int h, int flip, int force, int *submitted) {
+static int gl_submit(flayer_mpv *p, int fbo, int w, int h, int flip, int force, int64_t lead_ns,
+                     int *submitted, int64_t *retry_ns) {
     if (submitted) *submitted = 0;
     CGLContextObj prev = NULL;
-    if (!gl_begin(p, &prev)) return MPV_ERROR_UNINITIALIZED;
-    int result = gl_draw_locked(p, fbo, p->fbo_format, w, h, flip, force, 1, submitted);
+    if (!p || !gl_begin(p, &prev)) return MPV_ERROR_UNINITIALIZED;
+    int result = gl_draw_locked(p, fbo, p->fbo_format, w, h, flip, force, 1, submitted, lead_ns, retry_ns);
     gl_end(p, prev); return result;
 }
+int flayer_mpv_gl_submit_due(flayer_mpv *p, int fbo, int w, int h, int flip, int force,
+                             int64_t lead_ns, int *submitted, int64_t *retry_ns) {
+    if (!retry_ns) {
+        if (submitted) *submitted = 0;
+        return MPV_ERROR_INVALID_PARAMETER;
+    }
+    *retry_ns = 0;
+    return gl_submit(p, fbo, w, h, flip, force, lead_ns, submitted, retry_ns);
+}
+int flayer_mpv_gl_submit(flayer_mpv *p, int fbo, int w, int h, int flip, int force, int *submitted) {
+    return gl_submit(p, fbo, w, h, flip, force, 0, submitted, NULL);
+}
 int flayer_mpv_gl_render(flayer_mpv *p, int fbo, int w, int h, int flip, int force) {
+    /* A forced turn with no target applies libmpv's deferred VO teardown.
+     * Do not enter gl_draw_locked: this is neither a display nor a readback. */
+    if (force && !fbo && !w && !h && !flip) {
+        CGLContextObj prev = NULL;
+        if (!p || !gl_begin(p, &prev)) return MPV_ERROR_UNINITIALIZED;
+        int block = 0, skip = 1;
+        mpv_render_param params[] = {{MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
+            {MPV_RENDER_PARAM_SKIP_RENDERING, &skip}, {0, NULL}};
+        int result = p->render_frame(p->render, params);
+        glFlush();
+        gl_end(p, prev);
+        return result;
+    }
     return flayer_mpv_gl_submit(p, fbo, w, h, flip, force, NULL);
 }
 int flayer_mpv_gl_skip(flayer_mpv *p) { return flayer_mpv_gl_render(p, 0, 0, 0, 0, 0); }
@@ -320,7 +439,7 @@ int flayer_mpv_gl_read_frame(flayer_mpv *p, int w, int h, uint8_t *pixels, size_
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     int result = MPV_ERROR_GENERIC;
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-        glViewport(0, 0, w, h); result = gl_draw_locked(p, (int)fbo, GL_RGBA8, w, h, 0, 1, 0, NULL);
+        glViewport(0, 0, w, h); result = gl_draw_locked(p, (int)fbo, GL_RGBA8, w, h, 0, 1, 0, NULL, 0, NULL);
         if (result >= 0 && !pixels) glFinish();
         else if (result >= 0) {
             // libmpv is permitted to change framebuffer bindings. Read from our
@@ -369,7 +488,7 @@ int flayer_mpv_gl_shade_render(flayer_mpv *p, uint8_t *pixels, size_t bytes) {
     if (!p->shade_fbo || (pixels && bytes < (size_t)p->shade_width * p->shade_height * 4)) { gl_end(p, prev); return MPV_ERROR_INVALID_PARAMETER; }
     int w = p->shade_width, h = p->shade_height; GLint previous = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
     glBindFramebuffer(GL_FRAMEBUFFER, p->shade_fbo); glViewport(0, 0, w, h);
-    int result = gl_draw_locked(p, (int)p->shade_fbo, GL_RGBA8, w, h, 0, 1, 0, NULL);
+    int result = gl_draw_locked(p, (int)p->shade_fbo, GL_RGBA8, w, h, 0, 1, 0, NULL, 0, NULL);
     if (result >= 0 && !pixels) glFinish();
     else if (result >= 0) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, p->shade_fbo); glReadBuffer(GL_COLOR_ATTACHMENT0);

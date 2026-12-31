@@ -206,7 +206,7 @@ struct OfflinePrefetchPopoverBody: View {
                 Stepper(FL("预取的集数"), value: Binding(get: { data.count }, set: actions.setCount), in: OfflinePrefetchPopoverRules.countRange)
                     .labelsHidden()
                     .focused($stepperFocused)
-                    .onAppear { stepperFocused = true }
+                    .takesKeys($stepperFocused)
                     .accessibilityLabel(FL("预取的集数"))
                     .accessibilityValue(OfflinePrefetchPopoverRules.countValue(data.count))
             }

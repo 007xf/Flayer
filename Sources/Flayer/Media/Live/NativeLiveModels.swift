@@ -33,6 +33,11 @@ public struct LiveRoomInfo: Sendable {
     public let roomID: String
     public let pageURL: URL
     public var title: String
+    /// Presentation may have a localized placeholder; only source metadata belongs in history.
+    var titleIsFallback: Bool
+    var coverURL: URL?
+    /// Public broadcaster identity only; not persisted or exposed to the player contract.
+    var biliStreamerUID: UInt64?
     public var streamer: String?
     public var avatarURL: URL?
     public var viewerCount: Int?
@@ -46,10 +51,11 @@ public struct LiveRoomInfo: Sendable {
     }
     public init(platform: FlayerLivePlatformInfo, roomID: String, pageURL: URL, title: String,
                 streamer: String? = nil, avatarURL: URL? = nil, viewerCount: Int? = nil,
-                startedAt: Date? = nil, status: Status = .unknown, sourceData: Data? = nil) {
+                startedAt: Date? = nil, status: Status = .unknown, sourceData: Data? = nil, titleIsFallback: Bool = false) {
         self.platform = platform; self.roomID = roomID; self.pageURL = pageURL; self.title = title
         self.streamer = streamer; self.avatarURL = avatarURL; self.viewerCount = viewerCount
         self.startedAt = startedAt; self.status = status; self.sourceData = sourceData
+        self.titleIsFallback = titleIsFallback
     }
 }
 
@@ -140,7 +146,7 @@ public struct LiveRoomResolution: Sendable {
         case publicPlayback, memoryOnly, resolveAgain
     }
 
-    public let room: LiveRoomInfo
+    public internal(set) var room: LiveRoomInfo
     public let candidates: [LiveStreamCandidate]
     public let selected: LiveStreamCandidate
     public let warnings: [String]

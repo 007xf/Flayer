@@ -390,6 +390,7 @@ struct AccountsSettingsPane: View {
     @Binding private var focus: FlayerSettingsFocus?
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerSnapshot) private var snapshot
+    @Environment(\.roomFrame) private var roomFrame
     static let sectionID = "accounts.browserSignIn"
     /// Where YouTube's 登录 leads in the chosen browser: Google's sign-in, back to YouTube afterwards.
     static let youTubeSignInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!
@@ -433,7 +434,8 @@ struct AccountsSettingsPane: View {
                     guard target == .browserSignIn else { return }
                     focus = nil
                     // The form has been laid out by the next turn of the run loop when the pane has just appeared.
-                    DispatchQueue.main.async { proxy.scrollTo(Self.sectionID, anchor: .top) }
+                    let anchor = FlayerSettingsLayout.revealAnchor(viewportHeight: roomFrame?.size.height)
+                    DispatchQueue.main.async { proxy.scrollTo(Self.sectionID, anchor: anchor) }
                 }
         }
     }
@@ -446,11 +448,8 @@ struct AccountsSettingsPane: View {
                 ForEach(display.rows) { row in accountRow(row, display: display) }
             }
             Section {
-                LabeledContent {
-                    SettingsButton(FL("全部退出…")) { confirmSignOutAll() }.disabled(!display.hasAnyLogin)
-                } label: {
-                    Text(FL("全部退出"))
-                    Text(FL("清除所有平台在 Flayer 中的登录数据。不影响浏览器。")).settingsCaption()
+                FlayerSettingsActionRow(title: FL("全部退出"), subtitle: FL("清除所有平台在 Flayer 中的登录数据。不影响浏览器。")) {
+                    SettingsButton(FL("全部退出…"), role: .destructive) { confirmSignOutAll() }.disabled(!display.hasAnyLogin)
                 }
             }
         }
@@ -482,7 +481,7 @@ struct AccountsSettingsPane: View {
             if display.effectiveBrowser == nil {
                 SettingsNote(text: FL("系统默认浏览器 Flayer 无法读取，请选择一个浏览器。"))
             }
-            LabeledContent {
+            FlayerSettingsActionRow(title: FL("读取登录状态"), subtitle: display.readCaption) {
                 HStack(spacing: FlayerSpace.md) {
                     if display.isReading { AccountsReadSpinner(isStatic: snapshot != nil) }
                     // Prominent only before the first read; never the default button, so Return does not start a read.
@@ -494,9 +493,6 @@ struct AccountsSettingsPane: View {
                         } ?? "")
                         .accessibilityValue(display.isReading ? FL("正在读取") : "")
                 }
-            } label: {
-                Text(FL("读取登录状态"))
-                Text(display.readCaption).settingsCaption().fixedSize(horizontal: false, vertical: true)
             }
             ForEach(display.resultRows) { resultRow($0) }
         }
@@ -603,22 +599,13 @@ struct AccountsSettingsPane: View {
         let signsIn = Self.action(for: row.state) == .signIn
         // The same anatomy for every platform, YouTube included: status text, then exactly one capsule. The capsules share one
         // minimum width, so both their edges line up from row to row; the status text takes what is left (two lines at most).
-        return LabeledContent {
-            HStack(spacing: FlayerSpace.md) {
-                Text(status).foregroundStyle(Self.statusStyle(row)).lineLimit(2).multilineTextAlignment(.trailing)
-                    .fixedSize(horizontal: false, vertical: true).flayerFullText(status)
-                    .modifier(AccountsStatusHelp(text: row.help))
-                SettingsButton(signsIn ? FL("登录") : FL("退出登录"), minWidth: FlayerMetrics.accountRowButtonMinWidth(textScale: textScale)) {
-                    if signsIn { openLogin(row.id) } else { confirmSignOut(row, display: display) }
-                }
-                .fixedSize()
-                .accessibilityHint(signsIn ? FL("登录\(row.name)") : FL("退出\(row.name)"))
+        return FlayerSettingsActionRow(title: row.name, value: status, valueStyle: Self.statusStyle(row), valueHelp: row.help,
+                                       brandHex: row.brandHex) {
+            SettingsButton(signsIn ? FL("登录") : FL("退出登录"), minWidth: FlayerMetrics.accountRowButtonMinWidth(textScale: textScale)) {
+                if signsIn { openLogin(row.id) } else { confirmSignOut(row, display: display) }
             }
-        } label: {
-            HStack(spacing: FlayerSpace.sm) {
-                FlayerBrandDot(hex: row.brandHex)
-                Text(row.name)
-            }
+            .fixedSize()
+            .accessibilityHint(signsIn ? FL("登录\(row.name)") : FL("退出\(row.name)"))
         }
     }
 
@@ -736,14 +723,6 @@ struct AccountsSettingsPane: View {
 }
 
 /// The tooltip of a status text, when it has one.
-private struct AccountsStatusHelp: ViewModifier {
-    let text: String?
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if let text { content.help(text) } else { content }
-    }
-}
-
 // MARK: - The consent sheet
 
 /// What turning the browser sign-in on does: what is read, what is kept, what is never kept, what macOS asks, the risks and how
@@ -837,7 +816,7 @@ struct AccountsBrowserNoticeView: View {
                 Text(FL("请选择")).tag("")
                 ForEach(installed, id: \.self) { browser in Text(browser.displayName).tag(browser.rawValue) }
             }
-            .labelsHidden().pickerStyle(.menu).fixedSize()
+            .labelsHidden().pickerStyle(.menu).fixedSize().roomPopUpValue()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .modifier(AccountsNoticePlate())
@@ -889,7 +868,7 @@ private struct AccountsNoticePlate: ViewModifier {
     }
 }
 
-/// Shows the notice as a sheet on the settings window (or a window of its own when there is none).
+/// Shows the notice as a sheet on the window the settings are in (or a window of its own when there is none).
 @MainActor
 enum AccountsNoticePresenter {
     static func present(over parent: NSWindow?, defaultInfo: DefaultBrowser.Info, installed: [YtDlpBrowser], initialChoice: String,

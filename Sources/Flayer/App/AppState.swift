@@ -389,23 +389,46 @@ public final class AppState: ObservableObject {
             osd("Open a local video to search subtitles")
             return
         }
-        osd("Searching OpenSubtitles…", duration: 2.5)
         let userAgent = settings.settings.subtitles.openSubtitlesUserAgent
         let languages = SubtitleOnlineService.classicSearchLanguages(interfaceLanguage: settings.settings.general.language)
-        classicSubtitleJobs.selectAndDownload(
+        Self.searchSubtitlesOnline(mediaURL: source.url, userAgent: userAgent, languages: languages, jobs: classicSubtitleJobs,
             while: { self.settings.settings.subtitles.onlineSearchEnabled },
-            search: { try await SubtitleOnlineService.searchOpenSubtitles(mediaURL: source.url, userAgent: userAgent, languages: languages) },
-            choose: { self.presentSubtitleChooser($0, for: source) },
-            noResults: { self.osd("No subtitles found for this file") },
-            downloading: { hit in self.osd("Downloading \(hit.language.uppercased()) subtitle…", duration: 2) },
-            fetch: { try await SubtitleOnlineService.download($0, userAgent: userAgent) },
+            choose: { self.presentSubtitleChooser($0, for: source, informativeText: $1) },
             install: { hit, bytes in
                 let destination = self.classicDownloadedSubtitleURL(hit: hit, for: source)
                 let result = try self.subtitles.installClassicDownload(bytes, to: destination)
                 self.osd(result.status(loaded: "Subtitle loaded: \(hit.fileName)"), duration: 3)
                 if result == .loaded { self.autoTranslateSubtitlesIfEnabled() }
             },
-            failed: { self.osd("Subtitle search failed: \($0.localizedDescription)", duration: 4) })
+            osd: { self.osd($0, duration: $1) })
+    }
+
+    /// The window supplies the chooser and OSD sinks; the job still owns generation checks.
+    @discardableResult
+    static func searchSubtitlesOnline(mediaURL: URL, userAgent: String, languages: [String], jobs: ClassicSubtitleJobs,
+                                      while allowed: @escaping @MainActor () -> Bool,
+                                      choose: @escaping @MainActor ([OnlineSubtitleHit], String) -> OnlineSubtitleHit?,
+                                      install: @escaping @MainActor (OnlineSubtitleHit, Data) throws -> Void,
+                                      osd: @escaping @MainActor (String, Double?) -> Void) -> Task<Void, Never> {
+        osd("Searching OpenSubtitles…", 2.5)
+        var expired = false
+        func status(_ message: String, separator: String = " ") -> String {
+            guard expired else { return message }
+            expired = false
+            return OpenSubtitlesRESTError.signInExpired.localizedDescription + separator + message
+        }
+        return jobs.selectAndDownload(
+            while: allowed,
+            search: {
+                try await SubtitleOnlineService.searchOpenSubtitles(mediaURL: mediaURL, userAgent: userAgent,
+                                                                    languages: languages, onExpiry: { expired = true })
+            },
+            choose: { choose($0, status("Choose a subtitle to download from OpenSubtitles.", separator: "\n\n")) },
+            noResults: { osd(status("No subtitles found for this file"), nil) },
+            downloading: { hit in osd("Downloading \(hit.language.uppercased()) subtitle…", 2) },
+            fetch: { try await SubtitleOnlineService.download($0, userAgent: userAgent) },
+            install: install,
+            failed: { osd(status("Subtitle search failed: \($0.localizedDescription)"), 4) })
     }
 
     public func translateCurrentSubtitles() {
@@ -444,23 +467,53 @@ public final class AppState: ObservableObject {
         return FlayerSubtitleCaches.application.classicOnline.appendingPathComponent(name)
     }
 
-    private func presentSubtitleChooser(_ hits: [OnlineSubtitleHit], for source: MediaSource) -> OnlineSubtitleHit? {
-        let limit = min(hits.count, 8)
-        let alert = NSAlert()
-        alert.messageText = "Subtitles for \(source.displayTitle)"
-        alert.informativeText = "Choose a subtitle to download from OpenSubtitles."
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 460, height: 25))
-        for hit in hits.prefix(limit) {
-            let title = "\(hit.language.uppercased()) · \(hit.fileName) · ★\(String(format: "%.1f", hit.rating)) · \(hit.downloads) dl"
-            popup.addItem(withTitle: String(title.prefix(110)))
-        }
-        alert.accessoryView = popup
-        alert.addButton(withTitle: "Download")
-        alert.addButton(withTitle: "Cancel")
+    private func presentSubtitleChooser(_ hits: [OnlineSubtitleHit], for source: MediaSource,
+                                        informativeText: String) -> OnlineSubtitleHit? {
+        let (alert, popup) = Self.subtitleChooser(hits, title: source.displayTitle, informativeText: informativeText)
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         let index = popup.indexOfSelectedItem
-        guard index >= 0, index < limit else { return nil }
+        guard hits.indices.contains(index), index < popup.numberOfItems else { return nil }
         return hits[index]
+    }
+
+    /// Keep the existing prompt, expiry notice, selection and buttons, adding the provider link to the accessory.
+    static func subtitleChooser(_ hits: [OnlineSubtitleHit], title: String,
+                                informativeText: String) -> (NSAlert, NSPopUpButton) {
+        let alert = NSAlert()
+        alert.messageText = "Subtitles for \(title)"
+        alert.informativeText = informativeText
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 460, height: 25))
+        // The convenience addItem(withTitle:) replaces equal titles. Different provider IDs
+        // can legitimately look the same; keep menu indices aligned with the returned hits.
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for hit in hits.prefix(8) {
+            let title = "\(hit.language.uppercased()) · \(hit.fileName) · ★\(String(format: "%.1f", hit.rating)) · \(hit.downloads) dl"
+            menu.addItem(NSMenuItem(title: String(title.prefix(110)), action: nil, keyEquivalent: ""))
+        }
+        popup.menu = menu
+        if popup.numberOfItems > 0 { popup.selectItem(at: 0) }
+        let text = NSMutableAttributedString(string: OpenSubtitlesAttribution.prefix + " ", attributes: [
+            .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        text.append(NSAttributedString(string: OpenSubtitlesAttribution.site, attributes: [
+            .link: OpenSubtitlesAttribution.url, .foregroundColor: NSColor.linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]))
+        let credit = NSTextField(labelWithAttributedString: text)
+        credit.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        credit.isSelectable = true
+        credit.allowsEditingTextAttributes = true
+        let stack = NSStackView(views: [popup, credit])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        popup.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        stack.setFrameSize(stack.fittingSize)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Download")
+        alert.addButton(withTitle: "Cancel")
+        return (alert, popup)
     }
 
     public func toggleMute() {
@@ -967,9 +1020,9 @@ private extension Publisher where Output == AppSettings, Failure == Never {
 }
 
 public enum AppInfo {
-    public static let version = "0.7.2"
+    public static let version = "0.8.0"
     public static let name = "Flayer"
-    public static let build = "12"
+    public static let build = "13"
     /// The copyright and licence line shown in the About panel and written to the bundle's NSHumanReadableCopyright.
     public static let copyright = "Copyright © 2026 Flayer contributors. Licensed under the GNU General Public License, version 3 or later."
 }

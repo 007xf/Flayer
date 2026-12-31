@@ -35,15 +35,17 @@ import Testing
 
     // MARK: Poster tile
 
-    @Test func posterTileAndHeroStripCentreTheirTitles() throws {
+    @Test func posterTileCentresItsTitle() throws {
         let tile = try String(contentsOf: Self.root.appendingPathComponent("Sources/Flayer/Flayer/DesignSystem/FlayerSurfaceComponents.swift"), encoding: .utf8)
         let start = try #require(tile.range(of: "struct FlayerPosterTile"))
-        let body = String(tile[start.lowerBound...].prefix(6_500))
-        #expect(body.contains("var textAlignment: HorizontalAlignment = .center"))
-        #expect(body.contains("VStack(alignment: textAlignment, spacing: FlayerMetrics.posterTextGap)"))
-        #expect(body.contains(".multilineTextAlignment(textAlignment == .leading ? .leading : .center)")
-            && body.contains(".frame(maxWidth: .infinity, alignment: textAlignment == .leading ? .leading : .center)"))
-        #expect(!body.contains("alignment: .leading"), "no leading rule is left in the tile's body")
+        let end = try #require(tile.range(of: "private var poster: some View", range: start.upperBound..<tile.endIndex))
+        let body = String(tile[start.lowerBound..<end.lowerBound])
+        #expect(!body.contains("var textAlignment:"), "callers cannot set the title or caption alignment")
+        #expect(body.contains("VStack(alignment: .center, spacing: FlayerMetrics.posterTextGap)")
+            && body.contains("VStack(alignment: .center, spacing: FlayerMetrics.posterCaptionGap)"))
+        #expect(body.contains(".multilineTextAlignment(.center)")
+            && body.contains(".frame(maxWidth: .infinity, alignment: .center)"))
+        #expect(!body.contains("alignment: .leading"), "no leading rule is left in the caption block")
         let flayerRoot = Self.root.appendingPathComponent("Sources/Flayer/Flayer")
         let enumerator = try #require(FileManager.default.enumerator(at: flayerRoot, includingPropertiesForKeys: nil))
         var leadingCallers: [String] = []
@@ -53,19 +55,15 @@ import Testing
                 leadingCallers.append(url.path.replacingOccurrences(of: flayerRoot.path + "/", with: ""))
             }
         }
-        // The VOD page draws its poster grid and its chart shelves like the drive browser (UI specs 1.2 and 3.2), so both opt in too.
-        #expect(leadingCallers.sorted() == ["Features/DriveTiles.swift", "Features/Vod/VodChartsView.swift", "Features/Vod/VodPageView.swift"],
-                "only drive tiles and the VOD page with its charts opt into leading alignment")
-        let hero = try String(contentsOf: Self.root.appendingPathComponent("Sources/Flayer/Flayer/Chrome/HomeHero.swift"), encoding: .utf8)
-        #expect(hero.contains("alignment: .center)") && hero.contains(".multilineTextAlignment(.center)"))
+        #expect(leadingCallers.isEmpty, "no drive, chart or other grid can opt into leading poster text: \(leadingCallers)")
     }
 
-    @Test func posterTileRendersTitleCentredByDefaultAndFlushLeadingWhenRequested() throws {
-        func titleFrame(alignment: HorizontalAlignment) throws -> (tileWidth: CGFloat, frame: CGRect) {
+    @Test func posterTileRendersTitleCentred() throws {
+        func titleFrame() throws -> (tileWidth: CGFloat, frame: CGRect) {
             final class Box: @unchecked Sendable { var frame: CGRect? }
             let box = Box()
             let width: CGFloat = 180
-            let tile = FlayerPosterTile(title: "时轨之门", textAlignment: alignment, action: {}) // l10n-ignore
+            let tile = FlayerPosterTile(title: "时轨之门", action: {}) // l10n-ignore
                 .frame(width: width)
                 .environment(\.flayerReportPosterFrames, true)
                 .onPreferenceChange(FlayerPosterTitleFrameKey.self) { dict in
@@ -83,11 +81,8 @@ import Testing
             }
             return (width, try #require(box.frame))
         }
-        let centred = try titleFrame(alignment: .center)
-        let leading = try titleFrame(alignment: .leading)
+        let centred = try titleFrame()
         #expect(abs(centred.frame.midX - centred.tileWidth / 2) <= 2, "default poster tile title should be centred (midX \(centred.frame.midX) in \(centred.tileWidth))")
-        #expect(leading.frame.minX <= 3, "leading poster tile title should start at the leading edge (minX \(leading.frame.minX))")
-        #expect(centred.frame.minX > leading.frame.minX + 10)
     }
 
     // MARK: Sign-in window loading state

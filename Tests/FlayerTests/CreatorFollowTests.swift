@@ -44,25 +44,21 @@ struct CreatorFollowTests {
         return CreatorSubscriptionStore(backing: backing, http: http, enabled: { 1 })
     }
 
-    @Test func statusUsesTheFeedGlyphSlotInsteadOfAddingAColumn() {
+    private static let columns = RoomRowColumns(title: 206, facts: [154], stacked: false)
+
+    @Test func aFeedSaysItsNewestPostUnlessItsStateIsMoreImportant() {
         let normal = Sample.creators().feeds[0]
         let broken = Sample.creators(failed: true).feeds
         let paused = Sample.creators(paused: true).feeds[0]
-        let cases = [(normal, "dot.radiowaves.up.forward", false), (paused, "pause.circle", false),
+        let cases: [(CreatorFeedRowModel, String?, Bool)] = [(normal, nil, false), (paused, "pause.circle", false),
                      (broken[0], "exclamationmark.triangle", true), (broken[1], "exclamationmark.triangle", true)]
         for (row, symbol, warning) in cases {
             let subtitle = Rules.feedSubtitle(row, now: Sample.date)
-            let label = CreatorFeedLabel(row: row, subtitle: subtitle, problem: row.problem(at: Sample.date)) {}
-            let content: FlayerRow<EmptyView> = label.body
-            #expect(content.title == row.name)
-            #expect(content.subtitle == subtitle)
-            #expect(content.symbol == symbol)
-            let tint: Color? = content.symbolTint
-            #expect((tint != nil) == warning)
+            let label = CreatorFeedLabel(row: row, subtitle: subtitle, problem: row.problem(at: Sample.date), columns: Self.columns) {}
+            #expect(label.symbol == symbol)
+            #expect(label.warns == warning)
+            #expect(label.latest == (symbol == nil ? Sample.first : nil), "a problem takes the place of the newest post, not a column of its own")
         }
-        let disclosure = FlayerMetrics.rowButton + FlayerSpace.sm
-        let singleSlot = FlayerSpace.control * 2 + FlayerMetrics.rowGlyph
-        #expect(CreatorFeedLabel.titleInset == disclosure + singleSlot)
     }
 
     @Test(arguments: [FlayerL10n.Language.de, .ru])
@@ -71,23 +67,14 @@ struct CreatorFollowTests {
             @MainActor func width(_ view: some View) -> CGFloat {
                 NSHostingView(rootView: view.fixedSize().flayerTextScaleRoot().flayerHostedRoot()).fittingSize.width
             }
-            // The date immediately precedes this fixed-size slot. The two unreserved pills
-            // must differ or this comparison would not catch a return to title-sized slots.
-            let play = width(FlayerPillButton(title: CreatorCommand.play.title, size: .compact) {})
-            let link = width(FlayerPillButton(title: CreatorCommand.original.title, size: .compact) {})
-            #expect(play > 0 && link > 0 && play != link)
+            // The date immediately precedes this slot.
             let commands: [CreatorCommand?] = [.play, .original, nil]
-            for command in commands {
-                let pill = CreatorRowButtons(command: command, compact: false) { _ in }
-                let icon = CreatorRowButtons(command: command, compact: true) { _ in }
-                #expect(width(pill) == max(play, link))
-                #expect(width(icon) == FlayerMetrics.rowButton)
-            }
+            for command in commands { #expect(width(CreatorRowButtons(command: command) { _ in }) == RoomMetrics.rowButton) }
         }
     }
 
     @Test func compactHomepageGlyphUsesTheMenuForeground() {
-        let home = CreatorRowButtons(command: .homepage, compact: true) { _ in }.icon
+        let home = CreatorRowButtons(command: .homepage) { _ in }.icon
         #expect(home.symbol == "safari")
         #expect(home.monochrome)
         #expect(home.tint == nil && home.isEnabled && !home.isOn)
@@ -695,6 +682,298 @@ struct CreatorFollowTests {
         #expect(textFrame.width > 0 && blockFrame.width > 0)
         #expect(abs(blockFrame.minX - textFrame.minX) <= 1.0,
                 "nested block minX \(blockFrame.minX) should align with checkbox text minX \(textFrame.minX) (checkbox metric inset \(inset))")
+    }
+
+    // MARK: The list on screen
+
+    private func list(_ data: CreatorFollowData, width: CGFloat = 1116, focus: CreatorFocusRequest? = nil,
+                      monitor: FlayerWindowController? = nil, invoked: @escaping (CreatorSelection, CreatorCommand) -> Void = { _, _ in }) async -> RoomPageStage {
+        await RoomPageStage(CreatorFollowBody(data: data, actions: CreatorFollowActions(invoke: { selection, command, _ in invoked(selection, command) }),
+                                              referenceDate: Sample.date, requestedFocus: focus)
+            .padding(.horizontal, RoomMetrics.margin), size: CGSize(width: width + 2 * RoomMetrics.margin, height: 720), monitor: monitor)
+    }
+
+    /// Whether anything is drawn in a place of the page.
+    private func isDrawn(_ rect: CGRect, in picture: NSBitmapImageRep, of stage: RoomPageStage) -> Bool {
+        let scale = CGFloat(picture.pixelsWide) / stage.host.bounds.width
+        for x in Int(rect.minX * scale)..<Int(rect.maxX * scale) {
+            for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) where (picture.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 { return true }
+        }
+        return false
+    }
+
+    private func naturalWidth(_ text: String) -> CGFloat { FlayerFit.textWidth(text, font: FlayerFit.nsFont(.roomCaption, scale: 1)) }
+
+    /// In columns and one under the other: the name, the newest post and the state are drawn, and the state is never the one that is cut.
+    @Test(arguments: [CGFloat(1116), 480]) func aRowShowsItsNameItsNewestPostAndItsWholeState(width: CGFloat) async throws {
+        var data = Sample.creators()
+        let newest = Array(repeating: Sample.later, count: 12).joined(separator: " ")
+        data.feeds[0].isExpanded = false
+        if case .loaded(var items, let shown) = data.feeds[0].items {
+            items[0] = .init(id: "1", title: newest, date: Sample.date, hasMedia: true, canOpenOriginal: true)
+            data.feeds[0].items = .loaded(items, shown: shown)
+        }
+        let feed = data.feeds[0], state = Rules.feedSubtitle(feed, now: Sample.date), host = try #require(data.creators[0].host)
+        #expect(state.contains(FL("1 条未读")))
+        let stage = await list(data, width: width); defer { stage.close() }
+        let picture = try stage.picture()
+        for text in [data.creators[0].name, host, feed.name, newest, state] {
+            let place = try #require(stage.frames["creator.text." + text], "\(text)")
+            #expect(isDrawn(place, in: picture, of: stage), "\(text)")
+        }
+        let title = try #require(stage.frames["creator.text." + newest]), said = try #require(stage.frames["creator.text." + state])
+        #expect(title.width < naturalWidth(newest) && said.width >= naturalWidth(state) - 2, "\(title) \(said)")
+        if width > 1000 { #expect(abs(title.midY - said.midY) < 1 && said.minX >= title.maxX) } else { #expect(said.minY >= title.maxY && said.minX == title.minX) }
+    }
+
+    /// However long the longest name is, what went wrong stands under the feed's name and has the row to itself.
+    @Test(arguments: [CGFloat(1116), 480]) func whatWentWrongStandsUnderTheNameAndIsNotCut(width: CGFloat) async throws {
+        var data = Sample.creators(failed: true)
+        data.creators[0] = CreatorRowModel(id: data.creators[0].id, name: Array(repeating: Sample.later, count: 6).joined(separator: " "), host: "clock.invalid")
+        data.feeds[1].lastError = .authorizationRequired
+        let feed = data.feeds[1], state = Rules.feedSubtitle(feed, now: Sample.date)
+        let stage = await list(data, width: width); defer { stage.close() }
+        let name = try #require(stage.frames["creator.text." + feed.name]), said = try #require(stage.frames["creator.text." + state])
+        #expect(said.minY >= name.maxY && said.minX - name.minX < 30 && said.width >= naturalWidth(state) - 2, "\(name) \(said)")
+        #expect(isDrawn(said, in: try stage.picture(), of: stage))
+    }
+
+    @MainActor private final class ListModel: ObservableObject {
+        @Published var data: CreatorFollowData
+        init(_ data: CreatorFollowData) { self.data = data }
+    }
+
+    private struct ListPage: View {
+        @ObservedObject var model: ListModel
+        var body: some View { CreatorFollowBody(data: model.data, referenceDate: Sample.date).padding(.horizontal, RoomMetrics.margin) }
+    }
+
+    @Test func aNoticeIsInSightHoweverFarTheListWasScrolled() async throws {
+        var data = Sample.creators()
+        data.creators = (0..<40).map { CreatorRowModel(id: UUID(), name: "Name \($0)", host: "clock.invalid") }
+        let model = ListModel(data)
+        let stage = await RoomPageStage(ListPage(model: model), size: CGSize(width: 900, height: 600))
+        defer { stage.close() }
+        func scroller(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, (scroll.documentView?.frame.height ?? 0) > scroll.contentSize.height + 100 { return scroll }
+            return view.subviews.lazy.compactMap(scroller).first
+        }
+        let scroll = try #require(scroller(stage.host))
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 900))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        await stage.settle()
+        model.data.notice = try #require(Rules.message(for: .network))
+        #expect(await stage.until { stage.frames["creator.notice"] != nil })
+        let notice = try #require(stage.frames["creator.notice"])
+        #expect(notice.minY >= 0 && notice.maxY < 200, "\(notice)")
+        #expect(scroll.contentView.bounds.minY > 600, "the list stays where the person was")
+        #expect(isDrawn(notice, in: try stage.picture(), of: stage))
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 300))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        await stage.settle()
+        #expect(stage.frames["creator.notice"] == notice)
+    }
+
+    @Test func aNoticeIsSpokenEveryTime() async throws {
+        var said: [String] = []
+        let model = CreatorFollowDriver(store: makeStore(), authorized: { true }, announce: { said.append($0) })
+        await model.load()
+        #expect(said.isEmpty)
+        let message = try #require(Rules.message(for: .network))
+        model.failure(CreatorFeedError.network)
+        #expect(model.data.notice == message && said == [message])
+        model.failure(CreatorFeedError.network)
+        #expect(said == [message, message], "the same thing went wrong again")
+    }
+
+    /// `NSMenu` waits for a choice; here it only says what it would offer.
+    private func collectingMenus(_ run: (@escaping () -> [[String]]) async throws -> Void) async throws {
+        var menus: [[String]] = []
+        let method = try #require(class_getInstanceMethod(NSMenu.self, #selector(NSMenu.popUp(positioning:at:in:))))
+        let answer: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { menu, _, _, _ in menus.append(menu.items.map(\.title)); return true }
+        let original = method_setImplementation(method, imp_implementationWithBlock(answer))
+        defer { imp_removeBlock(method_setImplementation(method, original)) }
+        try await run { menus }
+    }
+
+    /// With the system's keyboard navigation off, as it is by default, SwiftUI gives no button the keyboard: the rows take it themselves. The
+    /// window hears every key first, and leaves them to a row only because that says that it has the keyboard.
+    @Test func theRowsAreUsedWithTheKeyboardAlone() async throws {
+        let data = Sample.creators(), order = data.order, feed = data.feeds[0].id
+        var seen: [(CreatorSelection, CreatorCommand)] = []
+        let f = try PlayerChromeFixture(), keys = RoomPageStage.monitor(for: f.session, page: .vod), focus = f.session.ui.keyboardFocus
+        try #require(f.session.controller.commandRuntime?.mediaService?.preferences.controlsSystemVolume != true, "the keys must not reach the volume of this Mac")
+        var fullscreen = 0
+        keys.fullscreenToggler = { _ in fullscreen += 1 }
+        let stage = await list(data, monitor: keys) { seen.append(($0, $1)) }; defer { stage.close() }
+        await stage.settle(20)
+        #expect(!focus.holdsKeys, "nobody has it yet")
+        let volume = f.session.model.volume
+        for _ in 0..<4 where !focus.holdsKeys { try await stage.tab() }
+        // Without this the keys below would be the player's.
+        try #require(focus.holdsKeys, "Tab leads to a row, and the window knows it")
+        try await collectingMenus { menus in
+            // Down through every row, and Return on each: what a click on the row does.
+            for (index, row) in order.enumerated() {
+                if index > 0 { try await stage.press("\u{F701}", code: 125, modifiers: [.numericPad, .function]) }
+                seen = []
+                try await stage.press("\r", code: 36)
+                let expected: CreatorCommand = switch row {
+                case .creator: .homepage
+                case .feed: .toggle
+                case .item(_, let id): id == "2" ? .original : .play
+                }
+                #expect(seen.count == 1 && seen.first?.0 == row && seen.first?.1 == expected, "\(row): \(seen)")
+                let before = menus().count
+                try await stage.press(" ", code: 49)
+                #expect(menus().count == before + 1, "\(row): the space bar opens its menu")
+                #expect(seen.count == 1, "\(row): and runs nothing")
+            }
+        }
+        // Back up to the feed, whose left arrow closes it and whose ⌘⌫ ends it.
+        while let last = seen.last?.0, last != .feed(feed), seen.count < 20 {
+            try await stage.press("\u{F700}", code: 126, modifiers: [.numericPad, .function])
+            try await stage.press("\r", code: 36)
+        }
+        seen = []
+        try await stage.press("\u{F702}", code: 123, modifiers: [.numericPad, .function])
+        try await stage.press("\u{7F}", code: 51, modifiers: .command)
+        #expect(seen.map(\.1) == [.toggle, .remove] && seen.allSatisfy { $0.0 == .feed(feed) }, "\(seen)")
+        #expect(stage.takenByWindow.isEmpty && fullscreen == 0 && f.session.model.volume == volume, "\(stage.takenByWindow)")
+    }
+
+    @Test func aKeyThatIsHeldDownRunsARowOnceAndTheArrowsGoOn() async throws {
+        let data = Sample.creators(), order = data.order, down = NSEvent.ModifierFlags([.numericPad, .function])
+        var seen: [(CreatorSelection, CreatorCommand)] = []
+        let stage = await list(data, focus: .init(selection: order[0])) { seen.append(($0, $1)) }; defer { stage.close() }
+        await stage.settle(20)
+        try await collectingMenus { menus in
+            for held in [false, true, true] {
+                try await stage.press("\r", code: 36, isRepeat: held)
+                try await stage.press(" ", code: 49, isRepeat: held)
+            }
+            #expect(seen.count == 1 && menus().count == 1, "\(seen) \(menus().count)")
+        }
+        for held in [false, true, true] { try await stage.press("\u{F701}", code: 125, modifiers: down, isRepeat: held) }
+        try await stage.press("\r", code: 36)
+        #expect(seen.count == 2 && seen.last?.0 == order[3], "\(seen)")
+    }
+
+    @MainActor private final class Shown: ObservableObject {
+        @Published var data: CreatorFollowData
+        init(_ data: CreatorFollowData) { self.data = data }
+    }
+
+    private struct ShownList: View {
+        @ObservedObject var shown: Shown
+        var focus: CreatorFocusRequest
+        var invoked: (CreatorSelection, CreatorCommand) -> Void
+        var body: some View {
+            CreatorFollowBody(data: shown.data, actions: CreatorFollowActions(invoke: { selection, command, _ in invoked(selection, command) }),
+                              referenceDate: Sample.date, requestedFocus: focus)
+        }
+    }
+
+    /// The posts go while one of them has the keyboard: it stays with their creator, and does not go on to the next one.
+    @Test func theKeyboardStaysWithTheCreatorWhosePostsAreFoldedAway() async throws {
+        let data = Sample.creators(), feed = data.feeds[0]
+        for item in feed.items.visible {
+            var seen: [(CreatorSelection, CreatorCommand)] = []
+            let shown = Shown(data)
+            let stage = await RoomPageStage(ShownList(shown: shown, focus: .init(selection: .item(feed.id, item.id))) { seen.append(($0, $1)) },
+                                            size: CGSize(width: 1100, height: 720))
+            await stage.settle(20)
+            shown.data.feeds[0].isExpanded = false
+            await stage.settle(20)
+            try await stage.press("\r", code: 36)
+            #expect(seen.count == 1 && seen.first?.0 == .feed(feed.id) && seen.first?.1 == .toggle, "\(item.id): \(seen)")
+            stage.close()
+        }
+    }
+
+    @Test func everyButtonOfARowDoesWhatItSays() async throws {
+        let data = Sample.creators(), failed = Sample.creators(failed: true)
+        let creator = data.creators[0].id, feed = data.feeds[0].id
+        var seen: [(CreatorSelection, CreatorCommand)] = []
+        let stage = await list(data) { seen.append(($0, $1)) }; defer { stage.close() }
+        let presses: [(String, CreatorSelection, CreatorCommand)] = [
+            ("creator.\(creator).homepage", .creator(creator), .homepage), ("feed.\(feed).refresh", .feed(feed), .refresh), ("feed.\(feed).toggle", .feed(feed), .toggle),
+            ("feed.\(feed).1.action", .item(feed, "1"), .play), ("feed.\(feed).2.action", .item(feed, "2"), .original)]
+        for (place, selection, command) in presses {
+            seen = []
+            try await stage.click(place)
+            #expect(await stage.until { !seen.isEmpty }, "\(place)")
+            #expect(seen.count == 1 && seen.first?.0 == selection && seen.first?.1 == command, "\(place): \(seen)")
+        }
+        seen = []
+        try await collectingMenus { menus in
+            try await stage.click("creator.\(creator).menu")
+            #expect(await stage.until { menus().count == 1 })
+            try await stage.click("feed.\(feed).menu")
+            #expect(await stage.until { menus().count == 2 })
+            #expect(menus().first?.contains(CreatorCommand.edit.title) == true && menus().last?.contains(CreatorCommand.settings.title) == true, "\(menus())")
+        }
+        #expect(seen.isEmpty, "a menu that offers its commands runs none")
+
+        let broken = await list(failed) { seen.append(($0, $1)) }; defer { broken.close() }
+        try await broken.click("feed.\(failed.feeds[1].id).review")
+        #expect(await broken.until { !seen.isEmpty })
+        #expect(seen.first?.0 == .feed(failed.feeds[1].id) && seen.first?.1 == .review)
+    }
+
+    /// 创作者 in its page: the big words stand still above it, the list scrolls by itself, and what went wrong is said outside of what scrolls.
+    @Test func theWordsStandStillAndTheListScrollsUnderThem() async throws {
+        var data = Sample.creators()
+        data.creators = (0..<40).map { CreatorRowModel(id: UUID(), name: "Name \($0)", host: "clock.invalid") }
+        data.notice = try #require(Rules.message(for: .network))
+        var page = VodPageData(enabledSourceCount: 1, mode: .creators)
+        page.availability.creators = true
+        let shown = data, size = CGSize(width: 1100, height: 760)
+        let stage = await RoomPageStage(VodPageBody(data: page, draft: .constant(""), actions: VodPageActions(), modes: [.search, .creators],
+                                                    sections: { _ in AnyView(CreatorFollowBody(data: shown, referenceDate: Sample.date)) }), size: size)
+        defer { stage.close() }
+        let word = "roomWords.\(VodPageRules.modeTitle(.creators))", row = "creator.\(data.creators[0].id)"
+        let words = try #require(stage.frames[word]), notice = try #require(stage.frames["creator.notice"]), first = try #require(stage.frames[row])
+        #expect(notice.minY >= words.maxY && first.minY >= notice.maxY, "\(words) \(notice) \(first)")
+        let line = try #require(stage.frames["roomWords.\(VodPageRules.modeTitle(.search))"])
+        #expect(abs(first.minX - line.minX) <= 1, "the names stand under the first word: \(line) \(first)")
+        #expect(first.height == RoomMetrics.folderHeight)
+        func lists(_ view: NSView) -> [NSScrollView] { ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap(lists) }
+        let running = lists(stage.host).filter { ($0.documentView?.frame.height ?? 0) > $0.contentSize.height + 100 }
+        #expect(running.count == 1, "only the list scrolls")
+        let own = try #require(running.first), place = own.convert(own.bounds, to: stage.host)
+        #expect(place.height > size.height / 2, "it has what is left of the window: \(place)")
+        try await stage.scroll(to: 600)
+        #expect(stage.frames[word] == words && stage.frames["creator.notice"] == notice, "they did not move")
+        #expect(notice.maxY < size.height / 2)
+    }
+
+    @Test(arguments: [CGFloat(1116), 636]) func everyRowOfTheListIsThereAndAPressOpensAFeed(width: CGFloat) async throws {
+        let data = Sample.creators()
+        var seen: [CreatorSelection] = []
+        let stage = await list(data, width: width) { if $1 == .toggle { seen.append($0) } }; defer { stage.close() }
+        let feed = "feed.\(data.feeds[0].id)"
+        for person in data.creators { #expect(stage.frames["creator.\(person.id)"] != nil) }
+        for post in ["1", "2", "3"] { #expect(stage.frames["\(feed).\(post)"]?.height == RoomMetrics.creatorPostHeight) }
+        let place = try #require(stage.frames[feed])
+        #expect(place.maxX <= RoomMetrics.margin + min(width, RoomMetrics.creatorListWidth))
+        try await stage.click(at: CGPoint(x: place.minX + 60, y: place.midY))
+        #expect(await stage.until { !seen.isEmpty })
+        #expect(seen == [.feed(data.feeds[0].id)])
+    }
+
+    @Test func aFeedKnowsItsNewestPostBeforeItIsOpened() async throws {
+        let store = makeStore()
+        let id = try await store.subscribe(Sample.candidate.absoluteString, name: Sample.first)
+        let model = CreatorFollowDriver(store: store, authorized: { true })
+        await model.load()
+        #expect(model.row(id)?.latest == nil)
+        await model.refresh(id)
+        let newest = try #require(try await store.items(for: id).first?.title)
+        #expect(model.row(id)?.latest == newest && model.row(id)?.items == .unloaded)
+        let again = CreatorFollowDriver(store: store, authorized: { true })
+        await again.load()
+        #expect(again.row(id)?.latest == newest && again.row(id)?.items == .unloaded)
     }
 
     @Test func focusRequestTargetsEitherRowOrMoreButton() {

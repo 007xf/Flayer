@@ -166,6 +166,16 @@ struct VodEpisodeModel: Equatable, Identifiable {
     var spokenHint: String?
 }
 
+/// The status of a measured line, taken apart for the columns of the title page.
+struct VodLineFacts: Equatable {
+    var quality: String?
+    var speed: String?
+    /// What is left of the status after those two.
+    var rest = ""
+    /// A line that is not measured has one text and no columns.
+    var isMeasured: Bool { quality != nil || speed != nil }
+}
+
 enum VodDetailRules {
     /// Rows the section shows before 显示全部.
     static let collapsedLineLimit = 6
@@ -177,6 +187,26 @@ enum VodDetailRules {
 
     /// The inner width of a column `columnWidth` wide.
     static func innerWidth(columnWidth: CGFloat) -> CGFloat { max(columnWidth - FlayerMetrics.homeMargin * 2, 0) }
+
+    /// How wide the plot may be so that it ends before the poster of the ground. A title of 影视 has no still: in a narrow window the plot
+    /// would run over the poster's edge. nil when no poster stands there, or when so little is left that the plot is better off crossing it.
+    static func wordsWidth(beside frame: RoomLayout.Frame) -> CGFloat? {
+        guard let free = RoomGroundMaker.widthBesidePoster(frame) else { return nil }
+        return free >= RoomMetrics.vodWordsMinimum ? min(free, RoomMetrics.textColumn) : nil
+    }
+
+    /// The least height of the title page's head, whose buttons stand on its lower edge.
+    static func headHeight(_ frame: RoomLayout.Frame) -> CGFloat {
+        let lifts = frame.size.height >= RoomMetrics.vodHeroLiftFrom && (frame.width == .regular || frame.width == .wide)
+        return max(frame.heroBottom + RoomMetrics.titlePageDrop - RoomMetrics.pageTop - (lifts ? RoomMetrics.vodHeroLift : 0), 0)
+    }
+
+    /// How far the episode (or the film) to go on with was watched, and what is left of it: its length follows from the place and the share.
+    static func heroProgress(_ watch: VodTitleWatchSummary) -> (fraction: Double, remaining: String?)? {
+        guard let episode = watch.resumeEpisode, let fraction = watch.progressByEpisode[episode], fraction > 0 else { return nil }
+        let left = watch.resumePosition.map { $0 / fraction - $0 } ?? 0
+        return (fraction, left > 0 ? HomeRules.remainingText(seconds: left) : nil)
+    }
 
     // MARK: Kind and texts
 
@@ -464,17 +494,26 @@ enum VodDetailRules {
         return (text, slow || incomplete ? .warning : .ready, text, warnings)
     }
 
-    /// The status text with its warning words in the warning colour (`FlayerPalette.warning`); the rest takes the row's own colour.
+    /// Warning words use the contrast-safe text color; the rest takes the row's own color.
     static func attributedStatus(_ text: String, warnings: [String]) -> AttributedString {
         var attributed = AttributedString(text)
         for word in warnings where !word.isEmpty {
             var from = attributed.startIndex
             while from < attributed.endIndex, let found = attributed[from...].range(of: word) {
-                attributed[found].foregroundColor = FlayerPalette.warning
+                attributed[found].foregroundColor = FlayerPalette.warningText
                 from = found.upperBound
             }
         }
         return attributed
+    }
+
+    static func lineFacts(_ row: VodLineRowModel, result: VodLineProbeResult?) -> VodLineFacts {
+        guard row.isEnabled, let result else { return VodLineFacts(rest: row.subtitle) }
+        var parts = row.subtitle.components(separatedBy: " · "), facts = VodLineFacts()
+        if let quality = quality(height: result.resolutionHeight), parts.first == quality { facts.quality = quality; parts.removeFirst() }
+        if let speed = result.measuredBytesPerSecond, speed.isFinite, speed > 0, parts.first == FlayerFileFacts.speed(speed) { facts.speed = parts.removeFirst() }
+        facts.rest = parts.joined(separator: " · ")
+        return facts
     }
 
     static func autoRow(_ data: VodDetailData) -> VodAutoRowModel {
@@ -595,9 +634,8 @@ enum VodDetailRules {
         }
     }
 
-    /// How far the progress line of an episode button lies in from the button's edges: on the episode the primary button leads to, the
-    /// accent outline takes the outermost 2 pt and the line lies inside it, so that the outline never paints over it.
-    static func progressInset(isTarget: Bool) -> CGFloat { isTarget ? FlayerMetrics.selectionOutlineWidth : 0 }
+    /// The track is independent of the selection outline.
+    static func progressInset(isTarget _: Bool) -> CGFloat { FlayerSpace.control }
 
     static func watchedCount(_ data: VodDetailData) -> Int {
         let total = data.title.maxEpisodeCount

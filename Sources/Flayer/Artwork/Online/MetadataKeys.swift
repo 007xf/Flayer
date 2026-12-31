@@ -1,7 +1,7 @@
 import Foundation
 
 /// A secret that cannot be printed by accident: every text form hides the value. The only way to the value is `reveal()`,
-/// which the TMDB client calls when it builds its one request address.
+/// which clients use only when constructing provider requests.
 public struct MetadataSecret: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     private let value: String
     init(_ value: String) { self.value = value }
@@ -11,7 +11,7 @@ public struct MetadataSecret: Sendable, Equatable, CustomStringConvertible, Cust
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-/// Where the TMDB key came from. The value is never part of this.
+/// Where a provider key came from. The value is never part of this.
 public enum MetadataKeyOrigin: String, Sendable, Equatable {
     /// The user saved it in Settings (Keychain service `org.flayer.metadata`).
     case saved
@@ -31,10 +31,10 @@ public struct MetadataCredentialStore: @unchecked Sendable {
     public init(_ base: any TranslationCredentialStoring) { self.base = base }
 }
 
-/// The TMDB key, in this order:
-///  1. a key the user saved (Keychain service `org.flayer.metadata`, account `tmdb-api-key`),
-///  2. a key the release build placed in the bundle: `Contents/Resources/MetadataKeys.json`, a JSON object
-///     `{"format": 1, "tmdb": "<32 hexadecimal digits>"}` that the source tree never contains.
+/// The release-only resource `Contents/Resources/MetadataKeys.json` (format 1) may contain both
+/// `tmdb` and `opensubtitles`; the source tree contains neither value. TMDB prefers the user's
+/// saved key (Keychain service `org.flayer.metadata`, account `tmdb-api-key`). OpenSubtitles
+/// prefers the bundled application key and uses a saved key only when no bundled one is available.
 /// No key means the TMDB steps are skipped without a word. In a UI-test or snapshot run nothing is read: the Keychain is
 /// not touched and no key is returned.
 public struct MetadataKeyLookup: Sendable {
@@ -69,18 +69,29 @@ public struct MetadataKeyLookup: Sendable {
         return trimmed
     }
 
-    private var credentials: any TranslationCredentialStoring { store?.base ?? TranslationCredentialStore(service: Self.service) }
+    private var credentials: any TranslationCredentialStoring { (store ?? .system(service: Self.service)).base }
 
     private func savedKey() -> String? {
         guard !isolated, let token = (try? credentials.token(for: Self.tmdbAccount)) ?? nil else { return nil }
         return Self.normalized(token)
     }
 
-    private func builtInKey() -> String? {
+    private func bundledValue(_ field: String) -> String? {
         guard !isolated, let data = bundleResource(), data.count <= Self.bundleResourceLimit,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              ArtworkJSON.int(object["format"]) == 1, let text = object["tmdb"] as? String else { return nil }
-        return Self.normalized(text)
+              ArtworkJSON.int(object["format"]) == 1 else { return nil }
+        return object[field] as? String
+    }
+
+    private func builtInKey() -> String? { bundledValue("tmdb").flatMap(Self.normalized) }
+
+    public func builtInOpenSubtitlesKey() -> MetadataSecret? {
+        guard let raw = bundledValue("opensubtitles") else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (20...64).contains(value.utf8.count), value.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+        }) else { return nil }
+        return MetadataSecret(value)
     }
 
     public func tmdbKey() -> ResolvedMetadataKey? {

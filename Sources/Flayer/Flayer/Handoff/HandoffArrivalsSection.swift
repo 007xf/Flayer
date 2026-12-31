@@ -29,14 +29,13 @@ struct HandoffCloudCandidateNotice: View {
     let prompt: HandoffCandidatePrompt
     var actions = Actions()
 
-    var body: some View {
-        if let first = prompt.candidates.first {
-            FlayerInlineNotice(text: HandoffCandidateRules.text(for: prompt), actions: prompt.candidates.count == 1
-                ? [FlayerNoticeAction(title: FL("就是这个，播放")) { actions.confirm(first.id) },
+    var body: FlayerInlineNotice? {
+        guard let first = prompt.candidates.first else { return nil }
+        return FlayerInlineNotice(text: HandoffCandidateRules.text(for: prompt), actions: prompt.candidates.count == 1
+                ? [FlayerNoticeAction(title: FL("就是这个，播放"), isPrimary: true) { actions.confirm(first.id) },
                    FlayerNoticeAction(title: FL("不是"), action: actions.reject)]
                 : [FlayerNoticeAction(title: FL("选择…"), action: actions.choose),
                    FlayerNoticeAction(title: FL("忽略"), action: actions.reject)])
-        }
     }
 }
 

@@ -26,16 +26,35 @@ enum TitleDetailListKeys {
     }
 }
 
+/// What a page does when one of its related works became the film it shows. One object for the life of the page, and no closure of its own for
+/// every drawing: a closure is never equal to the one before, and the sections would be put together anew each time their page is.
+@MainActor final class TitleDetailChoice: ObservableObject {
+    var made: () -> Void = {}
+    /// For a page without related works.
+    static let none = TitleDetailChoice()
+}
+
 /// The sections below the card. Its body is a flat run of children (no modifiers on the whole), so that the episodes' pinned header
 /// belongs to the page's lazy stack.
 struct TitleDetailSections: View {
+    /// Where the sections stand. `.room`: the title page of the main window. Nothing is pinned there (text never lies over text), what can
+    /// be played comes first, and the related works are posters; the choice is told when one of them became the film of the page. `.standard`:
+    /// the drive browser and the cinema's file page.
+    enum Page { case standard, room(TitleDetailChoice) }
+
     @ObservedObject var model: TitleDetailModel
     let session: FlayerSession
     let innerWidth: CGFloat
     let compact: Bool
     var isOverlay = false
+    var overlayScrollSpace: String?
+    var page: Page = .standard
 
+    private var isRoomPage: Bool { if case .room = page { true } else { false } }
+
+    @StateObject private var episodeHeadingPinned = FlayerLocal(false)
     @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerFamily) private var family
 
     private var width: CGFloat { TitleDetailLayout.sectionWidth(innerWidth: innerWidth) }
     private var local: TitleDetailLocal { model.local }
@@ -89,6 +108,10 @@ struct TitleDetailSections: View {
         }()
         if local.kind == .series {
             episodes
+            if case .room(let choice) = page { relatedShelf(choice) }
+            castSection(cast, loading: loading)
+        } else if isRoomPage {
+            files
             castSection(cast, loading: loading)
         } else {
             castSection(cast, loading: loading)
@@ -107,17 +130,19 @@ struct TitleDetailSections: View {
     // MARK: Cast
 
     @ViewBuilder private func castSection(_ cast: [TitleDetailCast.Item], loading: Bool) -> some View {
+        let castMargin = isOverlay ? FlayerSpace.lg : FlayerMetrics.homeMargin
         if !cast.isEmpty {
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
                 FlayerSectionHeader(title: FL("演职员"), count: TitleDetailCast.countText(cast.count))
-                TitleDetailCastRow(items: cast, images: model.images, available: width)
+                TitleDetailCastRow(items: cast, images: model.images, available: width,
+                                   horizontalMargin: castMargin)
             }
             .frame(maxWidth: width, alignment: .leading)
             .id("detail-cast")
         } else if loading {
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
                 FlayerSectionHeader(title: FL("演职员"), count: nil)
-                TitleDetailCastSkeleton()
+                TitleDetailCastSkeleton(horizontalMargin: castMargin)
             }
             .frame(maxWidth: width, alignment: .leading)
         }
@@ -129,19 +154,22 @@ struct TitleDetailSections: View {
         let rows = TitleDetailFiles.rows(local: local, tmdb: model.tmdb, missing: model.missing, drives: model.drives)
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: FlayerSpace.md) {
-                FlayerSectionHeader(title: FL("文件"), count: TitleDetailFiles.countText(rows.count))
+                FlayerSectionHeader(title: isRoomPage ? FL("从哪里播放") : FL("文件"), count: TitleDetailFiles.countText(rows.count))
                 if model.drive != nil {
-                    LazyVStack(spacing: FlayerSpace.sm) {
+                    LazyVStack(alignment: .leading, spacing: family == .room ? 0 : FlayerSpace.sm) {
                         ForEach(rows) { row in
                             TitleDetailFileRowView(row: row, model: model, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
+                                .modifier(TitleDetailLazyRow())
                         }
                     }
+                    .modifier(TitleDetailBeamList(selection: local.playbackFile?.id))
                 } else {
-                    VStack(spacing: FlayerSpace.sm) {
+                    VStack(alignment: .leading, spacing: family == .room ? 0 : FlayerSpace.sm) {
                         ForEach(rows) { row in
                             TitleDetailFileRowView(row: row, model: model, play: { play(fileID: row.id, fromStart: $0) }, reveal: { reveal(fileID: row.id) })
                         }
                     }
+                    .modifier(TitleDetailBeamList(selection: local.playbackFile?.id))
                 }
             }
             .frame(maxWidth: width, alignment: .leading)
@@ -150,15 +178,18 @@ struct TitleDetailSections: View {
 
     // MARK: Episodes & Films
 
+    /// The summary under the header already owns the count, even when there is no picker.
+    static func episodeHeader(isFilms: Bool) -> FlayerSectionHeader {
+        let title = isFilms ? FL("电影", context: "films") : FL("剧集", context: "episodes")
+        return FlayerSectionHeader(title: title, count: nil)
+    }
+
     @ViewBuilder private var episodes: some View {
-        if let activeID = activeGroupID {
+        if let activeID = activeGroupID, !isRoomPage || !local.seasons.isEmpty {
             let options = TitleDetailEpisodes.options(local, relatedDetails: model.relatedDetails)
             let isDrive = model.drive != nil
             let isFilms = activeID == .films && !model.sortedFilms.isEmpty
-            let sectionHeading = isFilms ? FL("电影") : (isDrive ? FL("剧集", context: "episodes") : FL("剧集"))
-            let singleCount: String? = (!isDrive && options.isEmpty)
-                ? (isFilms ? FL("\(model.sortedFilms.count) 部") : TitleDetailFormat.count(local.files.count))
-                : nil
+            let header = Self.episodeHeader(isFilms: isFilms)
             let episodeGroup = isFilms ? nil : (local.seasons.first { $0.id == activeID } ?? local.seasons.first)
             let summary: String = {
                 if isFilms {
@@ -187,24 +218,18 @@ struct TitleDetailSections: View {
                     group: group,
                     local: local,
                     tmdbSeason: tmdbSeason,
-                    showsSeasonName: !options.isEmpty,
+                    showsSeasonName: !options.isEmpty && !isRoomPage,
                     relatedDetails: model.relatedDetails
                 )
             }()
             Section {
-                if isFilms {
-                    let filmRows = TitleDetailFilms.rows(
-                        films: model.sortedFilms,
-                        matches: model.filmMatches,
-                        movieDetails: model.filmDetails,
-                        tvDetails: model.filmTVDetails,
-                        selectedFilmKey: model.selectedFilm?.id,
-                        missing: model.missing,
-                        drives: model.drives
-                    )
+                if isFilms, isRoomPage {
+                    // The films are the posters right below; the one that is chosen has the head of the page.
+                    EmptyView()
+                } else if isFilms {
                     TitleDetailFilmList(
                         films: model.sortedFilms,
-                        rows: filmRows,
+                        rows: filmRows(selected: model.selectedFilm?.id),
                         compact: compact,
                         model: model,
                         session: session,
@@ -290,43 +315,95 @@ struct TitleDetailSections: View {
                     .padding(.top, -FlayerSpace.xl)
                 }
             } header: {
-                VStack(alignment: .leading, spacing: FlayerSpace.control) {
-                    HStack(alignment: .center, spacing: FlayerSpace.lg) {
-                        FlayerSectionHeader(title: sectionHeading, count: singleCount)
-                            .fixedSize(horizontal: true, vertical: false)
+                if isRoomPage {
+                    VStack(alignment: .leading, spacing: FlayerSpace.control) {
+                        // The films are counted at their own row of posters.
+                        FlayerSectionHeader(title: Self.episodeHeader(isFilms: false).title, count: isFilms ? nil : summary)
                         if !options.isEmpty {
-                            FlayerFittingSegmented(
-                                label: sectionHeading,
-                                selection: Binding(get: { activeID }, set: { model.select(season: $0) }),
-                                items: options.map {
-                                    FlayerSegmentItem(
-                                        value: $0.id,
-                                        title: $0.title,
-                                        accessibilityLabel: $0.accessibilityLabel,
-                                        startsSection: $0.startsSection
-                                    )
-                                },
-                                menuForm: .compact,
-                                menuAlignment: .trailing,
-                                pulsingValue: model.pulsingSegment
-                            )
-                            .frame(maxWidth: FlayerMetrics.detailSeasonPickerMaxWidth)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            RoomWords(items: options.map { RoomWord(id: $0.id, title: $0.title, spoken: $0.accessibilityLabel) },
+                                      selection: Binding(get: { activeID }, set: { model.select(season: $0) }), style: .tab, label: Self.episodeHeader(isFilms: false).title,
+                                      pulsing: model.pulsingSegment)
                         }
                     }
-                    if !summary.isEmpty { Text(summary).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }
-                }
-                .padding(.vertical, FlayerSpace.sm)
-                .frame(maxWidth: width, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    if isOverlay {
-                        Color.clear
-                    } else {
-                        FlayerPalette.Surface.background.padding(.horizontal, -FlayerMetrics.homeMargin)
+                    .frame(maxWidth: width, alignment: .leading)
+                    .flayerLayoutProbe("detail.episodes.heading")
+                } else {
+                    VStack(alignment: .leading, spacing: FlayerSpace.control) {
+                        HStack(alignment: .center, spacing: FlayerSpace.lg) {
+                            header
+                                .fixedSize(horizontal: true, vertical: false)
+                            if !options.isEmpty {
+                                FlayerFittingSegmented(
+                                    label: header.title,
+                                    selection: Binding(get: { activeID }, set: { model.select(season: $0) }),
+                                    items: options.map {
+                                        FlayerSegmentItem(
+                                            value: $0.id,
+                                            title: $0.title,
+                                            accessibilityLabel: $0.accessibilityLabel,
+                                            startsSection: $0.startsSection
+                                        )
+                                    },
+                                    menuForm: .compact,
+                                    menuAlignment: .trailing,
+                                    pulsingValue: model.pulsingSegment
+                                )
+                                .frame(maxWidth: FlayerMetrics.detailSeasonPickerMaxWidth)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if !summary.isEmpty { Text(summary).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }
+                    }
+                    .padding(.vertical, FlayerSpace.sm)
+                    .frame(maxWidth: width, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .flayerLayoutProbe("detail.episodes.heading")
+                    .onGeometryChange(for: Bool.self, of: { [overlayScrollSpace] geometry in
+                        guard let overlayScrollSpace else { return false }
+                        let heading = geometry.frame(in: .named(overlayScrollSpace))
+                        // The lazy stack pins its header to the top of the scroll viewport below the toolbar.
+                        return heading.minY <= 0.5 && heading.maxY > 1
+                    }, action: { episodeHeadingPinned.value = $0 })
+                    .background {
+                        if isOverlay && episodeHeadingPinned.value {
+                            Color.clear.modifier(HomeMaterial(kind: .topBar))
+                                .overlay(FlayerPalette.Surface.background.opacity(FlayerMetrics.homeTopRowScrimOpacity))
+                                .flayerLayoutProbe("drive.detail.episodes.pinnedGround")
+                                .padding(.horizontal, -FlayerSpace.lg)
+                        } else if !isOverlay {
+                            FlayerPalette.Surface.background.padding(.horizontal, -FlayerMetrics.homeMargin)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func filmRows(selected: String?) -> [TitleDetailFilms.Row] {
+        TitleDetailFilms.rows(films: model.sortedFilms, matches: model.filmMatches, movieDetails: model.filmDetails, tvDetails: model.filmTVDetails,
+                              selectedFilmKey: selected, missing: model.missing, drives: model.drives)
+    }
+
+    // MARK: Related works
+
+    @ViewBuilder private func relatedShelf(_ choice: TitleDetailChoice) -> some View {
+        let films = model.sortedFilms, related = local.relatedSeries
+        if !films.isEmpty || !related.isEmpty {
+            TitleDetailRelatedShelf(
+                films: films,
+                rows: filmRows(selected: activeGroupID == .films ? model.selectedFilm?.id : nil),
+                related: related,
+                activeGroup: activeGroupID,
+                model: model,
+                session: session,
+                choose: { group, film in
+                    model.select(season: group)
+                    if let film { model.select(filmKey: film) }
+                    choice.made()
+                },
+                play: { play(fileID: $0, fromStart: $1) },
+                reveal: { reveal(fileID: $0) },
+                revealFolder: { revealFolder(ofFileID: $0) })
         }
     }
 
@@ -352,21 +429,177 @@ struct TitleDetailSections: View {
     }
 }
 
+/// The light of a list in the room: it lies behind the row that comes next. Elsewhere the rows carry a fill of their own.
+private struct TitleDetailBeamList: ViewModifier {
+    let selection: Int64?
+    @Environment(\.flayerFamily) private var family
+
+    func body(content: Content) -> some View {
+        if family == .room { RoomBeamList(selection: selection) { content } } else { content }
+    }
+}
+
+/// What stands behind a row: in the room the light of its list, elsewhere a plate.
+private struct TitleDetailRowGround<ID: Hashable>: ViewModifier {
+    let id: ID
+    let fill: AnyShapeStyle
+    let radius: CGFloat
+    let isFocused: Bool
+    @Environment(\.flayerFamily) private var family
+
+    func body(content: Content) -> some View {
+        if family == .room {
+            content.contentShape(Rectangle())
+                .roomBeamRow(id)
+                .overlay(FlayerFocusRing(shape: .rounded(RoomMetrics.beamRadius), isFocused: isFocused))
+        } else {
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            content.background(shape.fill(fill)).contentShape(shape)
+                .overlay(FlayerFocusRing(shape: .rounded(radius), isFocused: isFocused))
+        }
+    }
+}
+
+/// The hairline of a picture. The room's pictures have none, except under Increase Contrast.
+private struct TitleDetailPictureOutline: ViewModifier {
+    @Environment(\.flayerFamily) private var family
+    @Environment(\.flayerIncreaseContrast) private var increaseContrast
+
+    func body(content: Content) -> some View { content.opacity(family == .room && !increaseContrast ? 0 : 1) }
+}
+
+/// A watched check lives on the art. Other status text and buttons share its midline.
+struct TitleDetailInlineStatus<Items: View>: View {
+    let width: CGFloat
+    let artHeight: CGFloat
+    @ViewBuilder var items: Items
+
+    var body: some View {
+        HStack(spacing: FlayerSpace.gap) { items }
+            .frame(minWidth: width, alignment: .trailing)
+            .frame(height: artHeight)
+    }
+}
+
+/// A button of a row that is there while the pointer is over the row. Its place is always laid out, so that the text beside it does not
+/// jump; the button itself is made when it fades in and is gone once it has faded out. In the room it is glass, and glass that nobody can
+/// see costs a page that scrolls as much as glass that is seen: two such buttons in every row were most of the work of a step.
+struct TitleDetailPointerButton: View {
+    let shown: Bool
+    let symbol: String
+    let label: String
+    let action: () -> Void
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if shown { FlayerIconButton(symbol: symbol, label: label, size: FlayerMetrics.iconButton, action: action).focusable(false).transition(.opacity) }
+        }
+        .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
+        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
+    }
+}
+
+/// A row of a lazy list that stands in the lazy list of the page. The outer list lays its element out anew whenever the inner one builds a
+/// row, and every text in sight was then drawn again. As a group of its own a row is moved as a whole.
+struct TitleDetailLazyRow: ViewModifier {
+    func body(content: Content) -> some View { content.geometryGroup() }
+}
+
+/// Short text sits at the same midline; an overview can grow the row without being forced to a fixed height.
+struct TitleDetailRowTextColumn: ViewModifier {
+    let hasOverview: Bool
+    let artHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: FlayerMetrics.detailTextMaxWidth, minHeight: hasOverview ? nil : artHeight, alignment: .leading)
+    }
+}
+
+/// A row keeps its touch padding while its content lines up with the hero.
+struct TitleDetailListOutset: ViewModifier {
+    func body(content: Content) -> some View {
+        content.padding(.horizontal, -FlayerMetrics.detailEpisodeRowPadding)
+    }
+}
+
 // MARK: - Cast
+
+private struct TitleDetailCastFocusKey: EnvironmentKey {
+    static let defaultValue: Binding<TitleDetailCastRow.Direction?>? = nil
+}
+
+extension EnvironmentValues {
+    /// The hosted test can supply focus state while leaving the live geometry, bounds, and handoff operation in the row.
+    var titleDetailCastFocus: Binding<TitleDetailCastRow.Direction?>? {
+        get { self[TitleDetailCastFocusKey.self] }
+        set { self[TitleDetailCastFocusKey.self] = newValue }
+    }
+}
 
 struct TitleDetailCastRow: View {
     let items: [TitleDetailCast.Item]
-    let images: [TMDBDetailImage: NSImage]
+    let images: TitleDetailPictures<TMDBDetailImage, NSImage>
     let available: CGFloat
+    let horizontalMargin: CGFloat
 
-    @StateObject private var firstVisible = FlayerLocal(0)
+    enum Direction: Hashable, Sendable { case back, forward }
+    @StateObject private var geometry = FlayerLocal(FlayerShelfGeometry())
+    @StateObject private var hovering = FlayerLocal(false)
+    @FocusState private var focusedArrow: Direction?
+    @Environment(\.titleDetailCastFocus) private var hostedFocus
+    @Environment(\.flayerFamily) private var family
+    @Environment(\.flayerHoverOverride) private var hoverOverride
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     private var itemWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailCastItemWidth, scale: textScale) }
-    private var pitch: CGFloat { itemWidth + FlayerMetrics.detailCastGap }
-    private var overflows: Bool { TitleDetailLayout.castOverflows(count: items.count, itemWidth: itemWidth, available: available) }
-    private var visibleCount: Int { max(Int((available + FlayerMetrics.detailCastGap) / pitch), 1) }
+    private var inset: CGFloat { TitleDetailLayout.castLeadingOutset(itemWidth: itemWidth, horizontalMargin: horizontalMargin) }
+    private var arrowFocus: Binding<Direction?> {
+        hostedFocus ?? Binding(get: { focusedArrow }, set: { focusedArrow = $0 })
+    }
+    /// Reachability controls the presence of actual buttons. Engagement only controls their paint.
+    struct Paging {
+        var reachable: FlayerShelfRules.Arrows
+        var painted: FlayerShelfRules.Arrows
+        var visibleCount: Int
+    }
+
+    static func paging(geometry: FlayerShelfGeometry, available: CGFloat, count: Int, itemWidth: CGFloat,
+                       hovering: Bool, arrowFocused: Bool, leadingInset: CGFloat? = nil) -> Paging {
+        let width = geometry.available > 0 ? geometry.available : available + (leadingInset ?? TitleDetailLayout.castLeadingInset(itemWidth: itemWidth))
+        let overflow = TitleDetailLayout.castOverflows(count: count, itemWidth: itemWidth, available: width)
+        let start = geometry.offset <= 0.5
+        let end = geometry.content > 0 && geometry.offset + width >= geometry.content - 0.5
+        return Paging(reachable: FlayerShelfRules.fades(overflows: overflow, atStart: start, atEnd: end),
+                      painted: FlayerShelfRules.arrows(overflows: overflow, atStart: start, atEnd: end, engaged: hovering || arrowFocused),
+                      visibleCount: FlayerShelfRules.visibleCount(itemWidth: itemWidth, spacing: FlayerMetrics.detailCastGap, available: width))
+    }
+
+    private var paging: Paging {
+        Self.paging(geometry: geometry.value, available: available, count: items.count, itemWidth: itemWidth,
+                    hovering: hoverOverride ?? hovering.value, arrowFocused: arrowFocus.wrappedValue != nil, leadingInset: inset)
+    }
+
+    static func focusAfterScrolling(_ focused: Direction, reachable: FlayerShelfRules.Arrows) -> Direction? {
+        switch focused {
+        case .back: return reachable.back ? .back : (reachable.forward ? .forward : nil)
+        case .forward: return reachable.forward ? .forward : (reachable.back ? .back : nil)
+        }
+    }
+
+    private func applyScrollGeometry(_ new: FlayerShelfGeometry) {
+        // Transfer focus before the old direction becomes disabled. Keeping both button identities alive also covers
+        // a single jump from one end to the other, when the receiving arrow was not previously enabled.
+        let focus = arrowFocus
+        if let focused = focus.wrappedValue {
+            let reachable = Self.paging(geometry: new, available: available, count: items.count, itemWidth: itemWidth,
+                                       hovering: false, arrowFocused: false, leadingInset: inset).reachable
+            let target = Self.focusAfterScrolling(focused, reachable: reachable)
+            if target != focused { focus.wrappedValue = target }
+        }
+        geometry.value = new
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -374,57 +607,92 @@ struct TitleDetailCastRow: View {
                 FlayerScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: FlayerMetrics.detailCastGap) {
                         ForEach(items) { item in
-                            TitleDetailCastItem(item: item, image: item.profile.flatMap { images[$0] }, width: itemWidth).id(item.id)
+                            TitleDetailCastItem(item: item, images: images, width: itemWidth).id(item.id)
                         }
                     }
                     .padding(.vertical, FlayerSpace.xxs)
                 }
-                .onScrollGeometryChange(for: Int.self, of: { Int(($0.contentOffset.x + pitch / 2) / max(pitch, 1)) }, action: { _, index in
-                    if firstVisible.value != index { firstVisible.value = index }
-                })
+                .onScrollGeometryChange(for: FlayerShelfGeometry.self, of: {
+                    FlayerShelfGeometry(offset: $0.contentOffset.x + $0.contentInsets.leading, content: $0.contentSize.width, available: $0.containerSize.width)
+                }, action: { _, new in applyScrollGeometry(new) })
                 .mask(fade)
-                if overflows { chevrons { proxy.scrollTo($0, anchor: .leading) } }
+                chevrons { proxy.scrollTo($0, anchor: .leading) }
             }
+            .onHover { hovering.value = $0 }
         }
+        .padding(.leading, -inset)
+        .focusSection()
         .accessibilityElement(children: .contain)
     }
 
-    /// The trailing 60 pt of an overflowing row fade into the page.
-    @ViewBuilder private var fade: some View {
-        if overflows {
-            HStack(spacing: 0) {
-                Rectangle().fill(Color.black)
+    private var fade: some View {
+        HStack(spacing: 0) {
+            if paging.reachable.back {
+                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: FlayerMetrics.detailCastFade)
+            }
+            Rectangle().fill(Color.black)
+            if paging.reachable.forward {
                 LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: FlayerMetrics.detailCastFade)
             }
-        } else {
-            Rectangle().fill(Color.black)
         }
+    }
+
+    /// Only the glyph and plate disappear at rest; the reachable Button still has its focus binding and spoken label.
+    private func arrow(_ direction: Direction, reachable: Bool, shown: Bool, action: @escaping () -> Void) -> some View {
+        let label = direction == .back ? FL("上一页演职员") : FL("更多演职员")
+        return Button(action: action) {
+            ZStack {
+                if family == .room { Color.clear.roomGlass(in: Circle()) } else { Circle().fill(FlayerPalette.Surface.background) }
+                Image(systemName: direction == .back ? "chevron.left" : "chevron.right")
+                    .font(.flayerGlyph(FlayerMetrics.iconButton * 0.46, weight: .semibold))
+                    .foregroundStyle(FlayerPalette.textPrimary)
+            }
+            .frame(width: FlayerMetrics.iconButton, height: FlayerMetrics.iconButton)
+            .opacity(shown ? 1 : 0)
+            .contentShape(Circle())
+            .modifier(TitleDetailCastArrowProbe(direction: direction))
+        }
+        .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
+        .focused($focusedArrow, equals: direction)
+        .disabled(!reachable).allowsHitTesting(reachable)
+        .accessibilityLabel(label).accessibilityHidden(!reachable).help(label)
     }
 
     private func chevrons(scrollTo: @escaping (Int) -> Void) -> some View {
         HStack {
-            if firstVisible.value > 0 {
-                FlayerIconButton(symbol: "chevron.left", label: FL("上一页演职员"), size: FlayerMetrics.iconButton) { page(by: -visibleCount, scrollTo: scrollTo) }
-                    .background(Circle().fill(FlayerPalette.Surface.background))
-            }
+            arrow(.back, reachable: paging.reachable.back, shown: paging.painted.back) { page(by: -paging.visibleCount, scrollTo: scrollTo) }
             Spacer(minLength: 0)
-            FlayerIconButton(symbol: "chevron.right", label: FL("更多演职员"), size: FlayerMetrics.iconButton) { page(by: visibleCount, scrollTo: scrollTo) }
-                .background(Circle().fill(FlayerPalette.Surface.background))
+            arrow(.forward, reachable: paging.reachable.forward, shown: paging.painted.forward) { page(by: paging.visibleCount, scrollTo: scrollTo) }
         }
         .frame(height: FlayerMetrics.detailCastAvatar, alignment: .center)
         .frame(maxHeight: .infinity, alignment: .top)
         .padding(.top, FlayerSpace.xxs)
+        .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: paging.painted)
     }
 
     private func page(by delta: Int, scrollTo: (Int) -> Void) {
-        let target = min(max(firstVisible.value + delta, 0), items.count - 1)
+        let first = FlayerShelfRules.firstVisible(offset: geometry.value.offset, itemWidth: itemWidth, spacing: FlayerMetrics.detailCastGap)
+        let target = FlayerShelfRules.target(firstVisible: first, delta: delta, count: items.count)
         withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { scrollTo(target) }
+    }
+}
+
+private struct TitleDetailCastArrowProbe: ViewModifier {
+    let direction: TitleDetailCastRow.Direction
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        content.background {
+            Color.clear
+                .flayerLayoutProbe("detail.cast.arrow.\(direction).\(enabled ? "enabled" : "disabled")")
+                .id(enabled).allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 }
 
 struct TitleDetailCastItem: View {
     let item: TitleDetailCast.Item
-    let image: NSImage?
+    let images: TitleDetailPictures<TMDBDetailImage, NSImage>
     let width: CGFloat
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
@@ -433,13 +701,14 @@ struct TitleDetailCastItem: View {
             ZStack {
                 Circle().fill(FlayerPalette.selectedFill)
                 Text(item.initial).flayerFont(size: FlayerMetrics.detailCastInitial, weight: .semibold).foregroundStyle(FlayerPalette.textTertiary)
-                if let image {
+                if let image = item.profile.flatMap({ images[$0] }) {
                     Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                 }
             }
             .frame(width: FlayerMetrics.detailCastAvatar, height: FlayerMetrics.detailCastAvatar)
             .clipShape(Circle())
-            .overlay(Circle().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+            .flayerLayoutProbe("detail.cast.portrait.\(item.id)")
+            .overlay(Circle().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth).modifier(TitleDetailPictureOutline()))
             .accessibilityHidden(true)
             VStack(spacing: FlayerSpace.xxs) {
                 Text(item.name).flayerFont(.cardCaption, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
@@ -451,29 +720,36 @@ struct TitleDetailCastItem: View {
             .frame(width: width)
         }
         .frame(width: width)
-        .help(item.role.map { item.name + " " + $0 } ?? item.name)
+        .help(item.accessibilityRoleText.isEmpty ? item.name : item.name + " " + item.accessibilityRoleText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.name)
-        .accessibilityValue(item.role ?? "")
+        .accessibilityValue(item.accessibilityRoleText)
     }
 }
 
 /// Five avatars and two bars in the cast's place while TMDB data loads.
 struct TitleDetailCastSkeleton: View {
+    var horizontalMargin: CGFloat = FlayerMetrics.homeMargin
+    @Environment(\.flayerTextScale) private var textScale
+    private var itemWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailCastItemWidth, scale: textScale) }
+    private var inset: CGFloat { TitleDetailLayout.castLeadingOutset(itemWidth: itemWidth, horizontalMargin: horizontalMargin) }
+
     var body: some View {
         HStack(alignment: .top, spacing: FlayerMetrics.detailCastGap) {
-            ForEach(0..<5, id: \.self) { _ in
+            ForEach(0..<5, id: \.self) { index in
                 VStack(spacing: FlayerSpace.gap) {
                     Circle().fill(FlayerPalette.selectedFill).frame(width: FlayerMetrics.detailCastAvatar, height: FlayerMetrics.detailCastAvatar)
+                        .flayerLayoutProbe("detail.cast.skeleton.portrait.\(index)")
                     RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.selectedFill)
                         .frame(width: FlayerMetrics.detailCastSkeletonWide, height: FlayerMetrics.detailSkeletonBar)
                     RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.selectedFill)
                         .frame(width: FlayerMetrics.detailCastSkeletonNarrow, height: FlayerMetrics.detailSkeletonBar)
                 }
-                .frame(width: FlayerMetrics.detailCastItemWidth)
+                .frame(width: itemWidth)
             }
             Spacer(minLength: 0)
         }
+        .padding(.leading, -inset)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(TitleDetailText.loading)
     }
@@ -484,9 +760,12 @@ struct TitleDetailCastSkeleton: View {
 struct TitleDetailInfoPanel: View {
     let rows: [(label: String, value: String)]
     let innerWidth: CGFloat
+    @Environment(\.flayerFamily) private var family
 
     var body: some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: FlayerSpace.xl, alignment: .topLeading), count: TitleDetailLayout.detailColumns(innerWidth: innerWidth))
+        // In the room two columns of text, as wide as every other line of it.
+        let count = family == .room ? 2 : TitleDetailLayout.detailColumns(innerWidth: innerWidth)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: FlayerSpace.xl, alignment: .topLeading), count: count)
         LazyVGrid(columns: columns, alignment: .leading, spacing: FlayerMetrics.detailInfoRowGap) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
@@ -497,13 +776,35 @@ struct TitleDetailInfoPanel: View {
                 .accessibilityElement(children: .combine)
             }
         }
-        .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal).padding(.vertical, FlayerSpace.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+        .modifier(TitleDetailInfoPlate())
+    }
+}
+
+private struct TitleDetailInfoPlate: ViewModifier {
+    @Environment(\.flayerFamily) private var family
+
+    func body(content: Content) -> some View {
+        if family == .room {
+            content.frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
+        } else {
+            content
+                .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal).padding(.vertical, FlayerSpace.lg)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+        }
     }
 }
 
 // MARK: - Files
+
+/// A positional cue, not another spoken label or a permanent focus ring.
+private struct TitleDetailOpenedDot: View {
+    var body: some View {
+        Circle().fill(FlayerPalette.mark)
+            .frame(width: FlayerMetrics.detailNextUpMarker, height: FlayerMetrics.detailNextUpMarker)
+            .accessibilityHidden(true)
+    }
+}
 
 struct TitleDetailFileRowView: View {
     let row: TitleDetailFiles.Row
@@ -515,8 +816,11 @@ struct TitleDetailFileRowView: View {
     @StateObject private var anchor = HomeMenuAnchor()
     @Bindable private var preferences = FlayerPreferencesStore.shared
     @FocusState private var focused: Bool
+    @Environment(\.flayerFamily) private var family
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
+    private var marksOpenedFile: Bool {
+        TitleDetailLayout.marksOpenedFile(isPinned: row.isPinned, fileCount: model.local.files.count)
+    }
     private var menu: [TitleDetailRowMenu.Entry] {
         TitleDetailRowMenu.entries(
             isMissing: row.isMissing, offersFromStart: true, canReveal: row.canReveal,
@@ -542,21 +846,65 @@ struct TitleDetailFileRowView: View {
         }
     }
 
-    var body: some View {
+    /// The one the page's buttons play.
+    private var isCurrent: Bool { model.local.playbackFile?.id == row.id }
+
+    private var fill: AnyShapeStyle {
+        marksOpenedFile ? AnyShapeStyle(FlayerPalette.selectedFill)
+            : (hovering.value && !row.isMissing ? AnyShapeStyle(FlayerPalette.fillSubtle) : AnyShapeStyle(FlayerPalette.quietFill))
+    }
+
+    /// A line of the room: the file, and under it where it lies and what is in it.
+    private var line: some View {
+        HStack(spacing: 0) {
+            Image(systemName: "play.fill").flayerFont(size: RoomMetrics.linePlayGlyph, weight: .medium)
+                .frame(width: RoomMetrics.lineGlyphWidth, alignment: .leading)
+                .opacity(isCurrent && !row.isMissing ? 1 : 0)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                Text(row.name).flayerFont(.roomLine).foregroundStyle(row.isMissing ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
+                    .lineLimit(1).truncationMode(.middle)
+                if row.isMissing {
+                    missingLine
+                } else {
+                    let facts = (row.badges + [row.folder].compactMap { $0 }).filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !facts.isEmpty {
+                        Text(facts).flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
+                            .lineLimit(1).truncationMode(.tail).help(facts)
+                    }
+                }
+            }
+            Spacer(minLength: FlayerSpace.md)
+            if row.canReveal {
+                FlayerIconButton(symbol: "folder", label: FL("在访达中显示"), size: RoomMetrics.rowButton, action: reveal).focusable(false)
+            }
+        }
+        .padding(.leading, RoomMetrics.beamLead).padding(.trailing, FlayerSpace.sm).padding(.vertical, FlayerSpace.sm)
+        .frame(maxWidth: RoomMetrics.lineWidth, minHeight: RoomMetrics.lineHeight, alignment: .leading)
+    }
+
+    private var missingLine: some View {
+        HStack(spacing: FlayerSpace.gap) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(11)).foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
+            Text(TitleDetailFiles.missingLine(folder: row.folder)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                .lineLimit(1).truncationMode(.middle)
+        }
+    }
+
+    private var card: some View {
         HStack(spacing: FlayerMetrics.actionCardGap) {
             RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill)
                 .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
                 .overlay(Image(systemName: "film").font(.flayerGlyph(FlayerMetrics.actionIconSymbolSize)).foregroundStyle(FlayerPalette.textSecondary))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                Text(row.name).flayerFont(.rowLabel).foregroundStyle(row.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textPrimary)
-                    .lineLimit(1).truncationMode(.middle)
+                HStack(spacing: FlayerSpace.gap) {
+                    if marksOpenedFile { TitleDetailOpenedDot() }
+                    Text(row.name).flayerFont(.rowLabel).foregroundStyle(row.isMissing ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
                 if row.isMissing {
-                    HStack(spacing: FlayerSpace.gap) {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(11)).foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
-                        Text(TitleDetailFiles.missingLine(folder: row.folder)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                            .lineLimit(1).truncationMode(.middle)
-                    }
+                    missingLine
                 } else {
                     if let folder = row.folder { FlayerPathLabel(path: folder, style: .cardCaption, maxLines: 1, tone: .secondary) }
                     FlayerFlowLayout(spacing: FlayerSpace.gap) {
@@ -571,10 +919,13 @@ struct TitleDetailFileRowView: View {
         }
         .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal).padding(.vertical, FlayerSpace.pill)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(hovering.value && !row.isMissing ? AnyShapeStyle(FlayerPalette.fillSubtle) : AnyShapeStyle(FlayerPalette.quietFill)))
-        .contentShape(shape)
-        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.md), isFocused: focused))
-        .overlay { if row.isPinned { shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth).allowsHitTesting(false) } }
+    }
+
+    var body: some View {
+        Group { if family == .room { line } else { card } }
+        .modifier(TitleDetailRowGround(id: row.id, fill: fill, radius: FlayerRadius.md, isFocused: focused))
+        // The play mark stands at the text's edge.
+        .padding(.leading, family == .room ? -RoomMetrics.beamLead : 0)
         .onHover { hovering.value = $0 }
         .onTapGesture { if !row.isMissing { play(false) } }
         .focusable(!row.isMissing)
@@ -647,6 +998,9 @@ struct TitleDetailEpisodeList: View {
     @StateObject private var pending = FlayerLocal<Int64?>(nil)
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
+    /// The row the light of the room rests on: the opened file, else the one that comes next.
+    private var litRow: Int64? { items.first(where: { $0.isPinned && items.count > 1 })?.id ?? items.first(where: \.isNextUp)?.id }
+
     /// The row that stands for the list in the Tab order: the one a key asked for, else the one that has focus, else the next-up row,
     /// else the first. A row that is missing never takes focus.
     private var entry: Int64? {
@@ -663,6 +1017,7 @@ struct TitleDetailEpisodeList: View {
                         TitleDetailEpisodeRowView(row: row, compact: compact, model: model, session: session, groupID: groupID,
                                                   isEntry: row.id == entry, focus: $focused, pending: pending,
                                                   play: { play(row.id, $0) }, playAlternate: { playAlternate(row.id, $0) }, reveal: { reveal(row.id) })
+                            .modifier(TitleDetailLazyRow())
                             .id(row.id)
                     case .specialPointer(let pointer):
                         TitleDetailSpecialPointerRowView(
@@ -676,10 +1031,13 @@ struct TitleDetailEpisodeList: View {
                             playAlternate: { playInlineSpecialAlternate(pointer.id, $0) },
                             reveal: { reveal(pointer.id) }
                         )
+                        .modifier(TitleDetailLazyRow())
                         .id(pointer.id)
                     }
                 }
             }
+            .modifier(TitleDetailBeamList(selection: litRow))
+            .modifier(TitleDetailListOutset())
             .id(groupID)
             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             .onAppear { scrollToPinned { proxy.scrollTo($0, anchor: UnitPoint(x: 0.5, y: 0.35)) } }
@@ -739,7 +1097,6 @@ struct TitleDetailEpisodeRowView: View {
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
     /// Drive episode rows without an overview tighten their still to 112 × 63 so rows do not leave empty space below the caption.
     private var tightDriveRow: Bool { row.isDrive && row.overview == .none }
     private var stillSize: CGSize { TitleDetailLayout.stillSize(compact: compact || tightDriveRow) }
@@ -829,18 +1186,25 @@ struct TitleDetailEpisodeRowView: View {
         pending.value = nil
     }
 
+    private var marksOpenedFile: Bool {
+        TitleDetailLayout.marksOpenedFile(isPinned: row.isPinned, fileCount: model.local.files.count)
+    }
     private var fill: AnyShapeStyle {
-        if row.isNextUp { return AnyShapeStyle(FlayerPalette.selectedFill) }
+        if row.isNextUp || marksOpenedFile { return AnyShapeStyle(FlayerPalette.selectedFill) }
         return hovering.value && !row.isMissing ? AnyShapeStyle(FlayerPalette.fillHover) : AnyShapeStyle(Color.clear)
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: FlayerSpace.lg) {
-            still
+            still.flayerLayoutProbe(probe + ".art")
             VStack(alignment: .leading, spacing: FlayerMetrics.detailEpisodeTextGap) {
                 if row.isNextUp { nextUpEyebrow }
-                Text(row.title).flayerFont(.cardTitle).foregroundStyle(row.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textPrimary)
-                    .lineLimit(1).truncationMode(.tail)
+                HStack(spacing: FlayerSpace.gap) {
+                    if marksOpenedFile { TitleDetailOpenedDot().flayerLayoutProbe(probe + ".openedDot") }
+                    Text(row.title).flayerFont(.cardTitle).foregroundStyle(row.isMissing ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
+                        .lineLimit(1).truncationMode(.tail)
+                        .flayerLayoutProbe(probe + ".title")
+                }
                 caption
                 if !row.badges.isEmpty && !row.isMissing {
                     FlayerFlowLayout(spacing: FlayerSpace.gap) { ForEach(Array(row.badges.enumerated()), id: \.offset) { _, badge in FlayerBadge(text: badge) } }
@@ -849,7 +1213,8 @@ struct TitleDetailEpisodeRowView: View {
                 overview
                 if compact && row.isNextUp && !row.isMissing { nextUpButton.padding(.top, FlayerSpace.xs) }
             }
-            .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
+            .flayerLayoutProbe(probe + ".text")
+            .modifier(TitleDetailRowTextColumn(hasOverview: row.overview != .none, artHeight: stillSize.height))
             Spacer(minLength: 0)
             if compact {
                 if placementSection != nil || !menu.isEmpty {
@@ -864,10 +1229,8 @@ struct TitleDetailEpisodeRowView: View {
         }
         .padding(FlayerMetrics.detailEpisodeRowPadding)
         .frame(maxWidth: .infinity, minHeight: (compact || tightDriveRow) ? stillSize.height + FlayerMetrics.detailEpisodeRowPadding * 2 : FlayerMetrics.detailEpisodeRowMinHeight, alignment: .topLeading)
-        .background(shape.fill(fill))
-        .contentShape(shape)
-        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.md), isFocused: focus.wrappedValue == row.id))
-        .overlay { if row.isPinned { shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth).allowsHitTesting(false) } }
+        .modifier(TitleDetailRowGround(id: row.id, fill: fill, radius: FlayerRadius.md, isFocused: focus.wrappedValue == row.id))
+        .flayerLayoutProbe(probe + ".bounds")
         .opacity(model.fadingRowID == row.id ? 0 : 1)
         .onHover { hovering.value = $0 }
         .onTapGesture { if !row.isMissing { play(false) } }
@@ -950,18 +1313,8 @@ struct TitleDetailEpisodeRowView: View {
             }
         }
         .frame(width: stillSize.width, height: stillSize.height)
+        .overlay { FlayerPosterProgress(progress: row.progress) }
         .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
-        .overlay(alignment: .bottom) {
-            if let progress = row.progress, progress > 0 {
-                if image != nil {
-                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
-                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
-                } else {
-                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.Surface.textSecondary.opacity(0.35), fill: FlayerPalette.accent,
-                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
-                }
-            }
-        }
         .overlay(alignment: .topTrailing) {
             if row.status == .watched {
                 Image(systemName: "checkmark").font(.flayerGlyph(FlayerMetrics.posterBadgeGlyph, weight: .bold)).foregroundStyle(FlayerPalette.OnImage.badgeGlyph)
@@ -969,7 +1322,7 @@ struct TitleDetailEpisodeRowView: View {
                     .padding(FlayerMetrics.posterBadgeInset)
             }
         }
-        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth).modifier(TitleDetailPictureOutline()))
         .opacity(row.isMissing ? 0.5 : 1)
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: image.map(ObjectIdentifier.init))
     }
@@ -1008,18 +1361,13 @@ struct TitleDetailEpisodeRowView: View {
         }
     }
 
-    private var statusText: String? {
-        switch row.status {
-        case .watched: return FL("已看完")
-        case .remaining(let text): return text
-        case .none: return nil
-        }
-    }
+    private var probe: String { "detail.episode.\(row.id)" }
+    private var statusText: String? { row.status.visualLabel(checkOnStill: !compact) }
 
     /// 接着看 in the primary text colour (the accent colour is only 3:1 on the selected fill, and this is small text) with an accent dot.
     private var nextUpEyebrow: some View {
         HStack(spacing: FlayerSpace.gap) {
-            Circle().fill(FlayerPalette.accent).frame(width: FlayerMetrics.detailNextUpMarker, height: FlayerMetrics.detailNextUpMarker).accessibilityHidden(true)
+            Circle().fill(FlayerPalette.mark).frame(width: FlayerMetrics.detailNextUpMarker, height: FlayerMetrics.detailNextUpMarker).accessibilityHidden(true)
             Text(TitleDetailText.nextUp).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textPrimary)
         }
     }
@@ -1030,30 +1378,21 @@ struct TitleDetailEpisodeRowView: View {
 
     private var statusColumn: some View {
         let shown = hovering.value
-        return VStack(alignment: .trailing, spacing: FlayerSpace.gap) {
-            HStack(spacing: FlayerSpace.gap) {
-                if row.isNextUp && !row.isMissing {
-                    nextUpButton.fixedSize(horizontal: true, vertical: false)
-                } else if !row.isMissing {
-                    // Always laid out, so that the status text under it does not jump when the pointer arrives.
-                    FlayerIconButton(symbol: "play.fill", label: TitleDetailEpisodes.playLabel(for: row), size: FlayerMetrics.iconButton) { play(false) }.focusable(false)
-                        .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
-                        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
-                }
-                if placementSection != nil || !menu.isEmpty {
-                    FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
-                        popUpMenu(atTrailingEdge: true)
-                    }
-                    .focusable(false)
-                    .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
-                    .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
-                }
-            }
+        return TitleDetailInlineStatus(width: statusWidth, artHeight: stillSize.height) {
             if let status = statusText {
                 Text(status).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                    .flayerLayoutProbe(probe + ".status")
+            }
+            if row.isNextUp && !row.isMissing {
+                nextUpButton.fixedSize(horizontal: true, vertical: false).flayerLayoutProbe(probe + ".play")
+            } else if !row.isMissing {
+                TitleDetailPointerButton(shown: shown, symbol: "play.fill", label: TitleDetailEpisodes.playLabel(for: row)) { play(false) }
+                    .flayerLayoutProbe(probe + ".play")
+            }
+            if placementSection != nil || !menu.isEmpty {
+                TitleDetailPointerButton(shown: shown, symbol: "ellipsis", label: FL("更多")) { popUpMenu(atTrailingEdge: true) }
             }
         }
-        .frame(minWidth: statusWidth, alignment: .trailing)
     }
 }
 
@@ -1073,9 +1412,7 @@ struct TitleDetailSpecialPointerRowView: View {
     @StateObject private var hovering = FlayerLocal(false)
     @StateObject private var anchor = HomeMenuAnchor()
     @Bindable private var preferences = FlayerPreferencesStore.shared
-    @Environment(\.flayerReduceMotion) private var reduceMotion
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous) }
     private var stillSize: CGSize { TitleDetailLayout.stillSize(compact: compact) }
     private var textColumnIndent: CGFloat { stillSize.width + FlayerSpace.lg }
     private var rowHeight: CGFloat { compact ? 32 : 36 }
@@ -1102,13 +1439,7 @@ struct TitleDetailSpecialPointerRowView: View {
         return model.historyOn
     }
 
-    private var statusText: String? {
-        switch pointer.status {
-        case .watched: return FL("已看完")
-        case .remaining(let text): return text
-        case .none: return nil
-        }
-    }
+    private var statusText: String? { pointer.status.visualLabel(checkOnStill: false) }
 
     private func run(_ entry: TitleDetailRowMenu.Entry) {
         switch entry {
@@ -1181,36 +1512,26 @@ struct TitleDetailSpecialPointerRowView: View {
         HStack(spacing: FlayerSpace.sm) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.flayerGlyph(12))
-                .foregroundStyle(pointer.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textTertiary)
+                .foregroundStyle(pointer.isMissing ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
                 .accessibilityHidden(true)
             Text(pointer.label)
                 .flayerFont(.cardCaption)
-                .foregroundStyle(pointer.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textSecondary)
+                .foregroundStyle(FlayerPalette.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: FlayerSpace.sm)
             if !compact {
                 if !pointer.isMissing {
-                    FlayerIconButton(symbol: "play.fill", label: pointer.playAccessibilityLabel, size: FlayerMetrics.iconButton) {
-                        play(false)
-                    }
-                    .focusable(false)
-                    .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
-                    .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
+                    TitleDetailPointerButton(shown: shown, symbol: "play.fill", label: pointer.playAccessibilityLabel) { play(false) }
                 }
                 if placementSection != nil || !menu.isEmpty {
-                    FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
-                        popUpMenu(atTrailingEdge: true)
-                    }
-                    .focusable(false)
-                    .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
-                    .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
+                    TitleDetailPointerButton(shown: shown, symbol: "ellipsis", label: FL("更多")) { popUpMenu(atTrailingEdge: true) }
                 }
             }
             if pointer.isMissing {
                 Text(FL("找不到文件"))
                     .flayerFont(.cardCaption)
-                    .foregroundStyle(FlayerPalette.textDisabled)
+                    .foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(1)
             } else if let status = statusText {
                 Text(status)
@@ -1227,9 +1548,8 @@ struct TitleDetailSpecialPointerRowView: View {
         }
         .padding(.horizontal, FlayerMetrics.detailEpisodeRowPadding)
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
-        .background(shape.fill(hovering.value && !pointer.isMissing ? AnyShapeStyle(FlayerPalette.fillHover) : AnyShapeStyle(Color.clear)))
-        .contentShape(shape)
-        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.sm), isFocused: focus.wrappedValue == pointer.id))
+        .modifier(TitleDetailRowGround(id: pointer.id, fill: hovering.value && !pointer.isMissing ? AnyShapeStyle(FlayerPalette.fillHover) : AnyShapeStyle(Color.clear),
+                                       radius: FlayerRadius.sm, isFocused: focus.wrappedValue == pointer.id))
         .padding(.leading, textColumnIndent)
         .opacity(model.fadingRowID == pointer.id ? 0 : 1)
         .onHover { hovering.value = $0 }
@@ -1290,18 +1610,20 @@ struct TitleDetailSpecialPointerRowView: View {
 
 private struct TitleDetailPlacementNoteView: View {
     let note: TitleDetailPlacementNote
+    /// Under a poster, which is narrower than some languages need.
+    var wraps = false
 
     var body: some View {
-        HStack(spacing: FlayerSpace.xxs) {
+        HStack(alignment: wraps ? .firstTextBaseline : .center, spacing: FlayerSpace.xxs) {
             Image(systemName: TitleDetailPlacementFormat.symbol(for: note))
                 .font(.flayerGlyph(11))
                 .accessibilityHidden(true)
             Text(TitleDetailPlacementFormat.label(for: note))
                 .flayerFont(.cardCaption)
-                .lineLimit(1)
+                .lineLimit(wraps ? nil : 1)
         }
         .foregroundStyle(FlayerPalette.textSecondary)
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !wraps, vertical: wraps)
         .help(TitleDetailPlacementFormat.tooltip(for: note))
     }
 }
@@ -1463,9 +1785,11 @@ struct TitleDetailFilmList: View {
                             }
                         }
                     )
+                    .modifier(TitleDetailLazyRow())
                     .id(row.id)
                 }
             }
+            .modifier(TitleDetailListOutset())
             .id(TitleDetailSeason.ID.films)
             .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             .focusSection()
@@ -1498,6 +1822,153 @@ struct TitleDetailFilmList: View {
     }
 }
 
+/// The current poster of a shelf stands a little larger, like the current still of the home page.
+private struct TitleDetailTileState: ViewModifier {
+    let isSelected: Bool
+    let isFocused: Bool
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                FlayerFocusRing(shape: .rounded(RoomMetrics.posterRadius), isFocused: isFocused).aspectRatio(FlayerMetrics.posterAspect, contentMode: .fit)
+            }
+            .scaleEffect(isSelected ? RoomMetrics.currentScale : 1, anchor: .top)
+            .animation(FlayerMotion.adaptive(FlayerMotion.picture, reduceMotion: reduceMotion), value: isSelected)
+    }
+}
+
+private struct TitleDetailTilePress: ViewModifier {
+    let enabled: Bool
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled { content.accessibilityAction { action() } } else { content }
+    }
+}
+
+/// A row is pressed anywhere; a tile has a button of its own.
+private struct TitleDetailRowTap: ViewModifier {
+    let enabled: Bool
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled { content.onTapGesture(perform: action) } else { content }
+    }
+}
+
+/// 相关作品 and 剧场版 of a series as one row of posters. A click makes the film or the series the page's: the ground, the head, the cast
+/// and the details follow. The current film plays with the next click.
+struct TitleDetailRelatedShelf: View {
+    enum Item: Identifiable {
+        case film(TitleDetailFilms.Row), series(TitleDetailRelatedSeries)
+
+        var id: String {
+            switch self {
+            case .film(let row): return row.id
+            case .series(let group): return "series|" + group.key
+            }
+        }
+    }
+
+    let films: [TitleDetailMemberFilm]
+    let rows: [TitleDetailFilms.Row]
+    let related: [TitleDetailRelatedSeries]
+    let activeGroup: TitleDetailSeason.ID?
+    @ObservedObject var model: TitleDetailModel
+    let session: FlayerSession
+    let choose: (TitleDetailSeason.ID, _ film: String?) -> Void
+    let play: (Int64, Bool) -> Void
+    let reveal: (Int64) -> Void
+    let revealFolder: (Int64) -> Void
+
+    @FocusState private var focused: String?
+    @StateObject private var pending = FlayerLocal<String?>(nil)
+    @Environment(\.roomFrame) private var frame
+
+    /// Without a chosen film the rows name the first one. While the page shows a season none of them is the page's film: a click on any
+    /// of them chooses it, and does not start it.
+    private var items: [Item] {
+        let films = rows.map { row in
+            var row = row
+            if activeGroup != .films { row.isSelected = false }
+            return row
+        }
+        return films.map(Item.film) + related.map(Item.series)
+    }
+
+    /// How many films there are and how many were watched. With series on the shelf too it says that only the films are counted.
+    static func count(films: [TitleDetailMemberFilm], hasSeries: Bool) -> String? {
+        guard !films.isEmpty else { return nil }
+        let summary = TitleDetailFilms.summary(films: films)
+        return hasSeries ? TitleDetailText.films + " · " + summary : summary
+    }
+
+    static func title(hasFilms: Bool, hasSeries: Bool) -> String {
+        hasFilms ? (hasSeries ? FL("相关作品和剧场版") : TitleDetailText.films) : FL("相关作品")
+    }
+
+    var body: some View {
+        RoomShelf(title: Self.title(hasFilms: !rows.isEmpty, hasSeries: !related.isEmpty), count: Self.count(films: films, hasSeries: !related.isEmpty), items: items,
+                  itemWidth: frame?.posterWidth ?? FlayerMetrics.homeTileMin, pictureAspect: FlayerMetrics.posterAspect, revealing: focused) { item in
+            switch item {
+            case .film(let row): film(row)
+            case .series(let group):
+                TitleDetailRelatedTile(group: group, isSelected: activeGroup == group.seasonID, isFocused: focused == item.id, model: model, home: session.home) {
+                    choose(group.seasonID, nil)
+                }
+                .focusable()
+                .focused($focused, equals: item.id)
+                .focusEffectDisabled()
+                .onKeyPress(keys: [.return, .space], phases: .down) { _ in choose(group.seasonID, nil); return .handled }
+            }
+        }
+        .onKeyPress(keys: [.leftArrow, .rightArrow], phases: [.down, .repeat]) { press in
+            guard let next = RoomKeys.next(in: items.map(\.id), from: focused, step: press.key == .leftArrow ? -1 : 1) else { return .ignored }
+            focused = next
+            return .handled
+        }
+    }
+
+    private func film(_ row: TitleDetailFilms.Row) -> some View {
+        let film = films.first { $0.id == row.id }
+        return TitleDetailFilmRowView(
+            row: row, film: film, compact: false, model: model, session: session, isEntry: true, focus: $focused, pending: pending,
+            play: { fromStart in play(fromStart ? (film?.files.first?.id ?? row.fileID) : row.fileID, fromStart) },
+            playPart: { play($0, true) },
+            reveal: { row.revealsFolder ? revealFolder(row.fileID) : reveal(row.fileID) },
+            choose: { choose(.films, row.id) })
+    }
+}
+
+/// A related series on the shelf. Its poster is the one the library has; nothing is asked of the network before the series is chosen.
+private struct TitleDetailRelatedTile: View {
+    let group: TitleDetailRelatedSeries
+    let isSelected: Bool
+    let isFocused: Bool
+    @ObservedObject var model: TitleDetailModel
+    let home: FlayerHomeService
+    let action: () -> Void
+    @StateObject private var stored = FlayerLocal<NSImage?>(nil)
+
+    private var poster: NSImage? {
+        model.relatedDetails[group.key]?.poster.flatMap { model.images[$0] } ?? model.relatedLocalPosters[group.key] ?? stored.value
+    }
+
+    var body: some View {
+        let title = group.displayTitle(parentTitle: model.tmdb?.title ?? model.local.displayTitle, tmdbTitle: model.relatedDetails[group.key]?.title)
+        FlayerPosterTile(title: title, caption: TitleDetailFormat.count(group.episodes.count), image: poster, help: title, action: action)
+            .focusable(false)
+            .modifier(TitleDetailTileState(isSelected: isSelected, isFocused: isFocused))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .flayerLayoutProbe("detail.related.\(group.key).tile")
+            .task(id: group.posterFile) {
+                guard !model.isFixture, let file = group.posterFile, poster == nil else { return }
+                stored.value = await home.posters.image(at: file, pixelWidth: FlayerMetrics.posterPixelWidth)
+            }
+    }
+}
+
 struct TitleDetailFilmRowView: View {
     let row: TitleDetailFilms.Row
     let film: TitleDetailMemberFilm?
@@ -1510,6 +1981,10 @@ struct TitleDetailFilmRowView: View {
     let play: (Bool) -> Void
     let playPart: (Int64) -> Void
     let reveal: () -> Void
+    /// Set where the film stands as a poster of a shelf: what a press that does not play does (the film becomes the page's).
+    var choose: (() -> Void)? = nil
+
+    private var isTile: Bool { choose != nil }
 
     @StateObject private var hovering = FlayerLocal(false)
     @StateObject private var anchor = HomeMenuAnchor()
@@ -1517,7 +1992,6 @@ struct TitleDetailFilmRowView: View {
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous) }
     private var posterSize: CGSize { compact ? FlayerMetrics.detailFilmPosterCompact : FlayerMetrics.detailFilmPoster }
     private var statusWidth: CGFloat { FlayerMetrics.widened(FlayerMetrics.detailEpisodeStatusWidth, scale: textScale) }
     private var playTitle: String { row.isResumable ? TitleDetailText.resume : FL("播放") }
@@ -1627,12 +2101,52 @@ struct TitleDetailFilmRowView: View {
         return row.poster.flatMap { model.images[$0] }
     }
 
-    var body: some View {
+    /// A poster among the related works: a click makes the film the page's, the next one plays it.
+    private var tile: some View {
+        VStack(spacing: FlayerSpace.xxs) {
+            posterTile
+            if !row.tileNote.isEmpty {
+                Text(row.tileNote).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+                    .flayerLayoutProbe(probe + ".note")
+            }
+            if let note = row.placementNote {
+                TitleDetailPlacementNoteView(note: note, wraps: true).flayerLayoutProbe(probe + ".placement")
+            }
+        }
+        // In the middle, as the name and the line under it are.
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        // The lines below grow with the poster, or it would grow over them.
+        .modifier(TitleDetailTileState(isSelected: row.isSelected, isFocused: focus.wrappedValue == row.id))
+        .flayerLayoutProbe(probe + ".tile")
+    }
+
+    private var posterTile: some View {
+        FlayerPosterTile(title: row.title, caption: row.tileCaption, image: posterImage,
+                         progress: row.progress, isFinished: row.status == .watched, help: row.title,
+                         playOnHover: row.isMissing ? nil : { play(false) }) {
+            press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent))
+        }
+        .focusable(false)
+        .opacity(row.isMissing ? 0.5 : 1)
+    }
+
+    private func press(clickCount: Int) {
+        guard let choose else {
+            model.select(filmKey: row.id)
+            if clickCount >= 2, !row.isMissing { play(false) }
+            return
+        }
+        if row.isSelected || clickCount >= 2 { if !row.isMissing { play(false) } } else { choose() }
+    }
+
+    private var line: some View {
         HStack(alignment: .top, spacing: FlayerSpace.lg) {
-            posterBox
+            posterBox.flayerLayoutProbe(probe + ".art")
             VStack(alignment: .leading, spacing: FlayerMetrics.detailEpisodeTextGap) {
-                Text(row.title).flayerFont(.cardTitle).foregroundStyle(row.isMissing ? FlayerPalette.textDisabled : FlayerPalette.textPrimary)
+                Text(row.title).flayerFont(.cardTitle).foregroundStyle(row.isMissing ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
                     .lineLimit(1).truncationMode(.tail)
+                    .flayerLayoutProbe(probe + ".title")
                 caption
                 overview
                 if compact && row.isSelected && !row.isMissing {
@@ -1641,7 +2155,8 @@ struct TitleDetailFilmRowView: View {
                         .padding(.top, FlayerSpace.xs)
                 }
             }
-            .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
+            .flayerLayoutProbe(probe + ".text")
+            .modifier(TitleDetailRowTextColumn(hasOverview: !(row.overview?.isEmpty ?? true) || row.isUnmatched, artHeight: posterSize.height))
             Spacer(minLength: 0)
             if compact {
                 FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
@@ -1654,29 +2169,27 @@ struct TitleDetailFilmRowView: View {
         }
         .padding(FlayerMetrics.detailEpisodeRowPadding)
         .frame(maxWidth: .infinity, minHeight: compact ? posterSize.height + FlayerMetrics.detailEpisodeRowPadding * 2 : FlayerMetrics.detailEpisodeRowMinHeight, alignment: .topLeading)
-        .background(shape.fill(fill))
-        .contentShape(shape)
-        .overlay(FlayerFocusRing(shape: .rounded(FlayerRadius.md), isFocused: focus.wrappedValue == row.id && !row.isSelected))
-        .overlay {
-            if row.isSelected {
-                shape.strokeBorder(FlayerPalette.accent, lineWidth: FlayerMetrics.selectionOutlineWidth).allowsHitTesting(false)
-            }
-        }
+        .modifier(TitleDetailRowGround(id: row.id, fill: fill, radius: FlayerRadius.md, isFocused: focus.wrappedValue == row.id))
+        .flayerLayoutProbe(probe + ".bounds")
+    }
+
+    var body: some View {
+        Group { if isTile { tile } else { line } }
         .opacity(model.fadingRowID == row.fileID ? 0 : 1)
         .onHover { hovering.value = $0 }
-        .onTapGesture {
-            let clicks = HomePosterClickResolver.clickCount(of: NSApp.currentEvent)
-            model.select(filmKey: row.id)
-            if clicks >= 2, !row.isMissing {
-                play(false)
-            }
-        }
+        .modifier(TitleDetailRowTap(enabled: !isTile) { press(clickCount: HomePosterClickResolver.clickCount(of: NSApp.currentEvent)) })
         .focusable(isEntry)
         .focused(focus, equals: row.id)
         .focusEffectDisabled()
         .onKeyPress(keys: [.return], phases: .down) { press in
+            if isTile, !row.isSelected, !press.modifiers.contains(.command) { self.press(clickCount: 0); return .handled }
             guard !row.isMissing else { return .handled }
             play(press.modifiers.contains(.command))
+            return .handled
+        }
+        .onKeyPress(keys: [.space], phases: .down) { _ in
+            guard let choose else { return .ignored }
+            choose()
             return .handled
         }
         .onAppear { claimFocusIfAsked() }
@@ -1726,6 +2239,8 @@ struct TitleDetailFilmRowView: View {
         .accessibilityLabel(row.accessibilityLabel)
         .accessibilityValue(row.accessibilityValue)
         .accessibilityAddTraits(row.isSelected ? [.isButton, .isSelected] : .isButton)
+        // The element stands for the button inside, which a screen reader does not see: its press is a click.
+        .modifier(TitleDetailTilePress(enabled: isTile) { press(clickCount: 0) })
         .accessibilityAction(named: Text(FL("播放"))) { if !row.isMissing { play(false) } }
         .accessibilityAction(named: Text(TitleDetailText.playFromStart)) { if !row.isMissing && row.isResumable { play(true) } }
         .accessibilityAction(named: Text(FL("在访达中显示"))) { if row.canReveal { reveal() } }
@@ -1754,18 +2269,8 @@ struct TitleDetailFilmRowView: View {
             }
         }
         .frame(width: posterSize.width, height: posterSize.height)
+        .overlay { FlayerPosterProgress(progress: row.progress) }
         .clipShape(posterShape)
-        .overlay(alignment: .bottom) {
-            if let progress = row.progress, progress > 0 {
-                if image != nil {
-                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
-                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
-                } else {
-                    HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.Surface.textSecondary.opacity(0.35), fill: FlayerPalette.accent,
-                                    height: FlayerMetrics.posterProgressHeight, rounded: false)
-                }
-            }
-        }
         .overlay(alignment: .topTrailing) {
             if row.status == .watched {
                 Image(systemName: "checkmark")
@@ -1776,7 +2281,7 @@ struct TitleDetailFilmRowView: View {
                     .padding(FlayerMetrics.detailFilmPosterBadgeInset)
             }
         }
-        .overlay(posterShape.strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+        .overlay(posterShape.strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth).modifier(TitleDetailPictureOutline()))
         .opacity(row.isMissing ? 0.5 : 1)
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: image.map(ObjectIdentifier.init))
     }
@@ -1820,40 +2325,27 @@ struct TitleDetailFilmRowView: View {
         }
     }
 
-    private var statusText: String? {
-        switch row.status {
-        case .watched: return FL("已看完")
-        case .remaining(let text): return text
-        case .none: return nil
-        }
-    }
+    private var probe: String { "detail.film.\(row.fileID)" }
+    private var statusText: String? { row.status.visualLabel(checkOnStill: !compact) }
 
     private var statusColumn: some View {
         let shown = hovering.value
-        return VStack(alignment: .trailing, spacing: FlayerSpace.gap) {
-            HStack(spacing: FlayerSpace.gap) {
-                if row.isSelected && !row.isMissing {
-                    FlayerPillButton(title: playTitle, symbol: "play.fill", style: .prominent, size: .compact) { play(false) }
-                        .focusable(false)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if !row.isMissing {
-                    FlayerIconButton(symbol: "play.fill", label: TitleDetailFilms.playLabel(for: row), size: FlayerMetrics.iconButton) { play(false) }
-                        .focusable(false)
-                        .opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
-                        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown)
-                }
-                FlayerIconButton(symbol: "ellipsis", label: FL("更多"), size: FlayerMetrics.iconButton) {
-                    popUpMenu(atTrailingEdge: true)
-                }
-                .focusable(false)
-                .opacity(shown || row.isSelected ? 1 : 0).allowsHitTesting(shown || row.isSelected).accessibilityHidden(!(shown || row.isSelected))
-                .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: shown || row.isSelected)
-            }
+        return TitleDetailInlineStatus(width: statusWidth, artHeight: posterSize.height) {
             if let status = statusText {
                 Text(status).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                    .flayerLayoutProbe(probe + ".status")
             }
+            if row.isSelected && !row.isMissing {
+                FlayerPillButton(title: playTitle, symbol: "play.fill", style: .prominent, size: .compact) { play(false) }
+                    .focusable(false)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .flayerLayoutProbe(probe + ".play")
+            } else if !row.isMissing {
+                TitleDetailPointerButton(shown: shown, symbol: "play.fill", label: TitleDetailFilms.playLabel(for: row)) { play(false) }
+                    .flayerLayoutProbe(probe + ".play")
+            }
+            TitleDetailPointerButton(shown: shown || row.isSelected, symbol: "ellipsis", label: FL("更多")) { popUpMenu(atTrailingEdge: true) }
         }
-        .frame(minWidth: statusWidth, alignment: .trailing)
     }
 }
 
@@ -1876,13 +2368,8 @@ private struct DriveDetailStillFace: View {
             }
         }
         .frame(width: size.width, height: size.height)
+        .overlay { FlayerPosterProgress(progress: progress) }
         .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
-        .overlay(alignment: .bottom) {
-            if let progress, progress > 0 {
-                HomeProgressBar(progress: progress, width: nil, track: FlayerPalette.OnVideo.posterProgressTrack, fill: FlayerPalette.OnVideo.played,
-                                height: FlayerMetrics.posterProgressHeight, rounded: false)
-            }
-        }
         .overlay(alignment: .topTrailing) {
             if isWatched {
                 Image(systemName: "checkmark").font(.flayerGlyph(FlayerMetrics.posterBadgeGlyph, weight: .bold)).foregroundStyle(FlayerPalette.OnImage.badgeGlyph)
@@ -1890,7 +2377,7 @@ private struct DriveDetailStillFace: View {
                     .padding(FlayerMetrics.posterBadgeInset)
             }
         }
-        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
+        .overlay(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth).modifier(TitleDetailPictureOutline()))
         .opacity(isMissing ? 0.5 : 1)
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: picture.image.map(ObjectIdentifier.init))
         .onAppear { picture.appear() }

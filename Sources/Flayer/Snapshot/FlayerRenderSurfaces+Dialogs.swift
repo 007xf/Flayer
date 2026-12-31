@@ -2,20 +2,25 @@ import AppKit
 import SwiftUI
 
 extension FlayerRenderSurfaces {
-    /// A dialog the way FlayerDialog presents it: the dark panel, its content width, the height the content asks for.
+    /// The window the dialogs are photographed in.
+    static let dialogWindow = CGSize(width: 1180, height: 760)
+
+    /// A dialog the way FlayerDialog presents it in the main window: in the content column, on the ground out of focus.
     static func dialog<Content: View>(_ env: FlayerRenderEnv, width: CGFloat = FlayerMetrics.dialogWidth, @ViewBuilder _ content: () -> Content) -> FlayerRenderBuilt {
         env.fixture.apply(.playing)
-        let hosting = FlayerDialog.hostingView(width: width, content: env.decorate(content()))
-        let size = hosting.fittingSize
-        var built = FlayerRenderBuilt(view: hosting)
-        built.size = CGSize(width: ceil(size.width), height: ceil(size.height))
-        built.titled = true
-        built.configureWindow = { window in
-            FlayerDialog.configure(window)
-            // A sheet has no window buttons.
-            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(button)?.isHidden = true }
-        }
-        built.notes.append("Shown as a stand-alone panel; in the app it is a sheet on the player window.")
+        prepareGround(env.session, env)
+        let stage = env.session.ui.stage
+        let frame = RoomLayout.frame(windowSize: dialogWindow)
+        stage.setGeometry(RoomGeometry(size: frame.size, contentX: frame.contentX))
+        let surroundings = RoomSurroundings(stage: stage, cover: env.session.ui.roomCover)
+        surroundings.frame = frame
+        let view = FlayerDialogOver(width: width, surroundings: surroundings, content: content())
+            .background { RoomSoftGround(stage: stage) }
+            .flayerFamilyRoot(.room)
+            .flayerTextScaleRoot()
+        var built = FlayerRenderBuilt(view: env.host(view))
+        built.size = dialogWindow
+        built.notes.append("The dialog as it lies over the main window; the sidebar and the page under it are not drawn.")
         return built
     }
 

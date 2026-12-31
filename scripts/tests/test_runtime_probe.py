@@ -64,7 +64,10 @@ def lines(*events):
 
 
 def scratch_parent():
-    """A folder for tests that need real files: the lab folder of the work tree when it is there, else the temporary folder."""
+    """A folder for tests that need real files: `<root>/lab/final/rtdiff` (where `<root>` is
+    `FLAYER_RTDIFF_ROOT` or two levels above the repository root), used only when
+    `<root>/runtime/r2/mpv/build/libmpv.2.dylib` exists and that folder is present; otherwise
+    the temporary folder."""
     root = runtime_root()
     candidate = root / "lab" / "final" / "rtdiff" if root else None
     if candidate and candidate.is_dir():

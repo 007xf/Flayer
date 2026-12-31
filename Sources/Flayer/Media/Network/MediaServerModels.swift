@@ -8,6 +8,11 @@ public enum MediaServerKind: String, Codable, Sendable, CaseIterable {
     public var displayName: String { self == .jellyfin ? "Jellyfin" : "Emby" }
 }
 
+/// Image variants supported by the existing authenticated image route.
+public enum MediaServerImageKind: Sendable {
+    case primary, backdrop
+}
+
 /// A signed-in media server user. The access token is never part of this value:
 /// it lives in the Keychain under `keychainAccount`, so the account can be
 /// stored in preferences.json and printed without exposing a credential.
@@ -89,6 +94,9 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
     public let playbackPositionTicks: Int64?
     public let played: Bool
     public let primaryImageTag: String?
+    private let ownBackdropTag: String?
+    private let parentBackdropTag: String?
+    private let parentBackdropID: String?
     public let seriesName: String?
     public let seriesID: String?
     public let indexNumber: Int?
@@ -102,6 +110,7 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
         case runTimeTicks = "RunTimeTicks", userData = "UserData", imageTags = "ImageTags", seriesName = "SeriesName", seriesID = "SeriesId"
         case indexNumber = "IndexNumber", parentIndexNumber = "ParentIndexNumber", productionYear = "ProductionYear"
         case genres = "Genres"
+        case backdropTags = "BackdropImageTags", parentBackdropTags = "ParentBackdropImageTags", parentBackdropID = "ParentBackdropItemId"
     }
     private struct UserData: Decodable {
         let PlaybackPositionTicks: Int64?
@@ -120,6 +129,10 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
         playbackPositionTicks = user?.PlaybackPositionTicks
         played = user?.Played ?? false
         primaryImageTag = (try? c.decodeIfPresent([String: String].self, forKey: .imageTags))?["Primary"]
+        // The first tag identifies image index zero. Never send an unchecked tag or invent an item id.
+        ownBackdropTag = (try? c.decode([String].self, forKey: .backdropTags))?.first
+        parentBackdropTag = (try? c.decode([String].self, forKey: .parentBackdropTags))?.first
+        parentBackdropID = try? c.decode(String.self, forKey: .parentBackdropID)
         seriesName = try? c.decodeIfPresent(String.self, forKey: .seriesName)
         let owner = try? c.decodeIfPresent(String.self, forKey: .seriesID)
         seriesID = type == "Episode" ? owner.flatMap { MediaServerAccount.isSafeIdentifier($0) ? $0 : nil } : nil
@@ -127,6 +140,15 @@ public struct MediaServerItem: Decodable, Identifiable, Hashable, Sendable {
         parentIndexNumber = try? c.decodeIfPresent(Int.self, forKey: .parentIndexNumber)
         productionYear = try? c.decodeIfPresent(Int.self, forKey: .productionYear)
         genres = (try? c.decodeIfPresent([String].self, forKey: .genres)) ?? []
+    }
+
+    public var backdropReference: (itemID: String, tag: String)? {
+        if let tag = ownBackdropTag, MediaServerAccount.isSafeIdentifier(id), MediaServerAccount.isSafeIdentifier(tag) {
+            return (id, tag)
+        }
+        guard type == "Episode" || type == "Season", let owner = parentBackdropID, let tag = parentBackdropTag,
+              MediaServerAccount.isSafeIdentifier(owner), MediaServerAccount.isSafeIdentifier(tag) else { return nil }
+        return (owner, tag)
     }
 
     public var isPlayable: Bool { !isFolder }

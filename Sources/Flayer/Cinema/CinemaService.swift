@@ -78,11 +78,50 @@ final class CinemaService {
     private(set) var scanProgress: [String: CinemaScanProgress] = [:]
     private(set) var isLoading: Bool = false
     private(set) var lastError: String?
+    private(set) var loadError: String?
     private(set) var lastNotice: String?
     private(set) var scanSummaries: [String: CinemaSourceScanSummary] = [:]
+    private(set) var scanReports: [String: CinemaScanReport] = [:]
 
-    func clearLastError() { lastError = nil }
+    func clearLastError() {
+        dismissedReportSourceIDs.formUnion(scanReports.keys)
+        nonReportScanErrors.removeAll()
+        clearDisplayedError()
+    }
+    /// Acknowledges just the ordinary error on screen, not reports or action errors waiting behind it.
+    func dismissCurrentOrdinaryError() {
+        let error = currentError
+        if case .action = error { return }
+        if case .other = error, let sourceID = newestOrdinaryScanError?.key {
+            nonReportScanErrors.removeValue(forKey: sourceID)
+        } else {
+            // A report may be current while the page is showing the separate catalogue failure.
+            // Match the page's visibility rule without removing any older ordinary scan error.
+            guard lastError != nil, undismissedLoadError != nil else { return }
+            loadErrorDismissed = true
+        }
+        recomputeLastError()
+    }
+
+    func dismissScanReport(sourceID: String) {
+        dismissedReportSourceIDs.insert(sourceID)
+        recomputeLastError()
+    }
     func clearLastNotice() { lastNotice = nil }
+
+    enum CurrentError: Equatable { case action(String), scan(CinemaScanReport), other(String) }
+    /// What went wrong and is not dismissed, the newest first. Read from the reports themselves: clearing an action error leaves
+    /// `lastError` empty while a report still stands. A source that is being scanned again keeps its old report to itself.
+    var currentError: CurrentError? {
+        let shown = lastError
+        if lastErrorOrigin == .action, let shown { return .action(shown) }
+        let report = scanReports.values
+            .filter { !dismissedReportSourceIDs.contains($0.sourceID) && !scanningSourceIDs.contains($0.sourceID) }
+            .max { ($0.finishedAt, $0.sourceID) < ($1.finishedAt, $1.sourceID) }
+        let other = newestOrdinaryScanError?.value
+        if let report, report.finishedAt >= other?.at ?? .distantPast { return .scan(report) }
+        return (other?.message ?? (shown == nil ? nil : undismissedLoadError)).map(CurrentError.other)
+    }
 
     var selectedTitle: CinemaTitle?
     private(set) var selectedDetail: CinemaTitleDetail?
@@ -134,7 +173,7 @@ final class CinemaService {
     @ObservationIgnored private let volumeMonitor: CinemaVolumeMonitor
     @ObservationIgnored private let preferencesProvider: @MainActor () -> FlayerPreferencesStore
     @ObservationIgnored private let drivesProvider: @MainActor () -> RemoteDriveRegistry
-    @ObservationIgnored private let mountedSharesProvider: @MainActor () -> [URL]
+    @ObservationIgnored private let mountedSharesProvider: @Sendable () -> [URL]
     @ObservationIgnored private let playlistProvider: @MainActor () -> PlaylistStore?
     @ObservationIgnored private let opener: @MainActor (FlayerOpenRequest) -> Void
     @ObservationIgnored private let playVodHandler: @MainActor (CinemaVODSnapshot, Int?, Bool) async -> Bool
@@ -150,9 +189,31 @@ final class CinemaService {
     @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var scanTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var scanTokens: [String: UUID] = [:]
+    @ObservationIgnored private var readinessEvents: Task<Void, Never>?
+    @ObservationIgnored private var readinessTask: Task<Void, Never>?
+    @ObservationIgnored private var readinessRun: UInt64 = 0
+    @ObservationIgnored private var playRun: UInt64 = 0
+    @ObservationIgnored private var markRun: UInt64 = 0
+    @ObservationIgnored private var markTail: Task<Bool, Never>?
+    @ObservationIgnored private var latestVolumes: [CinemaVolume] = []
+    @ObservationIgnored private var refusals: [String: CinemaReadinessStamp] = [:]
+    // A successful first folder hides an old refusal immediately, but cancellation rolls that change back.
+    @ObservationIgnored private var provisionalRecovery: [String: (token: UUID, stamp: CinemaReadinessStamp)] = [:]
     @ObservationIgnored private var scanEpoch: UInt64 = 0
     @ObservationIgnored private var autoScanTask: Task<Void, Never>?
     @ObservationIgnored private var detailTask: Task<Void, Never>?
+    private enum LastErrorOrigin { case scanOrLoad, action }
+    // `currentError` observes these even while `lastError` stays the same.
+    private var dismissedReportSourceIDs: Set<String> = []
+    private var nonReportScanErrors: [String: (message: String, at: Date)] = [:]
+    private var newestOrdinaryScanError: (key: String, value: (message: String, at: Date))? {
+        nonReportScanErrors.max { ($0.value.at, $0.key) < ($1.value.at, $1.key) }
+    }
+    private var loadErrorDismissed = false
+    /// Presentation fallback for a page displaying a scan report; `loadError` remains the actual catalogue state.
+    var undismissedLoadError: String? { loadErrorDismissed ? nil : loadError }
+    private var lastErrorOrigin: LastErrorOrigin = .scanOrLoad
+    @ObservationIgnored private var knownRegistrations: [String: UUID?] = [:]
     private var vodTitleKeysInCinema = Set<String>()
     private var creatorKeysInCinema = Set<String>()
 
@@ -166,7 +227,7 @@ final class CinemaService {
         detailService: CinemaDetailService? = nil,
         preferencesProvider: @escaping @MainActor () -> FlayerPreferencesStore = { .shared },
         drivesProvider: @escaping @MainActor () -> RemoteDriveRegistry = { .live },
-        mountedSharesProvider: @escaping @MainActor () -> [URL] = { NetworkShareBrowser.mountedNetworkVolumes() },
+        mountedSharesProvider: @escaping @Sendable () -> [URL] = { NetworkShareBrowser.mountedNetworkVolumes() },
         playlistProvider: @escaping @MainActor () -> PlaylistStore? = { nil },
         opener: @escaping @MainActor (FlayerOpenRequest) -> Void = { _ in },
         playVod: @escaping @MainActor (CinemaVODSnapshot, Int?, Bool) async -> Bool = { _, _, _ in false },
@@ -180,7 +241,7 @@ final class CinemaService {
         self.volumeResolver = volumeResolver
         self.scanner = scanner ?? CinemaScanner(
             volumeResolver: volumeResolver,
-            remoteListing: CinemaLiveRemoteListing(registry: drivesProvider())
+            remoteListing: CinemaLiveRemoteListing(registry: drivesProvider(), mountedShares: mountedSharesProvider)
         )
         self.volumeMonitor = volumeMonitor ?? CinemaVolumeMonitor()
         self.artwork = artwork
@@ -212,12 +273,16 @@ final class CinemaService {
             self.vodTitleKeysInCinema = membership.vod
             self.creatorKeysInCinema = membership.creators
         } catch {
-            self.lastError = CinemaError.invalidRecord.localizedDescription
+            self.loadError = CinemaError.invalidRecord.localizedDescription
+            self.lastErrorOrigin = .scanOrLoad
+            self.lastError = self.loadError
         }
     }
 
     deinit {
         refreshTask?.cancel()
+        readinessEvents?.cancel()
+        readinessTask?.cancel()
         watchTask?.cancel()
         preferenceTask?.cancel()
         autoScanTask?.cancel()
@@ -230,12 +295,18 @@ final class CinemaService {
     /// Starts observing watch-state updates, USB mount/unmount notifications, and Cinema preferences,
     /// then loads the initial snapshot off the main actor. Safe to call repeatedly.
     func start() {
-        guard !started else { return }
+        guard !started else { _ = checkReadiness(); return }
         started = true
 
-        volumeMonitor.start { [weak self] _ in
-            guard let self else { return }
-            _ = self.refresh()
+        volumeMonitor.start(onActivation: { [weak self] in _ = self?.checkReadiness() }) { [weak self] _ in
+            _ = self?.checkReadiness()
+        }
+        let events = drivesProvider().readinessChanges()
+        readinessEvents = Task { @MainActor [weak self] in
+            for await _ in events {
+                guard !Task.isCancelled, let self else { return }
+                _ = self.checkReadiness()
+            }
         }
 
         let watchStream = library.watchStateChanges()
@@ -275,6 +346,12 @@ final class CinemaService {
     /// Cancels all background observers and scans.
     func stop() {
         started = false
+        playRun &+= 1
+        markRun &+= 1
+        markTail?.cancel(); markTail = nil
+        readinessRun &+= 1
+        readinessEvents?.cancel(); readinessEvents = nil
+        readinessTask?.cancel(); readinessTask = nil
         volumeMonitor.stop()
         refreshGeneration &+= 1
         isLoading = false
@@ -282,28 +359,93 @@ final class CinemaService {
         watchTask?.cancel(); watchTask = nil
         preferenceTask?.cancel(); preferenceTask = nil
         detailTask?.cancel(); detailTask = nil
-        cancelScan()
+        cancelScan(checkAfter: false)
         artwork.clearRemoteCache()
+    }
+
+    private struct Availability: Sendable {
+        let rows: [CinemaSource]
+        let raw: CinemaDriveReadings
+        let volumes: [CinemaVolume]
+        let mounts: [URL]
+        let options: [CinemaConnectableDrive]
+    }
+
+    /// SQLite releases its source-list lock before any mount/process/provider lookup.
+    private nonisolated static func measure(store: CinemaStore, scanner: CinemaScanner,
+        registry: RemoteDriveRegistry, resolver: CinemaVolumeResolver, mounts: @Sendable () -> [URL]) throws -> Availability {
+        let rows = try store.sources()
+        try Task.checkCancellation()
+        let mounted = mounts()
+        let volumes = rows.contains { $0.kind == .removableVolume } ? resolver.mountedVolumes() : []
+        let raw = scanner.readings(for: rows, mounts: mounted)
+        let options = makeConnectableDrives(sources: rows, registry: registry, mounts: mounted, addable: raw.addable)
+        return Availability(rows: rows, raw: raw, volumes: volumes, mounts: mounted, options: options)
+    }
+
+    /// Signals do not reload entries merely because a process registered again:
+    /// compare effective flags, identities and removable mount paths first.
+    @discardableResult
+    private func checkReadiness() -> Task<Void, Never> {
+        readinessRun &+= 1
+        let run = readinessRun, gen = refreshGeneration
+        readinessTask?.cancel()
+        let store = self.store, scanner = self.scanner, registry = drivesProvider()
+        let resolver = volumeResolver, mounts = mountedSharesProvider
+        let next = Task { @MainActor [weak self] in
+            let worker = Task.detached(priority: .utility) {
+                try Self.measure(store: store, scanner: scanner, registry: registry, resolver: resolver, mounts: mounts)
+            }
+            let outcome = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, run == self.readinessRun, gen == self.refreshGeneration else { return }
+            // A notification is not a fresh catalogue load. Without facts there is nothing to
+            // compare, and an unrelated, already-dismissed load error must not be raised again.
+            guard case .success(let facts) = outcome else { return }
+            self.pruneRefusals(facts.raw)
+            let readings = facts.raw.applying(self.refusals)
+            var rows = facts.rows
+            for i in rows.indices {
+                if let reading = readings[rows[i].id] { rows[i].isOnline = reading.state.shownOnline }
+                if rows[i].kind == .removableVolume {
+                    rows[i].isOnline = (try? resolver.resolve(rows[i], volumes: facts.volumes)) != nil
+                }
+            }
+            self.connectableDrives = facts.options
+            guard rows != self.sources || facts.volumes != self.latestVolumes else { return }
+            await self.refresh(using: facts).value
+        }
+        readinessTask = next
+        return next
+    }
+
+    private func pruneRefusals(_ raw: CinemaDriveReadings) {
+        refusals = refusals.filter { raw.sources[$0.key]?.stamp == $0.value }
     }
 
     /// Rebuilds the complete Cinema snapshot off the main actor from SQLite + live watch states + volume availability.
     @discardableResult
-    func refresh() -> Task<Void, Never> {
+    func refresh() -> Task<Void, Never> { refresh(using: nil) }
+
+    private func refresh(using measured: Availability?) -> Task<Void, Never> {
         refreshGeneration &+= 1
-        let gen = refreshGeneration
+        let gen = refreshGeneration, signalWhenMeasured = readinessRun
         refreshTask?.cancel()
         isLoading = true
 
-        let store = self.store
+        let store = self.store, scanner = self.scanner, registry = drivesProvider()
+        let resolver = volumeResolver, mounts = mountedSharesProvider, refusals = self.refusals
         let prefs = preferencesProvider().value
         let persistHistory = prefs.persistHistory
         let cinemaPrefs = prefs.cinema
         let posterRevision = artwork.posters.lookupRevision
 
         let task = Task { @MainActor [weak self] in
-            let worker = Task.detached(priority: .userInitiated) { () -> Result<(CinemaCatalogInput, CinemaHomeSnapshot, [CinemaEntry]), Error> in
+            let worker = Task.detached(priority: .userInitiated) { () -> Result<(CinemaCatalogInput, CinemaHomeSnapshot, [CinemaEntry], Availability), Error> in
                 do {
-                    let input = try store.loadCatalog(persistHistory: persistHistory)
+                    let facts = try measured ?? Self.measure(store: store, scanner: scanner, registry: registry,
+                                                              resolver: resolver, mounts: mounts)
+                    let input = try store.loadCatalog(persistHistory: persistHistory,
+                        readiness: facts.raw.applying(refusals), mountedVolumes: facts.volumes)
                     try Task.checkCancellation()
                     let built = CinemaCatalogBuilder.build(
                         input,
@@ -317,7 +459,7 @@ final class CinemaService {
                     try? store.reconcileFavoriteExclusions(in: built.allTitles, preferences: input.preferences)
                     try Task.checkCancellation()
                     let excluded = (try? store.excludedEntries()) ?? []
-                    return .success((input, built, excluded))
+                    return .success((input, built, excluded, facts))
                 } catch {
                     return .failure(error)
                 }
@@ -325,26 +467,40 @@ final class CinemaService {
             let loaded = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
 
             guard !Task.isCancelled, let self, self.refreshGeneration == gen else { return }
-            if self.preferencesProvider().value.persistHistory != persistHistory {
+            if self.preferencesProvider().value.persistHistory != persistHistory || self.refusals != refusals {
                 _ = self.refresh()
                 return
             }
             self.isLoading = false
             switch loaded {
-            case .success(let (input, rawSnapshot, excluded)):
+            case .success(let (input, rawSnapshot, excluded, facts)):
+                self.pruneRefusals(facts.raw)
+                self.latestVolumes = facts.volumes
+                self.loadError = nil
                 self.sources = input.sources
+                self.reconcileReports(with: input.sources)
                 self.refreshScanSummaries(from: input)
+                self.recomputeLastError()
                 self.excludedEntries = excluded
                 self.snapshot = self.applyDisplayPreferences(rawSnapshot, preferences: cinemaPrefs)
                 self.artwork.replaceCatalog(self.snapshot.allTitles, readAt: posterRevision)
                 self.rebuildCuratedIndex(from: input.entries)
-                self.refreshConnectableDrives()
+                self.connectableDrives = facts.options
                 self.recomputeFilteredTitles()
                 self.refreshSelectedDetailIfOpen()
+                // A newer signal might have compared against the old display while this slower
+                // database snapshot was loading. Compare again; don't reload on a no-op signal.
+                if signalWhenMeasured != self.readinessRun { _ = self.checkReadiness() }
             case .failure(let error):
                 if !(error is CancellationError) {
-                    // A refresh after a scan failure must not replace its safe banner with a raw DB error.
-                    self.lastError = self.lastError ?? (error as? CinemaError ?? .invalidRecord).localizedDescription
+                    let message = (error as? CinemaError ?? .invalidRecord).localizedDescription
+                    self.loadErrorDismissed = false // Even the same message belongs to a new failed load.
+                    self.loadError = message
+                    // A refresh after a scan failure or action error must not replace its banner with a raw DB error.
+                    if self.lastError == nil {
+                        self.lastErrorOrigin = .scanOrLoad
+                        self.lastError = message
+                    }
                 }
             }
         }
@@ -355,10 +511,16 @@ final class CinemaService {
     /// Refreshes the list of currently connected WebDAV, QuarkFS, OneDrive, Google Drive, and mounted share
     /// drives that the user can one-click connect to Private Cinema.
     func refreshConnectableDrives() {
+        connectableDrives = Self.makeConnectableDrives(sources: sources, registry: drivesProvider(),
+                                                      mounts: mountedSharesProvider(), addable: [:])
+    }
+
+    private nonisolated static func makeConnectableDrives(sources: [CinemaSource], registry: RemoteDriveRegistry,
+        mounts: [URL], addable: [String: Bool]) -> [CinemaConnectableDrive] {
         let existingKeys = Set(sources.map { "\($0.kind.rawValue)|\($0.shareID ?? "")|\($0.path)" })
         var options: [CinemaConnectableDrive] = []
-        for provider in drivesProvider().providers {
-            guard provider.availability == .ready, provider.id != VodIdentity.driveID else { continue }
+        for provider in registry.providers {
+            guard provider.id != VodIdentity.driveID, addable[provider.id] ?? (provider.availability == .ready) else { continue }
             guard let kind = Self.cinemaKind(for: provider) else { continue }
             let rootURL = provider.rootFolder.url
             let added = existingKeys.contains("\(kind.rawValue)|\(provider.id)|\(rootURL.absoluteString)")
@@ -371,7 +533,7 @@ final class CinemaService {
                 isAlreadyAdded: added
             ))
         }
-        for mountURL in mountedSharesProvider() {
+        for mountURL in mounts {
             let added = sources.contains(where: { $0.kind == .mountedShare && $0.path == mountURL.path })
             options.append(CinemaConnectableDrive(
                 id: "share:\(mountURL.path)",
@@ -381,7 +543,7 @@ final class CinemaService {
                 isAlreadyAdded: added
             ))
         }
-        connectableDrives = options
+        return options
     }
 
     // MARK: Source management (Local / USB / Cloud / WebDAV / Mounted Share)
@@ -399,8 +561,16 @@ final class CinemaService {
         if let customName = CinemaMetadata.text(customName), !customName.isEmpty {
             source.name = customName
         }
+        let priorRegistration = sources.first(where: { $0.id == source.id })?.registrationID
+        let existed = sources.contains(where: { $0.id == source.id })
         source = try store.upsertSource(source)
-        lastError = nil
+        if !existed || source.registrationID != priorRegistration {
+            removeReport(for: source.id)
+            nonReportScanErrors.removeValue(forKey: source.id)
+            scanSummaries.removeValue(forKey: source.id)
+        }
+        clearActionErrorIfNeeded()
+        recomputeLastError()
         await refresh().value
         if scanImmediately {
             await scanSource(id: source.id)
@@ -441,8 +611,16 @@ final class CinemaService {
             isOnline: true,
             itemID: effectiveItemID
         )
+        let priorRegistration = sources.first(where: { $0.id == source.id })?.registrationID
+        let existed = sources.contains(where: { $0.id == source.id })
         let saved = try store.upsertSource(source)
-        lastError = nil
+        if !existed || saved.registrationID != priorRegistration {
+            removeReport(for: saved.id)
+            nonReportScanErrors.removeValue(forKey: saved.id)
+            scanSummaries.removeValue(forKey: saved.id)
+        }
+        clearActionErrorIfNeeded()
+        recomputeLastError()
         await refresh().value
         if scanImmediately {
             await scanSource(id: saved.id)
@@ -455,7 +633,10 @@ final class CinemaService {
         cancelScan(sourceID: id)
         try store.removeSource(id: id)
         if sourceFilterID == id { sourceFilterID = nil }
-        lastError = nil
+        removeReport(for: id)
+        nonReportScanErrors.removeValue(forKey: id)
+        clearActionErrorIfNeeded()
+        recomputeLastError()
         await refresh().value
     }
 
@@ -466,19 +647,33 @@ final class CinemaService {
         guard let source = sources.first(where: { $0.id == id }) ?? (try? store.sources().first(where: { $0.id == id })) else {
             return
         }
+        rollbackFirstFolder(id)
         scanTasks[id]?.cancel()
         let token = UUID()
         scanTokens[id] = token
         scanProgress[id] = CinemaScanProgress()
         scanningSourceIDs.insert(id)
-        lastError = nil
 
         let onProgress: CinemaScanner.ProgressHandler = { @MainActor [weak self] progress in
             guard !Task.isCancelled, let self, self.scanTokens[id] == token else { return }
             self.scanProgress[id] = progress
         }
-        let scanner = self.scanner
+        enum ScanWorkerOutcome: Sendable {
+            case complete
+            case partial(CinemaScanReport)
+            case failedReport(CinemaScanReport)
+            case failure(Error)
+        }
+        let scanner = self.scanner, mounts = self.mountedSharesProvider
         let store = self.store
+        let onFirstListed: @MainActor @Sendable (CinemaReadinessStamp?) -> Void = { [weak self] observed in
+            guard !Task.isCancelled, let self, self.scanTokens[id] == token else { return }
+            if let old = self.refusals[id], old == observed {
+                self.provisionalRecovery[id] = (token, old)
+                self.refusals.removeValue(forKey: id)
+            }
+            _ = self.checkReadiness()
+        }
         let task = Task { @MainActor [weak self] in
             defer {
                 if self?.scanTokens[id] == token {
@@ -489,26 +684,91 @@ final class CinemaService {
                 }
             }
             guard !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .utility) { () -> (CinemaSource, Result<Int, Error>) in
+            let worker = Task.detached(priority: .utility) { () -> (CinemaSource, CinemaReadinessStamp?, ScanWorkerOutcome) in
                 var baseline = source
+                var startingStamp: CinemaReadinessStamp?
+                func confirmedRefusal() -> CinemaReadinessStamp? {
+                    guard !Task.isCancelled, let startingStamp else { return nil }
+                    let reading = scanner.readings(for: [baseline], mounts: baseline.kind == .mountedShare ? mounts() : [])
+                        .sources[id]
+                    return reading?.state == .usable && reading?.stamp == startingStamp ? startingStamp : nil
+                }
                 do {
                     baseline = try store.scanSnapshot(for: source)
-                    let entries = try await scanner.scan(baseline, onProgress: onProgress)
+                    let initial = scanner.readings(for: [baseline], mounts: baseline.kind == .mountedShare ? mounts() : [])
+                        .sources[id]?.stamp
+                    startingStamp = initial
+                    let scan = try await scanner.scan(baseline, onFirstListed: { await onFirstListed(initial) },
+                                                      onProgress: onProgress)
                     try Task.checkCancellation()
-                    try store.commit(entries, for: baseline, requiringUnchangedScan: true)
-                    return (baseline, .success(entries.count))
+                    let committed = try store.commit(scan, for: baseline, requiringUnchangedScan: true)
+                    if scan.isPartial {
+                        var reasons: [CinemaScanReason: Int] = [:]
+                        for missed in scan.missedPaths { reasons[missed.reason, default: 0] += 1 }
+                        let report = CinemaScanReport(
+                            sourceID: id,
+                            sourceName: baseline.name,
+                            outcome: .partial,
+                            missedFolders: scan.missedFolderCount,
+                            reasons: reasons,
+                            keptEntries: committed.keptEntries,
+                            finishedAt: Date()
+                        )
+                        return (baseline, reasons[.signInNeeded] != nil ? confirmedRefusal() : nil, .partial(report))
+                    }
+                    return (baseline, nil, .complete)
+                } catch let listingError as CinemaScanListingError {
+                    do {
+                        // A provider may finish with a typed failure after cancellation. Retiring
+                        // the UI token does not authorize the detached worker to mutate the source.
+                        try Task.checkCancellation()
+                        if listingError.reason == .signInNeeded || listingError.reason == .notRunning {
+                            try store.setOnline(false, sourceID: id, matching: baseline)
+                        } else {
+                            guard try store.scanSnapshotIsCurrent(baseline) else { throw CinemaError.staleSource }
+                        }
+                        let existing = (try? store.visibleScannedEntryCount(for: id)) ?? 0
+                        let report = CinemaScanReport(
+                            sourceID: id,
+                            sourceName: baseline.name,
+                            outcome: .failed,
+                            missedFolders: 0,
+                            reasons: [listingError.reason: 1],
+                            keptEntries: existing,
+                            finishedAt: Date()
+                        )
+                        return (baseline, listingError.reason == .signInNeeded ? confirmedRefusal() : nil, .failedReport(report))
+                    } catch {
+                        return (baseline, nil, .failure(error))
+                    }
                 } catch {
-                    return (baseline, .failure(error))
+                    return (baseline, nil, .failure(error))
                 }
             }
-            let (baseline, outcome) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            let (baseline, refused, outcome) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
 
             guard !Task.isCancelled, let self, self.scanTokens[id] == token else { return }
+            if case .failure(let error) = outcome, error is CancellationError {
+                self.rollbackFirstFolder(id)
+                await self.checkReadiness().value
+                return
+            }
+            self.provisionalRecovery.removeValue(forKey: id)
+            if let refused { self.refusals[id] = refused }
             self.scanProgress.removeValue(forKey: id)
             switch outcome {
-            case .success:
+            case .complete:
+                self.removeReport(for: id)
+                self.nonReportScanErrors.removeValue(forKey: id)
                 self.recordScanError(nil, source: source)
+                self.recomputeLastError()
                 await self.refresh().value
+            case .partial(let report):
+                self.installReport(report, source: baseline)
+                await self.refresh().value // membership, scan date and kept entries may also have changed
+            case .failedReport(let report):
+                self.installReport(report, source: baseline)
+                await self.checkReadiness().value
             case .failure(let error):
                 guard !(error is CancellationError) else { return }
                 let cinemaError = error as? CinemaError
@@ -523,13 +783,20 @@ final class CinemaService {
                     }
                 } catch {
                     // A scan for a replaced source must not leave its error on the new registration.
-                    await self.refresh().value
+                    await self.checkReadiness().value
                     return
                 }
                 let message = cinemaError?.localizedDescription ?? FL("影院扫描失败")
+                self.removeReport(for: id)
+                let floor = max(self.scanReports.values.map(\.finishedAt).max() ?? .distantPast,
+                                self.nonReportScanErrors.values.map(\.at).max() ?? .distantPast)
+                let now = Date()
+                self.nonReportScanErrors[id] = (message, now > floor ? now : floor.addingTimeInterval(0.001))
+                self.knownRegistrations[id] = baseline.registrationID
                 self.recordScanError(message, source: baseline)
-                self.lastError = message
-                await self.refresh().value
+                self.lastErrorOrigin = .scanOrLoad
+                self.recomputeLastError()
+                await self.checkReadiness().value
             }
         }
         scanTasks[id] = task
@@ -544,6 +811,72 @@ final class CinemaService {
         }
     }
 
+    private func installReport(_ incoming: CinemaScanReport, source: CinemaSource) {
+        let floor = max(scanReports.values.map(\.finishedAt).max() ?? .distantPast,
+                        nonReportScanErrors.values.map(\.at).max() ?? .distantPast)
+        let finishedAt = incoming.finishedAt > floor ? incoming.finishedAt : floor.addingTimeInterval(0.001)
+        let report = CinemaScanReport(
+            sourceID: incoming.sourceID,
+            sourceName: incoming.sourceName,
+            outcome: incoming.outcome,
+            missedFolders: incoming.missedFolders,
+            reasons: incoming.reasons,
+            keptEntries: incoming.keptEntries,
+            finishedAt: finishedAt
+        )
+        scanReports[report.sourceID] = report
+        dismissedReportSourceIDs.remove(report.sourceID)
+        nonReportScanErrors.removeValue(forKey: report.sourceID)
+        knownRegistrations[report.sourceID] = source.registrationID
+        recordScanError(report.shortMessage, source: source)
+        lastErrorOrigin = .scanOrLoad
+        recomputeLastError()
+    }
+
+    private func removeReport(for sourceID: String) {
+        scanReports.removeValue(forKey: sourceID)
+        dismissedReportSourceIDs.remove(sourceID)
+    }
+
+    private func reconcileReports(with currentSources: [CinemaSource]) {
+        let byID = Dictionary(uniqueKeysWithValues: currentSources.map { ($0.id, $0) })
+        let trackedIDs = Set(scanReports.keys).union(nonReportScanErrors.keys)
+        for id in trackedIDs {
+            guard let current = byID[id] else {
+                removeReport(for: id)
+                nonReportScanErrors.removeValue(forKey: id)
+                continue
+            }
+            if let prior = knownRegistrations[id], prior != current.registrationID {
+                removeReport(for: id)
+                nonReportScanErrors.removeValue(forKey: id)
+                scanSummaries.removeValue(forKey: id)
+            }
+        }
+        for source in currentSources {
+            if let prior = knownRegistrations[source.id], prior != source.registrationID {
+                scanSummaries.removeValue(forKey: source.id)
+            }
+        }
+        knownRegistrations = Dictionary(uniqueKeysWithValues: currentSources.map { ($0.id, $0.registrationID) })
+    }
+
+    private func recomputeLastError() {
+        guard lastErrorOrigin == .scanOrLoad else { return }
+        let newest = scanReports.values
+            .filter { !dismissedReportSourceIDs.contains($0.sourceID) }
+            .max { a, b in
+                if a.finishedAt != b.finishedAt { return a.finishedAt < b.finishedAt }
+                return a.sourceID < b.sourceID
+            }
+        let newestOther = newestOrdinaryScanError?.value
+        if let newest, let other = newestOther {
+            lastError = other.at > newest.finishedAt ? other.message : newest.message
+        } else {
+            lastError = newest?.message ?? newestOther?.message ?? undismissedLoadError
+        }
+    }
+
     private func refreshScanSummaries(from input: CinemaCatalogInput) {
         var counts: [String: Int] = [:]
         for entry in input.entries {
@@ -551,9 +884,10 @@ final class CinemaService {
         }
         var next: [String: CinemaSourceScanSummary] = [:]
         for source in input.sources {
+            let summaryError = scanReports[source.id]?.shortMessage ?? scanSummaries[source.id]?.lastError
             next[source.id] = .init(entryCount: counts[source.id, default: 0],
                                      lastScannedAt: source.lastScannedAt,
-                                     lastError: scanSummaries[source.id]?.lastError)
+                                     lastError: summaryError)
         }
         if next != scanSummaries { scanSummaries = next }
     }
@@ -575,8 +909,18 @@ final class CinemaService {
         }
     }
 
+    private func rollbackFirstFolder(_ id: String) {
+        if let pending = provisionalRecovery.removeValue(forKey: id), scanTokens[id] == pending.token {
+            refusals[id] = pending.stamp
+        }
+    }
+
     /// Cancels an active scan for `sourceID`, or all active scans when `sourceID` is nil.
-    func cancelScan(sourceID: String? = nil) {
+    func cancelScan(sourceID: String? = nil, checkAfter: Bool = true) {
+        let affected = sourceID.map { [$0] } ?? Array(scanTokens.keys)
+        let hadScan = affected.contains { scanTokens[$0] != nil }
+        for id in affected { rollbackFirstFolder(id) }
+        defer { if checkAfter && hadScan { _ = checkReadiness() } }
         if let sourceID {
             scanTokens.removeValue(forKey: sourceID)
             scanTasks.removeValue(forKey: sourceID)?.cancel()
@@ -607,7 +951,7 @@ final class CinemaService {
         }()
         let entry = try CinemaEntry.localFile(standardized, source: owner, volumeResolver: volumeResolver)
         try store.addManualEntry(entry)
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已添加到影院")
         await refresh().value
         return entry
@@ -651,7 +995,7 @@ final class CinemaService {
         }
         let item = try CinemaEntry.remoteFile(stableURL, source: owner, name: remoteEntry.name)
         try store.addManualEntry(item)
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已添加到影院")
         await refresh().value
         return item
@@ -664,7 +1008,7 @@ final class CinemaService {
         let snapshot = CinemaVODSnapshot(title, preferredOffer: preferredOffer)
         let entry = CinemaEntry.vod(snapshot)
         try store.addManualEntry(entry)
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已添加到影院")
         await refresh().value
         return entry
@@ -677,7 +1021,7 @@ final class CinemaService {
         let snapshot = CinemaCreatorSnapshot(feed: feed, item: item)
         let entry = CinemaEntry.creator(snapshot)
         try store.addManualEntry(entry)
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已添加到影院")
         await refresh().value
         return entry
@@ -699,7 +1043,7 @@ final class CinemaService {
     func removeFromCinema(title: CinemaTitle) async throws {
         try store.removeEntries(ids: title.entries.map(\.id))
         if selectedTitle?.id == title.id { closeDetail() }
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已从影院移除")
         await refresh().value
     }
@@ -707,7 +1051,7 @@ final class CinemaService {
     /// Removes one individual entry (e.g. a single copy or VOD entry) from Private Cinema.
     func removeEntry(id: String) async throws {
         try store.removeEntry(id: id)
-        lastError = nil
+        clearDisplayedError()
         lastNotice = FL("已从影院移除")
         await refresh().value
     }
@@ -715,14 +1059,14 @@ final class CinemaService {
     /// Restores a previously excluded scanned entry back into Private Cinema.
     func restoreExcluded(entryID: String) async throws {
         try store.restoreExcluded(entryID: entryID)
-        lastError = nil
+        clearDisplayedError()
         await refresh().value
     }
 
     /// Restores all excluded entries back into Private Cinema.
     func restoreAllExcluded() async throws {
         try store.restoreAllExcluded()
-        lastError = nil
+        clearDisplayedError()
         await refresh().value
     }
 
@@ -826,7 +1170,7 @@ final class CinemaService {
     @discardableResult
     func play(_ title: CinemaTitle, fromStart: Bool = false) async -> Bool {
         guard let entry = title.primaryEntry else {
-            lastError = FL("无法打开所选影片")
+            setActionError(FL("无法打开所选影片"))
             return false
         }
         return await playEntry(entry, in: title, fromStart: fromStart)
@@ -835,35 +1179,40 @@ final class CinemaService {
     /// Plays a specific episode or alternate source copy of `title`.
     @discardableResult
     func playEntry(_ entry: CinemaEntry, in title: CinemaTitle, fromStart: Bool = false) async -> Bool {
-        lastError = nil
+        playRun &+= 1
+        let request = playRun
+        clearDisplayedError()
 
         if let vod = entry.vod {
             let ok = await playVodHandler(vod, entry.episode, fromStart)
-            if !ok, lastError == nil {
-                lastError = vodStoreProvider()?.isEnabled != true ? FL("请先在设置中启用影视功能") : FL("无法打开所选影片")
+            if !ok, lastErrorOrigin != .action {
+                setActionError(vodStoreProvider()?.isEnabled != true ? FL("请先在设置中启用影视功能") : FL("无法打开所选影片"))
             }
             return ok
         }
 
         if let creator = entry.creator {
             let ok = await playCreatorHandler(creator, false)
-            if !ok, lastError == nil {
-                lastError = FL("无法打开所选影片")
+            if !ok, lastErrorOrigin != .action {
+                setActionError(FL("无法打开所选影片"))
             }
             return ok
         }
 
-        guard let sourceID = entry.sourceID,
-              let source = sources.first(where: { $0.id == sourceID }) else {
-            lastError = CinemaError.sourceUnavailable.localizedDescription
+        let queuesEpisodes = title.category == .series || title.category == .anime || entry.episode != nil
+        let relevant = queuesEpisodes ? title.entries + [entry] : [entry]
+        let context = await playbackContext(for: relevant, isCurrent: { request == playRun })
+        guard !Task.isCancelled, playRun == request else { return false }
+        guard let context, let sourceID = entry.sourceID, let source = context.sources[sourceID] else {
+            setActionError(CinemaError.sourceUnavailable.localizedDescription)
             return false
         }
 
         let resolvedURL: URL
         do {
-            resolvedURL = try checkedURL(for: entry, in: source)
+            resolvedURL = try checkedURL(for: entry, in: source, mounts: context.mounts)
         } catch {
-            lastError = error.localizedDescription
+            setActionError(error.localizedDescription)
             return false
         }
 
@@ -882,9 +1231,9 @@ final class CinemaService {
         }
 
         // Load sibling episodes into the playback queue when playing a series / anime.
-        if let playlist = playlistProvider(),
-           (title.category == .series || title.category == .anime || entry.episode != nil) {
-            let queueSources = resolvedEpisodeQueue(for: title, activeEntry: entry, activeURL: resolvedURL)
+        if let playlist = playlistProvider(), queuesEpisodes {
+            let queueSources = resolvedEpisodeQueue(for: title, activeEntry: entry, activeURL: resolvedURL,
+                                                    context: context)
             if queueSources.count > 1 {
                 playlist.load(sources: queueSources)
                 if let current = queueSources.first(where: { $0.url == resolvedURL }) {
@@ -903,15 +1252,40 @@ final class CinemaService {
     func markWatched(_ title: CinemaTitle, watched: Bool) async -> Bool {
         let persistHistory = preferencesProvider().value.persistHistory
         guard persistHistory else {
-            lastError = FL("记录播放历史已关闭")
+            setActionError(FL("记录播放历史已关闭"))
             return false
         }
-        let sourceMap = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let request = markRun
+        let previous = markTail
+        // Measurements can overlap, but writes keep click order, including two marks
+        // of the same film. Neither a play nor a detail transition invalidates a mark.
+        let mark = Task { @MainActor in
+            await finishMark(title, watched: watched, request: request, after: previous)
+        }
+        markTail = mark
+        let marked = await withTaskCancellationHandler { await mark.value } onCancel: { mark.cancel() }
+        if marked, request == markRun, !Task.isCancelled { await refresh().value }
+        return marked
+    }
+
+    private func finishMark(_ title: CinemaTitle, watched: Bool, request: UInt64,
+                            after previous: Task<Bool, Never>?) async -> Bool {
+        let context = await playbackContext(for: title.entries, isCurrent: { request == markRun }, after: previous)
+        guard !Task.isCancelled, request == markRun else { return false }
+        guard preferencesProvider().value.persistHistory else {
+            setActionError(FL("记录播放历史已关闭"))
+            return false
+        }
+        guard let context else {
+            setActionError(FL("无法更新观看状态"))
+            return false
+        }
+        let sourceMap = context.sources
         var targets: [MediaSource] = []
         var seen = Set<String>()
         for entry in title.entries where entry.vod == nil && entry.creator == nil {
             guard let sourceID = entry.sourceID, let source = sourceMap[sourceID] else { continue }
-            guard let url = try? checkedURL(for: entry, in: source) else { continue }
+            guard let url = try? checkedURL(for: entry, in: source, mounts: context.mounts) else { continue }
             let key = url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
             guard seen.insert(key).inserted else { continue }
             var mediaSource = MediaSource(url: url, kind: url.isFileURL ? .file : .url, title: entry.title)
@@ -919,17 +1293,33 @@ final class CinemaService {
             targets.append(mediaSource)
         }
         guard !targets.isEmpty else {
-            lastError = FL("无法更新观看状态")
+            setActionError(FL("无法更新观看状态"))
             return false
         }
         let result = library.setWatched(targets, watched: watched, persistHistory: true)
         if result.marked.isEmpty {
-            lastError = FL("无法更新观看状态")
+            setActionError(FL("无法更新观看状态"))
             return false
         }
-        lastError = nil
-        await refresh().value
+        clearDisplayedError()
         return true
+    }
+
+    private func setActionError(_ message: String) {
+        lastErrorOrigin = .action
+        lastError = message
+    }
+
+    /// Clearing an action must not keep its precedence or dismiss a report that is still visible.
+    private func clearDisplayedError() {
+        lastErrorOrigin = .scanOrLoad
+        lastError = nil
+    }
+
+    func clearActionErrorIfNeeded() {
+        if lastErrorOrigin == .action {
+            clearDisplayedError()
+        }
     }
 
     func resetFilters() {
@@ -1015,22 +1405,70 @@ final class CinemaService {
         return nil
     }
 
+    private struct PlaybackSources: Sendable {
+        let sources: [String: CinemaSource]
+        let mounts: [URL]
+    }
+
+    /// The same live evidence used by the page, sampled once per involved drive.
+    /// Never borrow a newly registered drive with an old title's source ID.
+    private func playbackContext(for entries: [CinemaEntry], isCurrent: () -> Bool,
+                                 after previousMark: Task<Bool, Never>? = nil) async -> PlaybackSources? {
+        let ids = Set(entries.compactMap(\.sourceID))
+        let previous = Dictionary(uniqueKeysWithValues: sources.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+        let scanner = self.scanner, store = self.store, mounts = mountedSharesProvider
+        let worker = Task.detached(priority: .userInitiated) {
+            let rows = try store.sources().filter { ids.contains($0.id) }
+            let mounted = rows.contains { $0.kind == .mountedShare } ? mounts() : []
+            return (rows, mounted, scanner.readings(for: rows, mounts: mounted))
+        }
+        let result = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+        if let previousMark { _ = await previousMark.value }
+        guard !Task.isCancelled, isCurrent(), case .success(let (rows, mounted, raw)) = result else { return nil }
+        let readings = raw.applying(refusals)
+        var map: [String: CinemaSource] = [:]
+        var changed = false
+        for var row in rows {
+            guard let old = previous[row.id], row.registrationID == old.registrationID,
+                  sources.contains(where: { $0.id == row.id && $0.registrationID == row.registrationID }) else {
+                changed = true; continue
+            }
+            if let reading = readings[row.id] {
+                guard reading.stamp.revision == scanner.readinessRevision else { changed = true; continue }
+                row.isOnline = reading.state.allowsOpening
+                if old.isOnline != reading.state.shownOnline { changed = true }
+            }
+            map[row.id] = row
+        }
+        if changed || map.count != previous.count { _ = checkReadiness() }
+        return PlaybackSources(sources: map, mounts: mounted)
+    }
+
     /// A URL-only open must still belong to the configured drive selected when
     /// this copy was indexed. Do not fall through to another provider or raw HTTP.
-    private func checkedURL(for entry: CinemaEntry, in source: CinemaSource) throws -> URL {
-        let url = try volumeResolver.resolve(entry, in: source)
+    private func checkedURL(for entry: CinemaEntry, in source: CinemaSource, mounts: [URL]) throws -> URL {
+        if source.kind == .mountedShare && !source.isOnline { throw CinemaError.sourceUnavailable }
+        let url = try volumeResolver.resolve(entry, in: source, mountedShares: mounts)
         if source.kind.isRemote {
             let registry = drivesProvider()
             guard let id = source.shareID, let provider = registry.provider(id: id),
-                  provider.availability == .ready, Self.cinemaKind(for: provider) == source.kind,
+                  Self.cinemaKind(for: provider) == source.kind,
                   provider.owns(url), registry.driveID(of: url) == id else { throw CinemaError.sourceUnavailable }
         }
         return url
     }
 
-    private func resolvedEpisodeQueue(for title: CinemaTitle, activeEntry: CinemaEntry, activeURL: URL) -> [MediaSource] {
-        let sourceMap = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
-        let episodes = detailService.detail(for: title, sources: sources).episodes
+    private func resolvedEpisodeQueue(for title: CinemaTitle, activeEntry: CinemaEntry, activeURL: URL,
+                                      context: PlaybackSources) -> [MediaSource] {
+        let sourceMap = context.sources
+        var liveTitle = title
+        for i in liveTitle.entries.indices {
+            if let id = liveTitle.entries[i].sourceID,
+               let source = sourceMap[id], source.kind.isRemote || source.kind == .mountedShare {
+                liveTitle.entries[i].isAvailable = source.isOnline
+            }
+        }
+        let episodes = detailService.detail(for: liveTitle, sources: Array(sourceMap.values)).episodes
         var queue: [MediaSource] = []
         var seenURLs = Set<String>()
         for preferred in episodes {
@@ -1041,7 +1479,7 @@ final class CinemaService {
             if ep.id == activeEntry.id {
                 url = activeURL
             } else if let sid = ep.sourceID, let src = sourceMap[sid] {
-                url = try? checkedURL(for: ep, in: src)
+                url = try? checkedURL(for: ep, in: src, mounts: context.mounts)
             } else {
                 url = nil
             }
@@ -1057,12 +1495,7 @@ final class CinemaService {
         return queue
     }
 
-    private static func cinemaKind(for provider: any RemoteDriveProvider) -> CinemaSourceKind? {
-        if provider.id == "quarkfs" { return .quarkFS }
-        let scheme = provider.rootFolder.url.scheme?.lowercased()
-        if scheme == CloudService.oneDrive.urlScheme { return .oneDrive }
-        if scheme == CloudService.googleDrive.urlScheme { return .googleDrive }
-        if scheme == "http" || scheme == "https" { return .webDAV }
-        return nil
+    private nonisolated static func cinemaKind(for provider: any RemoteDriveProvider) -> CinemaSourceKind? {
+        CinemaLiveRemoteListing.cinemaKind(for: provider)
     }
 }

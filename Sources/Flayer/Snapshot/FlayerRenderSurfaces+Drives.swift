@@ -90,7 +90,7 @@ extension FlayerRenderSurfaces {
         var entries = [NetworkShareEntry(url: URL(string: seasonBase + "Extras/")!, name: "Extras", kind: .folder, size: nil, modified: nil)]
         for number in 1...12 {
             let name = longNames && number % 3 == 0
-                ? String(format: "The Descent Below The Last Charted Light Extended Cut With Commentary Reel %02d.2160p.WEB-DL.DDP5.1.HEVC-GROUP.mkv", number)
+                ? String(format: "Abyssal Descent Below The Last Charted Light Extended Cut With Commentary Reel %02d.2160p.WEB-DL.DDP5.1.HEVC-GROUP.mkv", number)
                 : String(format: "Deep Sea S01E%02d.mp4", number)
             entries.append(NetworkShareEntry(url: seasonEpisodeURL(number, name: name), name: name, kind: .media, size: Int64(380_000_000 + number * 9_000_000),
                                              modified: Date(timeIntervalSince1970: 1_700_000_000 + Double(number) * 86_400)))
@@ -100,7 +100,7 @@ extension FlayerRenderSurfaces {
 
     /// Seeds a browser state with the season folder of Home WebDAV (Deep Sea, S01): 12 episodes and one folder.
     static func driveSeasonFolder(_ state: NASBrowserState, scenario: DriveSeasonScenario = .mixed, longNames: Bool = false, layout: DriveBrowserLayout = .grid,
-                                  hover: Int? = nil, selected: [Int] = [], status: DrivePictureSessionStatus = DrivePictureSessionStatus(),
+                                  hover: Int? = nil, selected: [Int] = [], focused: Int? = nil, status: DrivePictureSessionStatus = DrivePictureSessionStatus(),
                                   footnote: String? = nil, historyOn: Bool = true) {
         FlayerPreferencesStore.shared.value.driveBrowserLayout = layout
         if !historyOn { FlayerPreferencesStore.shared.value.persistHistory = false }
@@ -151,6 +151,7 @@ extension FlayerRenderSurfaces {
                               folderFacts: [entries[0].url: DriveFolderFacts(videoCount: 4, allWatched: false)], episodeTitles: titles,
                               failedPictures: scenario == .mixed ? 2 : (scenario == .readFailures ? 9 : 0),
                               folderBackdrops: scenario == .generated ? [:] : [entries[0].url: FlayerRenderDetail.backdrop(seed: 14)])
+        state.snapshotFocused = focused.map(entryURL)
         state.recordsHistory = { historyOn }
     }
 
@@ -321,6 +322,108 @@ extension FlayerRenderSurfaces {
         }
         state.seedForSnapshot(selection: .drive(server.driveID), path: path, files: listed, driveRows: driveRows(), footnote: footnote, phase: phase, loading: loading,
                               disconnected: disconnected, watchStates: watchStates ?? watch, pictureStatus: status, filter: filter)
+    }
+
+    /// The library's pictures of the drives: invented films, drawn into files of the scene.
+    @MainActor struct DriveArtFixture {
+        let posters: [URL], still: URL
+
+        init?(_ env: FlayerRenderEnv) {
+            guard let folder = try? env.fixture.homeFixture().pictures.appendingPathComponent("drives", isDirectory: true) else { return nil }
+            let names = ["雾港的回声", "时轨之门", "星环战记", "晴空物语", "红砂", "霓虹渡口"] // l10n-ignore: synthetic snapshot fixture films
+            posters = zip(FlayerRenderTileArt.Film.allCases, names).map { film, name in
+                FlayerRenderTileArt.write(FlayerRenderTileArt.poster(film, title: name), to: folder.appendingPathComponent("poster-\(film.rawValue).jpg"))
+            }
+            still = FlayerRenderTileArt.write(FlayerRenderTileArt.still(.lighthouse), to: folder.appendingPathComponent("still.jpg"))
+        }
+
+        /// By the order of the catalogue: three films, one still, nothing known, two films, a media server.
+        func sources(_ state: NASBrowserState, _ rows: [NASBrowserState.DriveRow]) -> [String: NASBrowserState.SourcePicture] {
+            let preferences = FlayerPreferencesStore.shared.value
+            let items = DriveSourceCatalog.groups(driveRows: rows, shares: preferences.smbShares, mountedShares: [], volumes: [], servers: preferences.mediaServers).flatMap(\.items)
+            let pictures: [NASBrowserState.SourcePicture] = [.films(.init(posters: Array(posters[0..<3]))), .films(.init(still: still)), .none, .films(.init(posters: Array(posters[3..<5]))), .none]
+            return Dictionary(uniqueKeysWithValues: zip(items.map(\.id), pictures))
+        }
+    }
+
+    private static func rootPage(_ name: String, size: CGSize? = nil, note: String, prepare: @escaping () -> Void = {}, starting: Set<String> = [],
+                                 quark: @escaping () -> RemoteDriveAvailability = { .ready }) -> FlayerRenderSurface {
+        func build(_ env: FlayerRenderEnv) -> FlayerRenderBuilt {
+            var built = drivePageStage(env) { state in
+                prepare()
+                let rows = driveRows(quark: quark())
+                state.seedForSnapshot(selection: nil, driveRows: rows, startingDrives: starting, sourceFilms: DriveArtFixture(env)?.sources(state, rows))
+            }
+            built.notes.append(note)
+            return built
+        }
+        guard let size else { return .init(name: name, group: "drives", usesWindowSize: true) { build($0) } }
+        return .init(name: name, group: "drives", size: size) { build($0) }
+    }
+
+    /// The seasons of one series side by side: one picture, and on each the season it is.
+    static func driveFolderOfSeasons(_ state: NASBrowserState, _ art: DriveArtFixture?, layout: DriveBrowserLayout = .grid) {
+        FlayerPreferencesStore.shared.value.driveBrowserLayout = layout
+        let server = FlayerPreferencesStore.shared.value.webDAVServers[0], base = URL(string: "https://dav.example.com/")!
+        let series = SampleText.pick("星环战记", latin: "Star Ring Saga"), folder = base.appendingPathComponent(series, isDirectory: true) // l10n-ignore: synthetic snapshot fixture folders
+        let names = SampleText.pick(["星环战记 第1季", "星环战记 第2季", "星环战记 第3季", "星环战记 第4季", "特别篇"], // l10n-ignore: synthetic snapshot fixture folders
+                                    latin: ["Star Ring Saga S01", "Star Ring Saga S02", "Star Ring Saga S03", "Star Ring Saga S04", "Specials"])
+        let entries = names.map { NetworkShareEntry(url: folder.appendingPathComponent($0, isDirectory: true), name: $0, kind: .folder, size: nil, modified: nil) }
+        // Four on the bright poster, where the words are hardest to read, and the specials on the still.
+        let answers = entries.enumerated().map { index, entry in
+            (entry.url, DriveFolderArt.Answer(still: index == 4 ? art?.still : nil, posters: index == 4 ? [] : [art?.posters[2]].compactMap { $0 }, season: index == 4 ? 0 : index + 1))
+        }
+        state.seedForSnapshot(selection: .drive(server.driveID), path: [.init(title: "Home WebDAV", target: .remote(RemoteDriveFolder(url: base))), .init(title: series, target: .remote(RemoteDriveFolder(url: folder)))],
+                              files: entries, driveRows: driveRows(), folderFilms: Dictionary(uniqueKeysWithValues: answers))
+    }
+
+    private static func seasonsPage(_ name: String, layout: DriveBrowserLayout, note: String) -> FlayerRenderSurface {
+        .init(name: name, group: "drives", usesWindowSize: true) { env in
+            var built = drivePageStage(env) { driveFolderOfSeasons($0, DriveArtFixture(env), layout: layout) }
+            built.notes.append(note)
+            return built
+        }
+    }
+
+    /// A folder that holds nothing but folders: four with a picture, two without, one watched to the end. `deep`: six levels down.
+    static func driveFolderOfFolders(_ state: NASBrowserState, _ art: DriveArtFixture?, layout: DriveBrowserLayout, deep: Bool = false, hover: Int? = nil) {
+        FlayerPreferencesStore.shared.value.driveBrowserLayout = layout
+        let server = FlayerPreferencesStore.shared.value.webDAVServers[0]
+        let names = SampleText.pick(["星环战记", "周末片单", "旅行录像", "壁纸", "文档", "雾港的回声"], // l10n-ignore: synthetic snapshot fixture folders
+                                    latin: ["Star Ring Saga", "Weekend List", "Travel Clips", "Wallpapers", "Documents", "Harbor Echo"])
+        let levels = SampleText.pick(["影片", "按地区整理的收藏", "华语", "雾港的回声 全部版本与花絮", "导演剪辑版"], // l10n-ignore: synthetic snapshot fixture folders
+                                     latin: ["Films", "Collection by region", "Asia", "Harbor Echo all versions and extras", "Director's cut"])
+        let base = URL(string: "https://dav.example.com/")!
+        var path = [NASBrowserState.Crumb(title: "Home WebDAV", target: .remote(RemoteDriveFolder(url: base)))], folder = base
+        for level in deep ? levels : [levels[0]] {
+            folder = folder.appendingPathComponent(level, isDirectory: true)
+            path.append(NASBrowserState.Crumb(title: level, target: .remote(RemoteDriveFolder(url: folder))))
+        }
+        let entries = names.map { NetworkShareEntry(url: folder.appendingPathComponent($0, isDirectory: true), name: $0, kind: .folder, size: nil, modified: nil) }
+        // One film with a still, three films, two films, nothing twice, and one film whose poster is all there is.
+        var films: [URL: DriveFolderArt.Answer] = [:]
+        if let art {
+            films = [entries[0].url: .init(still: art.still), entries[1].url: .init(posters: [art.posters[1], art.posters[3], art.posters[5]]), entries[2].url: .init(posters: Array(art.posters[3..<5])),
+                     entries[5].url: .init(posters: [art.posters[0]])]
+        }
+        state.seedForSnapshot(selection: .drive(server.driveID), path: path, files: entries, driveRows: driveRows(), hovered: hover.map { entries[$0].url },
+                              folderFacts: [entries[0].url: DriveFolderFacts(videoCount: 1, allWatched: false), entries[1].url: DriveFolderFacts(videoCount: 12, allWatched: false),
+                                            entries[5].url: DriveFolderFacts(videoCount: 4, allWatched: true)],
+                              folderFilms: films)
+    }
+
+    private static func foldersPage(_ name: String, layout: DriveBrowserLayout, size: CGSize? = nil, deep: Bool = false, hover: Int? = nil, textSize: FlayerTextSize? = nil,
+                                    note: String) -> FlayerRenderSurface {
+        func build(_ env: FlayerRenderEnv) -> FlayerRenderBuilt {
+            var built = drivePageStage(env) { state in
+                if let textSize { FlayerPreferencesStore.shared.value.interfaceTextSize = textSize }
+                driveFolderOfFolders(state, DriveArtFixture(env), layout: layout, deep: deep, hover: hover)
+            }
+            built.notes.append(note)
+            return built
+        }
+        guard let size else { return .init(name: name, group: "drives", usesWindowSize: true) { build($0) } }
+        return .init(name: name, group: "drives", size: size) { build($0) }
     }
 
     private static func page(_ name: String, note: String? = nil, accounts: Bool = true,
@@ -721,21 +824,17 @@ extension FlayerRenderSurfaces {
     // MARK: Surfaces
 
     static let drives: [FlayerRenderSurface] = [
-        page("drives-root", note: "Root page: the QuarkFS card ready, Home WebDAV, PikPak, one SMB share, one media server.") { state in
-            state.seedForSnapshot(selection: nil, driveRows: driveRows())
-        },
+        rootPage("drives-root", note: "The sources as a wall: three films of the library, one still, a drive nothing is known of, a share that is not mounted with two films, one media server."),
+        rootPage("drives-root-two", note: "Two sources and nothing else.", prepare: { driveFixtureAccounts(pikPak: false, smb: false, servers: false) }),
+        rootPage("drives-root-narrow-640", size: CGSize(width: 640, height: 720), note: "The same wall at 640 pt."),
         page("drives-root-online-notice", note: "Root page with the v2 online poster matching notice shown before acknowledgement.") { state in
             FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = false
             FlayerPreferencesStore.shared.value.onlinePosterNoticeVersion = 0
             state.seedForSnapshot(selection: nil, driveRows: driveRows())
         },
-        page("drives-root-starting", note: "Root page while a QuarkFS prepare is in flight (starting label with mini progress indicator).") { state in
-            state.seedForSnapshot(selection: nil, driveRows: driveRows(), startingDrives: ["quarkfs"])
-        },
-        page("drives-root-quarkfs-not-running", note: "Root page with the QuarkFS card in the warning state.") { state in
-            let issue = RemoteDriveIssue(message: FL("QuarkFS \("1.1.2") 没有运行，请打开 QuarkFS 后重试。"), openApplicationBundleID: QuarkFSBridge.bundleID)
-            state.seedForSnapshot(selection: nil, driveRows: driveRows(quark: .needsAttention(issue)))
-        },
+        rootPage("drives-root-starting", note: "The wall while a QuarkFS prepare is in flight: a small spinner on its picture.", starting: ["quarkfs"]),
+        rootPage("drives-root-quarkfs-not-running", note: "The wall with QuarkFS in need of attention: the sign on its picture and the message under its name.",
+                 quark: { .needsAttention(RemoteDriveIssue(message: FL("QuarkFS \("1.1.2") 没有运行，请打开 QuarkFS 后重试。"), openApplicationBundleID: QuarkFSBridge.bundleID)) }),
         page("drives-root-empty", note: "Nothing added: the composed empty block with the two ways to add a source.", accounts: false) { state in
             state.seedForSnapshot(selection: nil)
         },
@@ -817,6 +916,31 @@ extension FlayerRenderSurfaces {
         page("drives-folder-list", note: "The same folder as the list; the row of episode 4 is hovered, so the marking button shows in its status column.") {
             driveSeasonFolder($0, layout: .list, hover: 4)
         },
+        foldersPage("drives-folder-folders-grid", layout: .grid, note: "A folder of nothing but folders in the grid: pictures with the folder's sign, two blanks with their first letter, one watched."),
+        foldersPage("drives-folder-folders-list", layout: .list, hover: 1, note: "The same folder as the list; the row of the second folder, which is sorted last, is under the pointer."),
+        seasonsPage("drives-folder-seasons", layout: .grid, note: "The seasons of one series: the same picture, and on each the season it is, beside the folder's sign."),
+        seasonsPage("drives-folder-seasons-list", layout: .list, note: "The same seasons as the list: the number and the sign share a small picture."),
+        foldersPage("drives-folder-folders-grid-narrow-640", layout: .grid, size: CGSize(width: 640, height: 560), note: "The same grid at 640 pt."),
+        foldersPage("drives-folder-folders-list-narrow-640", layout: .list, size: CGSize(width: 640, height: 560), hover: 1, note: "The same list at 640 pt, with the smaller pictures."),
+        foldersPage("drives-folder-folders-largest-520", layout: .grid, size: CGSize(width: 520, height: 720), deep: true, textSize: .largest,
+                    note: "The narrowest window with the largest text: the switch and the pictures keep their size, the path shortens."),
+        foldersPage("drives-folder-deep-path-700", layout: .grid, size: CGSize(width: 700, height: 560), deep: true, note: "Six levels down at 700 pt: the hidden levels are in the menu of the path."),
+        .init(name: "drives-folder-list-largest-520", group: "drives", size: CGSize(width: 520, height: 720)) { env in
+            var built = drivePageStage(env) { state in
+                FlayerPreferencesStore.shared.value.interfaceTextSize = .largest
+                driveSeasonFolder(state, scenario: .noData, layout: .list)
+            }
+            built.notes.append("The list in the narrowest window with the largest text: the status stands first in the second line, also before the warning of a file without data.")
+            return built
+        },
+        page("drives-folder-selection-list", note: "Three episodes selected in the list: outline and check on the small pictures, the band under the pointer only.") {
+            driveSeasonFolder($0, layout: .list, hover: 5, selected: [2, 3, 4])
+        },
+        .init(name: "drives-folder-focus-grid", group: "drives", usesWindowSize: true) { env in
+            var built = drivePageStage(env, configureSession: { $0.ui.keyboardFocus.setKeyboardNavigating(true) }) { driveSeasonFolder($0, selected: [2], focused: 1) }
+            built.notes.append("Episode 1 has the keyboard (the ring outside its picture), episode 2 beside it is selected (the outline on its picture).")
+            return built
+        },
         page("drives-folder-no-data", note: "The drive sent no data for two files: the generated tile with the no-data chip and the warning caption (grid).") {
             driveSeasonFolder($0, scenario: .noData)
         },
@@ -837,7 +961,7 @@ extension FlayerRenderSurfaces {
         page("drives-folder-numbered", note: "Specials folder under a series with 01.mkv..04.mkv, a tag-only file showing the centred film glyph, and 2006.mkv staying a non-episode file.") {
             driveNumberedSpecialsFolder($0)
         },
-        page("drives-folder-selection", note: "Three episodes selected: the outline on their pictures, the selected fill and the selection bar.") {
+        page("drives-folder-selection", note: "Three episodes selected: the outline on their pictures and the selection bar.") {
             driveSeasonFolder($0, selected: [2, 3, 4])
         },
         .init(name: "drives-folder-selection-narrow-640", group: "drives", size: CGSize(width: 640, height: 400)) { env in
@@ -856,7 +980,7 @@ extension FlayerRenderSurfaces {
         page("drives-folder-long-names", note: "Long file names in the grid: the two-line title and the caption never touch.") {
             driveSeasonFolder($0, longNames: true)
         },
-        page("drives-folder-long-names-list", note: "Long file names in the list: the file name is cut in the middle.") {
+        page("drives-folder-long-names-list", note: "Long file names in the list: the name has one line and is cut at its end.") {
             driveSeasonFolder($0, longNames: true, layout: .list)
         },
         .init(name: "drives-folder-narrow-640", group: "drives", size: CGSize(width: 640, height: 400)) { env in
@@ -897,12 +1021,15 @@ extension FlayerRenderSurfaces {
             return built
         },
         .init(name: "drives-overlay-root", group: "drives", usesWindowSize: true, overVideo: true) { env in
-            driveOverlayStage(env) { $0.seedForSnapshot(selection: nil, driveRows: driveRows()) }
+            driveOverlayStage(env) { state in
+                let rows = driveRows()
+                state.seedForSnapshot(selection: nil, driveRows: rows, sourceFilms: DriveArtFixture(env)?.sources(state, rows))
+            }
         },
         page("drives-detail-series", note: "Detail page of episode 3 of a matched series: poster, eyebrow with the drive's name, facts, the three buttons, the episode list with names, listing facts and stills.") {
             driveDetail($0, scene: .series)
         },
-        page("drives-detail-series-scrolled", note: "Series detail page scrolled to clicked episode 3: shows the accent outline on the clicked row and the sticky top bar.") {
+        page("drives-detail-series-scrolled", note: "Series detail page scrolled to clicked episode 3: the selected row has a fill and a leading accent dot below the sticky bar.") {
             driveDetail($0, scene: .series, scrolled: true)
         },
         page("drives-detail-series-cast", note: "Series detail page scrolled to the cast and information sections below the episode list.") {
@@ -938,6 +1065,25 @@ extension FlayerRenderSurfaces {
         },
         .init(name: "drives-detail-narrow-640", group: "drives", size: CGSize(width: 640, height: 720)) { env in
             drivePageStage(env) { driveDetail($0, scene: .series) }
+        },
+        .init(name: "drives-overlay-detail-scrolled", group: "drives", usesWindowSize: true, overVideo: true) { env in
+            var built = driveOverlayStage(env) { driveDetail($0, scene: .series, scrolled: true) }
+            built.notes.append("Pinned episode heading over the moving stills, on the same ground as the scrolled toolbar.")
+            return built
+        },
+        .init(name: "drives-overlay-detail-cast", group: "drives", usesWindowSize: true, overVideo: true) { env in
+            var built = driveOverlayStage(env) { driveDetail($0, scene: .series, scrolled: true, scrollTargetID: "detail-cast") }
+            built.notes.append("Drive overlay scrolled to the real cast row. Use the largest text size to inspect its leading edge.")
+            return built
+        },
+        .init(name: "drives-folder-long-parent", group: "drives", size: CGSize(width: 760, height: 600)) { env in
+            drivePageStage(env) { state in
+                driveSeasonFolder(state)
+                let parent = state.path.count - 2
+                let previous = state.path[parent]
+                state.path[parent] = NASBrowserState.Crumb(title: String(repeating: longFolderName + " · ", count: 3) + "4K",
+                                                          target: previous.target)
+            }
         },
         .init(name: "drives-overlay-detail", group: "drives", usesWindowSize: true, overVideo: true) { env in
             driveOverlayStage(env) { driveDetail($0, scene: .series) }

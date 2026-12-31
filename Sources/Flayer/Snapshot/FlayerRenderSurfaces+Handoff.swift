@@ -49,9 +49,9 @@ extension FlayerRenderSurfaces {
             var built = dialog(env, width: FlayerMetrics.handoffSheetWidth) {
                 let sheet = HandoffConfirmSheet(items: items, candidates: candidates, preselected: preselected, services: handoffServices, finish: { _ in })
                 let height = HandoffSheetPresenter.openingHeight(items: items, candidates: candidates, preselected: preselected, services: handoffServices, designed: designed)
-                sheet.tint(FlayerPalette.accent).frame(height: height)
+                sheet.frame(minHeight: height, alignment: .top)
             }
-            built.notes.append("The hand-off sheet at the height the presenter opens it at: what its content needs, with the buttons right under the last group; the application icons are symbols.")
+            built.notes.append("The hand-off dialog at the height the presenter opens it at: what its content needs; the application icons are symbols.")
             built.notes.append(note)
             return built
         }
@@ -70,10 +70,9 @@ extension FlayerRenderSurfaces {
                 ? HandoffSettingsInputs(applications: [], cloudApplicationName: nil, automaticPrefersCloud: false)
                 : HandoffSettingsInputs(applications: [handoffLocal, handoffTarget("示例下载器 B", kind: .bitTorrentClient, method: .openDirectly), handoffCloud],  // l10n-ignore
                                         cloudApplicationName: handoffCloud.displayName, automaticPrefersCloud: false)
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: size) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = { state.selection = .pane(.library) }()
-                FlayerSettingsRoot(state: state).environment(\.handoffSettingsInputs, inputs)
+            var built = settingsWindow(env, size: size) { state in
+                state.selection = .pane(.library)
+                state.handoffFixture = inputs
             }
             // The window builder resets the preferences, so the folder is set after it.
             FlayerPreferencesStore.shared.value.handoffLocalWatchFolder = bare ? nil : FlayerRenderPath.home.appendingPathComponent("Downloads", isDirectory: true).path

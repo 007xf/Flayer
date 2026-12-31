@@ -7,16 +7,20 @@ import SwiftUI
 enum FlayerRenderSurfaces {
     static let all: [FlayerRenderSurface] = [
         main, home, detail, detailUnits, inspector, dialogs, windows, online, design, overWhite, aiModels, aiTranslator, transcription,
-        audioEffects, linkUpdate, handoff, drives, menuBar, vod, vodSources,
-        shell, shellHome, vodSettings, vodFollow, vodDetail070, vodPlayer, vodInspector, cinema, libraryTools, localTools,
+        audioEffects, player073Controls, linkUpdate, handoff, drives, menuBar, vod, vodSources,
+        shell, shellHome, vodSettings, vodFollow, vodDetail070, vod073, vodPlayer, vodInspector, cinema, libraryTools, localTools,
+        settings073, live,
     ].flatMap { $0 }
 
     /// The main window: the video (or the fixture frame) at the bottom, the real chrome view on top.
-    static func mainStage(_ env: FlayerRenderEnv, _ state: FlayerRenderFixture.State, recents: Bool = false, expandedControls: Bool = false, launchProgress: Double? = nil, countdownNow: Date? = nil, scrubPreview: FlayerScrubberPreviewOverride? = nil,
+    static func mainStage(_ env: FlayerRenderEnv, _ state: FlayerRenderFixture.State, recents: Bool = false, expandedControls: Bool = false, launchProgress: Double? = nil, countdownNow: Date? = nil, scrubPreview: FlayerScrubberPreviewOverride? = nil, filmShape: CGFloat? = nil,
                           configure: (FlayerSession) -> Void = { _ in }) -> FlayerRenderBuilt {
         env.fixture.apply(state)
         env.fixture.showRecents(recents)
+        prepareGround(env.session, env)
         configure(env.session)
+        // A list closed since the last surface has started the time after which the controls hide: a picture is not to depend on it.
+        env.session.ui.isPlaying = { false }
         if !env.session.hasMedia {
             // The home screen is photographed with its titles, their posters and the notice settled: the model is built and every poster seeded first.
             FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = true
@@ -25,7 +29,9 @@ enum FlayerRenderSurfaces {
         }
         let root = FlayerCanvasView(frame: NSRect(origin: .zero, size: env.size))
         root.showsMedia = env.session.hasMedia
-        pin(videoLayer(env), in: root)
+        // With a shape the picture keeps it and black shows above and below, as in full screen.
+        pin(videoLayer(env), in: root, topAndBottom: filmShape.map { max((env.size.height - env.size.width / $0) / 2, 0) } ?? 0)
+        if filmShape != nil { root.wantsLayer = true; root.layer?.backgroundColor = NSColor.black.cgColor }
         let session = env.session
         let chrome = env.host(PlayerChromeView(session: session)
             .environment(\.flayerKeyboardFocus, session.ui.keyboardFocus)
@@ -94,12 +100,22 @@ enum FlayerRenderSurfaces {
         return FlayerRenderVideoStandIn()
     }
 
-    static func pin(_ view: NSView, in parent: NSView) {
+    /// The room starts empty for every picture and its grounds are made in place: a capture does not wait for work off the main actor.
+    static func prepareGround(_ session: FlayerSession, _ env: FlayerRenderEnv) {
+        let stage = session.ui.stage
+        if let drawn = stage.provider as? FlayerRenderStills { stage.provider = drawn.base }
+        stage.makesInPlace = true
+        stage.isDark = env.appearance == .dark
+        stage.reading = .system
+        stage.reset()
+    }
+
+    static func pin(_ view: NSView, in parent: NSView, topAndBottom inset: CGFloat = 0) {
         view.translatesAutoresizingMaskIntoConstraints = false
         parent.addSubview(view)
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(equalTo: parent.leadingAnchor), view.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-            view.topAnchor.constraint(equalTo: parent.topAnchor), view.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
+            view.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset), view.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset),
         ])
     }
 }

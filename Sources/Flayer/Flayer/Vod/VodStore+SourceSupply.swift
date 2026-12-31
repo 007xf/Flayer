@@ -423,23 +423,48 @@ extension VodStore {
                 if let reason { bad.append((key.sourceID,key,reason)) } else { good.append(key) }
             }
         }
-        var ordered = VodProbe.rank(good.compactMap { probes[$0] }, manualChoice: manual, sourceHealth: health, playbackFaults: playbackFaults).map(\.selection)
-        let reported = Set(ordered)
-        ordered += good.enumerated().filter { !reported.contains($0.element) }.sorted {
-            let a = health[$0.element.sourceID] ?? 50, b = health[$1.element.sourceID] ?? 50
-            if a != b { return a > b }
-            let x = playbackFaults[$0.element.sourceID] ?? 0, y = playbackFaults[$1.element.sourceID] ?? 0
-            return x != y ? x < y : $0.offset < $1.offset
-        }.map(\.element)
-        // An opt-in subscription can move only an already eligible next-episode line. A valid manual choice still wins.
-        var promoted: VodLineSelection?
-        if let episode, episode > 0, let recommendation = subscriptionRecommendation(for: title, episode: episode),
-           let i = ordered.firstIndex(of: recommendation.line), i > 0 {
-            ordered.remove(at:i)
-            ordered.insert(recommendation.line, at:0)
-            if recommendation.isUpgrade { promoted = recommendation.line }
+        let probed = good.compactMap { probes[$0] }
+        func orderedLines(faults: [UUID: Int]) -> (ordered: [VodLineSelection], promoted: VodLineSelection?) {
+            var ordered = VodProbe.rank(probed, manualChoice: manual, sourceHealth: health, playbackFaults: faults).map(\.selection)
+            let reported = Set(ordered)
+            ordered += good.enumerated().filter { !reported.contains($0.element) }.sorted {
+                let leftCount = counts[$0.element] ?? 0, rightCount = counts[$1.element] ?? 0
+                if leftCount != rightCount { return leftCount > rightCount }
+                let x = (faults[$0.element.sourceID] ?? 0) > 0
+                let y = (faults[$1.element.sourceID] ?? 0) > 0
+                if x != y { return !x }
+                let a = health[$0.element.sourceID] ?? 50, b = health[$1.element.sourceID] ?? 50
+                return a != b ? a > b : $0.offset < $1.offset
+            }.map(\.element)
+            // An opt-in subscription can move only an already eligible next-episode line. A valid manual choice still wins.
+            var promoted: VodLineSelection?
+            if let episode, episode > 0,
+               let recommendation = subscriptionRecommendation(for: title, episode: episode, order: ordered, playbackFaults: faults),
+               let i = ordered.firstIndex(of: recommendation.line), i > 0 {
+                ordered.remove(at: i)
+                ordered.insert(recommendation.line, at: 0)
+                if recommendation.isUpgrade { promoted = recommendation.line }
+            }
+            if let manual, let i = ordered.firstIndex(of: manual), i > 0 {
+                ordered.remove(at: i)
+                ordered.insert(manual, at: 0)
+            }
+            return (ordered, promoted)
         }
-        if let manual, let i = ordered.firstIndex(of: manual), i > 0 { ordered.remove(at:i); ordered.insert(manual, at:0) }
+        let (ordered, promoted) = orderedLines(faults: playbackFaults)
+        var aheadWithoutOwnFault: [UUID: Set<VodLineSelection>] = [:]
+        func demotedByOwnFault(_ key: VodLineSelection) -> Bool {
+            // Equal fault status is not what separates two lines in the actual ranking.
+            guard (playbackFaults[key.sourceID] ?? 0) > 0,
+                  let chosen = ordered.first, (playbackFaults[chosen.sourceID] ?? 0) == 0 else { return false }
+            if let ahead = aheadWithoutOwnFault[key.sourceID] { return ahead.contains(key) }
+            var remaining = playbackFaults
+            remaining[key.sourceID] = nil
+            let alternate = orderedLines(faults: remaining).ordered
+            let ahead = Set(alternate.prefix { $0 != chosen })
+            aheadWithoutOwnFault[key.sourceID] = ahead
+            return ahead.contains(key)
+        }
         func row(_ id: UUID, _ key: VodLineSelection?, _ reason: VodLineReason, _ rank: Int?) -> VodLineDecision {
             let p = key.flatMap { probes[$0] }
             return .init(sourceID:id, line:key, eligible:rank != nil, reason:reason, rank:rank, rankScorePercent:rank.map { 100.0*Double(ordered.count+1-$0)/Double(ordered.count) } ?? 0, healthPercent:health[id] ?? 50,
@@ -448,7 +473,13 @@ extension VodStore {
         }
         return ordered.enumerated().map { pos, k in
             let reason: VodLineReason
-            if pos > 0 { reason = probes[k] == nil ? .unprobed : .lowerRank }
+            if pos > 0 {
+                if probes[k] == nil { reason = .unprobed }
+                else if demotedByOwnFault(k) {
+                    reason = .sourcePlaybackFault
+                }
+                else { reason = .lowerRank }
+            }
             else if manual == k { reason = .manuallyPreferred }
             else { reason = promoted == k ? .followQualityUpgrade : .chosen }
             return row(k.sourceID, k, reason, pos + 1)

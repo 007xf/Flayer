@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import Flayer
 
@@ -170,5 +172,64 @@ import Testing
         state.publish(calendar: empty, popular: empty, for: expired, current: expired)
         #expect(state.data.failure == .entryExpired && state.entry(for: b) == nil)
         #expect(state.data.hasPages && state.data.calendar == [] && state.data.popular == [])
+    }
+
+    @Test func changingWeekdayWithOnlyCalendarLoadedKeepsCardsAndEntersRefreshing() throws {
+        var state = VodChartsState(today: 3, animeOnly: true)
+        let initial = VodChartsRequest(weekday: 3, animeOnly: true, allowsTMDB: false)
+        state.begin(initial)
+        let daily = VodChartPage(entries: [entry], fetchedAt: now)
+        state.publishAll(calendar: daily, popular: nil, movies: nil, tvSeries: nil, variety: nil,
+                         for: initial, current: initial)
+        let oldCard = try #require(state.data.calendar?.first)
+        #expect(state.data.popular == nil && state.data.hasPages && state.data.phase == .ready)
+
+        let nextDay = initial.next(.weekday, day: 5)
+        state.begin(nextDay)
+        #expect(state.data.weekday == 5)
+        #expect(state.data.phase == .refreshing)
+        #expect(state.data.hasPages)
+        #expect(state.data.calendar == [oldCard])
+    }
+
+    @Test func refreshButtonMovesToFirstShownShelfWhenCalendarAndMoviesAreAbsent() throws {
+        let movie = VodChartsRules.card(from: entry, kind: .movies)
+        let tv = VodChartsRules.card(from: entry, kind: .tvSeries)
+        let variety = VodChartsRules.card(from: entry, kind: .variety)
+        let popular = VodChartsRules.card(from: entry, kind: .popular)
+        let calendar = VodChartsRules.card(from: entry, kind: .calendar)
+
+        var data = VodChartsData(weekday: 3, today: 3, calendar: [calendar], popular: [popular], movies: [movie], phase: .ready)
+        #expect(VodChartsRules.standaloneRefreshShelf(for: data) == nil, "calendar controls already own refresh")
+
+        data.calendar = nil
+        #expect(VodChartsRules.standaloneRefreshShelf(for: data) == .movies)
+
+        data.movies = nil
+        data.tvSeries = [tv]
+        #expect(VodChartsRules.standaloneRefreshShelf(for: data) == .tvSeries)
+
+        data.tvSeries = nil
+        data.variety = [variety]
+        #expect(VodChartsRules.standaloneRefreshShelf(for: data) == .variety)
+
+        data.variety = nil
+        data.tmdbConsent = .disabledInSettings
+        #expect(VodChartsRules.standaloneRefreshShelf(for: data) == .popular)
+
+        // Mount VodChartsBody with only popular loaded and TMDB disabled: refresh button must still exist.
+        var frames: [String: CGRect] = [:]
+        let host = NSHostingView(rootView:
+            VodChartsBody(data: data, now: now, posters: { _ in nil })
+                .frame(width: 900)
+                .coordinateSpace(name: "flayerLayoutProbe")
+                .environment(\.flayerLayoutProbe) { frames[$0] = $1 }
+                .flayerTextScaleRoot()
+                .flayerHostedRoot()
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 420)
+        host.layoutSubtreeIfNeeded()
+        let refresh = try #require(frames["vod.chart.refresh"], "popular shelf must host the refresh button when calendar and movies are absent")
+        #expect(refresh.width > 0 && refresh.height > 0)
     }
 }

@@ -20,7 +20,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         menu.autoenablesItems = true
         guard let session else { return menu }
         if session.model.media != nil {
-            menu.addItem(item(FL("播放/暂停"), key: " ", modifiers: []) { $0.togglePlay() })
+            menu.addItem(item(FL("播放/暂停"), key: " ", modifiers: [], forFilm: true) { $0.togglePlay() })
             menu.addItem(.separator())
         }
         menu.addItem(item(FL("命令面板…"), key: "k", modifiers: .command) { $0.ui.overlay = .palette })
@@ -80,12 +80,15 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         file.addItem(item(FL("加载外部音轨…"), key: "", modifiers: []) { $0.loadExternal(kind: .audio) })
         file.addItem(item(FL("加载弹幕文件…"), key: "", modifiers: []) { $0.presentDanmakuFilePanel() })
         file.addItem(.separator())
-        file.addItem(item(FL("截图"), key: "s", modifiers: [.command, .option]) { $0.snapshot() })
+        file.addItem(item(FL("截图"), key: "s", modifiers: [.command, .option], forFilm: true) { $0.snapshot() })
         file.addItem(item(FL("关闭", context: "close"), key: "w", modifiers: .command) { session in
             if let keyWindow = NSApp.keyWindow, !(keyWindow.windowController is FlayerWindowController) {
                 keyWindow.performClose(nil)
+            } else if session.settingsOnScreen {
+                // The settings are closed, not the film under them.
+                session.leaveSettings()
             } else {
-                session.controller.close()
+                session.leavePlayback()
             }
         })
         file.delegate = self
@@ -110,17 +113,17 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         main.addItem(submenuItem(edit))
 
         let playback = NSMenu(title: FL("播放", context: "playback"))
-        playback.addItem(item(FL("播放/暂停"), key: "p", modifiers: [.command, .option]) { $0.togglePlay() })
-        playback.addItem(item(FL("停止"), key: ".", modifiers: .command) { $0.controller.stop() })
+        playback.addItem(item(FL("播放/暂停"), key: "p", modifiers: [.command, .option], forFilm: true) { $0.togglePlay() })
+        playback.addItem(item(FL("停止"), key: ".", modifiers: .command, forFilm: true) { $0.controller.stop() })
         playback.addItem(.separator())
-        playback.addItem(item(FL("快进 10 秒"), key: "", modifiers: []) { $0.seekRelative(10) })
-        playback.addItem(item(FL("快退 10 秒"), key: "", modifiers: []) { $0.seekRelative(-10) })
-        playback.addItem(item(FL("回到直播"), key: "l", modifiers: [.command, .option], gate: .returnToLive) { $0.returnToLive() })
-        playback.addItem(item(FL("加速"), key: "]", modifiers: .command) { $0.stepRate(0.1) })
-        playback.addItem(item(FL("减速"), key: "[", modifiers: .command) { $0.stepRate(-0.1) })
-        playback.addItem(item(FL("正常速度"), key: "0", modifiers: [.command, .option]) { $0.setRate(1) })
-        playback.addItem(item(FL("A-B 循环"), key: "", modifiers: []) { $0.toggleABLoop() })
-        playback.addItem(item(FL("添加书签"), key: "b", modifiers: .command) { $0.controller.addBookmark(title: nil) })
+        playback.addItem(item(FL("快进 10 秒"), key: "", modifiers: [], forFilm: true) { $0.seekRelative(10) })
+        playback.addItem(item(FL("快退 10 秒"), key: "", modifiers: [], forFilm: true) { $0.seekRelative(-10) })
+        playback.addItem(item(FL("回到直播"), key: "l", modifiers: [.command, .option], gate: .returnToLive, forFilm: true) { $0.returnToLive() })
+        playback.addItem(item(FL("加速"), key: "]", modifiers: .command, forFilm: true) { $0.stepRate(0.1) })
+        playback.addItem(item(FL("减速"), key: "[", modifiers: .command, forFilm: true) { $0.stepRate(-0.1) })
+        playback.addItem(item(FL("正常速度"), key: "0", modifiers: [.command, .option], forFilm: true) { $0.setRate(1) })
+        playback.addItem(item(FL("A-B 循环"), key: "", modifiers: [], forFilm: true) { $0.toggleABLoop() })
+        playback.addItem(item(FL("添加书签"), key: "b", modifiers: .command, forFilm: true) { $0.controller.addBookmark(title: nil) })
         playback.addItem(skipSubmenuItem())
         playback.addItem(.separator())
         playback.addItem(item(FL("翻译字幕…"), key: "t", modifiers: .command) { $0.ui.overlay = .translate })
@@ -152,20 +155,20 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         view.addItem(item(FL("字幕浏览器"), key: "d", modifiers: [.command, .option]) { $0.ui.overlay = .subtitleBrowser })
         view.addItem(item(FL("场景浏览"), key: "", modifiers: []) { $0.ui.overlay = .sceneBrowser(.time) })
         view.addItem(item(FL("章节与书签浏览"), key: "", modifiers: []) { $0.ui.overlay = .sceneBrowser(.chapters) })
-        view.addItem(item(FL("画中画"), key: "", modifiers: []) { $0.togglePictureInPicture() })
+        view.addItem(item(FL("画中画"), key: "", modifiers: [], forFilm: true) { $0.togglePictureInPicture() })
         view.addItem(item(FL("迷你模式"), key: "m", modifiers: [.command, .option]) { $0.onWindowCommand?(.toggleMini) })
         view.addItem(.separator())
         // ⌘1 / ⌘2 are Ctrl+1 / Ctrl+2 of the classic layout: the key router lets the drive browser and the cinema page have them first
         // while either is on screen (`FlayerKeyRouting.route`). One item per key: its title and action follow the page on screen.
         view.addItem(item(FL("以网格显示"), key: "1", modifiers: .command, gate: .layoutFirst) { session in
-            if session.ui.cinemaOnScreen(hasMedia: session.hasMedia, cinemaEnabled: Self.preferences(of: session).allowsLocal(.cinema)) {
-                session.setCinemaDisplayMode(.shelves)
+            if session.ui.cinemaOnScreen(hasMedia: session.filmIsHere, cinemaEnabled: Self.preferences(of: session).allowsLocal(.cinema)) {
+                session.selectCinemaMode(.shelves)
             } else {
                 FlayerPreferencesStore.shared.value.driveBrowserLayout = .grid
             }
         })
         view.addItem(item(FL("以列表显示"), key: "2", modifiers: .command, gate: .layoutSecond) { session in
-            if session.ui.cinemaOnScreen(hasMedia: session.hasMedia, cinemaEnabled: Self.preferences(of: session).allowsLocal(.cinema)) {
+            if session.ui.cinemaOnScreen(hasMedia: session.filmIsHere, cinemaEnabled: Self.preferences(of: session).allowsLocal(.cinema)) {
                 session.setCinemaDisplayMode(.posterWall)
             } else {
                 FlayerPreferencesStore.shared.value.driveBrowserLayout = .list
@@ -246,10 +249,13 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         let checked: ((FlayerPreferences) -> Bool)?
         /// The item's presence, enablement, title, checkmark and tooltip come from `FlayerMenuGate` (the new items of 0.7.0).
         let gate: FlayerMenuItemID?
+        /// True for the items that do something to the film itself: nothing on the way back from it.
+        let forFilm: Bool
         init(_ run: @escaping (FlayerSession) -> Void, needsInspectorStage: Bool = false, needsDriveBrowser: Bool = false,
-             marksDriveItems: Bool = false, checked: ((FlayerPreferences) -> Bool)? = nil, gate: FlayerMenuItemID? = nil) {
+             marksDriveItems: Bool = false, checked: ((FlayerPreferences) -> Bool)? = nil, gate: FlayerMenuItemID? = nil,
+             forFilm: Bool = false) {
             self.run = run; self.needsInspectorStage = needsInspectorStage; self.needsDriveBrowser = needsDriveBrowser
-            self.marksDriveItems = marksDriveItems; self.checked = checked; self.gate = gate
+            self.marksDriveItems = marksDriveItems; self.checked = checked; self.gate = gate; self.forFilm = forFilm
         }
     }
 
@@ -267,25 +273,25 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
 
     private func item(_ title: String, key: String, modifiers: NSEvent.ModifierFlags, needsInspectorStage: Bool = false,
                       needsDriveBrowser: Bool = false, marksDriveItems: Bool = false, checked: ((FlayerPreferences) -> Bool)? = nil,
-                      gate: FlayerMenuItemID? = nil, run: @escaping (FlayerSession) -> Void) -> NSMenuItem {
+                      gate: FlayerMenuItemID? = nil, forFilm: Bool = false, run: @escaping (FlayerSession) -> Void) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(runAction(_:)), keyEquivalent: key)
         item.keyEquivalentModifierMask = modifiers
         item.target = self
         item.representedObject = Action(run, needsInspectorStage: needsInspectorStage, needsDriveBrowser: needsDriveBrowser,
-                                        marksDriveItems: marksDriveItems, checked: checked, gate: gate)
+                                        marksDriveItems: marksDriveItems, checked: checked, gate: gate, forFilm: forFilm)
         return item
     }
 
     /// 播放 › 跳过 ▸: the parent stays enabled (it shows that the feature exists); its items follow `FlayerMenuGate`.
     private func skipSubmenuItem() -> NSMenuItem {
         let menu = NSMenu(title: FL("跳过"))
-        menu.addItem(item(FL("片头到这里"), key: "", modifiers: [], gate: .skipIntroEnd) { $0.markVodSkip(.introEnd) })
-        menu.addItem(item(FL("片尾从这里"), key: "", modifiers: [], gate: .skipOutroStart) { $0.markVodSkip(.outroStart) })
+        menu.addItem(item(FL("片头到这里"), key: "", modifiers: [], gate: .skipIntroEnd, forFilm: true) { $0.markVodSkip(.introEnd) })
+        menu.addItem(item(FL("片尾从这里"), key: "", modifiers: [], gate: .skipOutroStart, forFilm: true) { $0.markVodSkip(.outroStart) })
         menu.addItem(.separator())
-        menu.addItem(item(FL("片中段从这里开始"), key: "", modifiers: [], gate: .skipMidrollStart) { $0.markVodSkip(.midrollStart) })
-        menu.addItem(item(FL("片中段到这里结束"), key: "", modifiers: [], gate: .skipMidrollEnd) { $0.markVodSkip(.midrollEnd) })
+        menu.addItem(item(FL("片中段从这里开始"), key: "", modifiers: [], gate: .skipMidrollStart, forFilm: true) { $0.markVodSkip(.midrollStart) })
+        menu.addItem(item(FL("片中段到这里结束"), key: "", modifiers: [], gate: .skipMidrollEnd, forFilm: true) { $0.markVodSkip(.midrollEnd) })
         menu.addItem(.separator())
-        menu.addItem(item(FL("清除本剧跳过点"), key: "", modifiers: [], gate: .skipClear) { $0.clearVodSkipPoints() })
+        menu.addItem(item(FL("清除本剧跳过点"), key: "", modifiers: [], gate: .skipClear, forFilm: true) { $0.clearVodSkipPoints() })
         let parent = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
         parent.submenu = menu
         parent.representedObject = Action({ _ in }, gate: .skip)
@@ -300,18 +306,20 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
     /// What the gate needs to know, read from the session and the key window.
     func gateInput(for session: FlayerSession) -> FlayerMenuGateInput {
         let preferences = Self.preferences(of: session)
-        let hasMedia = session.hasMedia
+        let hasMedia = session.filmIsHere
         let keyWindow = NSApp?.keyWindow
         var input = FlayerMenuGateInput(preferences: preferences)
-        input.skipMenu = session.vodSkipMenuState()
-        input.canReturnToLive = session.canReturnToLive
-        input.pendingUndoTitle = session.pendingPlayerUndoTitle
-        input.isLocalFilePlayback = session.model.media?.sourceURL?.isFileURL == true
+        // The player says something of the film that is being left until it is closed.
+        let isLeft = session.ui.roomMove == .leaving
+        input.skipMenu = isLeft ? VodSkipRules.menuStateWithoutFilm : session.vodSkipMenuState()
+        input.canReturnToLive = !isLeft && session.canReturnToLive
+        input.pendingUndoTitle = isLeft ? nil : session.pendingPlayerUndoTitle
+        input.isLocalFilePlayback = !isLeft && session.model.media?.sourceURL?.isFileURL == true
         input.hasMedia = hasMedia
         input.driveBrowserOnScreen = session.ui.driveBrowserOnScreen(hasMedia: hasMedia)
         input.cinemaOnScreen = session.ui.cinemaOnScreen(hasMedia: hasMedia, cinemaEnabled: preferences.allowsLocal(.cinema))
         input.isCinemaFullBrowse = session.isCinemaFullBrowse
-        input.cinemaDisplayMode = session.cinemaDisplayMode
+        input.cinemaDisplayMode = session.cinemaSelectedMode
         input.sidebarHidden = session.ui.navigation.sidebarHidden
         input.windowFitsSidebar = session.window.map { HomeLayout.frame(windowWidth: $0.frame.width).sidebarVisible } ?? true
         input.keyWindowIsPlayer = Self.mainWindowAcceptsDriveMenu(keyWindow: keyWindow)
@@ -401,6 +409,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
 
     @objc private func runAction(_ sender: NSMenuItem) {
         guard let session, let action = sender.representedObject as? Action else { return }
+        if action.forFilm, session.ui.roomMove == .leaving { return }
         action.run(session)
     }
 
@@ -423,7 +432,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         if menuItem.action == #selector(runAction(_:)), let action = menuItem.representedObject as? Action, action.needsDriveBrowser {
             if let checked = action.checked { menuItem.state = checked(FlayerPreferencesStore.shared.value) ? .on : .off }
             guard let session, Self.mainWindowAcceptsDriveMenu() else { return false }
-            guard session.ui.driveBrowserOnScreen(hasMedia: session.hasMedia) else { return false }
+            guard session.ui.driveBrowserOnScreen(hasMedia: session.filmIsHere) else { return false }
             if action.marksDriveItems {
                 let target = session.driveBrowser.markMenu(in: session.driveBrowser.preferredVisibleEntries())
                 menuItem.title = target.markWatched ? FL("标记为已看") : FL("标记为未看")
@@ -433,7 +442,7 @@ final class FlayerMenuBuilder: NSObject, NSMenuItemValidation {
         }
         if menuItem.action == #selector(runAction(_:)), let action = menuItem.representedObject as? Action, action.needsInspectorStage {
             guard let session else { return false }
-            return Self.inspectorItemEnabled(hasMedia: session.hasMedia, isMiniMode: session.ui.isMiniMode)
+            return Self.inspectorItemEnabled(hasMedia: session.filmIsHere, isMiniMode: session.ui.isMiniMode)
         }
         guard menuItem.action == #selector(runCommand(_:)),
               let session, let raw = menuItem.representedObject as? String else { return true }
@@ -476,6 +485,7 @@ struct FlayerMenuGateInput {
     /// The cinema page is on screen (`FlayerUIState.cinemaOnScreen`).
     var cinemaOnScreen = false
     var isCinemaFullBrowse = false
+    /// The mode on screen (`FlayerSession.cinemaSelectedMode`), which is not always the preference.
     var cinemaDisplayMode: CinemaDisplayMode = .shelves
     var sidebarHidden = false
     /// The window is wide enough for the sidebar (`HomeLayout.frame(windowWidth:).sidebarVisible`).

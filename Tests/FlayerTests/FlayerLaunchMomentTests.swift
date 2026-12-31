@@ -28,18 +28,24 @@ struct FlayerLaunchMomentTests {
     }
 
     @Test func timelineRunsFromCoverToContent() {
+        #expect(FlayerLaunchMoment.totalDuration == 1.3)
         #expect(FlayerLaunchMoment.frame(at: 0) == .start)
         #expect(FlayerLaunchMoment.frame(at: FlayerLaunchMoment.totalDuration) == .end)
         let mid = FlayerLaunchMoment.frame(at: 0.4)
-        #expect(mid.mark > 0.5 && mid.mark < 1 && mid.cover == 1 && mid.wordmark == 0)
+        #expect(mid.draw > 0.5 && mid.draw < 1 && mid.word > 0 && mid.word < 1 && mid.fly == 0 && mid.sharp == 0 && mid.sidebar == 0 && mid.content == 0)
+        let late = FlayerLaunchMoment.frame(at: 0.95)
+        #expect(late.draw == 1 && late.word == 1 && late.fly > 0.5 && late.fly < 1 && late.sidebar > late.content && late.content > 0)
+        #expect(FlayerLaunchMoment.frame(atProgress: 0.5) == FlayerLaunchMoment.frame(at: 0.65))
     }
 
-    /// The mark fades and scales in (0.96 to 1) over the same curve that used to stroke it; the vector fallback draws the same fraction.
+    /// The ribbon is drawn from nothing in the middle of the window, at 3.5 times the size it has in the sidebar, and is whole before it leaves.
     @Test func theMarkSettlesInWithTheSameTimeline() {
-        #expect(FlayerLaunchMoment.Frame.start.mark == 0 && FlayerLaunchMoment.Frame.end.mark == 1)
-        #expect(FlayerMetrics.launchMarkStartScale == 0.96)
-        #expect(FlayerLaunchMoment.drawDuration == FlayerMotion.launchDraw.seconds)
-        let settled = FlayerLaunchMoment.frame(at: FlayerLaunchMoment.drawDuration)
-        #expect(settled.mark == 1 && settled.wordmark < 1)
+        #expect(FlayerLaunchMoment.Frame.start.draw == 0 && FlayerLaunchMoment.Frame.end.draw == 1)
+        #expect(FlayerLaunchMoment.Frame.start.scale() == 3.5 && FlayerLaunchMoment.Frame.end.scale() == 1)
+        #expect(abs(FlayerLaunchMoment.frame(at: 0.28).draw - 0.5) < 1e-9)
+        let drawn = FlayerLaunchMoment.frame(at: 0.55), landed = FlayerLaunchMoment.frame(at: 1.081)
+        #expect(drawn.draw == 1 && drawn.word < 1 && drawn.fly == 0 && drawn.scale() == 3.5)
+        #expect(landed.fly == 1 && landed.scale() == 1 && landed.sidebar < 1)
+        #expect(abs(FlayerLaunchMoment.frame(at: 0.85).scale() - 2.25) < 1e-9, "half of the way, half of the size")
     }
 }

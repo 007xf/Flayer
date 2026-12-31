@@ -3,7 +3,9 @@ import AppKit
 
 // Flayer design tokens.
 //
-// Two colour families, chosen by the view hierarchy rather than by each view:
+// Three colour families, chosen by the view hierarchy rather than by each view:
+//  - `.room`: the main window while nothing plays. Dark in both appearances: white text on the current film
+//    (`RoomTokens.swift`).
 //  - `.onVideo`: everything drawn in the player window while media is loaded. Dark-locked and fixed,
 //    independent of the system appearance (white text over video, white-alpha fills, black scrims).
 //  - `.surface`: the home screen, dialog panels, the settings window, utility windows and the live
@@ -21,6 +23,8 @@ enum FlayerFamily: Equatable, Sendable {
     case surface
     /// Dark-locked chrome over video.
     case onVideo
+    /// The main window while nothing plays: dark-locked, white text on a ground made from the current film.
+    case room
 }
 
 private struct FlayerFamilyKey: EnvironmentKey {
@@ -44,12 +48,12 @@ private struct FlayerFamilyRoot: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.flayerFamily, family)
-            .environment(\.colorScheme, family == .onVideo ? .dark : inherited)
+            .environment(\.colorScheme, family == .surface ? inherited : .dark)
     }
 }
 
 extension View {
-    /// Draws this subtree in a colour family: `.onVideo` locks it dark, `.surface` follows the system.
+    /// Draws this subtree in a colour family: `.onVideo` and `.room` lock it dark, `.surface` follows the system.
     func flayerFamilyRoot(_ family: FlayerFamily) -> some View {
         modifier(FlayerFamilyRoot(family: family))
     }
@@ -87,7 +91,16 @@ struct FlayerToken: ShapeStyle {
     }
 }
 
+/// The accent of a glyph or a dot that says "on", "chosen" or "yours". In the room the accent is not used (the film's own colours are
+/// there), so the mark is the text colour.
+struct FlayerMarkStyle: ShapeStyle {
+    static func color(family: FlayerFamily) -> Color { family == .room ? RoomPalette.color(.text, increasedContrast: false) : FlayerPalette.accent }
+    func resolve(in environment: EnvironmentValues) -> Color { Self.color(family: environment.flayerFamily) }
+}
+
 enum FlayerPalette {
+    static let mark = FlayerMarkStyle()
+
     // MARK: Surface family: system semantic colours
 
     /// Home screen, dialogs, settings and utility windows. Every value is a dynamic system colour, so light/dark
@@ -136,6 +149,8 @@ enum FlayerPalette {
         static let hairlineStrong = Color(nsColor: nsLabel(alpha: 0.2))
         /// The ring of a brand dot whose colour is close to its ground: white 24 % in dark, black 12 % in light.
         static let brandDotRing = Color(nsColor: dynamicLabel(lightAlpha: 0.12, darkAlpha: 0.24))
+        /// The dark letter on a platform's brand dot: pure black, the only one that reaches 4.5:1 on every dot that takes it.
+        static let brandDotInk = Color.black
         static let fillSubtle = Color(nsColor: nsLabel(alpha: 0.05))
         static let fillHover = Color(nsColor: nsLabel(alpha: 0.09))
         static let fillPressed = Color(nsColor: nsLabel(alpha: 0.14))
@@ -194,7 +209,8 @@ enum FlayerPalette {
         static let trackBuffered = Color.white.opacity(0.45)
         static let played = Color.white
         /// Track of a progress bar drawn on a poster image (any picture, so it is fixed).
-        static let posterProgressTrack = Color.black.opacity(0.35)
+        static let posterProgressTrack = Color.black.opacity(0.55)
+        static let posterProgressGradientOpacity = 0.60
 
         /// Opacity of the black underlay behind HUD glass. It has to carry white secondary text over a pure
         /// white frame (the contrast test composites the text over exactly this fill), so it is stronger than
@@ -293,6 +309,7 @@ enum FlayerPalette {
             case .selectedFill: return Surface.selectedFill
             case .controlHover: return Surface.controlHover
             }
+        case .room: return RoomPalette.color(role, increasedContrast: increasedContrast)
         case .onVideo:
             switch role {
             case .text: return OnVideo.text
@@ -557,13 +574,15 @@ struct FlayerFontSpec: Equatable {
     var textStyle: Font.TextStyle? = nil
     /// Letter spacing in em (0.08 is 8 % of the point size); 0 leaves the font's own spacing.
     var tracking: CGFloat = 0
+    /// Points added after the rounding, too few to be seen, which make it another font to the system (`FlayerFieldRemake`).
+    var nudge: CGFloat = 0
 
     func font(scale: CGFloat) -> Font {
         let font: Font
         if let textStyle, FlayerTextStyle.clamp(scale) == 1 {
             font = Self.systemFont(textStyle)
         } else {
-            font = .system(size: FlayerTextStyle.scaledSize(size, scale: scale), weight: weight, design: design)
+            font = .system(size: FlayerTextStyle.scaledSize(size, scale: scale) + nudge, weight: weight, design: design)
         }
         return monospacedDigits ? font.monospacedDigit() : font
     }
@@ -591,11 +610,17 @@ enum FlayerTextStyle: CaseIterable {
     // The surface styles of the design language (home screen, cards, sidebar rows, section heads). Added next to the ramp,
     // which is unchanged; each one scales with 界面文字大小 like the rest.
     case heroTitle, emptyTitle, sectionTitle, rowLabel, cardTitle, cardCaption, eyebrow, surfaceBody, groupLabel
+    // The room: the main window while nothing plays, and the text over a film. The film's title takes its size from `RoomLayout`.
+    case roomTitle, roomTitleLarge, roomPage, roomDialogTitle, roomWord, roomFolder, roomShelf, roomCategory, roomLine, roomButton,
+         roomMeta, roomBody, roomCaption, roomNote
 
     /// The styles of the original ramp (their sizes and weights are pinned by a test and do not move).
     static let ramp: [FlayerTextStyle] = [.display, .title, .headline, .body, .callout, .caption, .micro, .time, .timeLarge, .mono]
     /// The surface styles added by the design language.
     static let surface: [FlayerTextStyle] = [.heroTitle, .emptyTitle, .sectionTitle, .rowLabel, .cardTitle, .cardCaption, .eyebrow, .surfaceBody, .groupLabel]
+    /// The styles of the room.
+    static let room: [FlayerTextStyle] = [.roomTitle, .roomTitleLarge, .roomPage, .roomDialogTitle, .roomWord, .roomFolder, .roomShelf, .roomCategory, .roomLine,
+                                          .roomButton, .roomMeta, .roomBody, .roomCaption, .roomNote]
 
     var baseSize: CGFloat {
         switch self {
@@ -609,6 +634,19 @@ enum FlayerTextStyle: CaseIterable {
         case .callout, .time, .cardCaption, .groupLabel: return 12
         case .caption, .mono, .eyebrow: return 11
         case .micro: return 10
+        case .roomTitle: return 42
+        case .roomTitleLarge: return 46
+        case .roomPage: return 30
+        case .roomDialogTitle: return 26
+        case .roomWord: return 22
+        case .roomFolder: return 20
+        case .roomShelf: return 19
+        case .roomCategory: return 17
+        case .roomLine: return 16
+        case .roomButton: return 15
+        case .roomMeta, .roomBody: return 14
+        case .roomCaption: return 13
+        case .roomNote: return 12.5
         }
     }
 
@@ -618,6 +656,10 @@ enum FlayerTextStyle: CaseIterable {
         case .title, .headline, .micro, .timeLarge, .cardTitle, .groupLabel: return .semibold
         case .body, .callout, .mono, .rowLabel, .cardCaption, .surfaceBody: return .regular
         case .caption, .time, .eyebrow: return .medium
+        case .roomTitle, .roomTitleLarge, .roomPage, .roomDialogTitle, .roomWord, .roomShelf: return .bold
+        case .roomFolder, .roomCategory, .roomLine, .roomButton: return .semibold
+        case .roomMeta, .roomCaption: return .medium
+        case .roomBody, .roomNote: return .regular
         }
     }
 
@@ -634,12 +676,20 @@ enum FlayerTextStyle: CaseIterable {
         case .display, .time, .timeLarge: return .rounded
         case .mono: return .monospaced
         case .title, .headline, .body, .callout, .caption, .micro,
-             .heroTitle, .emptyTitle, .sectionTitle, .rowLabel, .cardTitle, .cardCaption, .eyebrow, .surfaceBody, .groupLabel: return nil
+             .heroTitle, .emptyTitle, .sectionTitle, .rowLabel, .cardTitle, .cardCaption, .eyebrow, .surfaceBody, .groupLabel,
+             .roomTitle, .roomTitleLarge, .roomPage, .roomDialogTitle, .roomWord, .roomFolder, .roomShelf, .roomCategory, .roomLine, .roomButton,
+             .roomMeta, .roomBody, .roomCaption, .roomNote: return nil
         }
     }
 
-    /// Letter spacing in em: only the eyebrow is tracked out (0.08 em).
-    var tracking: CGFloat { self == .eyebrow ? 0.08 : 0 }
+    /// Letter spacing in em: the eyebrow is tracked out (0.08 em), a film's title drawn a little closer (0.4 pt at 42).
+    var tracking: CGFloat {
+        switch self {
+        case .eyebrow: return 0.08
+        case .roomTitle, .roomTitleLarge: return -0.0095
+        default: return 0
+        }
+    }
 
     /// Timecodes never jitter: tabular digits.
     var monospacedDigits: Bool { self == .time || self == .timeLarge }
@@ -699,6 +749,11 @@ private struct FlayerFontModifier: ViewModifier {
     }
 }
 
+extension FlayerTextStyle {
+    /// What unstyled text and the standard controls take over, so that they follow too; the standard size leaves the system default alone.
+    static func inherited(scale: CGFloat) -> Font? { scale == 1 ? nil : body.font(scale: scale) }
+}
+
 /// Reads 界面文字大小 (live: the store is observable) and publishes it to the hierarchy.
 private struct FlayerTextScaleRoot: ViewModifier {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -707,8 +762,7 @@ private struct FlayerTextScaleRoot: ViewModifier {
         let scale = FlayerTextSize.effectiveScale(FlayerPreferencesStore.shared.value.interfaceTextSize, dynamicType: dynamicTypeSize)
         content
             .environment(\.flayerTextScale, scale)
-            // Unstyled text and standard controls follow too; the standard size leaves the system default alone.
-            .font(scale == 1 ? nil : FlayerTextStyle.body.font(scale: scale))
+            .font(FlayerTextStyle.inherited(scale: scale))
     }
 }
 
@@ -732,6 +786,16 @@ extension View {
         modifier(FlayerFontModifier(spec: style.spec(emphasized: emphasized)))
     }
 
+    /// A style at the size the window's layout asks for (a film's title); nil keeps the style's own size.
+    func flayerFont(_ style: FlayerTextStyle, at size: CGFloat?) -> some View {
+        var spec = style.spec
+        if let size { spec.size = size }
+        return modifier(FlayerFontModifier(spec: spec))
+    }
+
+    /// A recipe a component worked out for itself.
+    func flayerFont(_ spec: FlayerFontSpec) -> some View { modifier(FlayerFontModifier(spec: spec)) }
+
     /// A one-off size (a glyph beside text, a page title) that follows 界面文字大小.
     func flayerFont(size: CGFloat, weight: Font.Weight? = nil, design: Font.Design? = nil, monospacedDigits: Bool = false) -> some View {
         modifier(FlayerFontModifier(spec: FlayerFontSpec(size: size, weight: weight, design: design, monospacedDigits: monospacedDigits)))
@@ -742,7 +806,7 @@ extension View {
         modifier(FlayerFontModifier(spec: FlayerFontSpec(size: size, textStyle: textStyle)))
     }
 
-    /// Applied once at every Flayer hosting root (not the settings window, which keeps system sizes).
+    /// Applied once at every Flayer hosting root.
     func flayerTextScaleRoot() -> some View {
         modifier(FlayerTextScaleRoot())
     }
@@ -771,13 +835,27 @@ enum FlayerMotion {
     static let emphasized = Curve(animation: .spring(duration: 0.35, bounce: 0), seconds: 0.35)
     /// Chrome showing and hiding on pointer activity.
     static let chrome = Curve(animation: .easeInOut(duration: 0.22), seconds: 0.22)
-    /// The launch mark coming in (and, for the vector fallback, being stroked on).
-    static let launchDraw = Curve(animation: .timingCurve(0.3, 0.7, 0.2, 1, duration: 0.8), seconds: 0.8)
-    /// The launch mark settling before the home content fades in.
-    static let launchSettle = Curve(animation: .easeOut(duration: 0.35), seconds: 0.35)
+
+    /// A page of the room coming up out of the ground, after the old one has sunk back into it (`pageOut`).
+    static let page = Curve(animation: .smooth(duration: 0.32).delay(0.18), seconds: 0.50)
+    static let pageOut = Curve(animation: .easeOut(duration: 0.18), seconds: 0.18)
+    /// The ground changing to another film (the stage draws it frame by frame; this is its length), and going in or out of focus.
+    static let ground = Curve(animation: .smooth(duration: 0.80), seconds: 0.80)
+    static let groundFocus = Curve(animation: .smooth(duration: 0.50), seconds: 0.50)
+    /// The band of light gliding to another row.
+    static let beam = Curve(animation: .spring(duration: 0.26, bounce: 0), seconds: 0.26)
+    /// A still becoming the current one.
+    static let picture = Curve(animation: .easeOut(duration: 0.35), seconds: 0.35)
+    /// The words about a film: the old ones go first, the new ones follow.
+    static let wordsOut = Curve(animation: .easeOut(duration: 0.34), seconds: 0.34)
+    static let wordsIn = Curve(animation: .easeOut(duration: 0.40).delay(0.30), seconds: 0.70)
+    /// A toast coming and going.
+    static let toast = Curve(animation: .easeInOut(duration: 0.20), seconds: 0.20)
+    /// How long the pointer rests on a row before the ground follows it.
+    static let groundDwell: TimeInterval = 0.32
 
     /// Seconds of pointer inactivity before chrome and cursor hide during playback.
-    static let chromeIdleDelay: TimeInterval = 2.4
+    static let chromeIdleDelay: TimeInterval = 2.6
     static let osdDuration: TimeInterval = 1.6
     /// Length of the crossfade that replaces every animation under Reduce Motion.
     static let reducedDuration: TimeInterval = 0.1
@@ -811,6 +889,12 @@ enum FlayerMotion {
     /// Insertion/removal styles. Every one fades; `move` and `scale` add motion that Reduce Motion drops.
     enum TransitionKind: Equatable {
         case fade
+        /// A page of the room: comes up 10 pt out of the ground, sinks back into it where it stands.
+        case page
+        /// The words about a film: the old ones fade before the new ones come.
+        case words
+        /// Slides in over this many points and fades (the drawer).
+        case slide(CGFloat)
         /// Slides in from an edge.
         case move(Edge)
         /// Grows from `scale` around `anchor`.
@@ -824,6 +908,10 @@ enum FlayerMotion {
     static func transition(_ kind: TransitionKind, reduceMotion: Bool) -> AnyTransition {
         switch resolvedKind(kind, reduceMotion: reduceMotion) {
         case .fade: return .opacity
+        case .page:
+            return .asymmetric(insertion: .opacity.combined(with: .offset(y: 10)).animation(page.animation), removal: .opacity.animation(pageOut.animation))
+        case .words: return .asymmetric(insertion: .opacity.animation(wordsIn.animation), removal: .opacity.animation(wordsOut.animation))
+        case .slide(let distance): return .opacity.combined(with: .offset(x: distance))
         case .move(let edge): return .opacity.combined(with: .move(edge: edge))
         case .scale(let scale, let anchor): return .opacity.combined(with: .scale(scale: scale, anchor: anchor))
         }
@@ -831,8 +919,6 @@ enum FlayerMotion {
 }
 
 enum FlayerMetrics {
-    static let transportMaxWidth: CGFloat = 920
-    static let transportHeight: CGFloat = 96
     static let topBarHeight: CGFloat = 52
     static let inspectorWidth: CGFloat = 348
     static let iconButton: CGFloat = 32
@@ -855,8 +941,8 @@ enum FlayerMetrics {
     static let fieldHeight: CGFloat = 34
     static let compactFieldHeight: CGFloat = 30
     static let formLabelColumn: CGFloat = 92
-    static let scrubberHeight: CGFloat = 4
-    static let scrubberHoverHeight: CGFloat = 8
+    static let scrubberHeight: CGFloat = 3
+    static let scrubberHoverHeight: CGFloat = 6
     static let minimumWindow = NSSize(width: 640, height: 400)
     static let minimumMiniWindow = NSSize(width: 320, height: 140)
 

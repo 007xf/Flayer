@@ -9,16 +9,18 @@ private func keyEvent(_ code: UInt16, flags: NSEvent.ModifierFlags = [], repeati
                                   context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: repeating, keyCode: code))
 }
 
-/// The chrome hosting view of a player window: SwiftUI controls leave it first responder, so a test that stands for the owner's real
-/// case makes it first responder before it sets the tracker or the flag.
+/// The player's hosting view of a player window, not that of the pages.
+@MainActor private func playerHost(_ window: NSWindow) throws -> FlayerChromeHostingView {
+    let layers = try #require(window.contentView as? FlayerCanvasView).layers
+    let host = try #require(layers.film.last as? FlayerChromeHostingView)
+    #expect(host !== layers.pages)
+    return host
+}
+
+/// SwiftUI controls leave their hosting view first responder, so a test that stands for the owner's real case makes the player's first
+/// responder before it sets the tracker or the flag.
 @MainActor private func makeChromeFirstResponder(_ window: NSWindow) throws {
-    func find(_ view: NSView?) -> NSView? {
-        guard let view else { return nil }
-        if view is FlayerChromeHostingView { return view }
-        for sub in view.subviews { if let found = find(sub) { return found } }
-        return nil
-    }
-    let host = try #require(find(window.contentView))
+    let host = try playerHost(window)
     #expect(window.makeFirstResponder(host))
     #expect(window.firstResponder === host)
 }
@@ -220,7 +222,7 @@ private func keyEvent(_ code: UInt16, flags: NSEvent.ModifierFlags = [], repeati
             startMedia(controller)
             controller.applyKeyOwnership()   // the file started
             #expect(!ui.keyboardFocus.isActive, "\(kind): the tracker is cleared (keyboard: \(byKeyboard))")
-            #expect(window.firstResponder is FlayerChromeHostingView, "\(kind): the chrome view has the keys again")
+            #expect(try window.firstResponder === playerHost(window), "\(kind): the chrome view has the keys again")
             let context = controller.keyContext(in: window, fullKeyboardAccess: true)
             for code: UInt16 in [49, 36, 123, 124, 125, 126] {
                 #expect(FlayerKeyRouting.route(keyCode: code, flags: [], context) == .player, "\(kind): key \(code) goes to the player (keyboard: \(byKeyboard))")
@@ -249,7 +251,7 @@ private func keyEvent(_ code: UInt16, flags: NSEvent.ModifierFlags = [], repeati
         // Closing the overlay then gives the keys back.
         controller.session.ui.overlay = .none
         controller.applyKeyOwnership()
-        #expect(window.firstResponder is FlayerChromeHostingView)
+        #expect(try window.firstResponder === playerHost(window))
         #expect(!FlayerKeyOwnership.returnsKeysToPlayerAtPlaybackStart(overlayOpen: true))
         #expect(FlayerKeyOwnership.returnsKeysToPlayerAtPlaybackStart(overlayOpen: false))
         await c.shutdown(); c.library.close()
@@ -356,7 +358,7 @@ private func keyEvent(_ code: UInt16, flags: NSEvent.ModifierFlags = [], repeati
         #expect(!ui.keyboardFocus.isActive && !ui.keyboardFocus.focusMovedByKeyboard, "only the first-responder clause applies")
         startMedia(controller)
         controller.applyKeyOwnership()
-        #expect(window.firstResponder is FlayerChromeHostingView)
+        #expect(try window.firstResponder === playerHost(window))
         await c.shutdown(); c.library.close()
     }
 
@@ -406,7 +408,7 @@ private func keyEvent(_ code: UInt16, flags: NSEvent.ModifierFlags = [], repeati
         controller.applyKeyOwnership()
         controller.noteFocusMove(try keyEvent(48, windowNumber: window.windowNumber))   // Tab inside the overlay; the control is gone
         #expect(ui.keyboardFocus.focusMovedByKeyboard && !ui.keyboardFocus.isActive, "no owner, only the flag")
-        #expect(window.firstResponder is FlayerChromeHostingView)
+        #expect(try window.firstResponder === playerHost(window))
         ui.overlay = .none
         controller.applyKeyOwnership()
         #expect(!ui.keyboardFocus.focusMovedByKeyboard, "the flag clause returned the keys and cleared it")
@@ -948,73 +950,8 @@ struct FlayerHoldSeekMachineRecoveryTests {
 
 @Suite("Flayer detail back bar geometry")
 struct HomeBackBarGeometryTests {
-    private let pillMin: CGFloat = 80
-
-    @Test func thePillAndTheSearchFieldNeverMeetAtAnyWidth() {
-        assertNeverMeet(pillMin: pillMin)
-    }
-
-    @Test func thePillAndTheSearchFieldNeverMeetAtAnyWidthWithTheRealMinimum() {
-        for scale in [CGFloat(1), 1.25] { assertNeverMeet(pillMin: HomeBackBarGeometry.pillMin(textScale: scale)) }
-    }
-
-    private func assertNeverMeet(pillMin: CGFloat) {
-        for width in stride(from: CGFloat(120), through: 1600, by: 1) {
-            let bar = HomeBackBarGeometry.wide(rowWidth: width, pillMin: pillMin, sticky: false)
-            let cap = bar.pillCap ?? width
-            if bar.showsSearch {
-                let search = bar.searchWidth ?? FlayerMetrics.homeSearchWidth
-                #expect(search >= FlayerMetrics.homeCompactSearchMin && search <= FlayerMetrics.homeSearchWidth, "width \(width)")
-                let searchLeft = (width - search) / 2
-                #expect(cap + HomeBackBarGeometry.gap <= searchLeft + 0.001, "width \(width): pill to \(cap), field from \(searchLeft)")
-                #expect(cap >= pillMin)
-            } else {
-                #expect(cap <= width - HomeBackBarGeometry.gap - FlayerMetrics.homeCompactButton + 0.001 || cap == pillMin, "width \(width): the icon button keeps its place")
-            }
-        }
-    }
-
-    @Test func thePillShrinksBeforeTheSearchFieldAndRoomKeepsTheFieldAtFullWidth() {
-        let roomy = HomeBackBarGeometry.wide(rowWidth: 1000, pillMin: pillMin, sticky: false)
-        #expect(roomy.searchWidth == FlayerMetrics.homeSearchWidth && (roomy.pillCap ?? 0) > pillMin)
-        // As the row narrows the cap falls to pillMin while the field still has its 420 pt…
-        let tight = HomeBackBarGeometry.wide(rowWidth: FlayerMetrics.homeSearchWidth + 2 * (pillMin + HomeBackBarGeometry.gap), pillMin: pillMin, sticky: false)
-        #expect(tight.searchWidth == FlayerMetrics.homeSearchWidth && tight.pillCap == pillMin)
-        // …and only then does the field shrink, centred, down to its least width, then give way to the icon.
-        let narrower = HomeBackBarGeometry.wide(rowWidth: 300, pillMin: pillMin, sticky: false)
-        #expect(narrower.pillCap == pillMin && (narrower.searchWidth ?? 0) < FlayerMetrics.homeSearchWidth && narrower.showsSearch)
-        #expect(!HomeBackBarGeometry.wide(rowWidth: 250, pillMin: pillMin, sticky: false).showsSearch)
-    }
-
-    @Test func aShortNameIsNotCutAtTheNarrowestWideRow() {
-        // 最近播放 in a compact pill is about 100 pt; the wide row exists from a content width of 760 pt less the margins.
-        let bar = HomeBackBarGeometry.wide(rowWidth: 696, pillMin: pillMin, sticky: false)
-        #expect((bar.pillCap ?? 0) >= 120)
-    }
-
-    @Test func theTitleShownAfterThePillLeavesItsShareToTheTitle() {
-        let bar = HomeBackBarGeometry.wide(rowWidth: 700, pillMin: pillMin, sticky: true)
-        #expect(bar.pillCap == 280 && !bar.showsSearch)
-        #expect(HomeBackBarGeometry.wide(rowWidth: 0, pillMin: pillMin, sticky: false).pillCap == nil, "before the first layout pass there is no cap")
-        #expect(HomeBackBarGeometry.compactCap(rowWidth: 0, pillMin: pillMin) == nil)
-        #expect((HomeBackBarGeometry.compactCap(rowWidth: 500, pillMin: pillMin) ?? 0) >= pillMin)
-    }
-
-    @MainActor @Test func theRealMinimumIsTheWidthOfARealPillHoldingFourGlyphsAndTheEllipsis() {
-        // A pill with the sample label (what middle truncation leaves of a long name: four glyphs, the ellipsis) is as wide as pillMin,
-        // so a regular-weight measurement or a missing ellipsis would no longer match.
-        let sample = "雾港的回…"  // l10n-ignore: a measuring sample
-        let pill = FlayerPillButton(title: sample, symbol: "chevron.left", style: .secondary, size: .compact, truncationMode: .middle, action: {})
-        let width = NSHostingView(rootView: pill).fittingSize.width
-        let min = HomeBackBarGeometry.pillMin(textScale: 1)
-        #expect(min >= width && min - width <= 3, "pillMin \(min) holds the real pill (\(width)) with at most a point or two to spare")
-        let regular = ceil(FlayerMetrics.chipPadding * 2 + FlayerMetrics.capsuleGlyph + FlayerMetrics.capsuleGap
-                           + FlayerFit.textWidth(sample, font: FlayerFit.nsFont(.cardCaption)))
-        let withoutEllipsis = ceil(FlayerMetrics.chipPadding * 2 + FlayerMetrics.capsuleGlyph + FlayerMetrics.capsuleGap
-                                   + FlayerFit.textWidth("雾港的回", font: FlayerFit.nsFont(.cardCaption, emphasized: true)))
-        #expect(min >= regular, "measured with the emphasised weight, never narrower than the regular one")
-        #expect(min - withoutEllipsis >= 4, "the ellipsis is part of the minimum")
-        #expect(HomeBackBarGeometry.pillMin(textScale: 1.25) > min)
+    @Test func theBackPillOfTheDrivePanelLeavesMostOfTheBarToTheTitle() {
+        #expect(HomeBackBarGeometry.stickyShare == 0.4)
     }
 
     @MainActor @Test func aWidthCapLimitsWithoutWideningOrCentring() {
@@ -1036,20 +973,15 @@ struct HomeBackBarGeometryTests {
 
 @Suite("Flayer strip poster clicks")
 @MainActor struct HomeStripPosterWiringTests {
-    private func resolver(_ log: Log) -> HomePosterClickResolver {
-        HomePosterClickResolver(openDetail: { log.events.append("open:\($0)") }, play: { log.events.append("play") })
-    }
-    private final class Log { var events: [String] = [] }
-
-    @Test func clickReturnAndCommandReturnFollowTheWallTileRule() {
-        let log = Log()
-        let r = resolver(log)
-        r.press(clickCount: 1)
-        HomeStripPoster.pressReturn(command: false, on: r)
-        HomeStripPoster.pressReturn(command: true, on: r)
-        r.press(clickCount: 2)
-        r.press(clickCount: 0)
-        #expect(log.events == ["open:true", "open:false", "play", "play", "open:false"],
-                "a click opens and arms the double-click, Return opens, ⌘Return plays, a second click plays, a key or VoiceOver press opens without arming")
+    @Test func theKeysOfAStillFollowItsRule() {
+        var events: [HomePosterRule.Outcome] = []
+        let resolver = HomeStillClickResolver { events.append($0) }
+        for current in [false, true] {
+            resolver.key(.returnKey, isCurrent: current)
+            resolver.key(.commandReturn, isCurrent: current)
+            resolver.key(.spaceKey, isCurrent: current)
+        }
+        #expect(events == [.choose, .play, .openDetail, .play, .play, .openDetail],
+                "Return chooses another film and plays the current one, ⌘Return plays, Space opens the page")
     }
 }

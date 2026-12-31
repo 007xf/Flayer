@@ -93,8 +93,9 @@ struct PlaybackInfoHUD: View {
     /// The label column (G1, P7): as wide as the widest label in the language in use, at most half of the widest card's text
     /// width, never cutting a word; the Simplified Chinese layout keeps its 32 pt minimum. The values wrap in the rest.
     private var labelColumn: CGFloat {
-        InspectorFit.labelColumn(labels: labels, style: .caption, scale: textScale,
-                                 containerWidth: Self.maximumWidth - FlayerSpace.md * 2, minimum: FlayerSpace.xxl)
+        // Two points of slack keep a label from wrapping on a rounding difference.
+        max(FlayerSpace.xxl, ceil(FlayerFit.labelColumnWidth(labels: labels, font: FlayerFit.nsFont(.caption, scale: textScale),
+                                                             cap: (Self.maximumWidth - FlayerSpace.md * 2) / 2)) + 2)
     }
 
     /// The card keeps its width of 340 pt (the Simplified Chinese layout) as long as the values keep their 276 pt next to the
@@ -348,7 +349,8 @@ struct PlaybackInfoHUD: View {
             CardRow(label: FL("同步"), values: [stats?.avSyncSeconds.map { FlayerL10n.decimal(FL("音画差 %+.3f s"), $0) }, AudioEffectPolicy.hudAudioDelay(user: model.audioDelay, deviceOffset: hasMedia ? (effects?.hudDeviceDelaySeconds ?? 0) : 0),
                        model.subtitleDelay != 0 ? FlayerL10n.decimal(FL("字幕延迟 %+.2f s"), model.subtitleDelay) : nil]),
             CardRow(label: FL("缓存"), values: [stats?.cacheSeconds.map { FlayerL10n.decimal(FL("%.1f 秒"), $0) },
-                       stats?.downloadBytesPerSecond.flatMap { $0 > 0 ? FlayerFileFacts.speed(Double($0)) : nil }]),
+                       // While the film is paused nobody waits for data and the meter rests: the engine says how fast its buffer fills.
+                       (model.phase == .paused ? stats?.downloadBytesPerSecond : session.bufferStatus.readBytesPerSecond).flatMap { $0 >= 1 ? FlayerFileFacts.speed($0) : nil }]),
             // The playback position, not a place: its own context (E2).
             CardRow(label: FL("位置", context: "playback"), values: [FlayerFormat.time(model.position) + " / " + (model.duration.map(FlayerFormat.time) ?? "--:--"),
                        abs(model.rate - 1) > 0.001 ? FlayerFormat.rate(model.rate) : nil]),
@@ -363,7 +365,8 @@ struct PlaybackInfoHUD: View {
         let column = layoutMemo.labelColumn(language: language, scale: textScale) { labelColumn }
         let width = Self.cardWidth(labelColumn: column, widestPiece: ceil(widestPiece) + 2)
         VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-            Text(FL("播放信息")).flayerFont(.micro).tracking(0.6).foregroundStyle(FlayerPalette.textSecondary)
+            Text(FL("播放信息")).flayerFont(.groupLabel).tracking(0.6).foregroundStyle(FlayerPalette.textSecondary)
+                .flayerLayoutProbe("player.hud.heading")
             ForEach(Array(rows.enumerated()), id: \.offset) { _, entry in
                 row(entry, column: column, valueWidth: width - FlayerSpace.md * 2 - column - FlayerSpace.sm, font: font, language: language)
             }
@@ -381,8 +384,7 @@ struct PlaybackInfoHUD: View {
             let pieces = Self.pieces(of: entry.widthValues ?? entry.values)
             if !pieces.isEmpty {
                 HStack(alignment: .top, spacing: FlayerSpace.sm) {
-                    Text(entry.label).flayerFont(.caption).foregroundStyle(FlayerPalette.textTertiary)
-                        .frame(width: column, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    rowLabel(entry.label, column: column)
                     // Simplified Chinese keeps its piece flow unchanged (G8, I-S5).
                     FlayerFlowLayout(spacing: pieceGap, lineSpacing: 0) {
                         ForEach(Array(pieces.enumerated()), id: \.offset) { _, piece in
@@ -396,8 +398,7 @@ struct PlaybackInfoHUD: View {
             let lines = layoutMemo.resolvedLines(for: entry.values, font: font, available: valueWidth, scale: textScale, language: language)
             if !lines.isEmpty {
                 HStack(alignment: .top, spacing: FlayerSpace.sm) {
-                    Text(entry.label).flayerFont(.caption).foregroundStyle(FlayerPalette.textTertiary)
-                        .frame(width: column, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    rowLabel(entry.label, column: column)
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                             if line.fitsSingleLine {
@@ -422,6 +423,12 @@ struct PlaybackInfoHUD: View {
                 }
             }
         }
+    }
+
+    func rowLabel(_ text: String, column: CGFloat) -> some View {
+        Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary)
+            .frame(width: column, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+            .flayerLayoutProbe("player.hud.label." + text)
     }
 
     private func size(_ media: FlayerMediaInfo?) -> String? {
@@ -466,121 +473,106 @@ struct BriefInfoView: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: FlayerSpace.sm) {
-                Text(FlayerFileFacts.clock(context.date))
-                if session.model.live == nil {
-                    Text(FlayerFormat.time(session.model.position) + " / " + (session.model.duration.map(FlayerFormat.time) ?? "--:--"))
-                } else {
-                    Text(FL("直播"))
-                }
-            }
-            .flayerFont(.time)
-            .foregroundStyle(FlayerPalette.textPrimary)
-            .padding(.horizontal, FlayerSpace.md)
-            .padding(.vertical, FlayerSpace.xs)
-            .flayerGlass(.chrome, in: Capsule())
-            .flayerShadow(.hud)
+            content(at: context.date)
         }
         .allowsHitTesting(false)
+    }
+
+    func content(at date: Date) -> some View {
+        HStack(spacing: FlayerSpace.sm) {
+            Group { Text(FlayerFileFacts.clock(date)) }
+                .foregroundStyle(FlayerPalette.textSecondary)
+            Rectangle().fill(FlayerPalette.hairlineStrong)
+                .frame(width: 0.5, height: 10)
+                .accessibilityHidden(true)
+            if session.model.live == nil {
+                Text(FlayerFormat.time(session.model.position) + " / " + (session.model.duration.map(FlayerFormat.time) ?? "--:--"))
+            } else {
+                Text(FL("直播"))
+            }
+        }
+        .flayerFont(.time)
+        .foregroundStyle(FlayerPalette.textPrimary)
+        .padding(.horizontal, FlayerSpace.md)
+        .padding(.vertical, FlayerSpace.xs)
+        .flayerGlass(.chrome, in: Capsule())
+        .flayerShadow(.hud)
     }
 }
 
 // MARK: - Translation progress
 
-struct TranslationPill: View {
-    let session: FlayerSession
-    @Environment(\.flayerReduceMotion) private var reduceMotion
-
-    var body: some View {
+@MainActor
+enum TranslationPill {
+    /// The job the note beside the title is about: one at work, else the last one if it failed.
+    static func shownJob(in session: FlayerSession) -> FlayerTranslationJob? {
         let jobs = session.model.translationJobs
-        if let job = jobs.last(where: { $0.state == .running || $0.state == .preparing }) {
-            let fraction = job.totalSegments > 0 ? Double(job.completedSegments) / Double(job.totalSegments) : 0
-            Button { session.ui.overlay = .translate } label: {
-                HStack(spacing: FlayerSpace.gap) {
-                    ZStack {
-                        Circle().stroke(FlayerPalette.trackBackground, lineWidth: FlayerMetrics.translationRingLine)
-                        Circle().trim(from: 0, to: max(fraction, 0.03))
-                            .stroke(FlayerPalette.played, style: StrokeStyle(lineWidth: FlayerMetrics.translationRingLine, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    .frame(width: FlayerMetrics.translationRingDiameter, height: FlayerMetrics.translationRingDiameter)
-                    Text(job.state == .preparing ? FL("准备翻译…") : FL("翻译中 \(Int(fraction * 100))%"))
-                        .flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
-                        .monospacedDigit()
-                }
-                .padding(.horizontal, FlayerSpace.control)
-                .padding(.vertical, FlayerSpace.xs)
-                .frame(minHeight: FlayerMetrics.topBarPillHeight)
-                .flayerGlass(.chrome, in: Capsule())
-                .flayerShadow(.hud)
-            }
-            .buttonStyle(FlayerPressStyle(focusShape: .capsule)).focusEffectDisabled()
-            .help("\(job.sourceName) → \(job.targetLanguage)")
-            .transition(FlayerMotion.transition(.scale(0.9), reduceMotion: reduceMotion))
-        } else if let job = jobs.last, case .failed(let error) = job.state {
-            Button { session.ui.overlay = .translate } label: {
-                Label(FL("翻译失败"), systemImage: "exclamationmark.triangle.fill")
-                    .flayerFont(.caption).foregroundStyle(FlayerPalette.warning)
-                    .padding(.horizontal, FlayerSpace.control).padding(.vertical, FlayerSpace.xs).frame(minHeight: FlayerMetrics.topBarPillHeight)
-                    .flayerGlass(.chrome, in: Capsule())
-                    .flayerShadow(.hud)
-            }
-            .buttonStyle(FlayerPressStyle(focusShape: .capsule)).focusEffectDisabled()
-            .help(error.message)
-        }
+        if let job = jobs.last(where: { $0.state == .running || $0.state == .preparing }) { return job }
+        guard let last = jobs.last, case .failed = last.state else { return nil }
+        return last
     }
 }
 
 // MARK: - Mini mode
 
-/// Compact controls for the floating mini player.
+/// The mini window is only the picture. Under the pointer: back, play and forward in the middle, a line at the lower edge, and in the
+/// corners close and the way back to the full window.
 struct MiniChromeView: View {
     let session: FlayerSession
+    @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
         let model = session.model
-        VStack(spacing: 0) {
-            HStack {
-                Text(model.live?.roomTitle ?? model.media?.title ?? "")
-                    .flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1)
-                    .padding(.horizontal, FlayerSpace.control).padding(.vertical, FlayerSpace.xs)
-                    .flayerGlass(.chrome, in: Capsule())
-                    .flayerShadow(.hud)
-                Spacer()
-                FlayerIconButton(symbol: "arrow.up.left.and.arrow.down.right", label: FL("退出迷你模式"), size: FlayerMetrics.miniCornerButton, symbolSize: FlayerGlyph.xs) {
-                    session.onWindowCommand?(.toggleMini)
-                }
-                .flayerGlass(.chrome, in: Circle())
-                .flayerShadow(.hud)
+        let hasLine = model.live == nil || model.duration != nil
+        ZStack {
+            shade
+            HStack(spacing: RoomMetrics.miniSignGap) {
+                PlayerSign(symbol: "gobackward.10", label: FL("后退 10 秒"), glyph: RoomMetrics.miniSeekGlyph, size: RoomMetrics.miniCorner,
+                           isEnabled: model.capabilities.canSeek) { session.seekRelative(-10) }
+                    .flayerLayoutProbe("player.mini.seekBack")
+                PlayerSign(symbol: session.isPlaying ? "pause.fill" : "play.fill", label: session.isPlaying ? FL("暂停") : FL("播放"),
+                           glyph: RoomMetrics.miniPlayGlyph, size: RoomMetrics.miniCorner) { session.togglePlay() }
+                    .flayerLayoutProbe("player.mini.play")
+                PlayerSign(symbol: "goforward.10", label: FL("前进 10 秒"), glyph: RoomMetrics.miniSeekGlyph, size: RoomMetrics.miniCorner,
+                           isEnabled: model.capabilities.canSeek) { session.seekRelative(10) }
+                    .flayerLayoutProbe("player.mini.seekForward")
             }
-            // The window keeps its close / minimise / zoom buttons in mini mode; start the title after them.
-            .padding(.leading, FlayerMetrics.miniTrafficLightClearance).padding(.trailing, FlayerSpace.xs).padding(.top, FlayerSpace.xs)
-            Spacer()
-            HStack(spacing: FlayerSpace.xxs) {
-                FlayerIconButton(symbol: "gobackward.10", label: FL("后退 10 秒"), size: FlayerMetrics.miniButton, symbolSize: FlayerGlyph.sm, isEnabled: model.capabilities.canSeek) {
-                    session.seekRelative(-10)
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    PlayerSign(symbol: "xmark", label: FL("关闭", context: "close"), glyph: RoomMetrics.miniCornerGlyph, size: RoomMetrics.miniCorner) {
+                        session.window?.performClose(nil)
+                    }
+                    .flayerLayoutProbe("player.mini.close")
+                    Spacer(minLength: 0)
+                    PlayerSign(symbol: "arrow.up.left.and.arrow.down.right", label: FL("退出迷你模式"), glyph: RoomMetrics.miniCornerGlyph, size: RoomMetrics.miniCorner) {
+                        session.onWindowCommand?(.toggleMini)
+                    }
+                    .flayerLayoutProbe("player.mini.exit")
                 }
-                FlayerIconButton(symbol: session.isPlaying ? "pause.fill" : "play.fill", label: session.isPlaying ? FL("暂停") : FL("播放"),
-                                 size: FlayerMetrics.miniPlayButton, symbolSize: FlayerGlyph.md + 2) { session.togglePlay() }
-                FlayerIconButton(symbol: "goforward.10", label: FL("前进 10 秒"), size: FlayerMetrics.miniButton, symbolSize: FlayerGlyph.sm, isEnabled: model.capabilities.canSeek) {
-                    session.seekRelative(10)
+                .padding([.top, .horizontal], RoomMetrics.miniCornerInset)
+                Spacer(minLength: 0)
+                if hasLine {
+                    ScrubberView(session: session, height: RoomMetrics.miniLineHit, trackColor: RoomPalette.miniTrack, loadedColor: FlayerPalette.OnVideo.trackBuffered)
+                        .padding(.horizontal, RoomMetrics.miniLineInset)
+                        .padding(.bottom, RoomMetrics.miniLineBottom)
+                        .flayerLayoutProbe("player.mini.line")
                 }
-                if model.live == nil, let duration = model.duration, duration > 0 {
-                    ScrubberView(session: session, barInset: (FlayerMetrics.miniControlRowHeight - FlayerMetrics.transportScrubberHeight) / 2).padding(.horizontal, FlayerSpace.gap)
-                    Text(FlayerFormat.time(max(duration - model.position, 0)))
-                        .flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
-                } else {
-                    Spacer()
-                    if model.live != nil { FlayerLiveDot() }
-                }
-                VolumeControl(session: session, compact: true)
             }
-            .padding(.horizontal, FlayerSpace.gap)
-            .frame(minHeight: FlayerMetrics.miniControlRowHeight)
-            .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-            .flayerShadow(.hud)
-            .padding(FlayerSpace.gap)
         }
+        // The title has no place on so small a picture; it is still said.
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(model.live?.roomTitle ?? model.media?.title ?? "")
+    }
+
+    private var shade: some View {
+        GeometryReader { proxy in
+            ZStack {
+                RadialGradient(colors: RoomPalette.miniCentre, center: .center, startRadius: 0, endRadius: proxy.size.width / 2)
+                LinearGradient(stops: RoomPalette.miniEdges, startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -589,39 +581,184 @@ struct MiniChromeView: View {
 /// Album art (or a calm gradient) behind audio-only media instead of a black frame.
 struct AudioOnlyBackdrop: View {
     let session: FlayerSession
+    /// nil is the separate mini player; a normal window passes zero or the inspector's trailing column.
+    var inspectorInset: CGFloat? = nil
+
+    static func isShown(in session: FlayerSession) -> Bool {
+        session.model.media?.isAudioOnly == true && !session.ui.options.keepVideoInterfaceForAudio
+    }
 
     var body: some View {
         let media = session.model.media
         let art = media?.artwork.flatMap { NSImage(data: $0) }
-        ZStack {
-            if let art {
-                Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
-                    .blur(radius: FlayerSpace.xxl * 2).opacity(FlayerMetrics.audioBackdropArtOpacity).clipped()
-            } else {
-                RadialGradient(colors: [FlayerPalette.audioBackdropGlow, FlayerPalette.OnVideo.canvas],
-                               center: .center, startRadius: 20, endRadius: 520)
-            }
-            VStack(spacing: FlayerSpace.pill) {
-                Group {
-                    if let art {
-                        Image(nsImage: art).resizable().aspectRatio(contentMode: .fit)
-                    } else {
-                        Image(systemName: "music.note").font(.flayerGlyph(FlayerGlyph.mega, weight: .light))
-                            .foregroundStyle(FlayerPalette.played)
-                            .frame(width: FlayerMetrics.audioPlaceholder, height: FlayerMetrics.audioPlaceholder)
-                            .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.fillSubtle))
+        Group {
+            if let inspectorInset {
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    let width = max(0, size.width - inspectorInset)
+                    let gutter = max(FlayerSpace.xl, min(FlayerMetrics.airPlayBackdropGutter, width / 8))
+                    // The line and the row under it keep their places while the controls fade.
+                    let transport = RoomMetrics.playerLineTop
+                    // The column is centred between two equal distances; where it does not fit there, it may reach up to
+                    // just below the top bar. Neither depends on whether the chrome is visible.
+                    let topBar = RoomMetrics.playerBackFullscreen.y + RoomMetrics.playerBackButton + FlayerSpace.sm
+                    let below = max(topBar, transport) + FlayerSpace.xs
+                    let above = topBar + FlayerSpace.xs
+                    let artworkSize = art == nil ? FlayerMetrics.audioPlaceholder : FlayerMetrics.audioArtworkMax
+                    AudioBackdropPlacement(headroom: below - above) {
+                        // The subtitle is the last thing to give way.
+                        ViewThatFits(in: .vertical) {
+                            column(art, artworkSize: artworkSize, headroom: below - above, showsSubtitle: true)
+                            column(art, artworkSize: artworkSize, headroom: below - above, showsSubtitle: false)
+                        }
+                    }
+                    .frame(width: max(0, width - 2 * gutter), height: max(0, size.height - above - below))
+                    .padding(.top, above)
+                    .frame(width: width, height: size.height, alignment: .top)
+                    .frame(width: size.width, height: size.height, alignment: .leading)
+                    .background {
+                        background(art)
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                            .flayerLayoutProbe("player.audio.background")
                     }
                 }
-                .frame(maxWidth: FlayerMetrics.audioArtworkMax, maxHeight: FlayerMetrics.audioArtworkMax)
-                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
-                .flayerShadow(.hud)
-                Text(media?.title ?? "").flayerFont(.display).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1)
-                if let subtitle = media?.subtitle, !subtitle.isEmpty {
-                    Text(subtitle).flayerFont(.body).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+            } else {
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    let horizontal = FlayerSpace.lg
+                    let vertical = FlayerSpace.xs
+                    let artworkSize = art == nil ? FlayerMetrics.audioPlaceholder : FlayerMetrics.audioArtworkMax
+                    AudioBackdropPlacement(headroom: 0) {
+                        ViewThatFits(in: .vertical) {
+                            column(art, artworkSize: artworkSize, headroom: 0, showsSubtitle: true, titleLines: 1)
+                            column(art, artworkSize: artworkSize, headroom: 0, showsSubtitle: false, titleLines: 1)
+                        }
+                    }
+                    .frame(width: max(0, size.width - 2 * horizontal), height: max(0, size.height - 2 * vertical))
+                    .frame(width: size.width, height: size.height, alignment: .center)
+                    .background {
+                        background(art)
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                            .flayerLayoutProbe("player.audio.background")
+                    }
                 }
+                .flayerTextScaleCap(1.15)
             }
-            .padding(.horizontal, FlayerMetrics.airPlayBackdropGutter)
         }
         .allowsHitTesting(false)
+    }
+
+    private func column(_ art: NSImage?, artworkSize: CGFloat, headroom: CGFloat, showsSubtitle: Bool, titleLines: Int = 2) -> some View {
+        let media = session.model.media
+        return AudioBackdropColumn(artworkSize: artworkSize, headroom: headroom) {
+            artwork(art).flayerLayoutProbe("player.audio.art")
+            if let title = media?.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                titleLabel(title, lines: titleLines).flayerLayoutProbe("player.audio.title")
+            }
+            if showsSubtitle, let subtitle = media?.subtitle, !subtitle.isEmpty {
+                Text(subtitle).flayerFont(.body).foregroundStyle(FlayerPalette.textSecondary)
+                    .lineLimit(1).truncationMode(.tail)
+                    .flayerLayoutProbe("player.audio.subtitle")
+            }
+        }
+        .flayerLayoutProbe("player.audio.column")
+    }
+
+    @ViewBuilder private func background(_ art: NSImage?) -> some View {
+        if let art {
+            Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                .blur(radius: FlayerSpace.xxl * 2).opacity(FlayerMetrics.audioBackdropArtOpacity).clipped()
+        } else {
+            RadialGradient(colors: [FlayerPalette.audioBackdropGlow, FlayerPalette.OnVideo.canvas],
+                           center: .center, startRadius: 20, endRadius: 520)
+        }
+    }
+
+    private func artwork(_ art: NSImage?) -> some View {
+        Group {
+            if let art {
+                Image(nsImage: art).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                GeometryReader { proxy in
+                    placeholder(glyphSize: min(FlayerGlyph.mega, min(proxy.size.width, proxy.size.height) / 2))
+                }
+                .aspectRatio(1, contentMode: .fit)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
+        .flayerShadow(.hud)
+    }
+
+    private func placeholder(glyphSize: CGFloat) -> some View {
+        Image(systemName: "music.note").font(.flayerGlyph(glyphSize, weight: .light))
+            .foregroundStyle(FlayerPalette.played)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.fillSubtle))
+    }
+
+    private func titleLabel(_ title: String, lines: Int = 2) -> some View {
+        Text(title)
+            .flayerFont(.heroTitle).foregroundStyle(FlayerPalette.textPrimary)
+            .lineLimit(lines).multilineTextAlignment(.center).truncationMode(.tail)
+    }
+}
+
+/// Preserve the wrapped text's measured height. Give up art size first, then spacing if the art is at its floor. `headroom`
+/// is the part of the offered height above the centred area; a column taller than that area uses it.
+private struct AudioBackdropColumn: Layout {
+    let artworkSize: CGFloat
+    let headroom: CGFloat
+    private static let minimumArtworkSize: CGFloat = 72
+
+    /// Without a height this is the smallest column, which is what `ViewThatFits` compares.
+    private func allocation(width: CGFloat, height: CGFloat?, subviews: Subviews) -> (art: ProposedViewSize, artHeight: CGFloat, gap: CGFloat, text: [CGFloat]) {
+        let text = subviews.dropFirst().map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+        let centred = height.map { $0 - headroom } ?? 0
+        let available = centred - text.reduce(0, +)
+        let gaps = CGFloat(text.count)
+        let side = max(Self.minimumArtworkSize, min(artworkSize, width))
+        let art = ProposedViewSize(width: side, height: max(Self.minimumArtworkSize, min(side, available - gaps * FlayerSpace.pill)))
+        // A cover that is wider than it is high takes less than the offered height.
+        let artHeight = subviews.first?.sizeThatFits(art).height ?? 0
+        let gap = gaps == 0 ? 0 : min(FlayerSpace.pill, max(FlayerSpace.xs, (available - artHeight) / gaps))
+        return (art, artHeight, gap, text)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? artworkSize
+        let layout = allocation(width: width, height: proposal.height, subviews: subviews)
+        return CGSize(width: width, height: layout.artHeight + layout.text.reduce(0, +) + layout.gap * CGFloat(layout.text.count))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let art = subviews.first else { return }
+        let layout = allocation(width: bounds.width, height: proposal.height, subviews: subviews)
+        art.place(at: CGPoint(x: bounds.midX, y: bounds.minY), anchor: .top, proposal: layout.art)
+        var y = bounds.minY + layout.artHeight
+        for (text, height) in zip(subviews.dropFirst(), layout.text) {
+            y += layout.gap
+            text.place(at: CGPoint(x: bounds.midX, y: y), anchor: .top,
+                       proposal: ProposedViewSize(width: bounds.width, height: nil))
+            y += height
+        }
+    }
+}
+
+/// Centres its child below `headroom`; a child that is too tall for that keeps the lower end and reaches into the headroom.
+private struct AudioBackdropPlacement: Layout {
+    let headroom: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let offered = ProposedViewSize(bounds.size)
+        guard let child = subviews.first else { return }
+        let height = child.sizeThatFits(offered).height
+        let lift = max(0, (bounds.height - headroom - height) / 2)
+        child.place(at: CGPoint(x: bounds.midX, y: bounds.maxY - lift), anchor: .bottom, proposal: offered)
     }
 }

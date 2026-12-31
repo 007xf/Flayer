@@ -70,8 +70,7 @@ enum VodFollowSamples {
 extension FlayerRenderSurfaces {
     static func resetVodFollow(_ session: FlayerSession) {}
 
-    private static func vodFollowPage(_ env: FlayerRenderEnv, list: VodFollowListData? = nil,
-                                     creators: CreatorFollowData? = nil) -> FlayerRenderBuilt {
+    private static func vodFollowPage(_ env: FlayerRenderEnv, list: VodFollowListData? = nil) -> FlayerRenderBuilt {
         let page = VStack(alignment: .leading, spacing: 0) {
             if let list {
                 let updates = list.rows.filter { $0.group == .updated }.count
@@ -79,11 +78,6 @@ extension FlayerRenderSurfaces {
                     Text(summary).flayerFont(.callout).foregroundStyle(FlayerPalette.textSecondary)
                 }
                 VodFollowListBody(data: list)
-            } else if let creators {
-                if let summary = CreatorFollowRules.summary(creators: creators.creators.count, feeds: creators.feeds.count) {
-                    Text(summary).flayerFont(.callout).foregroundStyle(FlayerPalette.textSecondary)
-                }
-                CreatorFollowBody(data: creators, referenceDate: VodFollowSamples.date)
             }
         }
         .padding(FlayerSpace.xl)
@@ -94,6 +88,28 @@ extension FlayerRenderSurfaces {
         return built
     }
 
+    /// The creators over the empty ground of the room, as posts have no pictures. With `words` the big line of the page stands above them.
+    private static func creatorsPage(_ env: FlayerRenderEnv, size: CGSize, _ data: CreatorFollowData, words: Bool = false) -> FlayerRenderBuilt {
+        env.session.ui.stage.setGeometry(RoomGeometry(size: size, contentX: 0))
+        let line = RoomWords(items: [RoomWord(id: 0, title: FL("热门")), RoomWord(id: 1, title: FL("分类")), RoomWord(id: 2, title: FL("追更")), RoomWord(id: 3, title: FL("创作者"))],
+                             selection: .constant(3))
+        let page = RoomPage(page: "creators", focus: .soft, scrolls: false) { _ in
+            VStack(alignment: .leading, spacing: 0) {
+                if words { line.padding(.bottom, RoomMetrics.wordsBodyGap) }
+                CreatorFollowBody(data: data, referenceDate: VodFollowSamples.date)
+            }
+            .padding(.top, words ? RoomMetrics.pageTop : RoomMetrics.margin)
+        }
+        .environment(\.roomFrame, RoomLayout.frame(windowSize: size, sidebarHidden: true))
+        .background { RoomSoftGround(stage: env.session.ui.stage) }
+        .flayerFamilyRoot(.room)
+        .flayerTextScaleRoot()
+        var built = FlayerRenderBuilt(view: env.host(page))
+        built.size = size
+        built.notes.append("The list alone; the page owns the sidebar and the top row. Native context menus are not photographed.")
+        return built
+    }
+
     private static func vodFollowForm<Content: View>(_ env: FlayerRenderEnv, @ViewBuilder content: () -> Content) -> FlayerRenderBuilt {
         var built = dialog(env, content)
         built.notes.append("Native text fields may not reproduce typed text or focus in a still image. No sample value is drawn over a field.")
@@ -101,6 +117,8 @@ extension FlayerRenderSurfaces {
     }
 
     private static let followSize = CGSize(width: 1100, height: 720)
+    private static let followWide = CGSize(width: 1180, height: 720)
+    private static let followSmall = CGSize(width: 700, height: 720)
     private static let followNarrow = CGSize(width: 640, height: 400)
     static let vodFollow: [FlayerRenderSurface] = [
         .init(name: "vod-follow-list", group: "vod", size: followSize) { env in
@@ -130,16 +148,50 @@ extension FlayerRenderSurfaces {
             vodFollowForm(env) { VodUpcomingForm(draft: .init(title: VodFollowSamples.third, year: "2027"), exists: true) }
         },
         .init(name: "vod-creators-list", group: "vod", size: followSize) { env in
-            vodFollowPage(env, creators: VodFollowSamples.creators())
+            creatorsPage(env, size: followSize, VodFollowSamples.creators())
         },
         .init(name: "vod-creators-empty", group: "vod", size: followSize) { env in
-            vodFollowPage(env, creators: .init())
+            creatorsPage(env, size: followSize, .init())
         },
         .init(name: "vod-creators-feed-failed", group: "vod", size: followSize) { env in
-            vodFollowPage(env, creators: VodFollowSamples.creators(failed: true))
+            creatorsPage(env, size: followSize, VodFollowSamples.creators(failed: true))
         },
         .init(name: "vod-creators-narrow-640", group: "vod", size: followNarrow) { env in
-            vodFollowPage(env, creators: VodFollowSamples.creators())
+            creatorsPage(env, size: followNarrow, VodFollowSamples.creators())
+        },
+        .init(name: "vod-creators-page", group: "vod", size: followWide) { env in
+            creatorsPage(env, size: followWide, VodFollowSamples.creators(), words: true)
+        },
+        .init(name: "vod-creators-page-700", group: "vod", size: followSmall) { env in
+            creatorsPage(env, size: followSmall, VodFollowSamples.creators(), words: true)
+        },
+        .init(name: "vod-creators-folded", group: "vod", size: followWide) { env in
+            var data = VodFollowSamples.creators()
+            data.feeds[0].isExpanded = false
+            data.feeds[1].isRefreshing = true
+            return creatorsPage(env, size: followWide, data)
+        },
+        .init(name: "vod-creators-login", group: "vod", size: followWide) { env in
+            var data = VodFollowSamples.creators()
+            data.feeds[1].lastError = .authorizationRequired
+            data.notice = CreatorFollowRules.sourceToggleMessage(for: .authorizationRequired)
+            return creatorsPage(env, size: followWide, data, words: true)
+        },
+        .init(name: "vod-creators-feed-failed-700", group: "vod", size: followSmall) { env in
+            creatorsPage(env, size: followSmall, VodFollowSamples.creators(failed: true), words: true)
+        },
+        .init(name: "vod-creators-folded-700", group: "vod", size: followSmall) { env in
+            // A long newest title and a state that says all it can.
+            var data = VodFollowSamples.creators()
+            data.feeds[0].isExpanded = false
+            data.feeds[0].items = .unloaded
+            data.feeds[0].newest = [VodFollowSamples.next, VodFollowSamples.later, VodFollowSamples.last].joined(separator: " ")
+            data.creators[0] = CreatorRowModel(id: data.creators[0].id, name: [VodFollowSamples.next, VodFollowSamples.fourth, VodFollowSamples.last].joined(separator: " "),
+                                               host: data.creators[0].host)
+            return creatorsPage(env, size: followSmall, data, words: true)
+        },
+        .init(name: "vod-creators-load-failed", group: "vod", size: followWide) { env in
+            creatorsPage(env, size: followWide, .init(notice: CreatorFollowRules.listReadNotice, loadFailed: true))
         },
         .init(name: "vod-creator-dialog-add", group: "vod") { env in
             vodFollowForm(env) { CreatorEditorForm(kind: .creator(nil)) }
@@ -177,7 +229,7 @@ extension FlayerRenderSurfaces {
             dialog(env) { VodUnsubscribeConfirmation(title: VodFollowSamples.first) }
         },
         .init(name: "vod-creators-feed-paused", group: "vod", size: followSize) { env in
-            vodFollowPage(env, creators: VodFollowSamples.creators(paused: true))
+            creatorsPage(env, size: followSize, VodFollowSamples.creators(paused: true))
         },
         .init(name: "vod-feed-dialog-source", group: "vod") { env in
             vodFollowForm(env) {

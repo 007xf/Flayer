@@ -16,10 +16,11 @@ enum VodSearchShortcut {
 }
 
 extension FlayerSession {
-    /// ⌘F (and the menu's 简索…): the 影视 page's search field when that page is on screen, 简索 otherwise.
+    /// ⌘F (and the menu's 简索…): the search field of the settings or of the 影视 page when they are on screen, 简索 otherwise.
     func presentQuickSearch() {
+        if focusSettingsSearch() { return }
         let enabled = (attachedPreferences ?? FlayerPreferencesStore.shared).value.vodEnabled
-        if VodSearchShortcut.focusesPageField(route: ui.navigation.route, vodEnabled: enabled, hasMedia: hasMedia,
+        if VodSearchShortcut.focusesPageField(route: ui.navigation.route, vodEnabled: enabled, hasMedia: filmIsHere,
                                               detailOpen: hasVodLoaded && vod.selectedTitle != nil, overlayActive: ui.overlay != .none) {
             VodSearchShortcut.focusField(ui)
         } else {

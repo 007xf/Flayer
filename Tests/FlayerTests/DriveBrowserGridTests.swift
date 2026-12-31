@@ -192,14 +192,14 @@ private func request(_ name: String) -> DrivePictureRequest {
 
 @Suite struct DriveGridGeometryTests {
     @Test func theColumnCountAt640And1180And1920() {
-        // The page's content width: window - 2 x margin (16 below 760 pt, 32 above), less the sidebar (208) from 760 pt up.
+        // The page's content width: window - 2 x margin (16 below 760 pt, 32 above), less the sidebar (216) from 760 pt up.
         #expect(DriveGridMetrics.columnCount(contentWidth: 640 - 32) == 3)
-        #expect(DriveGridMetrics.columnCount(contentWidth: 1180 - 208 - 64) == 4)
-        #expect(DriveGridMetrics.columnCount(contentWidth: 1920 - 208 - 64) == 8)
+        #expect(DriveGridMetrics.columnCount(contentWidth: 1180 - 216 - 64) == 4)
+        #expect(DriveGridMetrics.columnCount(contentWidth: 1920 - 216 - 64) == 7)
         #expect(DriveGridMetrics.columnCount(contentWidth: 100) == 1)
-        #expect(DriveGridMetrics.columnCount(contentWidth: 1180 - 208 - 64, textScale: 1.6) < 4)
+        #expect(DriveGridMetrics.columnCount(contentWidth: 1180 - 216 - 64, textScale: 1.6) < 4)
         // Tile title width and conditional per-row two-line reserve (look:F1, t25-fix2:S2).
-        let titleWidth1180 = DriveGridMetrics.tileTitleWidth(viewportWidth: 1180 - 208, margin: 32)
+        let titleWidth1180 = DriveGridMetrics.tileTitleWidth(viewportWidth: 1180 - 216, margin: 32)
         #expect(titleWidth1180 > 200 && titleWidth1180 < 220)
         #expect(!DriveGridMetrics.needsTwoTitleLines(titles: ["第 1 集 · Arrival", "第 10 集 · Instruments Down", "第 4 集 · Pressure"], titleWidth: titleWidth1180))
         #expect(DriveGridMetrics.needsTwoTitleLines(titles: ["Episode 1 · Arrival", "Episode 10 · Instruments Down"], titleWidth: titleWidth1180))
@@ -219,7 +219,7 @@ private func request(_ name: String) -> DrivePictureRequest {
         // t25-fix2:S2: when scroll content is narrower than the viewport (e.g. always-visible 15 pt scroll bar),
         // effectiveGridWidth uses the measured grid width, giving a narrower column width and triggering row reserve
         // for a title that would have fit the assumed viewport width (and dropping column count across a boundary).
-        let viewportWidth: CGFloat = 1180 - 208
+        let viewportWidth: CGFloat = 1180 - 216
         let margin: CGFloat = 32
         let assumedGridWidth = DriveGridMetrics.effectiveGridWidth(measuredGridWidth: 0, viewportWidth: viewportWidth, margin: margin)
         let narrowerMeasuredGridWidth = assumedGridWidth - 15
@@ -602,12 +602,12 @@ private func request(_ name: String) -> DrivePictureRequest {
         // Policy off: makes no lookup.
         model.appear()
         for _ in 0..<20 { await Task.yield() }
-        #expect(sleeper.requested.isEmpty && lookup.sentQueries.isEmpty && model.image == nil)
+        #expect(sleeper.requested.isEmpty && lookup.sentQueries.isEmpty && model.image == nil && !model.isAwaited)
         // Policy on, respects 250 ms delay and shared gate.
         allowed = true
         model.appear()
         try await yieldUntil { sleeper.requested.count == 1 }
-        #expect(sleeper.requested == [DriveTilePicture.visibleDelay] && lookup.sentQueries.isEmpty)
+        #expect(sleeper.requested == [DriveTilePicture.visibleDelay] && lookup.sentQueries.isEmpty && model.isAwaited)
         try await gate.acquire()
         sleeper.release()
         try await yieldUntil { gate.waiting == 1 }
@@ -615,6 +615,7 @@ private func request(_ name: String) -> DrivePictureRequest {
         gate.release()
         try await yieldUntil { model.image != nil }
         #expect(lookup.sentQueries == [query] && lookup.fetchedImages == [backdrop] && gate.active == 0)
+        try await yieldUntil { !model.isAwaited }
         // Disappear drops decoded image; reappear takes it straight back from the 48 MB cache.
         model.disappear()
         #expect(model.image == nil)
@@ -637,6 +638,82 @@ private func request(_ name: String) -> DrivePictureRequest {
         allowed = false
         model.clearForPolicyChange()
         #expect(model.image == nil)
+    }
+
+    /// Wider tiles: what is on this disk is decoded again, and nothing is fetched for a picture that is there.
+    @Test func aWiderFolderIsSharpenedOnlyFromThisDisk() async throws {
+        let lookup = FakeDriveOnlineLookup(), query = try #require(DriveLookupQuery(parsed: MediaTitleParser.parse(name: "Deep Sea", isFolder: true), kind: .series))
+        let backdrop = DriveArtworkRef(provider: "tmdb", id: "backdrop:/deepsea.jpg"), hit = NSImage(size: NSSize(width: 64, height: 36))
+        lookup.setOutcome(.matched(DriveLookupMatch(titleKey: "deepsea", provider: "tmdb", providerID: "1", title: "Deep Sea", year: 2023,
+                                                    overview: nil, poster: nil, backdrop: backdrop, hasEpisodeStills: false)), for: query)
+        var cached: NSImage?
+        let model = DriveFolderPicture(query: query, lookup: lookup, policy: { DrivePicturePolicy(persistHistory: true, onlineMatching: true) }, sleep: { _ in },
+                                       decode: { _, _ in NSImage(size: NSSize(width: 16, height: 9)) }, cachedImage: { _ in cached })
+        model.appear()
+        try await yieldUntil { model.image != nil && !model.isRunning }
+        let first = try #require(model.image)
+        #expect(lookup.fetchedImages == [backdrop])
+        // The file is gone.
+        model.sharpen()
+        try await yieldUntil { !model.isRunning }
+        #expect(lookup.fetchedImages == [backdrop] && model.image === first)
+        lookup.setStoredImage(Data([1]), for: backdrop)
+        model.sharpen()
+        try await yieldUntil { !model.isRunning }
+        #expect(lookup.fetchedImages == [backdrop] && model.image !== first && model.image != nil)
+        // It leaves before the sharpening has begun, and a sharper picture is in memory.
+        cached = hit
+        model.sharpen()
+        model.disappear()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.image == nil, "out of sight it holds no picture")
+    }
+
+    /// The dark ground of a folder says that a picture may come, and for no longer than that is true.
+    @Test func aFolderAwaitsAPictureOnlyUntilTheAnswerAndOnlyWhileItIsInSight() async throws {
+        let query = try #require(DriveLookupQuery(parsed: MediaTitleParser.parse(name: "Deep Sea", isFolder: true), kind: .series))
+        let sleeper = Sleeper(), lookup = FakeDriveOnlineLookup()
+        func model(_ query: DriveLookupQuery?) -> DriveFolderPicture {
+            DriveFolderPicture(query: query, lookup: lookup, policy: { DrivePicturePolicy(persistHistory: true, onlineMatching: true) },
+                               sleep: { try await sleeper.sleep($0) }, decode: { _, _ in NSImage(size: NSSize(width: 16, height: 9)) })
+        }
+        let nameless = model(nil)
+        nameless.appear()
+        #expect(!nameless.isAwaited, "nobody is asked about it")
+
+        let folder = model(query)
+        #expect(!folder.isAwaited)
+        folder.appear()
+        #expect(folder.isAwaited)
+        folder.disappear()
+        #expect(!folder.isAwaited, "it has left")
+        folder.appear()
+        #expect(folder.isAwaited)
+        folder.clearForPolicyChange()
+        #expect(!folder.isAwaited, "it may not be asked for any more")
+        folder.appear()
+        #expect(folder.isAwaited)
+        try await yieldUntil { sleeper.requested.count >= 1 }
+        for _ in 0..<200 where lookup.sentQueries.isEmpty { sleeper.release(); await Task.yield() }
+        try await yieldUntil { !lookup.sentQueries.isEmpty && !folder.isAwaited }
+        #expect(folder.image == nil, "the answer was: none")
+        folder.disappear()
+        folder.appear()
+        #expect(!folder.isAwaited, "and it is remembered")
+    }
+
+    /// A tile is not drawn from far fewer pixels than it has, and an ordinary one costs what it did.
+    @Test func thePixelsOfAPictureFollowTheWidthOfTheTile() {
+        #expect(DriveFrameDecoder.pixelWidth(drawnAt: 215) == 560 && DriveFrameDecoder.pixelWidth(drawnAt: 292) == 560)
+        for scale in FlayerTextSize.allCases.map(\.scale) {
+            for width in stride(from: CGFloat(480), through: 1_700, by: 4) {
+                let picture = DriveGridMetrics.pictureWidth(gridWidth: width, textScale: scale)
+                #expect(CGFloat(DriveFrameDecoder.pixelWidth(drawnAt: picture)) * 1.11 >= picture * 2, "\(width) at \(scale): \(picture)")
+            }
+        }
+        let data = DriveFakePictures.block(seed: "wide", width: 1600, height: 900)
+        #expect(DriveFrameDecoder.decode(data: data)?.image.width == 560)
+        #expect(DriveFrameDecoder.decode(data: data, pixelWidth: DriveFrameDecoder.widePixelWidth)?.image.width == 1_184)
     }
 
     @Test func folderTileLookupIgnoresPlainPersonalFoldersAndAllowsRecognisedMediaFolders() async throws {

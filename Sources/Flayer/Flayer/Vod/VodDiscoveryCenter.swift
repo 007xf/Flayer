@@ -1,6 +1,20 @@
 import Foundation
 import Observation
 
+extension VodChartKind {
+    var usesTMDB: Bool {
+        switch self {
+        case .movies, .tvSeries, .variety: return true
+        case .calendar, .popular: return false
+        }
+    }
+}
+
+/// Separate from `VodFollowError.disabled` so missing TMDB consent never suppresses Bangumi charts.
+public enum VodChartConsentError: Error, Equatable, Sendable {
+    case consentRequired
+}
+
 /// Stateful native backend. All mutable state and published versions are main-actor serialized;
 /// catalog and chart transport are asynchronous and individually cancelable.
 @MainActor @Observable public final class VodDiscoveryCenter {
@@ -11,6 +25,7 @@ import Observation
     @ObservationIgnored private let master: @MainActor () -> Bool
     @ObservationIgnored private var readPolicy: (@MainActor (VodFollowFeature) -> Bool)?
     @ObservationIgnored private var writePolicy: (@MainActor (VodFollowFeature, Bool) throws -> Void)?
+    @ObservationIgnored private var allowsTMDBChartsReader: @MainActor () -> Bool
     @ObservationIgnored private let lookup: Lookup
     @ObservationIgnored private let chartLookup: ChartLookup
     @ObservationIgnored private let now: @Sendable () -> Date
@@ -37,6 +52,7 @@ import Observation
 
     init(
         file: URL?, master: @escaping @MainActor () -> Bool, lookup: @escaping Lookup, charts: @escaping ChartLookup,
+        allowsTMDBCharts: @escaping @MainActor () -> Bool = { false },
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(max(0, min(seconds, 605_000)) * 1e9))
@@ -46,6 +62,7 @@ import Observation
         self.master = master
         self.lookup = lookup
         self.chartLookup = charts
+        self.allowsTMDBChartsReader = allowsTMDBCharts
         self.now = now
         self.sleep = sleep
         self.scheduling = scheduling
@@ -69,6 +86,17 @@ import Observation
         readPolicy = read
         writePolicy = write
         configurationChanged()
+    }
+    func installTMDBChartsPolicy(_ allowed: @escaping @MainActor () -> Bool) {
+        allowsTMDBChartsReader = allowed
+        clearTMDBCharts()
+    }
+    public var allowsTMDBCharts: Bool {
+        _ = revision
+        return allowsTMDBChartsReader()
+    }
+    func clearTMDBCharts() {
+        for kind in VodChartKind.allCases where kind.usesTMDB { clearChart(kind) }
     }
     public func isOn(_ f: VodFollowFeature) -> Bool {
         _ = revision
@@ -583,11 +611,18 @@ import Observation
         return (record.preferences.minimumHeight, applies ? sample?.heights ?? [:] : [:])
     }
 
-    func preferredLine(for title: VodTitle, episode: Int, probes: [VodLineSelection: VodLineProbeResult]) -> VodLineSelection? {
-        recommendation(for: title, episode: episode, probes: probes)?.line
+    func preferredLine(
+        for title: VodTitle, episode: Int, probes: [VodLineSelection: VodLineProbeResult],
+        order: [VodLineSelection]? = nil,
+        playbackFaultSourceIDs: Set<UUID> = []
+    ) -> VodLineSelection? {
+        recommendation(for: title, episode: episode, probes: probes, order: order,
+                       playbackFaultSourceIDs: playbackFaultSourceIDs)?.line
     }
     func recommendation(
-        for title: VodTitle, episode: Int, probes: [VodLineSelection: VodLineProbeResult]
+        for title: VodTitle, episode: Int, probes: [VodLineSelection: VodLineProbeResult],
+        order: [VodLineSelection]? = nil,
+        playbackFaultSourceIDs: Set<UUID> = []
     ) -> (line: VodLineSelection, isUpgrade: Bool)? {
         guard var r = matching(title), episode == r.suggestedEpisode, r.previousEpisode != episode else { return nil }
         if !isOn(.preferences) { r.preferences = .init(allowUpgrade: r.preferences.allowUpgrade) }
@@ -596,12 +631,14 @@ import Observation
         let upgrade = isOn(.upgrades) && r.preferences.allowUpgrade && r.lastUpgrade?.episode == episode ? r.lastUpgrade : nil
         guard preference || upgrade != nil else { return nil }
         let fresh = hasFreshMeasurements(r)
+        let allowedOrder = order.map(Set.init)
         var choices: [VodFollowCandidate] = []
         for o in title.offers {
             for l in o.lines {
                 let e = l.episodes.filter { VodFollowCatalog.logical($0, season: r.season) == episode }
                 guard e.count == 1, e[0].number == episode else { continue }
                 let sel = VodLineSelection(sourceID: o.source.id, vodID: o.vodID, lineName: l.name, lineIndex: l.index)
+                if let allowedOrder, !allowedOrder.contains(sel) { continue }
                 let up = r.lastUpgrade
                 let remembered =
                     (up?.sourceID == sel.sourceID && up?.line == sel.lineName && up?.episode == episode && up?.routeKey != nil
@@ -632,8 +669,28 @@ import Observation
                 && (r.preferences.preferredLine == nil
                     || r.preferences.preferredLine?.caseInsensitiveCompare(c.selection.lineName) == .orderedSame)
         }
-        guard let candidate = Self.best(preferred, for: r, requireQuality: false) else { return nil }
-        return (candidate.selection, isUpgrade(candidate))
+        let bySelection = Dictionary(preferred.map { ($0.selection, $0) }, uniquingKeysWith: { a, _ in a })
+        let ranked = order?.compactMap { bySelection[$0] } ?? preferred
+        guard var usual = Self.best(ranked, for: r, requireQuality: false) else { return nil }
+        // Keep the route we announced among equally preferred, equally verified lines.
+        if let announced = ranked.first(where: isUpgrade), announced.height == usual.height {
+            usual = announced
+        }
+        let usualIsUpgrade = isUpgrade(usual)
+        if let order, playbackFaultSourceIDs.contains(usual.selection.sourceID),
+           let usualIndex = order.firstIndex(of: usual.selection) {
+            if let replacement = order[..<usualIndex].first(where: { sel in
+                guard !playbackFaultSourceIDs.contains(sel.sourceID),
+                      let c = bySelection[sel],
+                      c.usable && c.aligned.contains(r.suggestedEpisode),
+                      r.preferences.minimumHeight == 0 || (c.height ?? 0) >= r.preferences.minimumHeight,
+                      c.height == usual.height else { return false }
+                return true
+            }) {
+                return (replacement, usualIsUpgrade)
+            }
+        }
+        return (usual.selection, usualIsUpgrade)
     }
     func allowsPromotion(for title: VodTitle) -> Bool {
         isOn(.subscriptions) && isOn(.upgrades) && matching(title)?.preferences.allowUpgrade == true
@@ -642,11 +699,14 @@ import Observation
     /// Read before recording the confirmed episode: recording consumes its upgrade evidence.
     func confirmedPromotion(
         for title: VodTitle, episode: Int, line: VodLineSelection,
-        probes: [VodLineSelection: VodLineProbeResult], observedHeight: Int?
+        probes: [VodLineSelection: VodLineProbeResult], observedHeight: Int?,
+        order: [VodLineSelection]? = nil,
+        playbackFaultSourceIDs: Set<UUID> = []
     ) -> VodLinePromotion? {
         guard isOn(.subscriptions), isOn(.upgrades), let record = matching(title),
               let baseline = record.previousHeight, let upgrade = record.lastUpgrade,
-              let choice = recommendation(for: title, episode: episode, probes: probes),
+              let choice = recommendation(for: title, episode: episode, probes: probes,
+                                          order: order, playbackFaultSourceIDs: playbackFaultSourceIDs),
               choice.isUpgrade, choice.line == line else { return nil }
         // A real measurement can disprove even a previously verified higher-quality route.
         let height = observedHeight.flatMap { $0 > 0 ? $0 : nil } ?? upgrade.height
@@ -736,9 +796,15 @@ import Observation
     private func chartFeature(_ kind: VodChartKind) -> VodFollowFeature {
         kind == .calendar ? .calendar : .popular
     }
+    private func requireChartAccess(_ kind: VodChartKind) throws {
+        try require(chartFeature(kind))
+        if kind.usesTMDB, !allowsTMDBChartsReader() {
+            clearChart(kind)
+            throw VodChartConsentError.consentRequired
+        }
+    }
     public func chart(_ kind: VodChartKind, weekday: Int? = nil, refresh: Bool = false) async throws -> VodChartPage {
-        let f = chartFeature(kind)
-        try require(f)
+        try requireChartAccess(kind)
         guard weekday.map({ kind == .calendar && (1...7).contains($0) }) != false else { throw VodFollowError.invalidInput }
         let page: VodChartPage
         if !refresh, let cache = cachedCharts[kind],
@@ -753,12 +819,15 @@ import Observation
                 guard let self else { throw VodFollowError.stale }
                 defer { if self.chartJobs[kind]?.0 == token { self.chartJobs[kind] = nil } }
                 let live: @Sendable () async -> Bool = { [weak self] in await self?.canChart(kind, token: token) == true }
+                if kind.usesTMDB, !self.allowsTMDBChartsReader() { throw VodChartConsentError.consentRequired }
                 guard await live() else { throw VodFollowError.stale }
                 let rows: [VodChartEntry]
                 do { rows = try await self.chartLookup(kind, live) } catch {
+                    if kind.usesTMDB, !self.allowsTMDBChartsReader() { throw VodChartConsentError.consentRequired }
                     guard await live() else { throw VodFollowError.stale }
                     throw error as? VodFollowError ?? .unavailable
                 }
+                if kind.usesTMDB, !self.allowsTMDBChartsReader() { throw VodChartConsentError.consentRequired }
                 guard await live() else { throw VodFollowError.stale }
                 let fresh = VodChartPage(entries: rows, fetchedAt: self.now())
                 self.cachedCharts[kind] = fresh
@@ -767,16 +836,16 @@ import Observation
             chartJobs[kind] = (token, task)
             page = try await task.value
         }
-        try require(f)
+        try requireChartAccess(kind)
         guard cachedCharts[kind] == page else { throw VodFollowError.stale }
         return VodChartPage(
             entries: weekday.map { day in page.entries.filter { $0.weekday == day } } ?? page.entries, fetchedAt: page.fetchedAt)
     }
     private func canChart(_ k: VodChartKind, token: UUID) -> Bool {
-        chartJobs[k]?.0 == token && isOn(chartFeature(k)) && !Task.isCancelled
+        chartJobs[k]?.0 == token && isOn(chartFeature(k)) && (!k.usesTMDB || allowsTMDBChartsReader()) && !Task.isCancelled
     }
     public func searchTitle(for entry: VodChartEntry, from kind: VodChartKind) throws -> String {
-        try require(chartFeature(kind))
+        try requireChartAccess(kind)
         guard let current = cachedCharts[kind], current.entries.contains(entry) else { throw VodFollowError.stale }
         return entry.title
     }

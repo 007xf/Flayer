@@ -139,6 +139,52 @@ enum DriveCrumbs {
         guard compact, all.count > 3 else { return all }
         return [Item(title: nil, level: nil)] + all.suffix(2)
     }
+
+    /// A level as it stands in the line. An item without a title is the `…` for the levels in `hidden`.
+    struct Fitted: Equatable {
+        var item: Item
+        var width: CGFloat
+        var hidden: [Item] = []
+        /// The name is longer than its place.
+        var isShortened = false
+    }
+
+    /// What is left of a shortened level at least: the folder above, and the one that is open.
+    static let leastParent: CGFloat = 72
+    static let leastCurrent: CGFloat = 96
+
+    /// The levels that stand in a line of `width`, in this order of giving way: all of them; the middle folded from the left; the root folded as
+    /// well; the folder above shortened, then the open one; at last only `… › current`. The open folder is always the last. Pure.
+    /// `separator`: the sign between two levels with the space around it. `fold`: the width of `…`.
+    static func fit(_ items: [Item], width: CGFloat, separator: CGFloat = 0, fold: CGFloat, measure: (String) -> CGFloat) -> [Fitted] {
+        guard let last = items.last else { return [] }
+        let all = items.map { Fitted(item: $0, width: measure($0.title ?? "")) }
+        func folded(_ hidden: ArraySlice<Item>) -> Fitted { Fitted(item: Item(title: nil, level: nil), width: fold, hidden: Array(hidden)) }
+        func total(_ line: [Fitted]) -> CGFloat { line.reduce(0) { $0 + $1.width } + separator * CGFloat(line.count - 1) }
+        func shortened(_ part: Fitted, to width: CGFloat) -> Fitted {
+            guard width < part.width else { return part }
+            var part = part
+            part.width = max(width, 0)
+            part.isShortened = true
+            return part
+        }
+
+        if total(all) <= width { return all }
+        guard items.count > 1 else { return [shortened(all[0], to: width)] }
+        if items.count > 3 {
+            for first in 2...(items.count - 2) {
+                let line = [all[0], folded(items[1..<first])] + all[first...]
+                if total(line) <= width { return line }
+            }
+        }
+        // `… › parent › current`; a path of two levels has nothing to fold.
+        let head = items.count > 2 ? [folded(items.dropLast(2))] : [], parent = all[all.count - 2], current = all[all.count - 1]
+        if total(head + [parent, current]) <= width { return head + [parent, current] }
+        let room = width - total(head + [Fitted(item: last, width: 0), Fitted(item: last, width: 0)])
+        let left = max(min(parent.width, leastParent), min(parent.width, room - current.width))
+        if room - left >= min(current.width, leastCurrent) { return head + [shortened(parent, to: left), shortened(current, to: room - left)] }
+        return [folded(items.dropLast()), shortened(current, to: width - fold - separator)]
+    }
 }
 
 // MARK: - Summary line and footnote

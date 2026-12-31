@@ -11,7 +11,14 @@ enum CinemaCommand {
         }
     }
 
+    /// Distinct non-zero exit code returned for partial scans (distinct from 0 ok, 1 error, 2 usage, 130 cancelled).
+    static let partialScanExitCode: Int32 = 3
+
     static func run(_ args: [String], resolver: CinemaVolumeResolver = .init()) async throws -> [String: Any] {
+        try await execute(args, resolver: resolver).output
+    }
+
+    static func execute(_ args: [String], resolver: CinemaVolumeResolver = .init()) async throws -> (output: [String: Any], exitCode: Int32) {
         guard let action = args.first else {
             throw Error.usage("Missing cinema subcommand. Expected: sources | add-folder | remove-source | scan | shelves | exclude | restore | summary")
         }
@@ -31,11 +38,11 @@ enum CinemaCommand {
         switch action {
         case "sources":
             let sources = try store.sources()
-            return [
+            return ([
                 "ok": true,
                 "count": sources.count,
                 "sources": sources.map(sourceJSON)
-            ]
+            ], 0)
 
         case "add-folder":
             let path = try required("path", options)
@@ -48,20 +55,31 @@ enum CinemaCommand {
             var scannedCount = 0
             if options["scan"] != "no" {
                 let baseline = try store.scanSnapshot(for: source)
-                let entries = try await scanner.scan(baseline)
-                try store.commit(entries, for: baseline, requiringUnchangedScan: true)
-                scannedCount = entries.count
+                let scan = try await scanner.scan(baseline)
+                let committed = try store.commit(scan, for: baseline, requiringUnchangedScan: true)
+                scannedCount = scan.entries.count
+                if scan.isPartial {
+                    return ([
+                        "ok": true,
+                        "partial": true,
+                        "source": sourceJSON(source),
+                        "scannedEntries": scannedCount,
+                        "missedFolders": scan.missedFolderCount,
+                        "keptEntries": committed.keptEntries,
+                        "reasons": reasonCounts(scan.missedPaths)
+                    ], Self.partialScanExitCode)
+                }
             }
-            return [
+            return ([
                 "ok": true,
                 "source": sourceJSON(source),
                 "scannedEntries": scannedCount
-            ]
+            ], 0)
 
         case "remove-source":
             let id = try required("source", options)
             try store.removeSource(id: id)
-            return ["ok": true, "removedSourceID": id]
+            return (["ok": true, "removedSourceID": id], 0)
 
         case "scan":
             let all = try store.sources()
@@ -75,28 +93,49 @@ enum CinemaCommand {
                 targets = all
             }
             var scanned: [[String: Any]] = []
+            var anyPartial = false
+            var totalReasons: [String: Int] = [:]
             for source in targets {
                 let baseline = try store.scanSnapshot(for: source)
-                let entries = try await scanner.scan(baseline)
-                try store.commit(entries, for: baseline, requiringUnchangedScan: true)
-                scanned.append(["sourceID": source.id, "name": source.name, "entries": entries.count])
+                let scan = try await scanner.scan(baseline)
+                let committed = try store.commit(scan, for: baseline, requiringUnchangedScan: true)
+                var row: [String: Any] = [
+                    "sourceID": source.id,
+                    "name": source.name,
+                    "entries": scan.entries.count
+                ]
+                if scan.isPartial {
+                    anyPartial = true
+                    let reasons = reasonCounts(scan.missedPaths)
+                    row["partial"] = true
+                    row["missedFolders"] = scan.missedFolderCount
+                    row["keptEntries"] = committed.keptEntries
+                    row["reasons"] = reasons
+                    for (key, value) in reasons { totalReasons[key, default: 0] += value }
+                }
+                scanned.append(row)
             }
-            return ["ok": true, "scanned": scanned]
+            var payload: [String: Any] = ["ok": true, "scanned": scanned]
+            if anyPartial {
+                payload["partial"] = true
+                payload["reasons"] = totalReasons
+            }
+            return (payload, anyPartial ? Self.partialScanExitCode : 0)
 
         case "exclude":
             let entryID = try required("entry", options)
             // Exclude is reversible, even for a manually curated entry.
             try store.exclude(entryID: entryID)
-            return ["ok": true, "excludedEntryID": entryID]
+            return (["ok": true, "excludedEntryID": entryID], 0)
 
         case "restore":
             if options["all"] == "yes" {
                 try store.restoreAllExcluded()
-                return ["ok": true, "restoredAll": true]
+                return (["ok": true, "restoredAll": true], 0)
             }
             let entryID = try required("entry", options)
             try store.restoreExcluded(entryID: entryID)
-            return ["ok": true, "restoredEntryID": entryID]
+            return (["ok": true, "restoredEntryID": entryID], 0)
 
         case "shelves":
             let persistHistory = options["history"] != "off"
@@ -110,7 +149,7 @@ enum CinemaCommand {
                 filter.sortOrder = parsed
             }
             let snapshot = CinemaCatalogBuilder.build(input, filter: filter, persistHistory: persistHistory)
-            return [
+            return ([
                 "ok": true,
                 "titleCount": snapshot.allTitles.count,
                 "heroCount": snapshot.heroCandidates.count,
@@ -124,7 +163,7 @@ enum CinemaCommand {
                     ]
                 },
                 "allTitles": snapshot.allTitles.map(titleJSON)
-            ]
+            ], 0)
 
         case "summary":
             let persistHistory = options["history"] != "off"
@@ -134,7 +173,7 @@ enum CinemaCommand {
             for title in snapshot.allTitles {
                 byCategory[title.category.rawValue, default: 0] += 1
             }
-            return [
+            return ([
                 "ok": true,
                 "sourceCount": input.sources.count,
                 "entryCount": input.entries.count,
@@ -143,11 +182,17 @@ enum CinemaCommand {
                 "shelfCount": snapshot.shelves.count,
                 "heroCount": snapshot.heroCandidates.count,
                 "categories": byCategory
-            ]
+            ], 0)
 
         default:
             throw Error.usage("Unknown cinema subcommand '\(action)'.")
         }
+    }
+
+    private static func reasonCounts(_ missedPaths: [CinemaMissedPath]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for item in missedPaths { counts[item.reason.rawValue, default: 0] += 1 }
+        return counts
     }
 
     // Preserve empty results for a fresh path or a pre-cinema library without creating

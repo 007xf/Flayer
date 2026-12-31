@@ -116,6 +116,12 @@ public final class PlaybackEngine: NSObject, ObservableObject {
 
     var hasPendingInitialSeek: Bool { initialSeekPending }
     var isReadyForPlayback: Bool { player.currentItem?.status == .readyToPlay && !initialSeekPending }
+    // First-picture evidence uses advancing transport samples, never a target
+    // position published by an outstanding seek (including a loop jump).
+    var pictureClockRevision: UInt64 { seekRevision }
+    var pictureClockCanMeasure: Bool {
+        isReadyForPlayback && !seeking && !loopSeekPending && !holding && player.timeControlStatus == .playing
+    }
 
     public override init() {
         super.init()

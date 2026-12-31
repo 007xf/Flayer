@@ -419,6 +419,10 @@ struct LinkFailureAndCookieTests {
         #expect(label("https://example.com/some/page") == "正在解析网页…")
         #expect(CenterIndicatorView.stageTitle(.resolvingRoom, addressKind: nil) == "正在解析直播间…", "No kind keeps the old text")
         #expect(CenterIndicatorView.stageTitle(.probingMedia, addressKind: .videoPage("bilibili")) == FL("正在分析媒体…"))
+        // What the open waits for is said instead of the stage, and only while there is something to wait for.
+        let note = FL("正在启动 QuarkFS…")
+        #expect(CenterIndicatorView.stageTitle(.startingPlayback, addressKind: nil, note: note) == note)
+        #expect(CenterIndicatorView.stageTitle(.startingPlayback, addressKind: nil, note: nil) == FL("即将开始播放…"))
         FlayerL10n.$override.withValue(.en) {
             #expect(label("https://www.bilibili.com/video/BV1Ab4y1c7De") == "Resolving video…" && label("https://example.com/some/page") == "Resolving web page…")
         }

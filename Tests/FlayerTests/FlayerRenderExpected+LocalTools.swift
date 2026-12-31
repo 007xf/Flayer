@@ -1,5 +1,17 @@
 extension FlayerRenderExpected {
     static let localTools: [String] = [
+        "panel-online-subtitles-bundled-signed-out",
+        "panel-online-subtitles-bundled-signed-in",
+        "panel-online-subtitles-source-no-key",
+        "panel-online-subtitles-bundled-results",
+        "panel-online-subtitles-finished",
+        "panel-online-subtitles-quota",
+        "panel-online-subtitles-expired",
+        "panel-online-subtitles-narrow-finished",
+        "panel-danmaku-g11-selected", "panel-danmaku-g11-stale",
+        "settings-subtitles-online-bundled",
+        "settings-subtitles-online-bundled-old-key",
+        "settings-subtitles-online-source",
         "panel-online-subtitles-script", "panel-online-subtitles-searching", "panel-online-subtitles-downloading",
         "panel-online-subtitles-empty-simplified", "panel-online-subtitles-offline", "panel-online-subtitles-narrow",
         "settings-subtitles-online-token", "settings-subtitles-online-token-saved", "settings-subtitles-online-token-busy",

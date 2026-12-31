@@ -193,10 +193,11 @@ final class FlayerRenderFixture {
         ui.vodPlayback = FlayerVodPlaybackUIState(); ui.dismissActionNotice()
         ui.vodPageMode = .search; ui.vodBrowseSelection = VodBrowseSelection(); ui.inspectorScrollTarget = nil
         ui.homeScrollOffsets = [:]
+        ui.homeSelection = nil
         ui.pendingURLText = ""
         ui.options = FlayerUIOptions(); ui.playlistSelection = []
         ui.manualSubtitle = nil; ui.vodDanmaku = nil
-        ui.snapshotAIResults = nil; ui.snapshotSubtitleNotice = nil
+        ui.snapshotAIResults = nil; ui.snapshotSubtitleNotice = nil; ui.snapshotBufferWord = nil; ui.snapshotSlowDrive = false
         ui.isMiniMode = false; ui.isDesktopMode = false
         ui.routePickerOpen = false; ui.routePickerRevealed = false
         ui.video = FlayerVideoAdjustments(); ui.audio = FlayerAudioSettings()
@@ -371,6 +372,9 @@ extension FlayerRenderFixture {
 
     /// The drive the failed request belonged to, as the drive list names it (invented server, preset-style name).
     static let failedDriveName = "PikPak WebDAV"
+
+    /// A film that broke off while it played: the server no longer answered, and the reading was given up.
+    nonisolated static var brokenOffFailure: FlayerError { FlayerError(category: .timeout, message: FL("连接服务器超时"), recoveries: [.retry]) }
 
     nonisolated static var serverUnreachableFailure: FlayerError {
         let mapped = WebDAVClient.map(BoundedHTTPTransfer.TransferError.network) as? FlayerError

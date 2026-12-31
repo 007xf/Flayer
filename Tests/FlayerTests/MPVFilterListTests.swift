@@ -66,3 +66,34 @@ struct MPVFilterListTests {
         #expect(!MPVFilterList.matches(wanted: wanted, actual: [item(graph: "volume=0.5"), item(graph: graph), actual[2]]))
     }
 }
+
+extension MPVFilterListTests {
+    @Test func namedNativeValuesCompareAsBytesNotAsFilterSyntax() {
+        let file = "/tmp/雾港的回声,[a]:50%.vpy"
+        let first = item(graph: "hflip")
+        func entry(_ pairs: [String: String], enabled: Bool = true) -> MPVPropertyValue {
+            .object(["name": .string("vapoursynth"), "enabled": .flag(enabled),
+                     "params": .object(pairs.mapValues { .string($0) })])
+        }
+        let second = entry(["file": file, "buffered-frames": "4"])
+        let wanted = "lavfi=[hflip],vapoursynth=file=%\(file.utf8.count)%" + file + ":buffered-frames=4"
+        #expect(MPVFilterList.parse(wanted)?.count == 2)
+        #expect(MPVFilterList.matches(wanted: wanted, actual: [first, second]))
+        let bracket = "lavfi=[hflip],vapoursynth=file=[\(file)]:buffered-frames=4"
+        #expect(MPVFilterList.matches(wanted: bracket, actual: [first, second]))
+        let quoted = "lavfi=[hflip],vapoursynth=file=\"\(file)\":buffered-frames=4"
+        #expect(MPVFilterList.matches(wanted: quoted, actual: [first, second]))
+        for unproven in ["vapoursynth=file=%010%1234567890", "vapoursynth=file=a'b", "vapoursynth=file=x\\y",
+                         "vapoursynth=file=\"unterminated", "vapoursynth=file=%1%雾"] {
+            #expect(MPVFilterList.parse(unproven) == nil)
+        }
+        for mismatch in [[first], [second, first], [first, entry(["file": "x", "buffered-frames": "4"])],
+                         [first, entry(["name": file, "buffered-frames": "4"])], [first, entry(["file": file])],
+                         [first, entry(["file": file, "buffered-frames": "4", "extra": "true"])],
+                         [first, entry(["file": file, "buffered-frames": "4"], enabled: false)]] {
+            #expect(!MPVFilterList.matches(wanted: wanted, actual: mismatch))
+        }
+        #expect(!MPVFilterList.matches(wanted: wanted + ":file=again", actual: [first, second]))
+        #expect(!MPVFilterList.matches(wanted: wanted.replacingOccurrences(of: "%\(file.utf8.count)%", with: "%\(file.count)%"), actual: [first, second]))
+    }
+}

@@ -187,7 +187,7 @@ public final class WhisperCLITranscriber: AITranscriber, @unchecked Sendable {
                 effectiveVAD = false
                 try Task.checkCancellation()
                 self.recordNote(rejection == .optionUnknown ? FL("这台 Mac 上的 whisper-cli 不支持语音检测，这次转写没有使用语音检测。")
-                                                            : FL("语音检测模型无法使用，这次转写没有使用语音检测。请在设置 › 扩展中删除它，下次转写时会再次询问是否下载。"), job: jobID)
+                                                            : FL("语音检测模型无法使用，这次转写没有使用语音检测。请在“设置 › 扩展”中删除它，下次转写时会再次询问是否下载。"), job: jobID)
             }
             try Task.checkCancellation()
             guard result.status == 0 else { throw AITranscriberError.failed(FL("Whisper 转写失败，请检查模型与 whisper.cpp 版本。")) }

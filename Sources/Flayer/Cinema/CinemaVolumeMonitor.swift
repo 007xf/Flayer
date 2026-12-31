@@ -10,22 +10,25 @@ public final class CinemaVolumeMonitor {
     }
 
     private let notificationCenter: NotificationCenter
+    private let activityCenter: NotificationCenter
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
     private var handler: (@MainActor (Event) -> Void)?
 
     public init(notificationCenter: NotificationCenter? = nil) {
         self.notificationCenter = notificationCenter ?? FlayerPlatformActions.workspaceNotificationCenter
+        activityCenter = notificationCenter ?? .default
     }
 
     deinit {
         for token in tokens {
             notificationCenter.removeObserver(token)
+            if activityCenter !== notificationCenter { activityCenter.removeObserver(token) }
         }
     }
 
     /// Starts observing volume mount and unmount notifications. Calling again replaces the callback without
     /// duplicating observers.
-    public func start(onEvent: @escaping @MainActor (Event) -> Void) {
+    public func start(onActivation: (@MainActor () -> Void)? = nil, onEvent: @escaping @MainActor (Event) -> Void) {
         handler = onEvent
         guard tokens.isEmpty else { return }
         let mountToken = notificationCenter.addObserver(
@@ -49,12 +52,19 @@ public final class CinemaVolumeMonitor {
             }
         }
         tokens = [mountToken, unmountToken]
+        if let onActivation {
+            tokens.append(activityCenter.addObserver(forName: FlayerPlatformActions.appDidBecomeActiveNotification,
+                                                      object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { onActivation() }
+            })
+        }
     }
 
     /// Stops observing volume lifecycle notifications and releases observers.
     public func stop() {
         for token in tokens {
             notificationCenter.removeObserver(token)
+            if activityCenter !== notificationCenter { activityCenter.removeObserver(token) }
         }
         tokens.removeAll()
         handler = nil

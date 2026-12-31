@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Flayer
 
-/// The recipes as text: pinned byte for byte to the parameter table of lab/impl/audio-08 section 9, plus the
+/// The recipes as text: pinned byte for byte to the fixed audio-effect filter parameter values, plus the
 /// headroom arithmetic and the rules every recipe keeps. The recipes on the real libmpv are in
 /// `AudioEffectRecipeNativeTests`.
 @Suite("Audio effect recipes")

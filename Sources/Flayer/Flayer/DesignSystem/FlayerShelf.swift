@@ -98,6 +98,7 @@ struct FlayerShelf<Item: Identifiable, Tile: View, Accessory: View>: View {
     @Environment(\.flayerHoverOverride) private var hoverOverride
     @Environment(\.flayerReduceMotion) private var reduceMotion
     @Environment(\.flayerIncreaseContrast) private var increaseContrast
+    @Environment(\.flayerFamily) private var family
 
     init(title: String, titleStyle: FlayerTextStyle = .sectionTitle, count: String? = nil, items: [Item], itemWidth: CGFloat, spacing: CGFloat = FlayerMetrics.homeTileGap,
          focusedID: Item.ID? = nil, @ViewBuilder tile: @escaping (Item) -> Tile, @ViewBuilder accessory: () -> Accessory) {
@@ -125,8 +126,9 @@ struct FlayerShelf<Item: Identifiable, Tile: View, Accessory: View>: View {
         let bleed = self.bleed
         VStack(alignment: .leading, spacing: FlayerMetrics.sectionHeaderGap) {
             HStack(alignment: .firstTextBaseline) {
-                FlayerSectionHeader(title: title, count: count, titleStyle: titleStyle)
-                if let trailing {
+                // In the room the title itself opens everything; there is no second button at the end of the row.
+                FlayerSectionHeader(title: title, count: count, titleStyle: titleStyle, more: family == .room ? trailing?.action : nil)
+                if let trailing, family != .room {
                     FlayerPillButton(title: trailing.title, style: .ghost, size: .compact, action: trailing.action)
                         .environment(\.flayerGhostPillAlignsText, true)
                 }
@@ -217,8 +219,11 @@ struct FlayerShelf<Item: Identifiable, Tile: View, Accessory: View>: View {
             guard items.indices.contains(index) else { return }
             withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { proxy.scrollTo(items[index].id, anchor: .leading) }
         }
-        .background(Circle().fill(increaseContrast ? FlayerPalette.selectedFill : FlayerPalette.quietFill))
-        .background(Circle().fill(FlayerPalette.Surface.background))
+        .background {
+            if family != .room {
+                Circle().fill(FlayerPalette.Surface.background).overlay(Circle().fill(increaseContrast ? FlayerPalette.selectedFill : FlayerPalette.quietFill))
+            }
+        }
         .transition(.opacity)
         .accessibilityHidden(true)
         .focusable(false)

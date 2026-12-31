@@ -16,8 +16,52 @@ struct VodPanSouRowModel: Equatable, Identifiable {
     var validity: VodPanSouValidity?
     var isChecking: Bool
     var phase: VodPanSouHandoffPhase
+    /// QuarkFS is on this Mac, so the row offers 转存… first.
+    var offersSave = false
+    /// Nil while no save of this share was started, and after 知道了.
+    var save: VodPanSouSaveStage?
+    /// Another share is being saved. One at a time.
+    var isSavingAnother = false
 
-    var canHandOff: Bool { validity != .bad && phase != .confirming }
+    var canHandOff: Bool { validity != .bad && phase != .confirming && allowsNewStart }
+    /// What the search service thinks of the link does not matter here: QuarkFS looks at the share itself.
+    var canSave: Bool { offersSave && phase != .confirming && !isSavingAnother && allowsNewStart }
+    /// A save that is under way, done or uncertain comes to its end first.
+    private var allowsNewStart: Bool {
+        switch save {
+        case nil: true
+        case .stopped(let notice): !notice.isUncertain
+        case .checking, .asking, .saving, .saved: false
+        }
+    }
+    var saveTitle: String {
+        switch save {
+        case .checking: VodPanSouRules.lookingTitle
+        case .asking: VodPanSouRules.waitingTitle
+        case .saving: VodPanSouRules.savingTitle
+        case nil, .stopped, .saved: VodPanSouRules.saveTitle
+        }
+    }
+    /// Why 转存… cannot be clicked, where the title does not say it.
+    var saveObstacle: String? {
+        switch save {
+        case .checking, .asking, .saving: nil
+        case .stopped(let notice) where notice.isUncertain: FL("先点“知道了”")
+        case .saved: FL("先点“知道了”")
+        case nil, .stopped: isSavingAnother ? FL("正在转存另一个分享") : nil
+        }
+    }
+    /// The buttons under a save that was stopped, in this order. The link may not be one for the manual way.
+    var remedies: [VodPanSouSaveNotice.Remedy] {
+        guard case .stopped(let notice) = save else { return [] }
+        return notice.remedies.filter {
+            switch $0 {
+            case .handOff: canHandOff
+            case .changeFolder: canSave
+            default: true
+            }
+        }
+    }
     var handoffTitle: String { phase == .confirming ? VodPanSouRules.waitingTitle : VodPanSouRules.handoffTitle }
     var status: String {
         if isChecking { return VodPanSouRules.checkingTitle }
@@ -86,6 +130,9 @@ struct VodPanSouTabData: Equatable {
     var showSkeleton = false
     var focusRequest = 0
     var resultAnnouncement = 0
+    /// QuarkFS is on this Mac.
+    var offersSave = false
+    var saveSpeech = VodPanSouSaveCenter.SaveAnnouncement()
 
     var showsKeywords: Bool { phase != .unconfigured && phase != .signedOut }
     var candidateIDs: Set<UUID> {
@@ -113,6 +160,21 @@ struct VodPanSouActions {
     var notThese: (URL) -> Void = { _ in }
     var stopWaiting: (URL) -> Void = { _ in }
     var playConfirmed: (URL) -> Void = { _ in }
+    /// The page came or went, or Flayer is in front again.
+    var appeared: () -> Void = {}
+    var left: () -> Void = {}
+    /// 转存…. Nothing is saved before the user confirms it in a window.
+    var save: (URL) -> Void = { _ in }
+    /// 换个文件夹….
+    var changeSaveFolder: (URL) -> Void = { _ in }
+    /// 取消, while QuarkFS is being asked.
+    var cancelSave: () -> Void = {}
+    /// 知道了.
+    var dismissSave: (URL) -> Void = { _ in }
+    /// 重新搜索.
+    var searchAgain: (URL) -> Void = { _ in }
+    /// 播放, for the video with this number.
+    var playSaved: (URL, Int) -> Void = { _, _ in }
 }
 
 enum VodPanSouKeywordError: Error, Equatable {
@@ -130,6 +192,9 @@ enum VodPanSouRules {
     static var handoffTitle: String { FL("交给夸克保存…") }
     static var waitingTitle: String { FL("正在等待确认") }
     static var checkingTitle: String { FL("正在检查链接…") }
+    static var saveTitle: String { FL("转存…") }
+    static var lookingTitle: String { FL("正在查看…") }
+    static var savingTitle: String { FL("正在转存…") }
 
     /// Include the existing VStack spacing and the standard empty-state inset in the tab-to-icon gap.
     static func fullPageStateTopAdjustment(_ data: VodPanSouTabData) -> CGFloat {
@@ -376,7 +441,7 @@ struct VodPanSouScope: Equatable {
         if state == .signedOut {
             // A failed preflight can also publish a signed-out local snapshot. Keep its network error visible.
             if session.vodPanSou.health == nil && results.isEmpty { return }
-            fail(.unauthenticated)
+            fail(.unauthenticated, session: session)
         } else if state != nil && data.phase == .signedOut {
             search(session: session, key: key)
         }
@@ -403,14 +468,20 @@ struct VodPanSouScope: Equatable {
     }
 
     func model(session: FlayerSession, key: VodPanSouScope, query: String) -> VodPanSouTabData {
-        guard scope == key else { return .init(query: query) }
-        var value = data
-        guard value.phase == .results else { return value }
-        if session.vodPanSou.authState == .signedOut { return .init(query: query, phase: .signedOut) }
+        let saves = session.panSouSaves, busy = saves.busyURL
+        // On every way out: a number that fell back to 0 would make VoiceOver say an old text again with the next results.
+        var value = scope == key ? data : .init(query: query)
+        if value.phase == .results, session.vodPanSou.authState == .signedOut { value = .init(query: query, phase: .signedOut) }
+        value.saveSpeech = saves.speech
+        guard scope == key, value.phase == .results else { return value }
         let now = Date()
         value.rows = results.map { result in
-            VodPanSouRules.row(result, check: value.checkUnsupported ? nil : checks[result.id], checking: checking.contains(result.id),
-                               phase: handoff(result.id, session: session), now: now, secrets: secrets)
+            var row = VodPanSouRules.row(result, check: value.checkUnsupported ? nil : checks[result.id], checking: checking.contains(result.id),
+                                         phase: handoff(result.id, session: session), now: now, secrets: secrets)
+            row.offersSave = value.offersSave
+            row.save = saves.stage(of: result.id)
+            row.isSavingAnother = busy != nil && busy != result.id
+            return row
         }
         return value
     }
@@ -420,9 +491,11 @@ struct VodPanSouScope: Equatable {
         let active: () -> Bool = { self.scope == key && self.matches(key, session) }
         actions.open = {
             guard self.scope != key, self.matches(key, session) else { return }
+            if let old = self.scope { session.panSouSaves.pageLeft(old) }
             self.reset()
             self.scope = key
             self.data.query = query
+            self.pageAppeared(session: session, key: key)
             self.search(session: session, key: key)
         }
         actions.setInclude = {
@@ -441,6 +514,25 @@ struct VodPanSouScope: Equatable {
             self.data.include = ""; self.data.exclude = ""
             self.search(session: session, key: key)
         }
+        actions.appeared = { if active() { self.pageAppeared(session: session, key: key) } }
+        actions.left = { session.panSouSaves.pageLeft(key) }
+        func startSaving(_ url: URL, choosingFolder: Bool) {
+            guard active(), self.data.phase == .results, self.data.offersSave, self.handoff(url, session: session) != .confirming,
+                  let result = self.results.first(where: { $0.id == url }) else { return }
+            guard session.panSouSaves.start(result, title: self.title(of: result), choosingFolder: choosingFolder) else { return }
+            // The notice of an earlier hand-over would stand in the same place.
+            if self.records[url] != nil { Self.stopWaiting(record: &self.records[url], session: session) }
+        }
+        actions.save = { startSaving($0, choosingFolder: false) }
+        actions.changeSaveFolder = { startSaving($0, choosingFolder: true) }
+        actions.cancelSave = { session.panSouSaves.cancelChecking() }
+        actions.dismissSave = { session.panSouSaves.dismiss($0) }
+        actions.searchAgain = { url in
+            guard active() else { return }
+            session.panSouSaves.dismiss(url)
+            self.search(session: session, key: key)
+        }
+        actions.playSaved = { if active() { session.panSouSaves.play($1, of: $0) } }
         actions.openSettings = {
             guard active() else { return }
             FlayerSettingsWindowController.show(page: .vod, focus: .vod(.panSou), session: session)
@@ -467,9 +559,15 @@ struct VodPanSouScope: Equatable {
                   self.checks[url]?.displayState(at: Date()) != .bad,
                   self.handoff(url, session: session) != .confirming,
                   let result = self.results.first(where: { $0.id == url }) else { return }
+            switch session.panSouSaves.stage(of: url) {
+            case nil: break
+            case .stopped(let notice) where !notice.isUncertain: session.panSouSaves.dismiss(url)
+            case .checking, .asking, .saving, .stopped, .saved: return
+            }
             // PanSouHandoffLog retains the supplied title for other surfaces. Supply the same safe label used here.
-            let safe = VodPanSouRules.display(result.title, secrets: self.secrets, fallback: FL("网盘资源"))
-            let item = VodPanSouResult(share: result.share, title: safe, source: nil, sourceDate: nil, sizeBytes: nil, sizeText: nil, session: result.session)
+            let share = session.panSouSaves.shareForHandOff(result.share)
+            let item = VodPanSouResult(share: share, title: self.title(of: result, extraSecrets: [share.extractionCode].compactMap { $0 }),
+                                       source: nil, sourceDate: nil, sizeBytes: nil, sizeText: nil, session: result.session)
             do {
                 let id = try session.handOffPanSou(item)
                 self.records[url] = .init(requestID: id)
@@ -500,6 +598,24 @@ struct VodPanSouScope: Equatable {
         return actions
     }
 
+    /// The title without anything that could be a link or a passcode.
+    private func title(of result: VodPanSouResult, extraSecrets: [String] = []) -> String {
+        VodPanSouRules.display(result.title, secrets: secrets + [result.share.extractionCode ?? ""] + extraSecrets, fallback: FL("网盘资源"))
+    }
+
+    private func pageAppeared(session: FlayerSession, key: VodPanSouScope) {
+        session.panSouSaves.pageAppeared(key) { [weak self, weak session] url in
+            guard let self, let session else { return false }
+            return data.phase == .results && session.vodPanSou.authState != .signedOut && results.contains { $0.id == url }
+        }
+        lookForQuarkFS(session)
+    }
+    /// Neither starts QuarkFS nor connects to it.
+    private func lookForQuarkFS(_ session: FlayerSession) {
+        let isInstalled = session.vodPanSou.saveService?.isInstalled ?? false
+        if data.offersSave != isInstalled { data.offersSave = isInstalled }
+    }
+
     static func stopWaiting(record: inout VodPanSouHandoffRecord?, session: FlayerSession) {
         if let id = record?.requestID {
             session.handoffArrivals.cancelPanSouRequest(id)
@@ -524,10 +640,11 @@ struct VodPanSouScope: Equatable {
         guard case .success(let include) = VodPanSouRules.keywords(data.include),
               case .success(let exclude) = VodPanSouRules.keywords(data.exclude) else { return }
         cancelWork()
+        session.panSouSaves.resultsLeft()
         let mine = generation
         let query = data.query
         let prefs = session.attachedPreferences ?? .shared
-        guard let endpoint = prefs.value.vodPanSouEndpoint else { fail(.invalidEndpoint); return }
+        guard let endpoint = prefs.value.vodPanSouEndpoint else { fail(.invalidEndpoint, session: session); return }
         let connection = session.vodPanSou
         data.phase = connection.health == nil ? .connecting : .searching(slow: false)
         data.showSkeleton = false
@@ -559,24 +676,27 @@ struct VodPanSouScope: Equatable {
                 self.data.checkRateLimited = false
                 self.data.checkUnsupported = false
                 self.data.truncated = page.truncated
+                self.lookForQuarkFS(session)
                 self.data.phase = page.results.isEmpty ? .empty(filtered: !include.isEmpty || !exclude.isEmpty, hiddenCount: nil) : .results
                 self.data.resultAnnouncement &+= 1
             } catch {
                 guard !Task.isCancelled, active(), !(error is CancellationError) else { return }
-                self.fail(error as? VodPanSouError ?? .network)
+                self.fail(error as? VodPanSouError ?? .network, session: session)
             }
         }
     }
 
-    private func fail(_ error: VodPanSouError) {
+    private func fail(_ error: VodPanSouError, session: FlayerSession) {
         let p = VodPanSouRules.presentation(error, alreadyRetried: true)
+        defer { if data.phase != .results { session.panSouSaves.resultsLeft() } }
         switch error {
         case .disabled: reset()
         case .invalidEndpoint, .unauthenticated:
-            let key = scope, query = data.query
+            let key = scope, query = data.query, offersSave = data.offersSave
             reset()
             scope = key
             data = .init(query: query, phase: error == .invalidEndpoint ? .unconfigured : .signedOut)
+            data.offersSave = offersSave
         case .invalidInput:
             data.includeError = p.message
             data.phase = results.isEmpty ? .failed(p) : .results
@@ -626,8 +746,8 @@ struct VodPanSouScope: Equatable {
                 guard !Task.isCancelled, generation == mine, matches(key, session) else { return }
                 switch error as? VodPanSouError {
                 case .rateLimited: data.checkRateLimited = true
-                case .unauthenticated: fail(.unauthenticated)
-                case .disabled: reset()
+                case .unauthenticated: fail(.unauthenticated, session: session)
+                case .disabled: fail(.disabled, session: session)
                 default: break
                 }
                 return
@@ -656,6 +776,10 @@ struct VodPanSouTab: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: revision) { if !Task.isCancelled { actions.open() } }
+        .onAppear { actions.appeared() }
+        .onDisappear { actions.left() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in actions.appeared() }
+        .onChange(of: data.saveSpeech.number) { AccessibilityNotification.Announcement(data.saveSpeech.text).post() }
         .onChange(of: data.resultAnnouncement) {
             guard data.resultAnnouncement != 0 else { return }
             let label = data.rows.isEmpty ? FL("没有找到网盘资源") : FL("找到 \(data.rows.count) 个网盘资源")
@@ -668,7 +792,7 @@ struct VodPanSouTab: View {
 
     private var keywords: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-            Text(FL("按片名“\(verbatim: data.query)”搜索夸克分享链接")).flayerFont(.rowLabel)
+            Text(FL("按片名“\(verbatim: data.query)”搜索夸克分享链接")).flayerFont(.roomBody)
                 .foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
             if compact {
                 field(including: true)
@@ -681,15 +805,18 @@ struct VodPanSouTab: View {
                     hint.frame(minHeight: FlayerMetrics.compactFieldHeight, alignment: .leading)
                 }
             }
-            caption(FL("这里只列出分享链接，Flayer 不会写入你的网盘。点“交给夸克保存…”后，由你在夸克里保存；文件出现后，Flayer 会请你确认再播放。"))
+            if data.offersSave {
+                caption(FL("点“转存…”可以把分享存到你的夸克网盘并直接播放，每次都会先请你确认。"))
+            } else {
+                caption(FL("这里只列出分享链接，Flayer 不会写入你的网盘。点“交给夸克保存…”后，由你在夸克里保存；文件出现后，Flayer 会请你确认再播放。"))
+                caption(FL("装上 QuarkFS 并允许播放器转存后，可以在这里直接存到你的夸克网盘。"))
+            }
         }
     }
 
     private var hint: some View { caption(FL("用空格分开，最多 12 个")) }
 
-    private func caption(_ text: String) -> some View {
-        Text(text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
-    }
+    private func caption(_ text: String) -> some View { VodPanSouCaption(text: text) }
 
     private func field(including: Bool) -> some View {
         let title = including ? FL("包含关键词") : FL("排除关键词")
@@ -707,7 +834,7 @@ struct VodPanSouTab: View {
                                                 clear: { update("") }, focusTabs: focusTabs)
                 }
             if let error {
-                Label(error, systemImage: "exclamationmark.triangle.fill").flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warning)
+                Label(error, systemImage: "exclamationmark.triangle.fill").flayerFont(.roomCaption).foregroundStyle(FlayerPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -762,7 +889,6 @@ struct VodPanSouTab: View {
                     }
                     bar(1).frame(width: FlayerMetrics.vodReasonFactsMinWidth / 2)
                 }
-                .padding(.horizontal, FlayerSpace.sm)
                 .frame(minHeight: FlayerMetrics.vodPanSouRowMinHeight)
             }
         }
@@ -789,7 +915,6 @@ struct VodPanSouTab: View {
             }
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(data.rows) { row in
-                    if row.id != data.rows.first?.id { Divider() }
                     VodPanSouResultRow(row: row, actions: actions, compact: compact, canCheck: !data.checkUnsupported && !data.offlineWithResults)
                         .onScrollVisibilityChange(threshold: 0.01) { visible in
                             if visible { actions.checkRows([row.id]) } else { actions.hideRow(row.id) }
@@ -797,6 +922,8 @@ struct VodPanSouTab: View {
                         .onDisappear { actions.hideRow(row.id) }
                 }
             }
+            // The glyphs stand under the words above them; the band of light begins before them.
+            .padding(.horizontal, -RoomMetrics.beamLead)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(FL("网盘资源结果"))
             if data.truncated { caption(FL("只显示前 \(FlayerMetrics.vodPanSouResultLimit) 条结果。可以用关键词缩小范围。")) }
@@ -817,20 +944,9 @@ struct VodPanSouHandoffButton: View {
     let action: () -> Void
 
     var body: some View {
-        let titles = [VodPanSouRules.handoffTitle, VodPanSouRules.waitingTitle]
-        ZStack(alignment: .trailing) {
-            FlayerPillButton(title: titles[0], symbol: "arrow.up.forward.app", style: .secondary, size: .compact,
-                             isEnabled: false, reservedTitles: titles, action: {})
-                .hidden().accessibilityHidden(true).allowsHitTesting(false)
-            live(reserving: titles)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    @ViewBuilder private func live(reserving titles: [String]) -> some View {
-        let button = FlayerPillButton(title: row.handoffTitle, symbol: row.phase == .confirming ? nil : "arrow.up.forward.app",
-                                      style: .secondary, size: .compact, isEnabled: row.canHandOff, reservedTitles: titles, action: action)
-            .accessibilityLabel(row.handoffTitle)
+        let button = VodPanSouSlotButton(title: row.handoffTitle, titles: [VodPanSouRules.handoffTitle, VodPanSouRules.waitingTitle],
+                                         symbol: "arrow.up.forward.app", showsSymbol: row.phase != .confirming,
+                                         isEnabled: row.canHandOff, action: action)
         if row.validity == .bad {
             button.help(FL("这个链接已失效")).accessibilityHint(FL("这个链接已失效"))
         } else { button }
@@ -856,32 +972,36 @@ private struct VodPanSouResultRow: View {
                             labels.frame(minWidth: FlayerMetrics.vodReasonFactsMinWidth, idealWidth: FlayerMetrics.vodReasonFactsMinWidth,
                                          maxWidth: .infinity, alignment: .leading)
                             badgeColumn
-                            handoffButton
+                            mainButton
                         }
                         compactRow
                     }
                 }
-                stage.transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                stageArea.transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: row.phase)
+            .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: row.save)
         }
-        .padding(.vertical, FlayerSpace.gap).padding(.horizontal, FlayerSpace.sm)
+        .padding(.vertical, FlayerSpace.gap).padding(.horizontal, RoomMetrics.beamLead)
         .frame(maxWidth: .infinity, minHeight: FlayerMetrics.vodPanSouRowMinHeight, alignment: .leading)
-        .background {
-            if hovered.value { RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill) }
-        }
+        .background { if hovered.value { RoomBeam(strength: RoomPalette.hoverBeam) } }
         .onHover { hovered.value = $0 }
         .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: hovered.value)
         .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: row.validity)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .contextMenu {
-            Button(FL("交给夸克保存…")) { actions.handOff(row.id) }.disabled(!row.canHandOff)
-            if canCheck && !row.isChecking {
-                Divider()
-                Button(FL("重新检查链接")) { actions.recheck(row.id) }
-            }
+            ForEach(Array(VodPanSouRowParts.menu(of: row, canCheck: canCheck).enumerated()), id: \.offset) { _, item in menuItem(item) }
+        }
+    }
+
+    @ViewBuilder private func menuItem(_ item: VodPanSouRowParts.MenuItem) -> some View {
+        switch item {
+        case .save(let isEnabled): Button(VodPanSouRules.saveTitle) { actions.save(row.id) }.disabled(!isEnabled)
+        case .handOff(let isEnabled): Button(VodPanSouRules.handoffTitle) { actions.handOff(row.id) }.disabled(!isEnabled)
+        case .divider: Divider()
+        case .recheck: Button(FL("重新检查链接")) { actions.recheck(row.id) }
         }
     }
 
@@ -892,7 +1012,7 @@ private struct VodPanSouResultRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) { badge; details }
             }
             .accessibilityElement(children: .ignore).accessibilityLabel(row.title).accessibilityValue(spokenValue)
-            handoffButton
+            mainButton
         }
     }
 
@@ -904,7 +1024,7 @@ private struct VodPanSouResultRow: View {
     }
 
     private var title: some View {
-        Text(row.title).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
+        Text(row.title).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary)
             .lineLimit(1).truncationMode(.tail).flayerFullText(row.title)
     }
 
@@ -932,31 +1052,28 @@ private struct VodPanSouResultRow: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var handoffButton: some View {
-        VodPanSouHandoffButton(row: row) { actions.handOff(row.id) }
+    @ViewBuilder private var mainButton: some View {
+        switch VodPanSouRowParts.button(of: row) {
+        case .save: VodPanSouSaveButton(row: row) { actions.save(row.id) }
+        case .handOff: VodPanSouHandoffButton(row: row) { actions.handOff(row.id) }
+        }
     }
 
-    private func caption(_ message: String) -> some View {
-        Text(message).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder private var stageArea: some View {
+        switch VodPanSouRowParts.stage(of: row) {
+        case .save: VodPanSouSaveStageView(row: row, actions: actions)
+        case .handOff: stage
+        }
     }
+
+    private func caption(_ message: String) -> some View { VodPanSouCaption(text: message) }
 
     private func pill(_ label: String, prominent: Bool = false, action: @escaping () -> Void) -> some View {
-        FlayerPillButton(title: label, style: prominent ? .prominent : .secondary, size: .compact, action: action).accessibilityLabel(label)
+        VodPanSouPill(label: label, prominent: prominent, action: action)
     }
 
     private var acknowledge: some View { pill(FL("知道了")) { actions.stopWaiting(row.id) } }
     private var stop: some View { pill(FL("不再等待")) { actions.stopWaiting(row.id) } }
-
-    private func accessory<Message: View, Controls: View>(@ViewBuilder message: () -> Message, @ViewBuilder controls: () -> Controls) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: FlayerSpace.md) {
-                message().frame(minWidth: FlayerMetrics.vodReasonFactsMinWidth, idealWidth: FlayerMetrics.vodReasonFactsMinWidth,
-                                maxWidth: .infinity, alignment: .leading)
-                controls().fixedSize(horizontal: true, vertical: false)
-            }
-            VStack(alignment: .leading, spacing: FlayerSpace.sm) { message(); controls() }
-        }
-    }
 
     @ViewBuilder private var stage: some View {
         let message = row.phase.message
@@ -964,7 +1081,7 @@ private struct VodPanSouResultRow: View {
         case .idle: EmptyView()
         case .confirming: caption(message)
         case .watching:
-            accessory {
+            VodPanSouAccessory {
                 HStack(spacing: FlayerSpace.sm) { VodBusySpinner().accessibilityHidden(true); caption(message) }
             } controls: { stop }
         case .notWatching:
@@ -972,10 +1089,10 @@ private struct VodPanSouResultRow: View {
             caption(FL("想让 Flayer 发现它：在“NAS 与媒体库”里打开夸克网盘的文件夹，在“…”菜单里选“设为云下载的存放文件夹”。"))
             acknowledge.frame(maxWidth: .infinity, alignment: .trailing)
         case .stopped:
-            accessory { caption(message) } controls: { acknowledge }
+            VodPanSouAccessory { caption(message) } controls: { acknowledge }
         case .failed:
-            accessory {
-                Label(message, systemImage: "exclamationmark.triangle.fill").flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warning)
+            VodPanSouAccessory {
+                Label(message, systemImage: "exclamationmark.triangle.fill").flayerFont(.roomCaption).foregroundStyle(FlayerPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             } controls: {
                 HStack(spacing: FlayerSpace.sm) {
@@ -984,8 +1101,8 @@ private struct VodPanSouResultRow: View {
                 }
             }
         case .confirmed:
-            accessory {
-                Label(message, systemImage: "checkmark.circle.fill").flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textPrimary)
+            VodPanSouAccessory {
+                Label(message, systemImage: "checkmark.circle.fill").flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             } controls: { pill(FL("播放")) { actions.playConfirmed(row.id) } }
         case .candidates(let choices):
@@ -1005,9 +1122,9 @@ private struct VodPanSouResultRow: View {
         VodPanSouCandidateCard {
             VStack(alignment: .leading, spacing: FlayerSpace.sm) {
                 ForEach(choices) { item in
-                    accessory {
+                    VodPanSouAccessory {
                         VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                            Text(item.name).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
+                            Text(item.name).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textPrimary)
                                 .lineLimit(1).truncationMode(.middle).flayerFullText(item.name)
                             if !item.detail.isEmpty { caption(item.detail) }
                         }
@@ -1021,18 +1138,21 @@ private struct VodPanSouResultRow: View {
     }
 }
 
-/// The inset candidate list occupies the whole result column, even when every row has stacked at a narrow width.
+/// The inset list occupies the whole column, even when every row has stacked at a narrow width. It has no ground of its own; an edge
+/// only where the user asked for more contrast.
 struct VodPanSouCandidateCard<Content: View>: View {
+    var padding: CGFloat = FlayerSpace.sm
     @ViewBuilder var content: Content
     @Environment(\.flayerIncreaseContrast) private var contrast
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous)
         content
-            .padding(FlayerSpace.sm)
+            .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill))
+            .clipShape(shape)
             .overlay {
-                if contrast { RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: 1) }
+                if contrast { shape.strokeBorder(FlayerPalette.hairline, lineWidth: 1) }
             }
     }
 }

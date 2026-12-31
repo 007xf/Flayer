@@ -5,6 +5,9 @@ extension FlayerMetrics {
     static let utilitySmartPlaylistsSize = CGSize(width: 780, height: 560)
     static let utilitySmartPlaylistsMinimum = CGSize(width: 520, height: 420)
     static let smartPlaylistSidebarWidth: CGFloat = 220
+    /// Both columns have a header and a footer of one height, so that their rules meet.
+    static let smartPlaylistHeaderHeight: CGFloat = 48
+    static let smartPlaylistFooterHeight: CGFloat = 32
     static let smartPlaylistNarrowBreakpoint: CGFloat = 640
 }
 
@@ -31,7 +34,7 @@ enum SmartPlaylistWindow {
         FlayerUtilityWindows.present(id: windowID, title: FL("智能列表"),
                                      size: NSSize(width: FlayerMetrics.utilitySmartPlaylistsSize.width, height: FlayerMetrics.utilitySmartPlaylistsSize.height),
                                      minSize: NSSize(width: FlayerMetrics.utilitySmartPlaylistsMinimum.width, height: FlayerMetrics.utilitySmartPlaylistsMinimum.height),
-                                     sizingOptions: [], parent: session.window, onClose: {
+                                     sizingOptions: [], parent: session.window, stage: session.ui.stage, onClose: {
             controller.stop()
             if SmartPlaylistWindowRegistry.controller === controller { SmartPlaylistWindowRegistry.controller = nil }
         }) {
@@ -258,14 +261,13 @@ struct SmartPlaylistWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             Text(FL("智能列表"))
-                .flayerFont(.sectionTitle)
+                .flayerFont(.roomWord)
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, FlayerMetrics.settingsPaneInset)
-                .padding(.top, FlayerMetrics.settingsPaneTitleTop)
-                // This divider, unlike a grouped utility form, supplies no top inset of its own.
-                .padding(.bottom, FlayerMetrics.settingsPaneTitleBottom + FlayerMetrics.settingsCardInset)
+                .padding(.horizontal, RoomMetrics.toolInset)
+                .padding(.top, RoomMetrics.toolTitleTop)
+                .padding(.bottom, RoomMetrics.toolSectionTop)
             horizontalRule
             GeometryReader { proxy in
                 if Rules.isNarrow(width: proxy.size.width) {
@@ -276,7 +278,7 @@ struct SmartPlaylistWindowView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlayerPalette.Surface.background)
+        .flayerFamilyRoot(.room)
         .accessibilityElement(children: .contain)
     }
 
@@ -303,23 +305,29 @@ struct SmartPlaylistWindowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(FlayerSpace.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .flayerLayoutProbe("smartPlaylist.scope")
+            .padding(.horizontal, FlayerMetrics.smartPlaylistTitleInset)
+            // A scope row that puts its menu under the label (Russian) still fits the header; the history hint keeps more air.
+            .padding(.vertical, data.historyOn ? FlayerSpace.xxs : FlayerSpace.gap)
+            .frame(maxWidth: .infinity, minHeight: FlayerMetrics.smartPlaylistHeaderHeight, alignment: .leading)
+            .flayerLayoutProbe("smartPlaylist.sidebarHeader")
             horizontalRule
             if data.summaries.isEmpty {
                 Spacer(minLength: 0)
             } else {
                 FlayerScrollView {
-                    LazyVStack(spacing: 2) {
+                    RoomBeamList(selection: data.selected) {
                         ForEach(data.summaries) { summary in
                             SmartPlaylistListRow(name: summary.name, isSelected: summary.id == data.selected) { actions.selectList(summary.id) }
                                 .contextMenu {
                                     Button(FL("编辑…")) { actions.edit(summary.id) }.disabled(!data.historyOn)
                                     Button(FL("删除…")) { actions.delete(summary.id) }
                                 }
+                                // Without an action the row only takes the band of light: the column keeps its own arrow keys.
+                                .roomBeamRow(summary.id)
                         }
                     }
-                    .padding(.horizontal, FlayerSpace.sm).padding(.vertical, FlayerSpace.xs)
+                    .padding(.leading, FlayerSpace.md).padding(.vertical, FlayerSpace.xs)
                 }
                 .focusable()
                 .focusEffectDisabled()
@@ -342,10 +350,10 @@ struct SmartPlaylistWindowView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, FlayerSpace.sm)
-            .frame(height: FlayerMetrics.iconButton)
+            .padding(.horizontal, FlayerSpace.md)
+            .frame(height: FlayerMetrics.smartPlaylistFooterHeight)
+            .flayerLayoutProbe("smartPlaylist.sidebarFooter")
         }
-        .background(FlayerPalette.Surface.panel)
     }
 
     /// A language and width take one layout, measured against the local choice rather than the
@@ -437,8 +445,10 @@ struct SmartPlaylistWindowView: View {
                     Image(systemName: "ellipsis.circle").font(.flayerGlyph(15))
                 }
                 .menuStyle(.borderlessButton).fixedSize()
+                .tint(FlayerPalette.textSecondary)
                 .accessibilityLabel(FL("列表操作"))
                 .help(FL("列表操作"))
+                .flayerLayoutProbe("smartPlaylist.narrowMenu")
             }
             .padding(.horizontal, FlayerSpace.lg)
             .padding(.vertical, FlayerSpace.sm)
@@ -469,6 +479,7 @@ struct SmartPlaylistWindowView: View {
                          message: FL("智能列表按条件自动收集媒体库里的项目，例如“没看完、时长短于 30 分钟”。条件变了，列表会跟着变。"),
                          actionTitle: data.historyOn ? FL("新建智能列表…") : nil,
                          action: data.historyOn ? actions.newList : nil, scale: .small)
+            .padding(.horizontal, RoomMetrics.toolInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -485,9 +496,11 @@ struct SmartPlaylistWindowView: View {
                                      message: FL("媒体库里暂时没有符合这些条件的项目。新扫描的文件或观看记录变化后，列表会自动更新。"),
                                      actionTitle: data.historyOn ? FL("编辑条件…") : nil,
                                      action: data.historyOn ? { if let id = data.selected { actions.edit(id) } } : nil, scale: .small)
+                        .padding(.horizontal, RoomMetrics.toolInset)
                 case .failed(let failure):
                     FlayerEmptyState(symbol: "exclamationmark.triangle", title: failure.title ?? FL("无法显示这个列表"), message: failure.paneMessage,
                                      actionTitle: failure.actionTitle, action: paneAction(failure.action), scale: .small)
+                        .padding(.horizontal, RoomMetrics.toolInset)
                 case .rows(let rows, let hasMore, let loadingMore):
                     SmartPlaylistResultList(rows: rows, hasMore: hasMore, loadingMore: loadingMore, forcedHover: data.forcedHover,
                                             actions: actions)
@@ -500,7 +513,8 @@ struct SmartPlaylistWindowView: View {
                 horizontalRule
                 Text(status).flayerFont(.caption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(2)
                     .padding(.horizontal, FlayerSpace.lg)
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: FlayerMetrics.smartPlaylistFooterHeight, alignment: .leading)
+                    .flayerLayoutProbe("smartPlaylist.status")
                     .accessibilityLabel(status)
             }
         }
@@ -538,7 +552,8 @@ struct SmartPlaylistWindowView: View {
         .padding(.horizontal, FlayerSpace.lg)
         // Keep at least the standard title/count inset as the two text lines grow.
         .padding(.vertical, FlayerSpace.gap)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: FlayerMetrics.smartPlaylistHeaderHeight, alignment: .leading)
+        .flayerLayoutProbe("smartPlaylist.header")
     }
 }
 
@@ -580,6 +595,8 @@ private struct SmartPlaylistResultList: View {
             ForEach(rows) { match in
                 SmartPlaylistResultRow(match: match, isSelected: selection.value.contains(match.id), forcedHover: forcedHover == match.id, actions: actions)
                     .tag(match.id)
+                    .background(RoomListPlainSelection())
+                    .listRowBackground(selection.value.contains(match.id) ? AnyView(RoomBeam()) : AnyView(Color.clear))
             }
             if hasMore {
                 HStack {
@@ -591,12 +608,15 @@ private struct SmartPlaylistResultList: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.vertical, FlayerSpace.sm)
+                .padding(.top, FlayerSpace.sm)
+                // Room under the button, so that the end of the list does not put it against the status line.
+                .padding(.bottom, FlayerSpace.xl)
                 .listRowSeparator(.hidden)
             }
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
+        .alternatingRowBackgrounds(.disabled)
         .contextMenu(forSelectionType: Int64.self) { ids in
             if let id = ids.first {
                 Button(FL("播放")) { actions.play(id) }
@@ -632,9 +652,9 @@ private struct SmartPlaylistResultRow: View {
             }
         }
         .frame(minHeight: FlayerMetrics.rowHeight)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-            .fill((hovering.value || forcedHover) && !isSelected ? AnyShapeStyle(FlayerPalette.fillHover) : AnyShapeStyle(Color.clear))
-            .padding(.horizontal, -FlayerSpace.sm))
+        .background(RoomBeam(strength: RoomPalette.hoverBeam)
+            .opacity((hovering.value || forcedHover) && !isSelected ? 1 : 0)
+            .padding(.leading, -FlayerSpace.sm))
         .contentShape(Rectangle())
         .onHover { hovering.value = $0 }
         .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsButtons)
@@ -801,7 +821,9 @@ final class SmartPlaylistController: ObservableObject {
                 alert.buttons[0].keyEquivalent = ""
                 alert.buttons[1].keyEquivalent = "\r"
                 if let window = FlayerUtilityWindows.window(id: SmartPlaylistWindow.windowID) {
-                    alert.beginSheetModal(for: window) { done($0 == .alertFirstButtonReturn) }
+                    alert.window.attachInSystemAppearance {
+                        alert.beginSheetModal(for: window) { done($0 == .alertFirstButtonReturn) }
+                    }
                 } else {
                     done(alert.runModal() == .alertFirstButtonReturn)
                 }
@@ -1184,9 +1206,13 @@ final class SmartPlaylistController: ObservableObject {
 struct SmartPlaylistWindowLive: View {
     @ObservedObject var controller: SmartPlaylistController
 
+    @Environment(\.roomStage) private var stage
+
     var body: some View {
         SmartPlaylistWindowView(data: controller.data, actions: controller.actions)
-            .sheet(item: sheetBinding) { SmartPlaylistRuleEditorLive(controller: $0) }
+            .sheet(item: sheetBinding) { editor in
+                RoomToolWindow(stage: stage) { SmartPlaylistRuleEditorLive(controller: editor) }
+            }
             .onDisappear { controller.stop() }
     }
 
@@ -1197,31 +1223,48 @@ struct SmartPlaylistWindowLive: View {
 
 extension SmartPlaylistRuleEditorController: Identifiable {}
 
-/// One stored list in the window's list column: a palette fill when selected, not the system selection colour.
+/// Turns off the system's selection plate of the table this row is in: the band of light says which rows are chosen.
+private struct RoomListPlainSelection: NSViewRepresentable {
+    func makeNSView(context: Context) -> Finder { Finder() }
+    func updateNSView(_ view: Finder, context: Context) { view.apply() }
+
+    final class Finder: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            var view = superview
+            while let current = view {
+                if let table = current as? NSTableView {
+                    if table.selectionHighlightStyle != .none { table.selectionHighlightStyle = .none }
+                    return
+                }
+                view = current.superview
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+/// One stored list in the window's list column: the band of light (drawn by the column) says which is chosen.
 private struct SmartPlaylistListRow: View {
     let name: String
     let isSelected: Bool
     let action: () -> Void
-    @StateObject private var hovering = FlayerLocal(false)
-
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous) }
-    private var fill: AnyShapeStyle {
-        if isSelected { return AnyShapeStyle(FlayerPalette.selectedFill) }
-        return hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)
-    }
 
     var body: some View {
         Button(action: action) {
             Text(verbatim: name).flayerFont(.rowLabel, emphasized: isSelected)
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .lineLimit(1).truncationMode(.tail)
-                .padding(.horizontal, FlayerSpace.control)
+                .padding(.horizontal, FlayerSpace.lg)
                 .frame(maxWidth: .infinity, minHeight: FlayerMetrics.sidebarRowHeight, alignment: .leading)
-                .background(shape.fill(fill))
-                .contentShape(shape)
+                .contentShape(Rectangle())
         }
         .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
         .accessibilityLabel(name)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

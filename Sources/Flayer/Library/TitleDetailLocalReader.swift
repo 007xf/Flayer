@@ -47,6 +47,65 @@ public struct TitleDetailLocalReader: Sendable {
         readWithRawFiles(title: title, posterFile: posterFile).local
     }
 
+    /// Reads a collection's stored local rows for `TitleStillService`, checking each candidate
+    /// file strictly inside `StillLocalIOPool` (counted per volume, returning promptly on timeout
+    /// or cancellation). When a volume does not answer, its files are assumed present from the
+    /// stored rows so the collection's stored match and picture remain usable, and `uncertain` is true.
+    func readCollectionForStill(
+        title: HomeTitle,
+        pool: StillLocalIOPool = .shared
+    ) async -> (local: TitleDetailLocal, uncertain: Bool, unreachableURLs: Set<URL>)? {
+        guard !Task.isCancelled else { return nil }
+        var urls: [URL] = []
+        var seen = Set<URL>()
+        for member in title.memberFilms {
+            for item in member.title.items where item.url.isFileURL && !LibraryItem(url: item.url).isAudio {
+                if seen.insert(item.url).inserted { urls.append(item.url) }
+            }
+        }
+        let check = self.fileExists
+        var availability: [URL: Bool] = [:]
+        var unreachableURLs = Set<URL>()
+        var deadVolumes = Set<String>()
+        var uncertain = false
+        for url in urls {
+            guard !Task.isCancelled else { return nil }
+            let volume = await pool.volumeKey(for: url)
+            if deadVolumes.contains(volume) {
+                availability[url] = true
+                unreachableURLs.insert(url)
+                uncertain = true
+                continue
+            }
+            if let exists = await pool.read(at: url, { check(url) }) {
+                availability[url] = exists
+            } else {
+                guard !Task.isCancelled else { return nil }
+                deadVolumes.insert(volume)
+                availability[url] = true
+                unreachableURLs.insert(url)
+                uncertain = true
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        let resolved = availability
+        let dbURL = databaseURL
+        let acceptsRemote = self.acceptsRemote
+        let drives = self.drives
+        let work = Task.detached(priority: .userInitiated) {
+            let precomputed = TitleDetailLocalReader(
+                databaseURL: dbURL,
+                fileExists: { url in resolved[url] ?? false },
+                acceptsRemote: acceptsRemote,
+                drives: drives
+            )
+            return precomputed.readWithRawFiles(title: title, posterFile: nil).local
+        }
+        let local = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        guard !Task.isCancelled else { return nil }
+        return (local, uncertain, unreachableURLs)
+    }
+
     func readWithRawFiles(
         title: HomeTitle,
         posterFile: URL?,

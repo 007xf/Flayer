@@ -132,7 +132,7 @@ struct WhisperModelRow: View {
     private var name: some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
             // A file name the person chose may be long and has no word breaks: two lines at most, cut in the middle (G2d), the whole name as the tooltip.
-            Text(verbatim: row.displayName).multilineTextAlignment(.leading).lineLimit(2).truncationMode(.middle).help(row.displayName)
+            Text(verbatim: row.displayName).roomFormTitle().multilineTextAlignment(.leading).lineLimit(2).truncationMode(.middle).help(row.displayName)
             if row.isRecommended { FlayerBadge(text: FL("推荐"), tone: .accent) }
             if let verification { FlayerBadge(text: verification == .verified ? FL("已验证") : FL("未验证"), tone: verification == .verified ? .success : .warning) }
         }
@@ -156,7 +156,7 @@ struct DiscoveredWhisperModelRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
             HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
-                Text(verbatim: model.displayName).lineLimit(2).truncationMode(.middle).help(model.url.path)
+                Text(verbatim: model.displayName).roomFormTitle().lineLimit(2).truncationMode(.middle).help(model.url.path)
                 Spacer(minLength: 0)
                 Text(verbatim: model.sizeText).foregroundStyle(FlayerPalette.textSecondary).monospacedDigit().fixedSize()
                 FlayerBadge(text: model.verificationText, tone: model.verification == .verified ? .success : .warning)

@@ -145,7 +145,7 @@ struct VodSupplyState: Codable, Equatable {
 }
 public enum VodLineReason: String, Sendable {
     case followQualityUpgrade
-    case chosen, lowerRank, manuallyPreferred, timeout, notVideo, unreachable, missingEpisode, lowResolution, lowBitrate, qualityUnknown, cooldown, disabled, unprobed, noLines
+    case chosen, lowerRank, sourcePlaybackFault, manuallyPreferred, timeout, notVideo, unreachable, missingEpisode, lowResolution, lowBitrate, qualityUnknown, cooldown, disabled, unprobed, noLines
 }
 public struct VodLineDecision: Equatable, Sendable {
     public let sourceID: UUID

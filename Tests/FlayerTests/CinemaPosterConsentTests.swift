@@ -21,7 +21,6 @@ import Testing
     enum Surface: String, CaseIterable, Sendable { case wall, hero, detail }
 
     private final class DetailState {
-        let art = FlayerLocal(HomeArt())
         let sticky = FlayerLocal(false)
         let request = FlayerLocal<CinemaLookupRequest?>(nil)
         let failure = FlayerLocal<String?>(nil)
@@ -36,12 +35,12 @@ import Testing
         var body: some View {
             switch surface {
             case .hero:
-                CinemaHero(titles: [title], index: 0, stacked: false, artwork: art,
+                CinemaHero(titles: [title], index: 0, artwork: art,
                            actions: CinemaPageActions(), focus: $focus)
             case .wall:
                 CinemaTile(title: title, surface: .wall, artwork: art, actions: CinemaPageActions())
             case .detail:
-                Color.clear.modifier(CinemaDetailUpdates(title: title, artwork: art, art: detail.art, sticky: detail.sticky,
+                Color.clear.modifier(CinemaDetailUpdates(title: title, artwork: art, sticky: detail.sticky,
                                                         request: detail.request, failure: detail.failure))
             }
         }
@@ -150,9 +149,9 @@ import Testing
         prefs.keepOnlinePosterMatching()  // The Settings window's action, without recreating this window or awaiting a reload.
         try #require(await wait(2) { receipt.images == 1 })
         #expect(await provider.requests == 1)
-        #expect(receipt.deliveredBackdrop == (surface != .wall))
+        // The window's ground asks for its own picture; none of these three may decode a large one that nobody draws.
+        #expect(!receipt.deliveredBackdrop)
         if retainingOpenDetailState {
-            try #require(await wait(2) { detail.art.value.image != nil })
             #expect(detail.sticky.value && detail.request.value == request && detail.failure.value == "retained")
         }
         #expect(service.start(for: title).art.image != nil)

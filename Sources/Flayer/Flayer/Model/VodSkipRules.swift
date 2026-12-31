@@ -82,6 +82,12 @@ enum VodSkipRules {
             clearTitle: film ? FL("清除本片跳过点") : FL("清除本剧跳过点"))
     }
 
+    /// The state while nothing plays.
+    static var menuStateWithoutFilm: VodSkipMenuState {
+        menuState(isPresent: false, showsMidroll: false, stageReady: false, canSeek: false, hasDuration: false, titleKey: nil, episodeNumber: 0,
+                  markers: nil, markersUnreadable: false, draft: nil)
+    }
+
     /// The title of the undo of one kind of skip (编辑 › 撤销 and the notice).
     static func undoTitle(_ kind: VodSkipKind) -> String {
         switch kind {

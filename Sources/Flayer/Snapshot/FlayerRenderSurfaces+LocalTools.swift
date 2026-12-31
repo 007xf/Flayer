@@ -11,13 +11,13 @@ extension FlayerRenderSurfaces {
 
     /// A utility window's content from injected state, drawn at the size the window opens at (taller when this language needs it).
     private static func localToolPanel<Content: View>(_ name: String, group: String = "panel", title: String, size: CGSize, note: String,
-                                                      scrollFormToBottom: Bool = false,
+                                                      scrollFormToBottom: Bool = false, fixedSize: Bool = false,
                                                       @ViewBuilder _ content: @escaping @MainActor (FlayerSession) -> Content) -> FlayerRenderSurface {
         .init(name: name, group: group, size: size) { env in
-            let opening = FlayerUtilityWindows.openingSize(
-                designed: size, contentHeight: FlayerUtilityWindows.fittingHeight(of: content(env.session).tint(FlayerPalette.accent), width: size.width),
+            let opening = fixedSize ? size : FlayerUtilityWindows.openingSize(
+                designed: size, contentHeight: FlayerUtilityWindows.fittingHeight(of: RoomToolWindow(stage: nil) { content(env.session) }, width: size.width),
                 screenHeight: 920)
-            var built = titledWindow(env, title: title, size: opening, hidesTitle: true) { content(env.session).tint(FlayerPalette.accent).flayerTextScaleRoot() }
+            var built = toolWindow(env, title: title, size: opening) { content(env.session) }
             built.notes.append("State injected through the panel's fixture; no key, network, keychain, file or analysis was used, and no utility window was opened.")
             if opening.height > size.height {
                 built.notes.append("Drawn at the height the window opens at when this state is its first content.")
@@ -55,22 +55,27 @@ extension FlayerRenderSurfaces {
                           downloads: 980, format: "srt", downloadID: "d3"),
     ]
 
-    private static func online(_ name: String, size sizeOrNil: CGSize? = nil, note: String, snapshot: FlayerOnlineSubtitleSnapshot) -> FlayerRenderSurface {
-        let size = sizeOrNil ?? onlineSize
-        return localToolPanel(name, title: FL("在线字幕"), size: size, note: note) { FlayerOnlineSubtitlePanel(session: $0, snapshot: snapshot) }
+    private static func online(_ name: String, size sizeOrNil: CGSize? = nil, atMinimum: Bool = false, note: String, snapshot: FlayerOnlineSubtitleSnapshot) -> FlayerRenderSurface {
+        let size = atMinimum ? FlayerMetrics.utilityOnlineSubtitlesMinimum : (sizeOrNil ?? onlineSize)
+        return localToolPanel(name, title: FL("在线字幕"), size: size, note: note, scrollFormToBottom: atMinimum, fixedSize: atMinimum) { FlayerOnlineSubtitlePanel(session: $0, snapshot: snapshot) }
+    }
+
+    /// The actual inline picker, with a valid selection and with a selection that no longer belongs to the results.
+    private static func danmakuSelection(_ name: String, selected: Int64, note: String) -> FlayerRenderSurface {
+        let title = "晴空物语"  // l10n-ignore: synthetic title
+        let candidates = [DandanplayMatchCandidate(episodeID: 1, animeID: nil, animeTitle: title, episodeTitle: "01", type: nil, shift: 0)]
+        return localToolPanel(name, title: FL("弹弹play 弹幕"), size: CGSize(width: FlayerMetrics.utilityDandanplaySize.width, height: 710), note: note) {
+            FlayerDandanplayPanel(session: $0, snapshot: .init(configured: true, candidates: candidates, selected: selected, query: title))
+        }
     }
 
     // MARK: Settings account rows
 
     private static func accountRows(_ name: String, note: String, snapshot: OnlineSubtitleLoginSnapshot) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: settingsFormSize) { env in
-            let form = Form { OnlineSubtitleSettingsSection(snapshot: snapshot) }
-                .formStyle(.grouped)
-                .toggleStyle(SettingsSwitchToggleStyle())
-                .tint(FlayerPalette.accent)
-                .flayerTextScaleRoot()
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: settingsFormSize) { form }
-            built.notes.append("The real 在线字幕搜索 section on a grouped form of the settings detail width: the whole settings window would show the section only after a scroll. No keychain was read and no client was built.")  // l10n-ignore: the note is an English caption of the render index
+            env.fixture.apply(.playing)
+            var built = settingsForm(env, size: settingsFormSize) { OnlineSubtitleSettingsSection(snapshot: snapshot) }
+            built.notes.append("The real 在线字幕搜索 section on a form of the settings page's width: the whole page would show the section only after a scroll. No keychain was read and no client was built.")  // l10n-ignore: the note is an English caption of the render index
             built.notes.append(note)
             return built
         }
@@ -91,9 +96,7 @@ extension FlayerRenderSurfaces {
     private static func smartWindow(_ name: String, size sizeOrNil: CGSize? = nil, note: String, _ data: SmartPlaylistWindowData) -> FlayerRenderSurface {
         let size = sizeOrNil ?? smartSize
         return .init(name: name, group: "window", size: size) { env in
-            var built = titledWindow(env, title: FL("智能列表"), size: size, hidesTitle: true) {
-                SmartPlaylistWindowView(data: data).tint(FlayerPalette.accent).flayerTextScaleRoot()
-            }
+            var built = toolWindow(env, title: FL("智能列表"), size: size) { SmartPlaylistWindowView(data: data) }
             built.notes.append("State injected through the window's fixture; no library, service, account or window was used.")
             built.notes.append(note)
             return built
@@ -134,6 +137,35 @@ extension FlayerRenderSurfaces {
     }
 
     static let localTools: [FlayerRenderSurface] = [
+        online("panel-online-subtitles-bundled-signed-out", note: "Release key, optional account signed out; no key editor and no search in progress.",
+               snapshot: .init(currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-bundled-signed-in", note: "Release key and a signed-in account; settings offers account management.",
+               snapshot: .init(hasToken: true, currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-source-no-key", note: "Source build with no saved key: the key field, disabled search and explicit instructions.",
+               snapshot: .init(currentFile: onlineFile)),
+        online("panel-online-subtitles-bundled-results", size: CGSize(width: onlineSize.width, height: 700),
+               note: "Three manually requested results. Attribution belongs to search, not to each result.",
+               snapshot: .init(hits: onlineHits, currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-finished", note: "A completed download on a release build; a synthetic remaining count is not the service limit.",
+               snapshot: .init(message: FL("已加载 \(onlineHits[0].fileName)，剩余下载次数：\(2)"), currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-quota", note: "Documented download quota response with a reset time; offline fixture, not a measured service response.",
+               snapshot: .init(message: FL("下载失败：\(OpenSubtitlesRESTError.quotaExceeded(Date(timeIntervalSince1970: 1_893_456_000)).localizedDescription)"),
+                               currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-expired", note: "Documented sign-in expiry; offline fixture with the real display text, not a measured service response.",
+               snapshot: .init(message: OpenSubtitlesRESTError.signInExpired.localizedDescription, currentFile: onlineFile, keySource: .builtIn)),
+        online("panel-online-subtitles-narrow-finished", atMinimum: true, note: "Minimum window width and height, scrolled to the status. A long filename and remaining count use the real caption.",
+               snapshot: .init(message: FL("已加载 \(onlineHits[0].fileName)，剩余下载次数：\(2)"), currentFile: onlineFile, keySource: .builtIn)),
+
+        danmakuSelection("panel-danmaku-g11-selected", selected: 1, note: "One candidate is selected: the placeholder is absent."),
+        danmakuSelection("panel-danmaku-g11-stale", selected: 2, note: "The old selection is absent from the replacement results: the nil row is now valid."),
+
+        accountRows("settings-subtitles-online-bundled", note: "Built-in application key, no user key. No key row or input.",
+                    snapshot: .init(hasKey: true, keySource: .builtIn, hasSavedKey: false)),
+        accountRows("settings-subtitles-online-bundled-old-key", note: "A previous user key survives but is not used. Only its removal is offered.",
+                    snapshot: .init(hasKey: true, keySource: .builtIn, hasSavedKey: true)),
+        accountRows("settings-subtitles-online-source", note: "Source build without keys or sign-in; key input and optional account are visible.",
+                    snapshot: .init(hasKey: false)),
+
         online("panel-online-subtitles-script", note: "A key is saved, no login token, script 简繁, nothing searched yet.",  // l10n-ignore: the note is an English caption of the render index
                snapshot: .init(hasKey: true, currentFile: onlineFile)),
         online("panel-online-subtitles-searching", note: "A search is running: spinner, 正在搜索… and 取消搜索; the script row is disabled.",  // l10n-ignore: the note is an English caption of the render index

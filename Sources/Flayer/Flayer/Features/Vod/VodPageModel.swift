@@ -356,7 +356,7 @@ extension VodPageRules {
         case .search: FL("搜索")
         case .browse: FL("分类")
         case .follow: FL("追更")
-        case .creators: FL("关注")
+        case .creators: FL("创作者")
         }
     }
 
@@ -382,6 +382,20 @@ extension VodPageRules {
             let links = feeds == 1 ? FL("1 个订阅链接") : FL("\(feeds) 个订阅链接")
             return creators + " · " + links
         default: return nil
+        }
+    }
+
+    /// The line beside the title of the results, which already says what was searched for; elsewhere the summary.
+    static func caption(_ data: VodPageData) -> String? {
+        guard data.mode == .search, case .results(_, let count, let sourceCount) = summary(data) else { return summaryText(mode: data.mode, data: data) }
+        return [VodBrowseRules.summary(total: count), chip(sourceCount: sourceCount)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// The wall has its title from the first moment of a search on, so that nothing moves when the results come. A state has its own.
+    static func showsResultsTitle(_ content: VodPageContent) -> Bool {
+        switch content {
+        case .blank, .skeleton, .grid: true
+        default: false
         }
     }
 
@@ -486,4 +500,6 @@ struct VodPageFixture {
     var watch: [String: VodTitleWatchSummary] = [:]
     var charts: VodChartsFixture?
     var browse: VodBrowseData?
+    /// 追更; the poster of a series is in `posters` under its title.
+    var follow: VodFollowListData?
 }

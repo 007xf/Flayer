@@ -25,32 +25,136 @@ struct VodPageActions {
     var cinemaMenu: ((VodTitle) -> AnyView)?
     var applyPreset: () -> Void = {}
     var dismissPreset: () -> Void = {}
+    /// A chart stands open as a wall, and how to close it; nil when it has closed. The window asks for it on Escape.
+    var wallOpened: ((() -> Void)?) -> Void = { _ in }
 }
 
-// MARK: - The mode control
+// MARK: - The big words
 
-/// The segments under the page header: 搜索, 分类, 追更, 关注, each present only while its switch is on. With 搜索 alone nothing is drawn,
-/// so the page is the one it always was.
-struct VodPageModePicker: View {
+/// The page's own sections as one line of big words: 热门, 分类, 追更, 创作者, each present only while its switch is on. With one of them
+/// left its name stands there as a title and presses nothing.
+struct VodModeWords: View {
     let modes: [VodPageMode]
     let mode: VodPageMode
+    /// Without the charts the first section is only a search.
+    var charts = true
     let select: (VodPageMode) -> Void
 
-    @Environment(\.flayerTextScale) private var textScale
-
-    static func title(_ mode: VodPageMode) -> String { VodPageRules.modeTitle(mode) }
+    static func title(_ mode: VodPageMode, charts: Bool) -> String {
+        switch mode {
+        case .search: charts ? FL("热门") : VodPageRules.modeTitle(.search)
+        case .browse, .follow, .creators: VodPageRules.modeTitle(mode)
+        }
+    }
 
     var body: some View {
         if VodPageRules.showsModePicker(modes) {
-            let items = modes.map { FlayerSegmentItem(value: $0, title: Self.title($0)) }
-            let natural = FlayerFit.segmentedNaturalWidth(titles: items.map(\.title), symbols: items.map(\.symbol),
-                                                          style: .caption, scale: textScale, compact: false)
-            FlayerFittingSegmented(label: FL("影视页内容"), selection: Binding(get: { mode }, set: select),
-                                   items: items, compact: false, menuForm: .compact, menuAlignment: .leading)
-                .frame(maxWidth: natural, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, FlayerSpace.lg)
+            RoomWords(items: modes.map { RoomWord(id: $0, title: Self.title($0, charts: charts)) },
+                      selection: Binding(get: { mode }, set: select), label: FL("影视页内容"))
+        } else {
+            Text(Self.title(mode, charts: charts)).flayerFont(.roomWord).foregroundStyle(FlayerPalette.textPrimary)
+                .padding(.vertical, FlayerSpace.xs)
+                .accessibilityAddTraits(.isHeader)
+                .flayerLayoutProbe("vod.mode.title")
         }
+    }
+}
+
+/// Which page of the section is on screen. What stands under the big words is made anew when this changes, and only then: the words
+/// themselves stay, because the arrows choose in them and would lose the keyboard with every step.
+enum VodRoomPlace: Hashable {
+    case charts, wall, browse, follow, creators
+
+    static func of(_ data: VodPageData) -> Self {
+        switch data.mode {
+        case .search: VodPageRules.content(data) == .charts ? .charts : .wall
+        case .browse: .browse
+        case .follow: .follow
+        case .creators: .creators
+        }
+    }
+
+    /// The ground is the chart's film, in focus until the page has scrolled; a list leaves it a wider shade; behind a wall it is soft.
+    /// `detail`: how clear the detail layer over the page wants the ground, while there is one. The page asks for the same.
+    func focus(soft: Bool, wallOpen: Bool, detail: RoomFocus?) -> RoomFocus {
+        if let detail { return detail }
+        switch self {
+        case .charts: return soft || wallOpen ? .soft : .clear
+        case .follow: return .list
+        case .wall, .browse, .creators: return .soft
+        }
+    }
+
+    /// These pages name a film of their own; the others stand on the ground they find.
+    var namesFilm: Bool { self == .charts || self == .follow }
+}
+
+/// Set by a chart that shows all its films: the page then stands on a ground out of focus and starts at its head again.
+struct VodChartWallKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+private struct VodDetailFocusKey: EnvironmentKey { static let defaultValue: RoomFocus? = nil }
+private struct VodHeadHeightKey: EnvironmentKey { static let defaultValue: CGFloat = 0 }
+private struct VodWallClosingKey: EnvironmentKey { static let defaultValue = 0 }
+
+extension EnvironmentValues {
+    /// The detail layer lies over the page and wants the ground this clear; nil while there is none (`VodDetailLayer.focus`).
+    var vodDetailFocus: RoomFocus? {
+        get { self[VodDetailFocusKey.self] }
+        set { self[VodDetailFocusKey.self] = newValue }
+    }
+    /// The page then names no film, and names it again when the layer has gone.
+    var vodPageCovered: Bool { vodDetailFocus != nil }
+    /// Raised by Escape in the empty search field while a chart stands open as a wall: the wall closes.
+    var vodWallClosing: Int {
+        get { self[VodWallClosingKey.self] }
+        set { self[VodWallClosingKey.self] = newValue }
+    }
+    /// What the big words (and a notice under them) take of the first screen.
+    var vodHeadHeight: CGFloat {
+        get { self[VodHeadHeightKey.self] }
+        set { self[VodHeadHeightKey.self] = newValue }
+    }
+}
+
+/// The film the page stood on before the detail layer took the ground. It lives as long as the session: while something plays that was
+/// started in the detail the whole page is taken down, and the detail is still open when it comes back.
+@MainActor final class VodGroundFilm {
+    var film: RoomSubject?
+    /// The detail closed while the page had no ground to give back (the settings lay over it): it is given back when the page has one again.
+    var isOwed = false
+    static func current(_ session: FlayerSession) -> VodGroundFilm {
+        session.slots.value(for: FlayerSessionSlotKey<VodGroundFilm>("vod.groundFilm"), orInsert: { VodGroundFilm() })
+    }
+}
+
+/// Gives the ground back its film when the detail layer closes over a page that names none (`VodRoomPlace.namesFilm`).
+private struct VodGroundKeeper: View {
+    let isOn: Bool
+    let film: VodGroundFilm?
+    @Environment(\.vodPageCovered) private var covered
+    @Environment(\.roomStage) private var stage
+
+    var body: some View {
+        Color.clear
+            .onChange(of: stage?.subject, initial: true) { _, now in
+                guard !covered, let now, let film else { return }
+                if film.isOwed {
+                    film.isOwed = false
+                    // Before anything is noted: what stands there is still the film of the detail.
+                    if isOn, let own = film.film, own != now { stage?.show(own); return }
+                }
+                film.film = now
+            }
+            .onChange(of: covered) { _, isCovered in
+                guard !isCovered, let film else { return }
+                film.isOwed = stage == nil
+                if isOn, let own = film.film { stage?.show(own) }
+            }
+            // A page that is left without a detail over it remembers nothing for the next visit.
+            .onDisappear { if !covered { film?.film = nil; film?.isOwed = false } }
     }
 }
 
@@ -61,6 +165,8 @@ struct VodPageModePicker: View {
 struct VodPageView: View {
     let session: FlayerSession
     var actions: VodPageActions
+    /// The field in the window's top row.
+    var search: VodSearchModel?
 
     @StateObject private var wait = FlayerLocal(DriveListingPhase.idle)
     /// Counts the searches and retries: the wait clock starts again with each.
@@ -73,12 +179,19 @@ struct VodPageView: View {
     @StateObject private var restore = FlayerLocal<VodFocusRestore?>(nil)
     @Environment(\.flayerSnapshot) private var snapshot
 
-    init(session: FlayerSession, actions: VodPageActions) {
+    init(session: FlayerSession, actions: VodPageActions, search: VodSearchModel? = nil) {
         self.session = session
         self.actions = actions
+        self.search = search
     }
 
     private var fixture: VodPageFixture? { session.snapshotVodPage }
+
+    /// The title of the detail. Its `titleKey` is another one once the detail has brought the year; the `id` stays.
+    private struct OpenDetail: Equatable {
+        let id: String, titleKey: String
+        init(_ title: VodTitle) { id = title.id; titleKey = title.titleKey }
+    }
 
     private struct ClockKey: Hashable {
         var searching: Bool
@@ -90,14 +203,21 @@ struct VodPageView: View {
     @StateObject private var browseCounts = FlayerLocal<VodModeCounts?>(nil)
     @StateObject private var creatorCounts = FlayerLocal<VodModeCounts?>(nil)
     @StateObject private var creatorSerial = FlayerLocal(0)
+    /// 追更 is on screen because the detail that one of its lines opened was closed.
+    @StateObject private var returnsToFollow = FlayerLocal(false)
 
     var body: some View {
         if let fixture {
-            VodPageBody(data: fixture.data, draft: .constant(fixture.draft), focusRequest: 0, restoreFocus: nil, visibleLimit: limit.value,
+            VodPageBody(data: fixture.data, draft: .constant(fixture.draft), search: search, focusRequest: 0, restoreFocus: nil, visibleLimit: limit.value,
                         watch: { fixture.watch[$0.titleKey] ?? .empty }, posters: { fixture.posters[$0.id] }, actions: actions,
                         modes: VodPageRules.modes(fixture.data.availability), sections: { mode in
                             if mode == .browse, let browse = fixture.browse {
                                 return AnyView(VodBrowseBody(data: browse, posters: { fixture.posters[$0.id] }))
+                            }
+                            if mode == .follow, let follow = fixture.follow {
+                                var shown = VodFollowListActions()
+                                shown.picture = { record in fixture.posters[record.title].map { VodFollowPicture(key: record.title, held: $0) } }
+                                return AnyView(VodFollowListBody(data: follow, actions: shown))
                             }
                             return AnyView(EmptyView())
                         }, charts: {
@@ -151,6 +271,7 @@ struct VodPageView: View {
         }
         wired.open = { title in
             opened.value = title.id
+            VodFollowFocusRequest.current(session).opened = nil
             actions.open(title)
         }
         wired.retryFailed = { serial.value += 1; store.retryFailedSources() }
@@ -167,8 +288,8 @@ struct VodPageView: View {
                 AccessibilityNotification.Announcement(FL("已开启推荐的影视功能")).post()
             } catch { presetFailed.value = true }
         }
-        let page = VodPageBody(data: data, draft: Binding(get: { store.query }, set: { store.query = $0 }), focusRequest: focusRequest.value,
-                               restoreFocus: restore.value, visibleLimit: limit.value, watch: { watch.value[$0.titleKey] ?? .empty },
+        let page = VodPageBody(data: data, draft: Binding(get: { store.query }, set: { store.query = $0 }), search: self.search, focusRequest: focusRequest.value,
+                               restoreFocus: restore.value, returnsToFollow: returnsToFollow.value, groundFilm: .current(session), visibleLimit: limit.value, watch: { watch.value[$0.titleKey] ?? .empty },
                                posters: nil, actions: wired, modes: modes, sections: section, charts: {
                                    AnyView(VodChartsLive(session: session).onSearch(startedSearch))
                                })
@@ -178,6 +299,7 @@ struct VodPageView: View {
             .onChange(of: mode) { _, next in
                 if next != .browse { browseCounts.value = nil }
                 if next != .creators { creatorCounts.value = nil }
+                if next != .follow { returnsToFollow.value = false }
             }
             .onChange(of: availability.charts && data.enabledSourceCount > 0) { _, enabled in
                 if !enabled { chartsOverResults.value = false }
@@ -202,13 +324,25 @@ struct VodPageView: View {
             .onChange(of: session.ui.vodSearchFocus) { focusRequest.value += 1 }
             .task(id: ClockKey(searching: store.searchPhase == .searching, serial: serial.value)) { await runClock(searching: store.searchPhase == .searching) }
             .task(id: visible.map(\.titleKey)) { if search { await refreshWatch(visible, store: store) } }
-            .onChange(of: store.selectedTitle?.titleKey) { old, new in
-                if let old, new == nil {
+            .onChange(of: store.selectedTitle.map(OpenDetail.init)) { old, new in
+                if let old = old?.titleKey, new == nil {
                     var updated = VodPageWatchCache.invalidating(watch.value, titleKey: old)
                     if let title = visible.first(where: { $0.titleKey == old }) {
                         updated[old] = store.watchSummary(for: title)
                     }
                     watch.value = updated
+                }
+                // A line of 追更 opened it: back to that line. 搜索 in the detail closes it too, and then the results are the page.
+                let row = VodFollowFocusRequest.current(session).takeOpened(closed: old?.id, shown: new?.id)
+                if let row, search, store.searchPhase != .searching {
+                    returnsToFollow.value = true
+                    actions.selectMode(.follow)
+                    // As below: the page is enabled again, and the layer that held the keyboard is gone, a moment after.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        guard session.ui.vodPageMode == .follow, store.selectedTitle == nil else { return }
+                        VodFollowFocusRequest.current(session).id = row
+                    }
+                    return
                 }
                 guard search, old != nil, new == nil, let id = VodFocusRules.posterToRestore(opened: opened.value, shown: visible.map(\.id)) else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
@@ -316,14 +450,20 @@ extension VodPageRules {
 
 // MARK: - The body
 
-/// The page drawn from plain values: header (title, summary, search field, 源), the partial-failure notice, and the grid or one of the
-/// empty states. The live page and the render fixtures both feed it.
+/// The page drawn from plain values: the big words, the notices, and the charts, the wall, a section or one of the empty states. The live
+/// page and the render fixtures both feed it. Its search field stands in the window's top row (`search`).
 struct VodPageBody: View {
     let data: VodPageData
     @Binding var draft: String
+    /// The field in the window's top row; nil without a window's row: the page then draws the field itself.
+    var search: VodSearchModel?
     var focusRequest = 0
     /// Puts the focus on a poster again (after the detail layer that the poster opened has closed).
     var restoreFocus: VodFocusRestore?
+    /// 追更 comes back as it was left, not at its head.
+    var returnsToFollow = false
+    /// Remembers the page's film behind the detail layer (`VodGroundFilm`).
+    var groundFilm: VodGroundFilm?
     var visibleLimit = VodPaging.pageSize
     var watch: (VodTitle) -> VodTitleWatchSummary = { _ in .empty }
     /// Pictures that stand in for the poster addresses (render fixtures); nil: the cache loads them.
@@ -335,222 +475,255 @@ struct VodPageBody: View {
     var sections: (VodPageMode) -> AnyView = { _ in AnyView(EmptyView()) }
     var charts: () -> AnyView = { AnyView(EmptyView()) }
 
+    /// What sends the page to another place. It is watched as one value on purpose: two scroll commands in one update write their positions
+    /// back in turn, each undoes the other's, and the layout never comes to an end.
+    private struct Moment: Equatable {
+        var place: VodRoomPlace
+        var submits: Int
+        var focusRequest: Int
+        var query: String
+    }
+
     private final class ScrollMemo: ObservableObject {
         var searchOffset: CGFloat = 0
+        var followOffset: CGFloat = 0
     }
+    @StateObject private var ownSearch = FlayerLocal(VodSearchModel())
+    @StateObject private var keys = VodSearchKeys()
     @StateObject private var memo = ScrollMemo()
     @StateObject private var position = FlayerLocal(ScrollPosition())
+    @StateObject private var soft = FlayerLocal(false)
+    @StateObject private var wallOpen = FlayerLocal(false)
+    @StateObject private var wallClosing = FlayerLocal(0)
+    @StateObject private var submits = FlayerLocal(0)
+    @StateObject private var wordsHeight = FlayerLocal<CGFloat>(0)
+    @StateObject private var headHeight = FlayerLocal<CGFloat>(0)
 
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerSnapshot) private var snapshot
+    @Environment(\.roomFrame) private var windowFrame
+    @Environment(\.vodDetailFocus) private var detailFocus
     @FocusState private var focusedPoster: String?
 
     var body: some View {
+        let content = VodPageRules.content(data), place = VodRoomPlace.of(data)
+        let field = search ?? ownSearch.value
+        let _ = wire(field)
         GeometryReader { proxy in
-            let narrow = VodPageRules.isNarrow(width: proxy.size.width)
-            let margin = narrow ? FlayerSpace.lg : FlayerMetrics.homeMargin
-            let content = VodPageRules.content(data)
-            let height = max(proxy.size.height - FlayerMetrics.homeTopRowHeight - FlayerMetrics.vodEmptyAreaReserve, FlayerMetrics.vodEmptyAreaMinHeight)
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header(narrow: narrow)
-                    modePicker(narrow: narrow)
-                    if data.mode == .search || data.mode == .browse { recommendation }
-                    region(content, height: height)
-                        .environment(\.vodChartsNarrow, narrow)
-                        .environment(\.vodPosterColumns, VodPosterRows.columnCount(width: proxy.size.width - 2 * margin))
-                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+            let window = windowFrame ?? RoomLayout.frame(windowSize: proxy.size, sidebarHidden: true)
+            ScrollViewReader { reader in
+                RoomPage(page: 0, focus: place.focus(soft: soft.value || snapshot?.homeScrolled == true, wallOpen: wallOpen.value, detail: detailFocus),
+                         scroll: RoomPageScroll(position: Binding(get: { position.value }, set: { position.value = $0 }),
+                                                moved: { moved($0, content: content) })) { frame in
+                    let above = wordsHeight.value + headHeight.value
+                    // A state's container ends at the window's lower edge: its words then stand where a film's title does.
+                    let rest = max(FlayerMetrics.vodEmptyAreaMinHeight, proxy.size.height - RoomMetrics.pageTop - above)
+                    VStack(alignment: .leading, spacing: 0) {
+                        words.onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { wordsHeight.value = $0 })
+                        ZStack(alignment: .topLeading) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                head(place, content: content)
+                                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { headHeight.value = $0 })
+                                // 创作者 runs its own scrolling: it gets what is left of the window, and the page has nothing to scroll.
+                                region(content).frame(height: place == .creators ? rest : nil, alignment: .top)
+                                    .environment(\.vodChartsNarrow, VodPageRules.isNarrow(width: frame.contentWidth))
+                                    .environment(\.vodGridInnerWidth, frame.innerWidth)
+                                    .environment(\.vodHeadHeight, above)
+                                    .environment(\.vodWallClosing, wallClosing.value)
+                                    .environment(\.vodEmptyAreaHeight, rest)
+                            }
+                            // The stack around it would propose its own height, and the pictures would give way to the empty space above.
+                            .fixedSize(horizontal: false, vertical: true)
+                            .id(place)
+                            .transition(FlayerMotion.transition(.page, reduceMotion: reduceMotion))
+                        }
+                        .animation(FlayerMotion.adaptive(FlayerMotion.page, reduceMotion: reduceMotion), value: place)
+                    }
                 }
-                .padding(.horizontal, margin)
-                .padding(.top, FlayerMetrics.homeTopRowHeight + FlayerSpace.xs)
-                .padding(.bottom, FlayerMetrics.homeBottomInset)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
+                .coordinateSpace(.named(HomeWallGeometry.space))
+                .environment(\.homeWallScroll, HomeWallScroll(viewportHeight: proxy.size.height, scrollTo: { key, anchor in
+                    withAnimation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion)) { reader.scrollTo(key, anchor: anchor) }
+                }))
             }
-            .scrollPosition(Binding(get: { position.value }, set: { position.value = $0 }))
-            .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }, action: { _, offset in
-                if data.mode == .search && content == .grid { memo.searchOffset = max(0, offset) }
-            })
-            .onChange(of: data.mode) { _, next in
-                position.value.scrollTo(y: next == .search && content == .grid ? memo.searchOffset : 0)
+            .overlay(alignment: .top) {
+                if search == nil {
+                    RoomTopBar(searchWidth: RoomMetrics.searchWidthCinema, lead: window.leadInContent, margin: window.margin) { EmptyView() } search: {
+                        VodSearchField(model: field)
+                    } trailing: { EmptyView() }
+                }
             }
-            .onChange(of: focusRequest) { _, _ in position.value.scrollTo(y: 0) }
-            .onScrollGeometryChange(for: Bool.self, of: { geometry in
-                HomeLayout.isScrolled(contentOffsetY: geometry.contentOffset.y, topInset: geometry.contentInsets.top)
-            }, action: { _, isScrolled in actions.scrolled(isScrolled) })
+            .background { VodGroundKeeper(isOn: !place.namesFilm, film: groundFilm) }
+            .onChange(of: Moment(place: place, submits: submits.value, focusRequest: focusRequest, query: data.query)) { old, next in
+                // Back at the results of a search they stand where they were left; every other page begins at its head.
+                let moves = old.place != next.place
+                let back = moves && old.query == next.query && old.submits == next.submits && old.place != .charts && next.place == .wall && content == .grid
+                if !back, next.place == .wall || old.query != next.query { memo.searchOffset = 0 }
+                if moves, next.place == .follow, !returnsToFollow { memo.followOffset = 0 }
+                position.value.scrollTo(y: back ? memo.searchOffset : moves && next.place == .follow && returnsToFollow ? memo.followOffset : 0)
+                guard moves else { return }
+                soft.value = false; wallOpen.value = false; actions.scrolled(false)
+                if snapshot == nil { AccessibilityNotification.LayoutChanged().post() }
+            }
+            .onPreferenceChange(VodChartWallKey.self) { open in
+                Task { @MainActor in
+                    guard wallOpen.value != open else { return }
+                    wallOpen.value = open
+                    position.value.scrollTo(y: 0)
+                }
+            }
+            // Whatever closes the wall, another page too: a way to close it that stays behind would swallow every later Escape.
+            .onChange(of: wallOpen.value) { _, open in actions.wallOpened(open ? { wallClosing.value += 1 } : nil) }
+            .onChange(of: draft, initial: true) { _, text in if field.text != text { field.text = text } }
+            .onChange(of: VodPageRules.searchEnabled(data), initial: true) { _, enabled in field.isEnabled = enabled }
+            .onChange(of: focusRequest) { field.focusRequest += 1 }
+            .onAppear { if detailFocus == nil, VodPageRules.focusesSearchOnEntry(data) { field.wantsFocus = true } }
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: content)
-            .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.mode)
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.availability.presetPrompt)
             .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: VodPageRules.showsVariantNotice(data))
             .onChange(of: restoreFocus) { _, request in if let request { focusedPoster = request.id } }
+            .onDisappear { actions.wallOpened(nil) }
         }
     }
 
-    // MARK: Header
-
-    private func header(narrow: Bool) -> some View {
-        headerLayout(narrow: narrow, title: title, field: searchField, sources: sourceButton(narrow: narrow),
-                     summary: summaryText, link: chartsLink)
+    private func moved(_ y: CGFloat, content: VodPageContent) {
+        if data.mode == .search && content == .grid { memo.searchOffset = max(0, y) }
+        if data.mode == .follow { memo.followOffset = max(0, y) }
+        actions.scrolled(HomeLayout.isScrolled(contentOffsetY: y))
+        let isSoft = HomeLayout.isSoft(offset: y)
+        if soft.value != isSoft { soft.value = isSoft }
     }
 
-    @ViewBuilder func sourceButton(narrow: Bool) -> some View {
-        if narrow {
-            FlayerIconButton(symbol: "server.rack", label: FL("源"), size: FlayerMetrics.rowButton) { actions.manageSources(false) }
-                .accessibilityHint(FL("管理影视源"))
-        } else {
-            FlayerPillButton(title: FL("源"), symbol: "server.rack", style: .secondary, size: .compact) { actions.manageSources(false) }
-                .accessibilityHint(FL("管理影视源"))
+    // MARK: The search field
+
+    static let sourceSymbol = "square.stack.3d.up"
+
+    /// The field runs these with the page as it is now: they are renewed with every evaluation. They take what they need and never the page itself,
+    /// which owns `keys`.
+    private func wire(_ field: VodSearchModel) {
+        let draft = $draft
+        keys.typed = { draft.wrappedValue = $0 }
+        keys.submit = { [data, actions, submits] in
+            guard VodPageRules.searchEnabled(data), let text = VodPageRules.submission(from: draft.wrappedValue) else { return }
+            submits.value += 1
+            actions.submit(text)
+        }
+        keys.escape = { [data, actions, wallOpen, wallClosing] composing in
+            switch VodPageRules.escape(text: draft.wrappedValue, composing: composing, data: data) {
+            case .clear: draft.wrappedValue = ""; return true
+            case .charts: actions.showCharts(); return true
+            case .ignored:
+                guard wallOpen.value, !composing else { return false }
+                wallClosing.value += 1
+                return true
+            }
+        }
+        field.keys = keys
+    }
+
+    // MARK: Head
+
+    private var words: some View {
+        VodModeWords(modes: modes, mode: data.mode, charts: data.availability.charts) { next in
+            // 热门 pressed over the results of a search goes back to the charts.
+            if next == .search, data.mode == .search, VodPageRules.offersCharts(data) { actions.showCharts() } else { actions.selectMode(next) }
         }
     }
 
-    /// Independent stacks keep the summary directly under the heading even when the link is taller.
-    @ViewBuilder func headerLayout(narrow: Bool, title: some View, field: some View, sources: some View,
-                                   summary: some View, link: some View) -> some View {
-        let hasSummary = VodPageRules.summaryText(mode: data.mode, data: data) != nil || VodPageRules.showsSpinner(data)
-        let hasChartsLink = VodPageRules.offersCharts(data)
-        if narrow {
-            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                HStack(alignment: .center, spacing: FlayerSpace.md) {
-                    title
-                    Spacer(minLength: 0)
-                    sources
-                }
-                field.frame(maxWidth: .infinity)
-                if hasChartsLink {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: FlayerSpace.sm) {
-                            summary.fixedSize(horizontal: true, vertical: false)
-                            Spacer(minLength: 0)
-                            link.fixedSize(horizontal: true, vertical: false)
-                                .environment(\.flayerGhostPillAlignsText, true)
-                        }
-                        VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                            summary
-                            link
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else if hasSummary {
-                    summary
-                }
+    /// Under the big words: what the section holds in numbers, over a wall of results its title, and the notices.
+    private func head(_ place: VodRoomPlace, content: VodPageContent) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if data.mode != .search { summaryText.padding(.top, RoomMetrics.pageTitleGap) }
+            if place == .wall, VodPageRules.showsResultsTitle(content) { resultsTitle.padding(.top, RoomMetrics.wordsBodyGap) }
+            Group {
+                if data.mode == .search || data.mode == .browse { recommendation }
+                if data.mode == .search, content != .charts { notice; variantNotice }
             }
-            .padding(.bottom, hasSummary || hasChartsLink ? FlayerSpace.md : FlayerSpace.lg)
-        } else {
-            HStack(alignment: .top, spacing: FlayerSpace.md) {
-                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    title.fixedSize(horizontal: true, vertical: false)
-                    if hasSummary { summary }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .trailing, spacing: FlayerSpace.xxs) {
-                    HStack(spacing: FlayerSpace.sm) {
-                        field.frame(idealWidth: FlayerMetrics.vodSearchFieldWidth, maxWidth: FlayerMetrics.vodSearchFieldWidth)
-                            .layoutPriority(1)
-                        sources.fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(2)
-                    }
-                    if hasChartsLink {
-                        link.fixedSize(horizontal: true, vertical: false)
-                            .environment(\.flayerGhostPillAlignsText, true)
-                    }
-                }
-                .layoutPriority(1)
-                .padding(.top, FlayerSpace.xxs)
-            }
-            .padding(.bottom, FlayerSpace.md)
+            .padding(.top, FlayerSpace.md)
         }
+        .padding(.bottom, RoomMetrics.wordsBodyGap)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    var title: some View {
-        Text(FL("影视")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    var searchField: some View {
-        FlayerField(placeholder: FL("搜索片名"), text: $draft, style: .search, autofocus: VodPageRules.focusesSearchOnEntry(data),
-                    minHeight: FlayerMetrics.compactFieldHeight, onSubmit: submit, focusRequest: focusRequest)
-            .disabled(!VodPageRules.searchEnabled(data))
-            .onKeyPress(.escape) {
-                switch VodPageRules.escape(text: draft, composing: FlayerInputOwnership.composingForCurrentEvent, data: data) {
-                case .clear: draft = ""; return .handled
-                case .charts: actions.showCharts(); return .handled
-                case .ignored: return .ignored
-                }
+    /// The wall of a search is named after what was searched for; how much was found, or how far the search is, stands beside it.
+    var resultsTitle: some View {
+        let name = Text(data.query).flayerFont(.roomPage).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
+            .help(data.query).accessibilityAddTraits(.isHeader).flayerLayoutProbe("vod.results.title")
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.md) {
+                name
+                summaryText.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                if VodPageRules.offersCharts(data) { chartsLink }
             }
-    }
-
-    private func submit() {
-        guard VodPageRules.searchEnabled(data), let text = VodPageRules.submission(from: draft) else { return }
-        memo.searchOffset = 0
-        position.value.scrollTo(y: 0)
-        actions.submit(text)
-    }
-
-    @ViewBuilder private func modePicker(narrow: Bool) -> some View {
-        if narrow && VodPageRules.showsModePicker(modes) {
-            FlayerSegmentPopup(label: FL("影视页内容"), selection: Binding(get: { data.mode }, set: actions.selectMode),
-                               items: modes.map { ($0, VodPageRules.modeTitle($0)) }, form: .compact)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, FlayerSpace.lg)
-        } else {
-            VodPageModePicker(modes: modes, mode: data.mode, select: actions.selectMode)
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                name
+                summaryText
+                if VodPageRules.offersCharts(data) { chartsLink }
+            }
         }
     }
 
     var chartsLink: some View {
         FlayerPillButton(title: FL("今日放送与热门"), style: .ghost, size: .compact, action: actions.showCharts)
+            .environment(\.flayerGhostPillAlignsText, true)
+            .fixedSize()
+            .flayerLayoutProbe("vod.results.charts")
     }
 
-    /// The line under the title: the summary and, while a search runs, a small spinner.
+    /// One quiet line: the numbers and, while a search runs, a small spinner. Its height is kept while there is nothing to say yet.
     var summaryText: some View {
         let summary = VodPageRules.summary(data)
         return HStack(spacing: FlayerSpace.gap) {
-            if let text = VodPageRules.summaryText(mode: data.mode, data: data) {
-                Text(text).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                    .lineLimit(summary == .slow ? nil : 1).truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: summary == .slow)
-                    .flayerFullText(VodPageRules.summaryText(mode: data.mode, data: data, full: true))
-            }
+            Text(VodPageRules.caption(data) ?? " ").flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
+                .lineLimit(summary == .slow ? nil : 1).truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: summary == .slow)
+                .flayerFullText(VodPageRules.summaryText(mode: data.mode, data: data, full: true))
             if VodPageRules.showsSpinner(data) {
                 VodBusySpinner().accessibilityHidden(true)
             }
         }
-        .frame(minHeight: FlayerMetrics.chipHeight - FlayerSpace.sm)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
+        .accessibilityHidden(VodPageRules.caption(data) == nil)
+        .flayerLayoutProbe("vod.summary")
+    }
+
+    var recommendationNotice: FlayerInlineNotice {
+        FlayerInlineNotice(text: data.presetFailed ? VodRecommendedSet.failureText : VodRecommendedSet.promptText,
+                           actions: [FlayerNoticeAction(title: FL("开启推荐功能"), isPrimary: true, action: actions.applyPreset),
+                                     FlayerNoticeAction(title: FL("不用了"), action: actions.dismissPreset)])
     }
 
     @ViewBuilder private var recommendation: some View {
         if data.availability.presetPrompt {
-            FlayerInlineNotice(text: data.presetFailed ? VodRecommendedSet.failureText : VodRecommendedSet.promptText,
-                               actions: [FlayerNoticeAction(title: FL("不用了"), action: actions.dismissPreset),
-                                         FlayerNoticeAction(title: FL("开启推荐功能"), action: actions.applyPreset)])
+            recommendationNotice
                 .help(VodRecommendedSet.promptHelp)
                 .accessibilityHint(VodRecommendedSet.promptHelp)
-                .padding(.bottom, FlayerSpace.md)
+                .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
                 .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
         }
     }
 
-    @ViewBuilder private func region(_ content: VodPageContent, height: CGFloat) -> some View {
+    @ViewBuilder private func region(_ content: VodPageContent) -> some View {
         switch data.mode {
-        case .search:
-            notice
-            if VodPageRules.showsVariantNotice(data) {
-                HStack(spacing: FlayerSpace.gap) {
-                    Image(systemName: "info.circle").font(.flayerGlyph(FlayerGlyph.sm)).accessibilityHidden(true)
-                    Text(FL("部分结果来自简繁转换后的关键词")).flayerFont(.cardCaption)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .foregroundStyle(FlayerPalette.textSecondary)
-                .padding(.bottom, FlayerSpace.md)
-                .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-            }
-            area(content, height: height)
+        case .search: VodStateArea { height in area(content, height: height) }
         case .browse:
-            if data.enabledSourceCount == 0 { area(content, height: height) }
+            if data.enabledSourceCount == 0 { VodStateArea { height in area(content, height: height) } }
             else { sections(.browse) }
         case .follow, .creators:
             sections(data.mode)
+        }
+    }
+
+    @ViewBuilder private var variantNotice: some View {
+        if VodPageRules.showsVariantNotice(data) {
+            HStack(spacing: FlayerSpace.gap) {
+                Image(systemName: "info.circle").font(.flayerGlyph(FlayerGlyph.sm)).accessibilityHidden(true)
+                Text(FL("部分结果来自简繁转换后的关键词")).flayerFont(.roomCaption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(FlayerPalette.textSecondary)
+            .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
         }
     }
 
@@ -561,7 +734,7 @@ struct VodPageBody: View {
             FlayerInlineNotice(text: VodPageRules.noticeText(notice),
                                actions: (notice.canRetry ? [FlayerNoticeAction(title: FL("重试这些源"), action: actions.retryFailed)] : [])
                                    + [FlayerNoticeAction(title: FL("管理源")) { actions.manageSources(false) }])
-                .padding(.bottom, FlayerSpace.md)
+                .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
                 .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
         }
     }
@@ -571,14 +744,14 @@ struct VodPageBody: View {
     @ViewBuilder private func area(_ content: VodPageContent, height: CGFloat) -> some View {
         switch content {
         case .noSources:
-            FlayerEmptyState(symbol: "server.rack", title: FL("还没有影视源"), message: FL("影视源由你自己添加。Flayer 不带任何内置源。"),
+            FlayerEmptyState(symbol: Self.sourceSymbol, title: FL("还没有影视源"), message: FL("影视源由你自己添加。Flayer 不带任何内置源。"),
                              actionTitle: FL("添加影视源…"), action: { actions.manageSources(true) }, minHeight: height,
                              actionStyle: .prominent, scale: .adaptive,
                              secondActionTitle: VodPageRules.offersImport(data) ? FL("导入 TVBox 配置…") : nil,
                              secondAction: actions.importSources, secondActionStyle: .secondary)
                 .frame(maxWidth: .infinity).frame(height: height)
         case .noUsableSources:
-            FlayerEmptyState(symbol: "server.rack", title: FL("没有可用的影视源"),
+            FlayerEmptyState(symbol: Self.sourceSymbol, title: FL("没有可用的影视源"),
                              message: FL("已添加的源都已停用、被隐藏或已自动停用。打开“源”查看。"),
                              actionTitle: FL("管理源"), action: { actions.manageSources(false) }, scale: .adaptive)
                 .frame(maxWidth: .infinity).frame(height: height)
@@ -628,7 +801,15 @@ struct VodPageBody: View {
                 }
             }
         }
+        .padding(.bottom, FlayerMetrics.homeBottomInset)
     }
+}
+
+/// Hands on the height an empty state may take (the page knows it, and it changes with the head above).
+private struct VodStateArea<Content: View>: View {
+    @ViewBuilder let content: (CGFloat) -> Content
+    @Environment(\.vodEmptyAreaHeight) private var height
+    var body: some View { content(height) }
 }
 
 extension View {
@@ -648,16 +829,12 @@ extension View {
 
 // MARK: - Poster grid
 
-/// Match the adaptive grid's fixed-width posters. A long title affects its row only.
+/// Outside a room page the wall shares the old home wall's count and tile width; a room page has its own (`RoomLayout.Frame.wall`).
 enum VodPosterRows {
-    static func columnCount(width: CGFloat) -> Int {
-        let gap = FlayerSpace.md
-        return max(1, Int((max(0, width) + gap) / (FlayerMetrics.posterWidth + gap)))
-    }
+    static func columnCount(width: CGFloat) -> Int { HomeLayout.columnCount(innerWidth: width) }
 
-    static func reservations(titles: [String], columns: Int, textScale: CGFloat) -> [Bool] {
-        DriveGridMetrics.rowReservesSecondTitleLine(titles: titles, columns: columns, titleWidth: FlayerMetrics.posterWidth,
-                                                     textScale: textScale)
+    static func reservations(titles: [String], columns: Int, titleWidth: CGFloat, textScale: CGFloat) -> [Bool] {
+        DriveGridMetrics.rowReservesSecondTitleLine(titles: titles, columns: columns, titleWidth: titleWidth, textScale: textScale)
     }
 
     static func shelfReservesTitleLines(titles: [String], textScale: CGFloat) -> Bool {
@@ -665,12 +842,57 @@ enum VodPosterRows {
     }
 }
 
-private struct VodPosterColumnsKey: EnvironmentKey { static let defaultValue = 1 }
+private struct VodGridInnerWidthKey: EnvironmentKey {
+    static let defaultValue = 2 * FlayerMetrics.homeTileMin + FlayerMetrics.homeTileGap
+}
+private struct VodEmptyAreaHeightKey: EnvironmentKey { static let defaultValue = FlayerMetrics.vodEmptyAreaMinHeight }
 
-private extension EnvironmentValues {
-    var vodPosterColumns: Int {
-        get { self[VodPosterColumnsKey.self] }
-        set { self[VodPosterColumnsKey.self] = newValue }
+extension EnvironmentValues {
+    var vodGridInnerWidth: CGFloat {
+        get { self[VodGridInnerWidthKey.self] }
+        set { self[VodGridInnerWidthKey.self] = newValue }
+    }
+    var vodEmptyAreaHeight: CGFloat {
+        get { self[VodEmptyAreaHeightKey.self] }
+        set { self[VodEmptyAreaHeightKey.self] = newValue }
+    }
+}
+
+/// The page supplies the first width. A non-overlay scroller can reduce the width ultimately proposed to the grid.
+struct VodPosterWall<Cells: View>: View {
+    @ViewBuilder var cells: (Int, CGFloat) -> Cells
+    @Environment(\.vodGridInnerWidth) private var initialWidth
+    @Environment(\.roomFrame) private var frame
+    @StateObject private var measuredWidth = FlayerLocal<CGFloat?>(nil)
+
+    var body: some View {
+        let width = measuredWidth.value ?? initialWidth
+        let columns = frame?.wall.columns ?? VodPosterRows.columnCount(width: width)
+        let tileWidth = frame?.wall.posterWidth ?? HomeLayout.tileWidth(innerWidth: width, columns: columns)
+        let item = GridItem(.fixed(tileWidth), spacing: frame?.pictureGap ?? FlayerMetrics.homeTileGap, alignment: .top)
+        LazyVGrid(columns: Array(repeating: item, count: columns), alignment: .leading, spacing: FlayerSpace.xl) {
+            cells(columns, tileWidth)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { measuredWidth.value = $0 })
+    }
+}
+
+/// Width-independent measurements belong to the grid's lifetime, not a body evaluation.
+@MainActor final class VodPosterTitleWidthCache: ObservableObject {
+    private var cached: (titles: [String], textScale: CGFloat, widths: [CGFloat])?
+    private(set) var measurementCount = 0
+
+    func reservations(titles: [String], columns: Int, titleWidth: CGFloat, textScale: CGFloat) -> [Bool] {
+        let widths: [CGFloat]
+        if let cached, cached.titles == titles, cached.textScale == textScale {
+            widths = cached.widths
+        } else {
+            widths = DriveGridMetrics.titleWidths(titles: titles, textScale: textScale)
+            cached = (titles, textScale, widths)
+            measurementCount &+= 1
+        }
+        return DriveGridMetrics.rowReservesSecondTitleLine(titleWidths: widths, columns: columns, titleWidth: titleWidth)
     }
 }
 
@@ -678,21 +900,16 @@ struct VodPosterGrid<Cell: View>: View {
     let titles: [VodTitle]
     @ViewBuilder var cell: (VodTitle, Bool) -> Cell
     @Environment(\.flayerTextScale) private var textScale
-    @Environment(\.vodPosterColumns) private var initialColumns
-    @StateObject private var measuredColumns = FlayerLocal<Int?>(nil)
+    @StateObject private var titleWidthCache = VodPosterTitleWidthCache()
 
     var body: some View {
-        let columns = measuredColumns.value ?? initialColumns
-        let reserve = VodPosterRows.reservations(titles: titles.map(\.title), columns: columns, textScale: textScale)
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: FlayerMetrics.posterWidth, maximum: FlayerMetrics.posterWidth),
-                                     spacing: FlayerSpace.md, alignment: .top)], alignment: .leading, spacing: FlayerSpace.xl) {
+        let names = titles.map(\.title)
+        VodPosterWall { columns, tileWidth in
+            let reserve = titleWidthCache.reservations(titles: names, columns: columns, titleWidth: tileWidth, textScale: textScale)
             ForEach(Array(titles.enumerated()), id: \.element.id) { index, title in
                 cell(title, reserve[index / columns])
             }
         }
-        // The page supplies the first layout. A non-overlay scroller can reduce the actual grid width.
-        .onGeometryChange(for: Int.self, of: { VodPosterRows.columnCount(width: $0.size.width) },
-                          action: { measuredColumns.value = $0 })
     }
 }
 
@@ -708,7 +925,15 @@ struct VodPosterCard: View {
     var reserveTitleLines = false
     let open: () -> Void
 
-    @StateObject private var loaded = FlayerLocal<NSImage?>(nil)
+    @Environment(\.vodPosterCache) private var cache
+    @StateObject private var loaded = FlayerLocal<(url: URL, image: NSImage)?>(nil)
+
+    /// A card far out of sight is thrown away and made anew on the way back. What is here already stands on it at once and does not fade in again.
+    private var poster: NSImage? {
+        guard loadsPicture, let url = title.posterURL else { return nil }
+        if let loaded = loaded.value, loaded.url == url { return loaded.image }
+        return cache.held(url)
+    }
 
     private var pictureChip: ((Bool) -> AnyView)? {
         if !card.isVariantMatch {
@@ -719,7 +944,7 @@ struct VodPosterCard: View {
                 HStack(spacing: FlayerSpace.xs) { chips }
                 VStack(alignment: .leading, spacing: FlayerSpace.xs) { chips }
             }
-            .padding(FlayerSpace.sm)
+            .flayerPosterCornerPadding(FlayerSpace.sm)
         ) }
     }
 
@@ -728,16 +953,20 @@ struct VodPosterCard: View {
         if let chip = card.chip { VodSourceChip(text: chip, inset: false) }
     }
 
-    var body: some View {
-        FlayerPosterTile(title: card.title, caption: card.caption, image: picture ?? loaded.value, progress: card.progress, isFinished: card.isFinished,
-                         placeholderSymbol: "film", help: card.help, textAlignment: .leading, titleLineLimit: 2, reserveTitleLines: reserveTitleLines,
+    func posterTile(image: NSImage?) -> FlayerPosterTile {
+        FlayerPosterTile(title: card.title, caption: card.caption, image: image, progress: card.progress, isFinished: card.isFinished,
+                         placeholderSymbol: "film", placeholderText: card.title, help: card.help, titleLineLimit: 2, reserveTitleLines: reserveTitleLines,
                          pictureChip: pictureChip,
                          spokenValueOverride: card.spokenValue, action: open)
+    }
+
+    var body: some View {
+        posterTile(image: picture ?? poster)
             .task(id: title.posterURL) {
-                loaded.value = nil
-                guard loadsPicture, picture == nil, let url = title.posterURL else { return }
-                let image = await VodPosterCache.shared.image(for: url)
-                if !Task.isCancelled { loaded.value = image }
+                // It runs each time the card comes into sight, also with the poster on it.
+                guard loadsPicture, picture == nil, let url = title.posterURL, loaded.value?.url != url,
+                      let image = await cache.image(for: url), !Task.isCancelled else { return }
+                loaded.value = (url, image)
             }
     }
 }
@@ -749,13 +978,14 @@ struct VodSourceChip: View {
     var inset = true
 
     var body: some View {
-        Text(text).flayerFont(.micro).tracking(0.3).lineLimit(1)
+        Text(text).flayerFont(.micro).tracking(0.3).lineLimit(1).minimumScaleFactor(0.8)
             .foregroundStyle(FlayerPalette.OnVideo.text)
             .padding(.horizontal, FlayerSpace.gap).padding(.vertical, FlayerSpace.xxs)
             .frame(minHeight: FlayerMetrics.badgeHeight)
             .background(Capsule().fill(FlayerPalette.OnVideo.hudFill))
-            .padding(inset ? FlayerSpace.sm : 0)
-            .fixedSize()
+            .flayerLayoutProbe("vod.poster.chip." + text)
+            .flayerPosterCornerPadding(inset ? FlayerSpace.sm : 0)
+            .fixedSize(horizontal: false, vertical: true)
             .accessibilityHidden(true)
     }
 }
@@ -765,24 +995,35 @@ struct VodSourceChip: View {
 /// Twelve poster-shaped blocks (2:3, the quiet fill) with two bars under each, in the grid's own columns. Static: nothing moves.
 struct VodSkeletonGrid: View {
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: FlayerMetrics.posterWidth, maximum: FlayerMetrics.posterWidth), spacing: FlayerSpace.md, alignment: .top)],
-                  alignment: .leading, spacing: FlayerSpace.xl) {
-            ForEach(0..<FlayerMetrics.vodSkeletonCount, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                    RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill)
-                        .aspectRatio(FlayerMetrics.posterAspect, contentMode: .fit)
-                    bar(0.7)
-                    bar(0.45)
-                }
+        VodPosterWall { _, _ in
+            ForEach(0..<FlayerMetrics.vodSkeletonCount, id: \.self) { index in
+                VodPosterSkeleton(probeID: "vod.loading.grid.\(index)")
             }
         }
         .accessibilityHidden(true)
     }
+}
 
-    private func bar(_ fraction: CGFloat) -> some View {
+/// One skeleton for wall cells and shelves. Centre the painted bar inside the geometry reader, not just its container.
+struct VodPosterSkeleton: View {
+    let probeID: String
+
+    var body: some View {
+        VStack(spacing: FlayerSpace.sm) {
+            RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill)
+                .aspectRatio(FlayerMetrics.posterAspect, contentMode: .fit)
+                .flayerLayoutProbe("\(probeID).picture")
+            bar(0.7, id: "title")
+            bar(0.45, id: "caption")
+        }
+    }
+
+    private func bar(_ fraction: CGFloat, id: String) -> some View {
         GeometryReader { proxy in
             RoundedRectangle(cornerRadius: FlayerRadius.xxs, style: .continuous).fill(FlayerPalette.quietFill)
                 .frame(width: proxy.size.width * fraction)
+                .flayerLayoutProbe("\(probeID).\(id)")
+                .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(height: FlayerMetrics.vodSkeletonBarHeight)
     }

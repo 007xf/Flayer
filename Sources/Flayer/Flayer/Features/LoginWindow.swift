@@ -171,8 +171,7 @@ struct LoginWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(FlayerPalette.Surface.background)
-        .flayerFamilyRoot(.surface)
+        .flayerFamilyRoot(.room)
     }
 
     /// Host and connection of the current page, read-only (there is no address field).
@@ -186,7 +185,7 @@ struct LoginWindowView: View {
                 addressText
                 if !model.host.isEmpty {
                     Text(model.isSecure ? FL("https 加密连接") : FL("未加密连接"))
-                        .flayerFont(.cardCaption).foregroundStyle(model.isSecure ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warning))
+                        .flayerFont(.cardCaption).foregroundStyle(model.isSecure ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.warningText))
                         .lineLimit(1)
                 }
             }
@@ -214,7 +213,7 @@ struct LoginWindowView: View {
                 Text(host).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
             }
         case .failed(let host):
-            Text(FL("未能打开")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warning).lineLimit(1)
+            Text(FL("未能打开")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.warningText).lineLimit(1)
             if !host.isEmpty {
                 Text(host).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
             }
@@ -259,7 +258,7 @@ struct LoginProgressBar: View {
 
     var body: some View {
         GeometryReader { proxy in
-            Rectangle().fill(FlayerPalette.accent)
+            Rectangle().fill(FlayerPalette.mark)
                 .frame(width: proxy.size.width * min(max(progress, 0), 1), height: FlayerMetrics.loginProgressHeight)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
@@ -276,18 +275,18 @@ struct LoginProgressBar: View {
 struct LoginFailurePanel: View {
     let reason: String
     let action: () -> Void
+    @Environment(\.roomInk) private var ink
 
     var body: some View {
         ZStack {
-            FlayerPalette.Surface.background
+            // Opaque: the page that did not open is still behind this.
+            Color(nsColor: ink.color)
             VStack(spacing: FlayerSpace.md) {
                 Image(systemName: "exclamationmark.triangle")
                     .font(.flayerGlyph(FlayerMetrics.actionIconSymbolSize))
                     .foregroundStyle(FlayerPalette.warning)
-                    .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
                     .accessibilityHidden(true)
-                Text(FL("页面没有打开")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+                Text(FL("页面没有打开")).flayerFont(.roomWord).foregroundStyle(FlayerPalette.textPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Text(reason).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
                 FlayerPillButton(title: FL("重新载入"), symbol: "arrow.clockwise", style: .prominent, action: action)
@@ -315,15 +314,12 @@ struct LoginGooglePanel: View {
 
     var body: some View {
         ZStack {
-            FlayerPalette.Surface.background
             VStack(spacing: FlayerSpace.md) {
                 Image(systemName: "person.crop.circle.badge.exclamationmark")
                     .font(.flayerGlyph(FlayerMetrics.actionIconSymbolSize))
-                    .foregroundStyle(FlayerPalette.accent)
-                    .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
+                    .foregroundStyle(FlayerPalette.mark)
                     .accessibilityHidden(true)
-                Text(FL("Google 不允许在内嵌窗口中登录")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
+                Text(FL("Google 不允许在内嵌窗口中登录")).flayerFont(.roomWord).foregroundStyle(FlayerPalette.textPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Text(FL("Google 会拒绝应用内嵌网页里的登录，所以 Flayer 不会在这个窗口里打开 Google 的登录页。"))
                     .flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
@@ -355,6 +351,8 @@ struct LoginGooglePanel: View {
             .frame(maxWidth: FlayerMetrics.loginPanelMaxWidth)
             .padding(FlayerSpace.xl)
         }
+        // The web view is not in the tree here: the whole area is the panel's.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -406,8 +404,9 @@ final class FlayerLoginWindowController: NSWindowController, NSWindowDelegate, W
         self.platform = platform; self.session = session
         sessions = session.controller.liveBrowserSessions
         model = LoginWindowModel(platform: platform)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 680), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
+        // The ground runs under the title bar, so the content rect takes the bar's height on top of the page's.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 680 + FlayerUtilityWindows.titleBarHeight),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = FL("登录\(platform.displayName)")
         window.minSize = NSSize(width: 400, height: 520)
         window.isReleasedWhenClosed = false
@@ -427,7 +426,10 @@ final class FlayerLoginWindowController: NSWindowController, NSWindowDelegate, W
             self.finish(completed: false)
             Self.requestAccountsSettings(session: session)
         }
-        window.contentView = NSHostingView(rootView: LoginWindowView(model: model).flayerTextScaleRoot().flayerHostedRoot())
+        let stage = session.ui.stage
+        RoomToolWindow<LoginWindowView>.configure(window, stage: stage)
+        window.contentView = NSHostingView(rootView: RoomToolWindow(stage: stage) { [model] in LoginWindowView(model: model) }
+            .flayerTextScaleRoot().flayerHostedRoot())
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -440,6 +442,12 @@ final class FlayerLoginWindowController: NSWindowController, NSWindowDelegate, W
 
     static func requestAccountsSettings(session: FlayerSession) {
         settingsOpener(.accounts, .browserSignIn, session)
+    }
+
+    /// Tests only: a sign-in window that is not shown and loads nothing, with its page view.
+    static func makeUnstarted(platform: LoginPlatform, session: FlayerSession) -> (FlayerLoginWindowController, WKWebView) {
+        let controller = FlayerLoginWindowController(platform: platform, session: session)
+        return (controller, controller.makeWebView(dataStore: .nonPersistent()))
     }
 
     private func start() {
@@ -475,6 +483,7 @@ final class FlayerLoginWindowController: NSWindowController, NSWindowDelegate, W
         webView = view
         model.webView = view
         observations = [
+            view.followSystemAppearance(),
             view.observe(\.url, options: [.new]) { [weak self] view, _ in
                 // WebKit reports on the main thread: updating here (not in a later task) keeps the events in step with the delegate calls.
                 MainActor.assumeIsolated { self?.model.showAddress(view.url) }

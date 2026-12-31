@@ -69,10 +69,16 @@ enum VodSourceHealthRules {
         }
     }
 
+    /// Independent visual facts; spoken(model:now:) remains one unchanged, complete announcement.
+    static func visualMarks(_ model: VodSourceHealthModel) -> [VodSourceHealthModel] {
+        guard let playback = model.playback, model.state != .playbackOnly else { return [model] }
+        return [.init(state: model.state), .init(state: .playbackOnly, playback: playback)]
+    }
+
     static func symbol(_ model: VodSourceHealthModel) -> String {
         switch model.state {
         case .playbackOnly: return "exclamationmark.circle"
-        case .record: return "waveform.path.ecg"
+        case .record(_, let failures, _, _): return failures > 0 ? "exclamationmark.triangle.fill" : "waveform.path.ecg"
         case .autoPaused: return "pause.circle"
         }
     }
@@ -268,9 +274,24 @@ struct VodSourceHealthBadge: View {
 
     private func mark(now: Date) -> some View {
         let text = VodSourceHealthRules.badgeText(model, now: now)
-        let symbol = VodSourceHealthRules.symbol(model)
         let hint = VodSourceHealthRules.help(model)
-        let tone = VodSourceHealthRules.tone(model)
+        return HStack(spacing: FlayerSpace.xxs) {
+            ForEach(Array(VodSourceHealthRules.visualMarks(model).enumerated()), id: \.offset) { _, mark in
+                glyph(mark, now: now)
+                    .flayerLayoutProbe("vod.health.mark.\(VodSourceHealthRules.symbol(mark))")
+            }
+        }
+        .help(fitsSourceRow ? [text, hint].compactMap { $0 }.joined(separator: "\n") : hint ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(VodSourceHealthRules.spoken(model, now: now))
+        .accessibilityHint(hint ?? "")
+        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: model)
+    }
+
+    private func glyph(_ mark: VodSourceHealthModel, now: Date) -> some View {
+        let text = VodSourceHealthRules.badgeText(mark, now: now)
+        let symbol = VodSourceHealthRules.symbol(mark)
+        let tone = VodSourceHealthRules.tone(mark)
         let full = FlayerBadge(text: text, tone: tone, symbol: symbol)
         // Unconstrained marks always choose the original badge. Keep one view tree as health changes.
         return ViewThatFits(in: fitsSourceRow ? .horizontal : []) {
@@ -287,10 +308,6 @@ struct VodSourceHealthBadge: View {
             .background(Capsule().fill(tone == .neutral ? AnyShapeStyle(FlayerPalette.fillSubtle) : AnyShapeStyle(FlayerPalette.warning.opacity(FlayerBadge.tintFillOpacity))))
             .overlay(Capsule().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.hairlineWidth))
         }
-        .help(fitsSourceRow ? [text, hint].compactMap { $0 }.joined(separator: "\n") : hint ?? "")
-        .accessibilityLabel(VodSourceHealthRules.spoken(model, now: now))
-        .accessibilityHint(hint ?? "")
-        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: model)
     }
 }
 
@@ -303,8 +320,11 @@ extension FlayerMetrics {
     static let vodSourceSheetSectionFeeds: CGFloat = 120
     static let vodSourceSheetFeedRow: CGFloat = 52
     static let vodSourceSheetHiddenRow: CGFloat = 60
-    /// Reserve the same leading column for the checkbox and the hidden-source glyph.
-    static let vodSourceMarkerWidth: CGFloat = 18
+    /// The column at the right end of a row: the native small switch, or the glyph of a hidden source.
+    static let vodSourceMarkerWidth: CGFloat = 44
+    /// The same in the settings, whose switches are larger, and in a plain system form, whose are smaller.
+    static let vodSourceSettingsMarkerWidth: CGFloat = 54
+    static let vodSourceSmallMarkerWidth: CGFloat = 36
     static let vodSourceImportHeight: CGFloat = 460
     static let vodSourceImportResultBase: CGFloat = 300
     static let vodSourceImportResultRow: CGFloat = 28

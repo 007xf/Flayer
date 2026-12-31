@@ -17,6 +17,7 @@ extension HomeOpenAction {
         switch self {
         case .nas: return .drives
         case .vod: return .vod
+        case .live: return .live
         default: return nil
         }
     }

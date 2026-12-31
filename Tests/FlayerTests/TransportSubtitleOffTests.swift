@@ -13,11 +13,14 @@ struct TransportSubtitleOffTests {
         #expect(record.action?.name == "subtitleOff")
     }
 
-    @Test func theTrackMenuPerformsTheCommandAndNoLongerDeselectsTheTrackItself() throws {
-        let text = try String(contentsOf: Self.sources.appendingPathComponent("Flayer/Chrome/TransportBarView.swift"), encoding: .utf8)
-        let line = try #require(text.split(separator: "\n").first { $0.contains("关闭字幕") && $0.contains("Button(") })  // l10n-ignore
-        #expect(line.contains("session.perform(SubtitleCommands.off)"), "\(line)")
-        #expect(!line.contains("select(track: nil"), "\(line)")
+    /// The row 关闭 at the head of the subtitle list is the one place of the player that turns them off.
+    @MainActor @Test func theRowOfTheListPerformsTheCommandAndDoesNotDeselectTheTrackItself() throws {
+        var performed: [FlayerCommandID] = []
+        SubtitleTab.turnOffPrimary { performed.append($0) }
+        #expect(performed == [SubtitleCommands.off])
+        let text = try String(contentsOf: Self.sources.appendingPathComponent("Flayer/Inspector/InspectorView.swift"), encoding: .utf8)
+        #expect(text.contains("Self.turnOffPrimary(using: session.perform)"))
+        #expect(!text.contains("select(track: nil, kind: .subtitle"))
     }
 
     @MainActor @Test func subtitleOffCommandRemembersNonDefaultTrackForToggle() throws {

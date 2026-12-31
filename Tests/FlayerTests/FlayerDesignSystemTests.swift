@@ -40,7 +40,7 @@ import Testing
     }
 
     @Test func theOriginalRampDidNotMove() {
-        #expect(FlayerTextStyle.ramp + FlayerTextStyle.surface == FlayerTextStyle.allCases)
+        #expect(FlayerTextStyle.ramp + FlayerTextStyle.surface + FlayerTextStyle.room == FlayerTextStyle.allCases)
         let sizes = FlayerTextStyle.ramp.map { $0.baseSize }
         #expect(sizes == [34, 15, 13, 13, 12, 11, 10, 12, 15, 11])
         let weights: [Font.Weight] = FlayerTextStyle.ramp.map(\.weight)
@@ -68,8 +68,8 @@ import Testing
         #expect(FlayerMetrics.posterAspect == 2.0 / 3.0 && FlayerMetrics.posterProgressHeight == 3 && FlayerMetrics.posterBadge == 18)
         #expect(FlayerMetrics.posterLiftScale == 1.03)
         #expect(FlayerShadow.poster == FlayerShadow(opacity: 0.14, radius: 16, y: 6))
-        #expect(FlayerMetrics.sidebarBrandMark == 40 && FlayerMetrics.sidebarBrandGap == 6 && FlayerMetrics.sidebarBrandTop == 20 && FlayerMetrics.sidebarBrandBottom == 18)
-        #expect(FlayerMetrics.sidebarWordmarkType == 27)
+        #expect(FlayerMetrics.sidebarBrandMark == 32 && FlayerMetrics.sidebarBrandGap == 5 && FlayerMetrics.homeSidebarTopInset == 56 && FlayerMetrics.sidebarBrandBottom == 16)
+        #expect(FlayerMetrics.sidebarWordmarkType == 25)
         let stops = FlayerPalette.OnImage.heroScrimStops
         #expect(stops.map(\.location) == [0, 0.45, 0.72, 1])
     }
@@ -428,10 +428,15 @@ import Testing
         let root = Self.root.appendingPathComponent("Sources/Flayer/Flayer")
         let glass = try String(contentsOf: root.appendingPathComponent("DesignSystem/FlayerGlass.swift"), encoding: .utf8)
         #expect(glass.contains("panelSurfaceOpacity") && glass.contains("regularMaterial"))
-        for file in ["Overlays/OverlayHostView.swift", "Overlays/CommandPaletteView.swift", "Features/QuickSearchView.swift", "Features/NASBrowserView.swift"] {
+        for file in ["Overlays/OverlayHostView.swift", "Features/NASBrowserView.swift"] {
             let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
             #expect(text.contains("cornerRadius: FlayerRadius.panel"), "\(file): a floating panel has radius 18")
             #expect(!text.contains("Material"), "\(file): no panel picks its own material")
+        }
+        // Search, the palette and quick search are words on the ground: no panel at all.
+        for file in ["Overlays/MediaSearchView.swift", "Overlays/CommandPaletteView.swift", "Features/QuickSearchView.swift", "Features/BrowserPanels.swift"] {
+            let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            #expect(!text.contains("flayerGlass(") && !text.contains("Material") && !text.contains("FlayerRadius.panel"), "\(file) draws a panel")
         }
         let host = try String(contentsOf: root.appendingPathComponent("Overlays/OverlayHostView.swift"), encoding: .utf8)
         #expect(host.contains("FlayerOverlayDim()"), "the dim behind an overlay follows the family")

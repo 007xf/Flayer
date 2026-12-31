@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Coordinate space of the player window's chrome stage, used to measure laid-out top and bottom chrome edges (T1).
 enum FlayerChromeSpace {
@@ -38,96 +37,117 @@ extension EnvironmentValues {
     }
 }
 
-/// Root SwiftUI overlay above the video.
+/// What the layers measure for each other. Not published by itself, so that a measurement evaluates only the views that use it.
+@MainActor
+final class PlayerMeasures: ObservableObject {
+    let bounds = FlayerLocal(FlayerChromeBounds())
+    let osdHeight = FlayerLocal<CGFloat?>(nil)
+
+    static func moved(_ now: CGFloat?, _ next: CGFloat?) -> Bool {
+        switch (now, next) {
+        case (nil, nil): return false
+        case let (lhs?, rhs?): return abs(lhs - rhs) > 0.5
+        default: return true
+        }
+    }
+}
+
+/// Root SwiftUI overlay above the video. It reads nothing of the film itself: every layer is a view of its own that reads what it draws,
+/// so that a film that starts does not evaluate all of it at once.
 struct PlayerChromeView: View {
     let session: FlayerSession
-    @Environment(\.flayerReduceMotion) private var reduceMotion
-    @Environment(\.flayerTextScale) private var textScale
-    @StateObject private var dropTargeted = FlayerLocal(false)
-    @StateObject private var chromeBounds = FlayerLocal(FlayerChromeBounds())
-    @StateObject private var osdHeight = FlayerLocal<CGFloat?>(nil)
-
-    private var ui: FlayerUIState { session.ui }
-    private var model: FlayerPlayerModel { session.model }
+    /// The main window has the pages in a host of their own under this one (`RoomPagesView`); everywhere else they are part of this view.
+    var embedsPages = true
+    @StateObject private var measures = PlayerMeasures()
 
     var body: some View {
-        let showChrome = ui.overlay != .nasBrowser && (ui.chromeVisible || !session.isPlaybackRunning || ui.overlay != .none)
-        // An open overlay keeps keyboard focus and VoiceOver to itself.
-        let covered = ui.overlay != .none
         ZStack {
-            // The home screen and everything shown over it sit on their own opaque surface. The engine's video view
-            // (opaque black) lies between the window canvas and this view, so the canvas colour never reaches here.
-            // The surface fades with the home screen, so playback still starts on black and closing media never flashes it.
-            FlayerPalette.Surface.background
-                .opacity(session.hasMedia ? 0 : 1)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            // Hit area: click toggles playback, double click toggles full screen. Either gives the keys back to the player.
-            FlayerPalette.OnVideo.canvas.opacity(0.001)
-                .gesture(TapGesture(count: 2).onEnded { session.onWindowCommand?(.resignControlFocus); session.onToggleFullscreen?() }
-                    .exclusively(before: TapGesture().onEnded { session.onWindowCommand?(.resignControlFocus); session.togglePlay() }))
+            PlayerSnapshotGround(session: session)
+            PlayerHitArea(session: session)
+            PlayerLayer(session: session)
+            if embedsPages { PlayerEmbeddedPages(session: session) }
+            PlayerNotes(session: session, measures: measures, bounds: measures.bounds, osdHeight: measures.osdHeight)
+            PlayerHUDs(session: session)
+            VodPlaybackObserver(session: session)
+            PlayerStreamObserver(session: session)
+            PlayerOverlays(session: session, bounds: measures.bounds)
+            PlayerDropMark(session: session)
+        }
+        .coordinateSpace(name: FlayerChromeSpace.name)
+        .onPreferenceChange(FlayerTopChromeMaxYKey.self) { [measures] value in
+            if PlayerMeasures.moved(measures.bounds.value.topChromeMaxY, value) { measures.bounds.value.topChromeMaxY = value }
+        }
+        .onPreferenceChange(FlayerOSDHeightKey.self) { [measures] value in
+            if measures.osdHeight.value != value { measures.osdHeight.value = value }
+        }
+        .onPreferenceChange(FlayerTransportMinYKey.self) { [measures] value in
+            if PlayerMeasures.moved(measures.bounds.value.transportMinY, value) { measures.bounds.value.transportMinY = value }
+        }
+        .onContinuousHover { phase in
+            if case .active = phase { session.ui.noteActivity() }
+        }
+        .modifier(RoomDropTarget(session: session))
+        .modifier(PlayerRootFamily(session: session))
+        .focusEffectDisabled()
+    }
+}
 
-            if !session.hasMedia {
-                // The home screen carries the open-failure card itself, above its content.
-                HomeView(session: session, isDropTargeted: dropTargeted.value)
-                    .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                    .disabled(covered).accessibilityHidden(covered)
-            } else if ui.isMiniMode {
-                if model.media?.isAudioOnly == true && !ui.options.keepVideoInterfaceForAudio {
-                    AudioOnlyBackdrop(session: session).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                }
-                if session.controller.route.externalPlaybackActive { AirPlayActiveBackdrop(session: session).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion)) }
-                SubtitleOverlayView(session: session)
-                MiniChromeView(session: session)
-                    .flayerTextScaleCap(1.15)
-                    .opacity(showChrome ? 1 : 0)
-                    .onHover { ui.pointerInsideChrome = $0 }
-                    .disabled(covered).accessibilityHidden(covered)
-            } else {
-                if model.media?.isAudioOnly == true && !ui.options.keepVideoInterfaceForAudio {
-                    AudioOnlyBackdrop(session: session).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                }
-                if session.controller.route.externalPlaybackActive { AirPlayActiveBackdrop(session: session).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion)) }
-                SubtitleOverlayView(session: session, liftsAboveTransport: showChrome && ui.overlay == .none)
-                VStack(spacing: 0) {
-                    FlayerPalette.topScrim.frame(height: FlayerMetrics.topScrimHeight)
-                    Spacer()
-                    FlayerPalette.bottomScrim.frame(height: FlayerMetrics.bottomScrimHeight)
-                }
-                .allowsHitTesting(false)
-                .opacity(showChrome ? 1 : 0)
+/// While media is loaded everything here is drawn over video: the on-video family. Otherwise it stands on the film's ground.
+/// Both are dark in either system appearance; the pages keep the room's family while they fade.
+struct PlayerRootFamily: ViewModifier {
+    let session: FlayerSession
 
-                HStack(spacing: 0) {
-                    ZStack {
-                        CenterIndicatorView(session: session)
-                        VStack(spacing: 0) {
-                            TopBarView(session: session)
-                                .opacity(showChrome ? 1 : 0)
-                            Spacer()
-                            TransportBarView(session: session)
-                                .focusSection()
-                                .padding(.horizontal, FlayerSpace.chromeInset)
-                                .padding(.bottom, FlayerSpace.chromeInset)
-                                .opacity(showChrome ? 1 : 0)
-                                .offset(y: showChrome || reduceMotion ? 0 : FlayerSpace.md)
-                                .onHover { ui.pointerInsideChrome = $0 }
-                        }
-                    }
-                    if ui.inspectorVisible {
-                        InspectorView(session: session)
-                            .focusSection()
-                            .frame(width: FlayerMetrics.inspectorWidth(scale: textScale))
-                            .padding(.trailing, FlayerSpace.chromeInset)
-                            .padding(.vertical, FlayerSpace.chromeInset)
-                            .padding(.top, FlayerSpace.xl + FlayerSpace.xs)
-                            .transition(FlayerMotion.transition(.move(.trailing), reduceMotion: reduceMotion))
-                            .onHover { ui.pointerInsideChrome = $0 }
-                    }
-                }
-                .disabled(covered).accessibilityHidden(covered)
-            }
+    /// Not before the camera has arrived: what a file says of itself changes many times in the first moments.
+    static func isOnVideo(_ session: FlayerSession) -> Bool { !session.ui.controlsWait() && session.hasMedia }
 
+    func body(content: Content) -> some View {
+        let isOnVideo = Self.isOnVideo(session)
+        content
+            .flayerFamilyRoot(isOnVideo ? .onVideo : .room)
+            .tint(isOnVideo ? nil : Color(nsColor: session.ui.stage.ink.tint))
+    }
+}
+
+/// The ground is a view of its own under this one (`RoomStageView`); an offscreen picture has only this view and draws it here.
+private struct PlayerSnapshotGround: View {
+    let session: FlayerSession
+    @Environment(\.flayerSnapshot) private var snapshot
+
+    var body: some View {
+        if snapshot != nil, !session.hasMedia { RoomGroundView(stage: session.ui.stage) }
+    }
+}
+
+private struct PlayerEmbeddedPages: View {
+    let session: FlayerSession
+
+    var body: some View {
+        if !session.hasMedia || session.ui.roomMove != nil { RoomPagesView(session: session) }
+    }
+}
+
+struct PlayerOverlays: View {
+    let session: FlayerSession
+    @ObservedObject var bounds: FlayerLocal<FlayerChromeBounds>
+
+    var body: some View {
+        // The controls fade under an overlay but keep their places, so what is measured by them does not move.
+        RoomOverlaysView(session: session)
+            .environment(\.flayerChromeBounds, PlayerRootFamily.isOnVideo(session) && !session.ui.isMiniMode ? bounds.value : FlayerChromeBounds())
+    }
+}
+
+/// The OSD, the actionable notice under it and the pill of a held arrow.
+private struct PlayerNotes: View {
+    let session: FlayerSession
+    let measures: PlayerMeasures
+    @ObservedObject var bounds: FlayerLocal<FlayerChromeBounds>
+    @ObservedObject var osdHeight: FlayerLocal<CGFloat?>
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    private var ui: FlayerUIState { session.ui }
+
+    var body: some View {
+        ZStack {
             VStack {
                 HStack {
                     if let osd = ui.osd {
@@ -147,7 +167,8 @@ struct PlayerChromeView: View {
             .allowsHitTesting(false)
 
             // The actionable notice stands under the OSD (or in its place) and, unlike the OSD, takes the pointer.
-            FlayerActionNoticeLive(session: session, osdHeight: osdHeight.value, showChrome: showChrome, transportMinY: chromeBounds.value.transportMinY)
+            FlayerActionNoticeLive(session: session, osdHeight: osdHeight.value, showChrome: !ui.controlsWait() && session.controlsShown,
+                                   transportMinY: bounds.value.transportMinY)
 
             // The held-arrow pill stays while the key is down, top centre, unlike the OSD toasts that clear themselves.
             VStack {
@@ -160,99 +181,286 @@ struct PlayerChromeView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, FlayerMetrics.osdTopInset)
             .allowsHitTesting(false)
-
-            if session.hasMedia && !ui.isMiniMode {
-                VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
-                    if ui.options.briefInfo && !showChrome && ui.overlay != .nasBrowser { BriefInfoView(session: session) }
-                    if ui.options.playbackInfoOverlay { PlaybackInfoHUD(session: session) }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.top, showChrome ? FlayerMetrics.hudTopInsetWithChrome : FlayerMetrics.hudTopInsetWithoutChrome)
-                .padding(.trailing, FlayerSpace.chromeInset + (ui.inspectorVisible ? FlayerMetrics.inspectorWidth(scale: textScale) + FlayerSpace.chromeInset : 0))
-                .allowsHitTesting(false)
-            }
-
-            VodPlaybackObserver(session: session)
-
-            OverlayHostView(session: session)
-                .environment(\.flayerChromeBounds, session.hasMedia && !ui.isMiniMode ? chromeBounds.value : FlayerChromeBounds())
-
-            if dropTargeted.value && session.hasMedia {
-                // A drop onto the playing video: show where it lands (the home screen draws its own target).
-                RoundedRectangle(cornerRadius: FlayerMetrics.homeDropRadius, style: .continuous)
-                    .strokeBorder(FlayerPalette.accent, style: StrokeStyle(lineWidth: FlayerMetrics.dropHighlightWidth, dash: FlayerMetrics.dropDash))
-                    .background(RoundedRectangle(cornerRadius: FlayerMetrics.homeDropRadius, style: .continuous).fill(FlayerPalette.dropHighlight))
-                    .overlay(Label(FL("松开以打开"), systemImage: "arrow.down.doc")
-                        .flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary)
-                        .padding(.horizontal, FlayerSpace.lg).padding(.vertical, FlayerSpace.control)
-                        .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-                        .flayerShadow(.hud))
-                    .padding(FlayerSpace.md)
-                    .allowsHitTesting(false)
-                    .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-            }
         }
-        .coordinateSpace(name: FlayerChromeSpace.name)
-        .onPreferenceChange(FlayerTopChromeMaxYKey.self) { value in
-            let current = chromeBounds.value.topChromeMaxY
-            let changed: Bool
-            switch (current, value) {
-            case (nil, nil): changed = false
-            case let (lhs?, rhs?): changed = abs(lhs - rhs) > 0.5
-            default: changed = true
-            }
-            if changed { chromeBounds.value.topChromeMaxY = value }
-        }
-        .onPreferenceChange(FlayerOSDHeightKey.self) { value in
-            if osdHeight.value != value { osdHeight.value = value }
-        }
-        .onPreferenceChange(FlayerTransportMinYKey.self) { value in
-            let current = chromeBounds.value.transportMinY
-            let changed: Bool
-            switch (current, value) {
-            case (nil, nil): changed = false
-            case let (lhs?, rhs?): changed = abs(lhs - rhs) > 0.5
-            default: changed = true
-            }
-            if changed { chromeBounds.value.transportMinY = value }
-        }
-        .animation(FlayerMotion.adaptive(FlayerMotion.chrome, reduceMotion: reduceMotion), value: showChrome)
-        .animation(FlayerMotion.adaptive(FlayerMotion.emphasized, reduceMotion: reduceMotion), value: ui.inspectorVisible)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: ui.osd)
         .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: ui.holdIndicator)
-        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: session.hasMedia)
-        .onContinuousHover { phase in
-            if case .active = phase { ui.noteActivity() }
-        }
-        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $dropTargeted.value) { providers in
-            handleDrop(providers)
-        }
-        // While media is loaded everything here is drawn over video: the on-video family, locked dark. The
-        // home screen (no media) follows the system appearance.
-        .flayerFamilyRoot(session.hasMedia ? .onVideo : .surface)
-        .focusEffectDisabled()
     }
+}
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        var handled = false
-        let files = DroppedFileBatch()
-        for (index, provider) in providers.enumerated() {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                handled = true
-                files.expect()
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in files.add(url, at: index) }
-            } else if provider.canLoadObject(ofClass: String.self) {
-                handled = true
-                _ = provider.loadObject(ofClass: String.self) { text, _ in
-                    guard let text else { return }
-                    Task { @MainActor in session.openText(text) }
-                }
+struct PlayerHUDs: View {
+    let session: FlayerSession
+    @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    private var ui: FlayerUIState { session.ui }
+
+    var body: some View {
+        if !ui.controlsWait(), session.hasMedia, !ui.isMiniMode {
+            let shown = session.controlsShown
+            VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
+                if ui.options.briefInfo && !shown && !ui.overlayHidesControls { BriefInfoView(session: session) }
+                if ui.options.playbackInfoOverlay { PlaybackInfoHUD(session: session) }
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, shown ? FlayerMetrics.hudTopInsetWithChrome : FlayerMetrics.hudTopInsetWithoutChrome)
+            .padding(.trailing, FlayerSpace.chromeInset + (session.listShown ? PlayerListLayer.column(scale: textScale) : 0))
+            .allowsHitTesting(false)
+            .animation(FlayerMotion.adaptive(FlayerMotion.chrome, reduceMotion: reduceMotion), value: shown)
+            .modifier(RoomLit(lights: ui.roomLights, side: .player))
+        }
+    }
+}
+
+/// A drop onto the playing video: shows where it lands (the home screen draws its own target).
+private struct PlayerDropMark: View {
+    let session: FlayerSession
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if session.ui.dropTargeted && session.filmIsHere {
+            RoundedRectangle(cornerRadius: FlayerMetrics.homeDropRadius, style: .continuous)
+                .strokeBorder(FlayerPalette.mark, style: StrokeStyle(lineWidth: FlayerMetrics.dropHighlightWidth, dash: FlayerMetrics.dropDash))
+                .background(RoundedRectangle(cornerRadius: FlayerMetrics.homeDropRadius, style: .continuous).fill(FlayerPalette.dropHighlight))
+                .overlay(Label(FL("松开以打开"), systemImage: "arrow.down.doc")
+                    .flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary)
+                    .padding(.horizontal, FlayerSpace.lg).padding(.vertical, FlayerSpace.control)
+                    .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
+                    .flayerShadow(.hud))
+                .padding(FlayerSpace.md)
+                .allowsHitTesting(false)
+                .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+        }
+    }
+}
+
+/// Everything of the player: the backdrops of what has no picture, the subtitles and the controls. Its surroundings are its own, so that
+/// a film that starts changes nothing for all of it at once. Put up before the first film, it is kept from clicks, focus and VoiceOver
+/// by its host (`FlayerChromeHostingView.isAside`).
+struct PlayerLayer: View {
+    let session: FlayerSession
+
+    var body: some View {
+        if session.ui.playerMounted || session.hasMedia {
+            Group {
+                if session.ui.isMiniMode { PlayerMiniContent(session: session) } else { PlayerContent(session: session) }
+            }
+            .modifier(RoomLit(lights: session.ui.roomLights, side: .player))
+            .id(session.ui.playerNumber)
+            .flayerFamilyRoot(.onVideo)
+            .tint(Color?.none)
+        }
+    }
+}
+
+private struct PlayerMiniContent: View {
+    let session: FlayerSession
+
+    var body: some View {
+        ZStack {
+            PlayerBackdrops(session: session)
+            SubtitleOverlayView(session: session)
+            PlayerFade(session: session, holdsPointer: true) {
+                MiniChromeView(session: session).flayerTextScaleCap(1.15)
             }
         }
-        // One request for the whole drop, so subtitles are attached rather than queued or opened alone.
-        files.whenComplete { urls in if !urls.isEmpty { session.openFiles(urls) } }
-        return handled
+        .modifier(PlayerCovered(session: session))
+    }
+}
+
+private struct PlayerContent: View {
+    let session: FlayerSession
+
+    var body: some View {
+        ZStack {
+            PlayerBackdrops(session: session)
+            PlayerSubtitles(session: session)
+            PlayerFade(session: session) { PlayerShades() }
+            PlayerListDark(session: session)
+            Group {
+                PlayerCentre(session: session)
+                PlayerFade(session: session) { PlayerControls(session: session) }
+                PlayerListLayer(session: session)
+                    .environment(\.roomInk, session.ui.stage.ink)
+            }
+            .modifier(PlayerCovered(session: session))
+        }
+    }
+}
+
+/// An open overlay keeps keyboard focus and VoiceOver to itself.
+private struct PlayerCovered: ViewModifier {
+    let session: FlayerSession
+
+    func body(content: Content) -> some View {
+        let covered = session.ui.overlay != .none
+        content.disabled(covered).accessibilityHidden(covered)
+    }
+}
+
+/// What stands in for the picture: the cover of music, and the picture that is on another screen.
+struct PlayerBackdrops: View {
+    let session: FlayerSession
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerTextScale) private var textScale
+
+    var body: some View {
+        if !session.ui.controlsWait() {
+            ZStack {
+                if AudioOnlyBackdrop.isShown(in: session) {
+                    AudioOnlyBackdrop(session: session, inspectorInset: session.ui.isMiniMode ? nil : session.listShown ? PlayerListLayer.column(scale: textScale) : 0)
+                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                }
+                if session.controller.route.externalPlaybackActive {
+                    AirPlayActiveBackdrop(session: session).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                }
+            }
+            .animation(FlayerMotion.adaptive(FlayerMotion.emphasized, reduceMotion: reduceMotion), value: session.listShown)
+        }
+    }
+}
+
+struct PlayerSubtitles: View {
+    let session: FlayerSession
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if !session.ui.controlsWait() {
+            let lifted = session.controlsShown
+            SubtitleOverlayView(session: session, liftsAboveTransport: lifted)
+                .animation(FlayerMotion.adaptive(FlayerMotion.chrome, reduceMotion: reduceMotion), value: lifted)
+        }
+    }
+}
+
+/// What is said in the middle of the picture, over the whole picture gone dark. Not before the camera has arrived: until then the still
+/// of the film is on screen, and a ring that turns would cost a frame each.
+struct PlayerCentre: View {
+    let session: FlayerSession
+    @Environment(\.flayerIncreaseContrast) private var increaseContrast
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerTextScale) private var textScale
+
+    /// Whether there is room for it beside an open list: for a message, or for the play button of a paused film.
+    static func fits(left: CGFloat, speaks: Bool) -> Bool { left >= (speaks ? RoomMetrics.playerMessageRoom : RoomMetrics.playerPlayRoom) }
+
+    var body: some View {
+        if !session.ui.controlsWait(), session.hasMedia {
+            GeometryReader { proxy in content(width: proxy.size.width) }
+        }
+    }
+
+    private func content(width: CGFloat) -> some View {
+        let column = PlayerListLayer.column(scale: textScale, window: width), left = width - column
+        let demand = CenterIndicatorView.demand(in: session), says = CenterIndicatorView.speaks(in: session)
+        // Beside the list, in the middle of what it leaves. Without room there the list has the picture to itself: opened from the button
+        // of an error it is what the user wants to see, and what was said comes back when it closes.
+        let beside = session.listShown, shown = !beside || Self.fits(left: left, speaks: says), speaks = says && shown
+        return ZStack {
+                if speaks {
+                    RoomPalette.playerDim(increasedContrast: increaseContrast).allowsHitTesting(false).accessibilityHidden(true)
+                        .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+                        .flayerLayoutProbe("player.center.dim")
+                }
+                PlayerMiddle(trailing: beside && shown ? column : 0) { if shown { CenterIndicatorView(session: session).flayerLayoutProbe("player.center") } }
+        }
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: speaks)
+        // Something that waits for an answer comes up under a list that leaves no room for it: then the list goes. A load passes by
+        // itself, and the film that is loading may have been chosen in that very list.
+        .onChange(of: demand, initial: true) { _, demand in
+            if let demand, demand != .opening, session.listIsOpen, !Self.fits(left: left, speaks: true) { session.ui.inspectorVisible = false }
+        }
+    }
+}
+
+/// At the top the back button with the film's name beside it, and at the lower edge the line and the row of signs and words.
+private struct PlayerControls: View {
+    let session: FlayerSession
+
+    var body: some View {
+        GeometryReader { proxy in
+            controls(proxy.size)
+        }
+    }
+
+    private func controls(_ size: CGSize) -> some View {
+        let height = size.height, covered = session.listShown && PlayerListLayer.isLow(height)
+        let back = TopBarView.place(in: session), lead = back.x + RoomMetrics.playerBackButton + RoomMetrics.playerTitleLead
+        // Each on its own edge: in a very low window they come close to each other and neither pushes the other out.
+        return ZStack(alignment: .bottom) {
+            TopBarView(session: session).frame(maxHeight: .infinity, alignment: .top)
+            ZStack(alignment: .bottom) {
+                PlayerTitleBlock(session: session)
+                    // The lowest windows have the line right under the button, and the narrowest have room for the name only at its own size.
+                    .flayerTextScaleCap(min(height < RoomMetrics.playerFlat ? RoomMetrics.playerTitleFlatScale : .infinity,
+                                            max((size.width - lead - RoomMetrics.playerMargin) / RoomMetrics.playerTitleRoom, 1)))
+                    .frame(height: RoomMetrics.playerBackButton)
+                    .padding(.leading, lead)
+                    .padding(.trailing, RoomMetrics.playerMargin)
+                    .padding(.top, back.y)
+                    .focusSection()
+                    .frame(maxHeight: .infinity, alignment: .top)
+                TransportBarView(session: session, windowHeight: height)
+                    .onPreferenceChange(PlayerWordsFoldedKey.self) { [ui = session.ui] folded in
+                        if ui.wordsFolded != folded { ui.wordsFolded = folded }
+                    }
+                    .flayerLayoutProbe("player.transport")
+                    .focusSection()
+                    .onHover { session.ui.pointerInsideChrome = $0 }
+            }
+            // In a low window the open list has their place.
+            .modifier(PlayerRowCover(session: session, covered: covered))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The name and the row under the open list of a low window are not there for the eye, the pointer, VoiceOver or the keyboard. A focus
+/// that was in them goes back to the player.
+struct PlayerRowCover: ViewModifier {
+    let session: FlayerSession
+    let covered: Bool
+    @Environment(\.flayerKeyboardFocus) private var windowFocus
+
+    func body(content: Content) -> some View {
+        let row = session.ui.rowFocus
+        // Read before the row is disabled, which takes the focus from it.
+        let heldFocus = covered && row.isActive
+        content
+            .opacity(covered ? 0 : 1).allowsHitTesting(!covered).accessibilityHidden(covered).disabled(covered)
+            .environment(\.flayerKeyboardFocus, windowFocus === session.ui.keyboardFocus ? row : windowFocus)
+            .onChange(of: covered) { if heldFocus { session.onWindowCommand?(.resignControlFocus) } }
+    }
+}
+
+/// The picture as something to click: once toggles playback, twice full screen; with a list open either only closes it. Either gives the
+/// keys back to the player. Not while the camera moves; a view of its own, so that the controls are not evaluated when it starts and
+/// when it arrives.
+private struct PlayerHitArea: View {
+    let session: FlayerSession
+
+    var body: some View {
+        FlayerPalette.OnVideo.canvas.opacity(0.001)
+            .modifier(PlayerPicturePress(session: session))
+            .allowsHitTesting(session.ui.roomMove == nil)
+    }
+}
+
+/// What a press on the picture does; the words that lie on it and do nothing themselves answer in the same way.
+struct PlayerPicturePress: ViewModifier {
+    let session: FlayerSession
+
+    func body(content: Content) -> some View {
+        content.gesture(TapGesture(count: 2).onEnded { session.pictureClicked(twice: true) }
+            .exclusively(before: TapGesture().onEnded { session.pictureClicked(twice: false) }))
+    }
+}
+
+extension FlayerSession {
+    func pictureClicked(twice: Bool) {
+        guard ui.roomMove == nil else { return }
+        onWindowCommand?(.resignControlFocus)
+        if listShown { ui.inspectorVisible = false; return }
+        if twice { onToggleFullscreen?() } else { togglePlay() }
     }
 }
 
@@ -272,7 +480,7 @@ struct VodPlaybackObserver: View {
 
 // MARK: - Top bar
 
-/// Whether the top-left glass has anything to hold. A loaded item always has at least an engine badge.
+/// What the title block has to say. A loaded item always has at least a fact.
 struct PlayerTitlePillState {
     let title: String?
     let chapter: String?
@@ -293,150 +501,58 @@ struct PlayerTitlePillState {
     }
 }
 
+/// The way back, beside the window's buttons; in full screen, where there are none, in the corner.
 struct TopBarView: View {
     let session: FlayerSession
-    private var model: FlayerPlayerModel { session.model }
+
+    static func place(in session: FlayerSession) -> CGPoint { session.ui.isFullscreen ? RoomMetrics.playerBackFullscreen : RoomMetrics.playerBack }
 
     var body: some View {
-        let chapter: String? = model.currentChapterIndex.flatMap { model.chapters.indices.contains($0) ? model.chapters[$0].title : nil }
-        let state = PlayerTitlePillState(title: model.live?.roomTitle ?? model.media?.title, chapter: chapter,
-                                         live: model.live != nil, hasMedia: model.media != nil,
-                                         externalPlayback: session.controller.route.externalPlaybackActive)
-        HStack(alignment: .top, spacing: FlayerSpace.md) {
-            if state.isPresent { titlePill(state) }
-            Spacer(minLength: FlayerSpace.md)
-            TranslationPill(session: session)
-            HStack(spacing: FlayerSpace.xxs) {
-                if model.capabilities.canPictureInPicture {
-                    FlayerIconButton(symbol: "pip.enter", label: FL("画中画")) { session.togglePictureInPicture() }
-                }
-                FlayerIconButton(symbol: "dot.radiowaves.left.and.right", label: FL("打开直播网页")) {
-                    session.presentLive()
-                }
-                FlayerIconButton(symbol: "command", label: FL("命令面板")) {
-                    session.ui.overlay = .palette
-                }
-                FlayerIconButton(symbol: "sidebar.right", label: FL("检查器"), isOn: session.ui.inspectorVisible) {
-                    session.ui.toggleInspector()
-                }
-            }
-            .padding(FlayerSpace.xs)
-            .flayerGlass(.chrome, in: Capsule())
-            .flayerShadow(.hud)
-        }
-        .padding(.leading, FlayerMetrics.trafficLightClearance)
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: FlayerTopChromeMaxYKey.self,
-                                   value: proxy.frame(in: .named(FlayerChromeSpace.name)).maxY)
-        })
-        .padding(.horizontal, FlayerSpace.chromeInset)
-        .padding(.top, FlayerMetrics.topBarTopInset)
-        .frame(minHeight: FlayerMetrics.topBarHeight + FlayerMetrics.topBarTopInset)
-        .focusSection()
-    }
-
-    /// The title (with the LIVE tag for live rooms and the current chapter), then the media badges while there is
-    /// room for them; in a narrow window the badges give way to the title.
-    private func titlePill(_ state: PlayerTitlePillState) -> some View {
-        ViewThatFits(in: .horizontal) {
-            pillContent(state, showsBadges: true)
-            if state.canHideBadges { pillContent(state, showsBadges: false) }
-        }
-        .padding(.horizontal, FlayerSpace.pill)
-        .frame(minHeight: FlayerMetrics.topBarPillHeight)
-        .flayerGlass(.chrome, in: Capsule())
-        .flayerShadow(.hud)
-    }
-
-    private func pillContent(_ state: PlayerTitlePillState, showsBadges: Bool) -> some View {
-        HStack(spacing: FlayerSpace.sm) {
-            if state.live {
-                Text("LIVE").flayerFont(.micro).tracking(0.6)
-                    .foregroundStyle(FlayerPalette.OnVideo.text)
-                    .padding(.horizontal, FlayerSpace.gap)
-                    .frame(minHeight: FlayerSpace.lg + FlayerSpace.xxs)
-                    .background(Capsule().fill(FlayerPalette.live))
-            }
-            if let title = state.title {
-                Text(title)
-                    .flayerFont(.title)
-                    .foregroundStyle(FlayerPalette.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .layoutPriority(1)
-            }
-            if let chapter = state.chapter {
-                Text(chapter)
-                    .flayerFont(.callout)
-                    .foregroundStyle(FlayerPalette.textSecondary)
-                    .lineLimit(1)
-            }
-            if showsBadges && state.hasBadges {
-                MediaBadgesView(model: model, hdr: session.controller.hdrPresentation, route: session.controller.route)
-                    .fixedSize()
-            }
-        }
+        let place = Self.place(in: session)
+        FlayerIconButton(symbol: "chevron.left", label: FL("返回"), size: RoomMetrics.playerBackButton) { session.leavePlayback() }
+            .environment(\.flayerFamily, .room)
+            .flayerLayoutProbe("player.top.back")
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: FlayerTopChromeMaxYKey.self, value: proxy.frame(in: .named(FlayerChromeSpace.name)).maxY)
+            })
+            .padding(.leading, place.x)
+            .padding(.top, place.y)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .flayerLayoutProbe("player.top.bar")
+            .focusSection()
     }
 }
 
-struct MediaBadgesView: View {
-    let model: FlayerPlayerModel
-    /// Output state (EDR or mapped to SDR) and its reason, shown with the HDR badge.
-    var hdr: FlayerHDRPresentation? = nil
-    var route: PlaybackRouteState?
-
-    var body: some View {
-        HStack(spacing: FlayerSpace.xs) {
-            if let live = model.live {
-                FlayerBadge(text: live.platform.displayName, tone: .accent)
-                if let streamer = live.streamer { FlayerBadge(text: streamer) }
-                if let viewers = live.viewerCount { FlayerBadge(text: viewersText(viewers), symbol: "person.2.fill") }
-                // The picked quality sits in the transport, and the codec details in 播放信息, so a live room's
-                // title pill stays short: platform, streamer, audience.
-            }
-            if let media = model.media, model.live == nil {
-                if let h = media.height, h > 0 { FlayerBadge(text: resolutionLabel(h)) }
-                if media.hdr != .sdr { hdrBadge(media.hdr) }
-                if let codec = media.videoCodec {
-                    FlayerBadge(text: shortCodec(codec) + (media.bitDepth.map { $0 > 8 ? " \($0)bit" : "" } ?? ""))
-                }
-                if let channels = media.audioChannels { FlayerBadge(text: channelLabel(channels)) }
-                if media.hardwareDecoding { FlayerBadge(text: FL("硬解"), tone: .success) }
-                FlayerBadge(text: media.engine == .mpv ? "mpv" : "AVFoundation")
-            }
-            if route?.externalPlaybackActive == true { FlayerBadge(text: "AirPlay", tone: .accent, symbol: "airplayvideo") }
+/// The facts beside the title: of a live room where it is and how many watch, of a file how sharp it is and how its light is
+/// shown. Everything else about a file is in 媒体信息.
+enum MediaFacts {
+    @MainActor static func now(model: FlayerPlayerModel, hdr: FlayerHDRPresentation?, route: PlaybackRouteState?) -> [PlayerFact] {
+        var facts: [PlayerFact] = []
+        if let live = model.live {
+            facts.append(PlayerFact(text: live.platform.displayName))
+            if let streamer = live.streamer { facts.append(PlayerFact(text: streamer, room: .shortens)) }
+            if let viewers = live.viewerCount { facts.append(PlayerFact(text: FL("\(viewersText(viewers)) 人在看"), room: .goes)) }
+        } else if let media = model.media {
+            if let height = media.height, height > 0, !media.isAudioOnly { facts.append(PlayerFact(text: resolution(height))) }
+            if media.hdr != .sdr { facts.append(light(media.hdr, shown: hdr)) }
         }
+        if route?.externalPlaybackActive == true { facts.append(PlayerFact(text: "AirPlay")) }
+        return facts
     }
 
-    private func shortCodec(_ codec: String) -> String {
-        let upper = codec.uppercased()
-        for (needle, label) in [("AV1", "AV1"), ("HEVC", "HEVC"), ("265", "HEVC"), ("264", "H.264"), ("AVC", "H.264"),
-                                ("VP9", "VP9"), ("VP8", "VP8"), ("PRORES", "ProRes"), ("MPEG-2", "MPEG-2")] where upper.contains(needle) {
-            return label
-        }
-        return codec.components(separatedBy: " / ").first?.uppercased() ?? upper
+    static func resolution(_ height: Int) -> String {
+        height >= 2000 ? "\(height >= 4000 ? "8K" : "4K") \(height)p" : "\(height)p"
     }
 
-    private func resolutionLabel(_ h: Int) -> String {
-        switch h {
-        case 2000...: return "\(h >= 4000 ? "8K" : "4K") \(h)p"
-        default: return "\(h)p"
-        }
+    @MainActor static func light(_ kind: FlayerHDRKind, shown: FlayerHDRPresentation?) -> PlayerFact {
+        let output = shown?.output ?? .sdr
+        if output.isEDR { return PlayerFact(text: name(kind) + " EDR", help: shown?.reason) }
+        if output.isToneMapped { return PlayerFact(text: name(kind) + " → SDR", help: shown?.reason) }
+        return PlayerFact(text: name(kind))
     }
 
-    @ViewBuilder private func hdrBadge(_ kind: FlayerHDRKind) -> some View {
-        let output = hdr?.output ?? .sdr
-        if output.isEDR {
-            FlayerBadge(text: hdrLabel(kind) + " · EDR", tone: .warning).help(hdr?.reason ?? "")
-        } else if output.isToneMapped {
-            FlayerBadge(text: hdrLabel(kind) + " → SDR", tone: .info).help(hdr?.reason ?? "")
-        } else {
-            FlayerBadge(text: hdrLabel(kind), tone: .warning)
-        }
-    }
-
-    private func hdrLabel(_ hdr: FlayerHDRKind) -> String {
-        switch hdr {
+    private static func name(_ kind: FlayerHDRKind) -> String {
+        switch kind {
         case .sdr: return "SDR"
         case .hdr10: return "HDR10"
         case .hdr10Plus: return "HDR10+"
@@ -445,17 +561,7 @@ struct MediaBadgesView: View {
         }
     }
 
-    private func channelLabel(_ channels: Int) -> String {
-        switch channels {
-        case 1: return FL("单声道")
-        case 2: return FL("立体声")
-        case 6: return "5.1"
-        case 8: return "7.1"
-        default: return FL("\(channels) 声道")
-        }
-    }
-
-    private func viewersText(_ count: Int) -> String {
+    static func viewersText(_ count: Int) -> String {
         // Chinese, Japanese and Korean count in units of ten thousand; the other languages read K and M.
         let unit: String
         switch FlayerL10n.current {
@@ -481,7 +587,7 @@ struct CenterIndicatorView: View {
         Group {
             if let live = model.live, live.isReconnecting {
                 // A dropped live stream: say what is happening and let the user stop it.
-                LiveReconnectCard(attempt: live.reconnectAttempt) { session.controller.close() }
+                LiveReconnectCard(attempt: live.reconnectAttempt) { session.leavePlayback() }
             } else {
                 phaseIndicator
             }
@@ -491,7 +597,32 @@ struct CenterIndicatorView: View {
 
     /// The large play button of a paused video is not drawn while a floating panel, a sheet or the palette is open over the video
     /// (it would show through the glass as a dark smudge); it is back when the overlay closes.
-    static func drawsPlayButton(overlay: FlayerOverlay) -> Bool { overlay == .none }
+    static func drawsPlayButton(overlay: FlayerOverlay, controlsStayOut: Bool = false) -> Bool { overlay == .none && !controlsStayOut }
+
+    /// Something is said in the middle of the picture (not only the play button of a paused film): the picture goes dark behind it.
+    static func speaks(in session: FlayerSession) -> Bool {
+        if session.model.live?.isReconnecting == true || session.awaitsFirstPicture { return true }
+        switch session.model.phase {
+        case .opening, .loading, .buffering, .failed, .ended: return true
+        case .paused: return false
+        default: return session.currentError != nil
+        }
+    }
+
+    /// What is said and has something to press: a cancel, a retry, the countdown. (Buffering passes by itself.)
+    enum Demand { case opening, reconnecting, failed, ended }
+    static func demand(in session: FlayerSession) -> Demand? {
+        if session.model.live?.isReconnecting == true { return .reconnecting }
+        // An error that came before the first picture is the thing to say.
+        if session.awaitsFirstPicture, session.currentError == nil { return .opening }
+        switch session.model.phase {
+        case .opening, .loading: return .opening
+        case .failed: return .failed
+        case .ended: return .ended
+        case .buffering, .paused: return nil
+        default: return session.currentError != nil ? .failed : nil
+        }
+    }
 
     @ViewBuilder private var phaseIndicator: some View {
         Group {
@@ -501,13 +632,14 @@ struct CenterIndicatorView: View {
                 if let retrying = session.ui.retryingError {
                     ErrorCard(error: retrying, session: session)
                 } else {
-                    ProgressCard(title: Self.stageTitle(stage, addressKind: session.controller.openingAddressKind), cancel: session.cancelOpen)
+                    ProgressCard(title: Self.stageTitle(stage, addressKind: session.controller.openingAddressKind, note: session.controller.openingNote),
+                                 session: session, cancel: session.cancelOpen)
                 }
             case .loading:
                 if let retrying = session.ui.retryingError {
                     ErrorCard(error: retrying, session: session)
                 } else {
-                    ProgressCard(title: FL("正在载入…"), cancel: session.cancelOpen)
+                    ProgressCard(title: FL("正在载入…"), session: session, cancel: session.cancelOpen)
                 }
             case .buffering(let progress):
                 VStack(spacing: FlayerSpace.control) {
@@ -519,28 +651,24 @@ struct CenterIndicatorView: View {
                     .controlSize(.large)
                     .environment(\.colorScheme, .dark)
                     .tint(FlayerPalette.OnVideo.text)
-                    Text(FL("正在缓冲…")).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
-                    if let speed = model.stats?.downloadBytesPerSecond, speed > 0 {
-                        Text(FlayerFileFacts.speed(Double(speed)))
-                            .flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
-                    }
+                    Text(FL("正在缓冲…")).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).flayerLayoutProbe("player.center.title")
+                    PlayerBufferNote(session: session)
                 }
-                .padding(FlayerMetrics.cardPadding)
-                .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-                .flayerShadow(.hud)
+                .modifier(PlayerSlowDriveNote(session: session))
             case .paused:
-                // With an overlay open nothing is drawn (and no stale error card takes the place of the button).
-                if Self.drawsPlayButton(overlay: session.ui.overlay) {
+                // With an overlay open nothing is drawn (and no stale error card takes the place of the button). Over the audio
+                // backdrop the button would cover the title; the transport and a click on the free area resume.
+                if Self.drawsPlayButton(overlay: session.ui.overlay, controlsStayOut: session.ui.controlsStayOut) && !AudioOnlyBackdrop.isShown(in: session) {
                     Button(action: session.togglePlay) {
                         Image(systemName: "play.fill")
                             .font(.flayerGlyph(FlayerGlyph.hero, weight: .semibold))
                             .foregroundStyle(FlayerPalette.OnVideo.text)
                             .frame(width: FlayerMetrics.pausedPlayButton, height: FlayerMetrics.pausedPlayButton)
-                            .flayerGlass(.chrome, in: Circle(), interactive: true)
-                            .flayerShadow(.hud)
+                            .roomGlass(in: Circle(), tint: RoomGlassTint.overVideo, neutral: true)
                     }
                     .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
                     .accessibilityLabel(FL("播放"))
+                    .flayerLayoutProbe("player.center.play")
                 }
             case .failed(let error):
                 ErrorCard(error: error, session: session)
@@ -549,13 +677,17 @@ struct CenterIndicatorView: View {
             default:
                 if let error = session.currentError {
                     ErrorCard(error: error, session: session)
+                } else if session.awaitsFirstPicture {
+                    ProgressCard(title: FL("正在载入…"), session: session, cancel: session.leavePlayback).flayerLayoutProbe("player.center.waiting")
                 }
             }
         }
     }
 
     /// The resolving step is worded for what the address is: a live room, a video page or any other web page.
-    static func stageTitle(_ stage: FlayerOpenStage, addressKind: LinkKind?) -> String {
+    /// `note` is what the open waits for before it can go on (正在启动 QuarkFS…); it says more than the stage.
+    static func stageTitle(_ stage: FlayerOpenStage, addressKind: LinkKind?, note: String? = nil) -> String {
+        if let note { return note }
         switch stage {
         case .detectingPlatform: return FL("正在识别平台…")
         case .resolvingRoom:
@@ -572,48 +704,49 @@ struct CenterIndicatorView: View {
     }
 }
 
+/// A dropped live stream, said in the middle of the picture.
 private struct LiveReconnectCard: View {
     let attempt: Int
     let stop: () -> Void
 
     var body: some View {
-        HStack(spacing: FlayerMetrics.progressCardGap) {
+        VStack(spacing: FlayerSpace.md) {
             FlayerSpinner()
-            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                Text(FL("直播连接中断，正在重新连接")).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
-                Text(attempt > 0 ? FL("第 \(attempt) 次尝试 · 网络恢复后会自动继续") : FL("网络恢复后会自动继续"))
-                    .flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-            }
+            Text(FL("直播连接中断，正在重新连接")).flayerFont(.roomDialogTitle).foregroundStyle(FlayerPalette.textPrimary)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            Text(attempt > 0 ? FL("第 \(attempt) 次尝试 · 网络恢复后会自动继续") : FL("网络恢复后会自动继续"))
+                .flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             FlayerPillButton(title: FL("停止"), style: .secondary, action: stop)
         }
-        .padding(.horizontal, FlayerSpace.lg)
-        .padding(.vertical, FlayerSpace.md)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-        .flayerShadow(.hud)
-        .accessibilityElement(children: .combine)
+        .frame(maxWidth: RoomMetrics.playerMessageWidth)
+        .accessibilityElement(children: .contain)
     }
 }
 
 private struct ProgressCard: View {
     let title: String
+    let session: FlayerSession
     let cancel: () -> Void
 
     var body: some View {
-        HStack(spacing: FlayerMetrics.progressCardGap) {
+        VStack(spacing: FlayerSpace.md) {
             FlayerSpinner()
-            Text(title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
+            VStack(spacing: FlayerSpace.gap) {
+                Text(title).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary).multilineTextAlignment(.center)
+                    .flayerLayoutProbe("player.center.title")
+                PlayerBufferNote(session: session)
+            }
             FlayerPillButton(title: FL("取消"), style: .secondary, action: cancel)
         }
-        .padding(.horizontal, FlayerSpace.lg)
-        .padding(.vertical, FlayerSpace.md)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-        .flayerShadow(.hud)
+        .frame(maxWidth: RoomMetrics.playerMessageWidth)
+        .modifier(PlayerSlowDriveNote(session: session))
     }
 }
 
 /// A failed open. With nothing playing (the home surface) it is a notice at the top of the content: the content's width, radius 12,
 /// the warning glyph, the message in `cardTitle`, the detail in the mono style at 12 (selectable) and compact capsules; it pushes
-/// the content down. Over video it is a centred glass card, radius 14, padding 20, with regular capsules.
+/// the content down. Over video it stands in the middle of the darkened picture, without a card, with regular capsules.
 struct ErrorCard: View {
     let error: FlayerError
     let session: FlayerSession
@@ -635,8 +768,8 @@ struct ErrorCard: View {
     /// the URL overlay's 打开 and the search field, which own Return then.
     static func retryIsDefault(overlay: FlayerOverlay, isNotice: Bool) -> Bool { overlay == .none && !isNotice }
 
-    /// With nothing playing (the surface family) an error is a notice in the page; over video it is a card.
-    static func usesNotice(_ family: FlayerFamily) -> Bool { family == .surface }
+    /// With nothing playing (the room and the surface family) an error is a notice in the page; over video it is a card.
+    static func usesNotice(_ family: FlayerFamily) -> Bool { family != .onVideo }
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.control) {
@@ -645,7 +778,7 @@ struct ErrorCard: View {
                     .accessibilityHidden(true)
                 Text(error.message).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+                if isNotice { Spacer(minLength: 0) }
             }
             if let detail = Self.detailLine(error.detail, driveName: session.failedOpenDriveName) {
                 Text(detail).flayerFont(size: FlayerMetrics.errorDetailSize, design: .monospaced).foregroundStyle(FlayerPalette.textSecondary).lineLimit(4)
@@ -662,12 +795,12 @@ struct ErrorCard: View {
                 }
                 FlayerPillButton(title: FL("关闭", context: "close"), style: .secondary, size: buttonSize) {
                     session.ui.lastError = nil
-                    session.controller.close()
+                    session.leavePlayback()
                 }
             }
         }
-        .padding(isNotice ? FlayerMetrics.noticePadding : FlayerMetrics.cardPadding)
-        .frame(maxWidth: isNotice ? .infinity : FlayerMetrics.errorCardMaxWidth, alignment: .leading)
+        .padding(isNotice ? FlayerMetrics.noticePadding : 0)
+        .frame(maxWidth: isNotice ? .infinity : RoomMetrics.playerMessageWidth, alignment: isNotice ? .leading : .center)
         .modifier(ErrorCardPlate(isNotice: isNotice))
         // VoiceOver hears the message when a card appears and when a new failure replaces it.
         .onAppear { announce() }
@@ -732,15 +865,18 @@ struct ErrorCard: View {
     }
 }
 
-/// What an error is drawn on: the notice plate on the home surface, a glass card over video.
+/// What an error is drawn on: the notice plate on the home surface, a line at its left in the room, nothing over the darkened video.
 private struct ErrorCardPlate: ViewModifier {
     let isNotice: Bool
+    @Environment(\.flayerFamily) private var family
 
     func body(content: Content) -> some View {
-        if isNotice {
+        if family == .room {
+            content.overlay(alignment: .leading) { Rectangle().fill(FlayerPalette.warning).frame(width: RoomMetrics.noticeRule).accessibilityHidden(true) }
+        } else if isNotice {
             content.background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
         } else {
-            content.flayerGlass(.chrome, cornerRadius: FlayerRadius.md).flayerShadowOverVideo(.hud)
+            content
         }
     }
 }
@@ -775,10 +911,7 @@ enum EndedCardRules {
     }
 }
 
-/// What is shown when playback has ended. The buttons of the plain ended state (replay, next) stand directly on the video:
-/// the prominent pill carries the hud shadow and the secondary pill its own chrome glass capsule, so both read on a bright
-/// and on a dark frame without a card behind them. The auto-advance countdown follows the same rule: a centred one-line
-/// title on its own chrome glass capsule (the backing of the top-bar title) above the same two pills; there is no card.
+/// What is shown when playback has ended, directly on the darkened picture: what comes next with its countdown, or play it again.
 private struct EndedCard: View {
     let session: FlayerSession
     @ObservedObject private var playlist: PlaylistStore
@@ -791,48 +924,30 @@ private struct EndedCard: View {
     var body: some View {
         let advance = session.controller.autoAdvance
         if let deadline = advance.deadline {
-            VStack(spacing: FlayerSpace.control) {
+            VStack(spacing: FlayerSpace.lg) {
                 TimelineView(.periodic(from: .now, by: 0.5)) { context in
                     let left = max(0, Int(ceil(deadline.timeIntervalSince(frozenNow ?? context.date))))
                     Text(EndedCardRules.title(left: left, nextTitle: advance.nextTitle, vodEpisode: session.vodEndedNextEpisodeNumber))
-                        .flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary)
+                        .flayerFont(.roomDialogTitle).foregroundStyle(FlayerPalette.textPrimary)
                         .monospacedDigit()
                         .lineLimit(1).truncationMode(.middle)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, FlayerMetrics.capsulePadding)
-                        .padding(.vertical, FlayerMetrics.capsuleVerticalPadding)
-                        .frame(minHeight: FlayerMetrics.capsuleHeight)
-                        .flayerGlass(.chrome, in: Capsule())
-                        .flayerShadow(.hud)
-                        .frame(maxWidth: FlayerMetrics.errorCardMaxWidth)
+                        .frame(maxWidth: RoomMetrics.playerMessageWidth)
                 }
                 HStack(spacing: FlayerSpace.control) {
                     FlayerPillButton(title: FL("立即播放"), symbol: "forward.end.fill", style: .prominent) { advance.advanceNow() }
-                        .flayerShadow(.hud)
-                    FlayerPillButton(title: FL("取消"), style: .secondary, onGlass: true) { advance.cancel() }
-                        .flayerGlass(.chrome, in: Capsule(), interactive: true)
-                        .flayerShadow(.hud)
+                    FlayerPillButton(title: FL("取消"), style: .secondary) { advance.cancel() }
                 }
             }
-            .padding(.horizontal, FlayerSpace.chromeInset)
         } else {
-            endedActions
-        }
-    }
-
-    private var endedActions: some View {
-        HStack(spacing: FlayerSpace.control) {
-            FlayerPillButton(title: FL("重新播放"), symbol: "arrow.counterclockwise", style: .prominent) {
-                session.controller.seek(.absolute(0))
-                session.controller.play()
-            }
-            .flayerShadow(.hud)
-            if playlist.canGoNext {
-                FlayerPillButton(title: FL("下一个"), symbol: "forward.end.fill", style: .secondary, onGlass: true) {
-                    playlist.requestNext()
+            HStack(spacing: FlayerSpace.control) {
+                FlayerPillButton(title: FL("重新播放"), symbol: "arrow.counterclockwise", style: .prominent) {
+                    session.controller.seek(.absolute(0))
+                    session.controller.play()
                 }
-                .flayerGlass(.chrome, in: Capsule(), interactive: true)
-                .flayerShadow(.hud)
+                if playlist.canGoNext {
+                    FlayerPillButton(title: FL("下一个"), symbol: "forward.end.fill", style: .secondary) { playlist.requestNext() }
+                }
             }
         }
     }
@@ -853,7 +968,7 @@ struct OSDView: View {
                         Image(systemName: symbol)
                     }
                 }
-                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
+                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.mark)
             }
             Text(item.text).flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2)
             if let level = item.level {
@@ -866,8 +981,7 @@ struct OSDView: View {
         }
         .padding(.horizontal, FlayerSpace.pill)
         .frame(minHeight: FlayerMetrics.osdMinHeight)
-        .flayerGlass(.chrome, in: Capsule())
-        .flayerShadow(.hud)
+        .roomGlass(in: Capsule(), tint: RoomGlassTint.toast, interactive: false, neutral: true)
     }
 }
 
@@ -878,13 +992,12 @@ struct HoldRatePill: View {
     var body: some View {
         HStack(spacing: FlayerSpace.sm) {
             Image(systemName: indicator.symbol)
-                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.accent)
+                .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold)).foregroundStyle(FlayerPalette.mark)
             Text(indicator.text).flayerFont(.headline).foregroundStyle(FlayerPalette.textPrimary).monospacedDigit()
         }
         .padding(.horizontal, FlayerSpace.pill)
         .frame(minHeight: FlayerMetrics.osdMinHeight)
-        .flayerGlass(.chrome, in: Capsule())
-        .flayerShadow(.hud)
+        .roomGlass(in: Capsule(), tint: RoomGlassTint.toast, interactive: false, neutral: true)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(indicator.accessibilityLabel)
     }

@@ -192,6 +192,8 @@ struct VodAdStatusRow: View {
 /// choosing an episode plays it. Escape and the close button leave the video where it is.
 struct VodLinePanel: View {
     let session: FlayerSession
+    /// Optional ink inside the scrolling document for the mounted corner test; nil in the application.
+    var documentProbeInk: Color? = nil
     @Environment(\.flayerChromeBounds) private var chromeBounds
     @Environment(\.flayerTextScale) private var textScale
     @StateObject private var watch = FlayerLocal(VodTitleWatchSummary.empty)
@@ -199,6 +201,56 @@ struct VodLinePanel: View {
     @StateObject private var allLines = FlayerLocal(false)
     /// Whether the reasons open with the panel: what the menu asked for, kept after the request is cleared.
     @StateObject private var opensReasons = FlayerLocal<Bool?>(nil)
+    @StateObject private var position = FlayerLocal(ScrollPosition(edge: .top))
+    @StateObject private var reasonsFrame = FlayerLocal<ReasonsFrame?>(nil)
+    @StateObject private var scrollExtents = FlayerLocal(Extents())
+    @StateObject private var positionedReasons = FlayerLocal(false)
+    @StateObject private var userScrolled = FlayerLocal(false)
+
+    /// Where the reasons stand, and whether the play lists were still loading when that was measured.
+    struct ReasonsFrame: Equatable {
+        var frame: CGRect
+        var whileLoading: Bool
+    }
+
+    struct Extents: Equatable {
+        var viewport: CGFloat = 0
+        var content: CGFloat = 0
+        var offset: CGFloat = 0
+    }
+
+    static func didUserScroll(phase: ScrollPhase) -> Bool {
+        phase == .interacting || phase == .decelerating
+    }
+
+    static func didUserScroll(offset: CGFloat) -> Bool {
+        offset > 1
+    }
+
+    /// The live adapter can be empty on first appearance, and while the play lists load the reasons can stand alone at the
+    /// top. Wait for the real section, the lists and the scroll geometry; afterwards leave the position entirely to the viewer.
+    /// If the viewer already scrolled while waiting, do not jump away from where they are reading.
+    static func reasonsJumpOffset(
+        opensReasons: Bool,
+        positionedReasons: Bool,
+        userScrolled: Bool,
+        isLoading: Bool,
+        measured: ReasonsFrame?,
+        extents: Extents
+    ) -> CGFloat? {
+        guard opensReasons, !positionedReasons, !userScrolled, !isLoading,
+              let measured, !measured.whileLoading else { return nil }
+        let frame = measured.frame
+        guard frame.height > 0, extents.viewport > 0,
+              extents.content + 1 >= frame.maxY + FlayerSpace.xl else { return nil }
+        return min(max(frame.minY, 0), max(extents.content - extents.viewport, 0))
+    }
+
+    private func reasonsOffset(isLoading: Bool) -> CGFloat? {
+        Self.reasonsJumpOffset(opensReasons: opensReasons.value == true, positionedReasons: positionedReasons.value,
+                               userScrolled: userScrolled.value, isLoading: isLoading,
+                               measured: reasonsFrame.value, extents: scrollExtents.value)
+    }
 
     var body: some View {
         // Use the other player sheet's measured clearances. Even at the end of the scroll the last episode stays above the transport.
@@ -239,29 +291,73 @@ struct VodLinePanel: View {
 
     private func panel(title: VodTitle, data: VodDetailData, store: VodStore?) -> some View {
         let prefs = (session.attachedPreferences ?? FlayerPreferencesStore.shared).value
-        return FlayerSheet(title: title.title, symbol: "film", width: FlayerMetrics.vodLinePanelWidth, onClose: { session.ui.overlay = .none }) {
+        return FlayerSheet(title: title.title, symbol: "film", width: FlayerMetrics.vodLinePanelWidth, bottomInset: 0, onClose: { session.ui.overlay = .none }) {
             FlayerScrollView {
                 VStack(alignment: .leading, spacing: FlayerSpace.lg) {
                     if let notice = VodDetailRules.originNotice(data) {
                         FlayerInlineNotice(text: notice, actions: [])
                     }
-                    VodLinesSection(data: data, expanded: allLines.value, toggle: { allLines.value.toggle() }, actions: actions(title: title))
+                    if VodDetailRules.showsEpisodes(data) {
+                        VodEpisodesSection(data: data, page: Binding(
+                            get: { page.value ?? VodEpisodePaging.initialPage(target: VodDetailRules.targetEpisode(data), total: title.maxEpisodeCount) },
+                            set: { page.value = $0 }), actions: actions(title: title), headingStyle: .title)
+                        .flayerLayoutProbe("player.lines.episodes")
+                    }
+                    VodLinesSection(data: data, expanded: allLines.value, toggle: { allLines.value.toggle() }, actions: actions(title: title), headingStyle: .title)
+                        .flayerLayoutProbe("player.lines.lines")
                     if prefs.allowsVod(.sourceExplanations) {
                         VodLineReasonsSectionLive(session: session, title: title, episode: session.ui.vodPlayback.episodeNumber,
                                                   initiallyExpanded: opensReasons.value ?? session.ui.vodPlayback.linePanelShowsReasons)
+                            .flayerLayoutProbe("player.lines.reasons")
+                            .background {
+                                // A new identity when the lists arrive: measured again, even if the section did not move.
+                                Color.clear
+                                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("player.linePanel.content")) }) { frame in
+                                        if !positionedReasons.value { reasonsFrame.value = ReasonsFrame(frame: frame, whileLoading: data.isLoadingDetail) }
+                                    }
+                                    .id(data.isLoadingDetail)
+                            }
                     }
                     if let text = VodAdStatusRules.row(allowsHLSEdits: prefs.allowsVod(.hlsEdits), status: session.ui.vodPlayback.adStatus) {
                         VodAdStatusRow(text: text)
                     }
-                    if VodDetailRules.showsEpisodes(data) {
-                        VodEpisodesSection(data: data, page: Binding(
-                            get: { page.value ?? VodEpisodePaging.initialPage(target: VodDetailRules.targetEpisode(data), total: title.maxEpisodeCount) },
-                            set: { page.value = $0 }), actions: actions(title: title))
-                    }
+                }
+                .flayerLayoutProbe("player.lines.lastContent")
+                .padding(.bottom, FlayerSpace.xl)
+                .flayerLayoutProbe("player.lines.content")
+                .padding(.horizontal, FlayerSpace.xl)
+                .overlay { if let documentProbeInk { documentProbeInk.allowsHitTesting(false).accessibilityHidden(true) } }
+                .coordinateSpace(name: "player.linePanel.content")
+            }
+            .scrollPosition($position.value)
+            .onScrollPhaseChange { _, phase in
+                if !positionedReasons.value, Self.didUserScroll(phase: phase) {
+                    userScrolled.value = true
                 }
             }
+            .onScrollGeometryChange(for: Extents.self, of: {
+                Extents(viewport: $0.containerSize.height, content: $0.contentSize.height,
+                        offset: $0.contentOffset.y + $0.contentInsets.top)
+            }, action: { _, next in
+                if !positionedReasons.value {
+                    if Self.didUserScroll(offset: next.offset) { userScrolled.value = true }
+                    scrollExtents.value = next
+                }
+            })
+            .onChange(of: reasonsOffset(isLoading: data.isLoadingDetail), initial: true) { _, target in
+                guard let target else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { position.value.scrollTo(y: target) }
+                positionedReasons.value = true
+            }
             .frame(maxHeight: FlayerMetrics.vodLinePanelMaxHeight)
+            .flayerLayoutProbe("player.lines.viewport")
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: FlayerRadius.panel, bottomTrailingRadius: FlayerRadius.panel))
+            // FlayerSheet insets its content; let only the viewport use the sheet corners, not the inset text corners.
+            .padding(.horizontal, -FlayerSpace.xl)
         }
+        .flayerLayoutProbe("player.lines.sheet")
         .onAppear {
             // The request of the menu is for this appearance only: keep it for the reasons part and clear it.
             if opensReasons.value == nil { opensReasons.value = session.ui.vodPlayback.linePanelShowsReasons }

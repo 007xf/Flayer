@@ -204,136 +204,95 @@ import Testing
         }
     }
 
-    // MARK: Header and posters
+    // MARK: Head and posters
 
-    private struct Marker: NSViewRepresentable {
-        let view: NSView
-        func makeNSView(context: Context) -> NSView { view }
-        func updateNSView(_ nsView: NSView, context: Context) {}
-    }
-
-    private struct HeaderFrames {
-        let title, field, sources, summary, link, header: CGRect
-        let sourcesWidth, linkWidth: CGFloat
-    }
-
-    /// Use the actual controls, including the filled AppKit field. Coordinates start at the top left.
-    private func headerFrames(_ fixture: VodPageFixture, width: CGFloat) -> HeaderFrames {
-        let narrow = VodPageRules.isNarrow(width: width)
-        let margin = narrow ? FlayerSpace.lg : FlayerMetrics.homeMargin
-        let page = VodPageBody(data: fixture.data, draft: .constant(fixture.draft), actions: VodPageActions())
-        let title = NSView(), field = NSView(), sources = NSView(), summary = NSView(), link = NSView(), header = NSView()
-        let row = page.headerLayout(narrow: narrow, title: page.title.background(Marker(view: title)),
-                                    field: page.searchField.background(Marker(view: field)),
-                                    sources: page.sourceButton(narrow: narrow).background(Marker(view: sources)),
-                                    summary: page.summaryText.background(Marker(view: summary)),
-                                    link: page.chartsLink.background(Marker(view: link)))
-            .background(Marker(view: header))
-            .padding(.horizontal, margin)
-            .frame(width: width, height: 200, alignment: .topLeading)
-        let host = NSHostingView(rootView: row.flayerTextScaleRoot().flayerHostedRoot())
-        host.frame = NSRect(x: 0, y: 0, width: width, height: 200)
-        host.layoutSubtreeIfNeeded()
-        func rect(_ marker: NSView) -> CGRect {
-            guard marker.isDescendant(of: host) else { return .zero }
-            var frame = marker.convert(marker.bounds, to: host)
-            if !host.isFlipped { frame.origin.y = host.bounds.height - frame.maxY }
-            return frame
-        }
-        func idealWidth(_ view: some View) -> CGFloat {
-            NSHostingView(rootView: view.fixedSize().flayerTextScaleRoot().flayerHostedRoot()).fittingSize.width
-        }
-        return HeaderFrames(title: rect(title), field: rect(field), sources: rect(sources), summary: rect(summary),
-                            link: rect(link), header: rect(header), sourcesWidth: idealWidth(page.sourceButton(narrow: narrow)),
-                            linkWidth: idealWidth(page.chartsLink))
-    }
-
-    @Test(arguments: [FlayerL10n.Language.de, .ru])
-    func filledSearchPreservesTheSourceButton(_ language: FlayerL10n.Language) throws {
-        try FlayerL10n.$override.withValue(language) {
-            for name in ["vod-search-streaming", "vod-search-variant"] {
-                let fixture = try #require(FlayerRenderSurfaces.vodPageFixture(named: name))
-                #expect(!fixture.draft.isEmpty)
-                for width: CGFloat in [FlayerMetrics.vodNarrowBreakpoint, 1100] {
-                    let f = headerFrames(fixture, width: width)
-                    #expect(f.summary.width > 0 && f.field.width > 0 && f.sourcesWidth > 0)
-                    #expect(abs(f.sources.width - f.sourcesWidth) <= 1)
-                    #expect(f.field.maxX + FlayerSpace.sm <= f.sources.minX + 1)
-                    #expect(abs(f.sources.maxX - (width - FlayerMetrics.homeMargin)) <= 1)
-                }
-            }
+    /// The search field stands in the window's own row and ends before the buttons at its right, in every form of the row.
+    @Test func theSearchFieldEndsBeforeTheButtonsOfTheTopRow() async throws {
+        let rig = try HomeLibraryRig(label: "vod-row-places"); defer { rig.finish() }
+        let session = FlayerSession(controller: PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
+                                                                    playlist: PlaylistStore(fileURL: rig.root.appendingPathComponent("list.json")), library: rig.library))
+        session.snapshotVodPage = VodPageFixture(data: VodPageData(enabledSourceCount: 1))
+        let button = RoomMetrics.topButton + RoomMetrics.topBarGap
+        for (width, sidebar) in [(CGFloat(700), false), (900, false), (1180, true), (1600, true)] {
+            let frame = RoomLayout.frame(windowSize: CGSize(width: width, height: 760))
+            #expect(frame.sidebarVisible == sidebar, "\(width)")
+            let row = HomeTopRow(compact: !sidebar, scrolled: false, page: .vod, selectPage: { _ in }, openSearch: {}, openPalette: {}, openAction: { _ in },
+                                 searchWidth: RoomMetrics.searchWidthCinema, trailing: AnyView(VodTopButtons(session: session, actions: VodPageActions())),
+                                 field: AnyView(VodSearchField(model: VodSearchModel())))
+            let stage = await RoomPageStage(row.environment(\.roomFrame, frame), size: CGSize(width: frame.contentWidth, height: 80)); defer { stage.close() }
+            let place = try #require(stage.frames["vod.search"], "\(width)")
+            #expect(abs(place.minX - (sidebar ? frame.leadInContent : FlayerMetrics.trafficLightClearance + button)) <= 1, "\(width): \(place)")
+            // 源, 更多 and the commands; without a sidebar the settings too.
+            #expect(place.maxX <= frame.contentWidth - frame.margin - button * (sidebar ? 3 : 4) + 0.5, "\(width): \(place)")
+            #expect(place.width <= RoomMetrics.searchWidthCinema && place.width >= 200, "\(width): \(place.width)")
         }
     }
 
     @Test(arguments: [FlayerL10n.Language.zhHans, .de, .ru])
-    func wideHeaderGivesSearchFieldPriorityOverLongSummary(_ language: FlayerL10n.Language) {
-        FlayerL10n.$override.withValue(language) {
-            var slow = VodPageData(enabledSourceCount: 12, phase: .searching, queriedSourceCount: 12, wait: .slow)
-            slow.availability.streaming = false
-            var searching = VodPageData(enabledSourceCount: 12, phase: .searching, queriedSourceCount: 12)
-            searching.availability.streaming = false
-            for data in [slow, searching] {
-                let fixture = VodPageFixture(data: data, draft: "星环战记") // l10n-ignore
-                for width: CGFloat in [900, 1200] {
-                    let f = headerFrames(fixture, width: width)
-                    #expect(f.summary.width > 0 && f.field.width > 0 && f.sourcesWidth > 0)
-                    #expect(abs(f.field.width - FlayerMetrics.vodSearchFieldWidth) <= 1,
-                            "\(language) at \(width) pt: search field lost width to summary (\(f.field.width) vs \(FlayerMetrics.vodSearchFieldWidth))")
-                    #expect(abs(f.sources.width - f.sourcesWidth) <= 1)
-                    #expect(f.summary.maxX <= f.field.minX + 1, "\(language) at \(width) pt: summary overlaps search field")
-                    #expect(f.field.maxX + FlayerSpace.sm <= f.sources.minX + 1)
-                    #expect(abs(f.sources.maxX - (width - FlayerMetrics.homeMargin)) <= 1)
-                }
+    func theResultsAreNamedAfterTheQueryAndKeepTheirNumbersAndTheWayBack(_ language: FlayerL10n.Language) async throws {
+        try await FlayerL10n.$override.withValue(language) {
+            let fixture = try #require(FlayerRenderSurfaces.vodPageFixture(named: "vod-search-results-charts-link"))
+            for size in [CGSize(width: 1100, height: 720), CGSize(width: 700, height: 720)] {
+                var asked = 0, actions = VodPageActions()
+                actions.showCharts = { asked += 1 }
+                let page = VodPageBody(data: fixture.data, draft: .constant(fixture.draft), posters: { fixture.posters[$0.id] }, actions: actions,
+                                       modes: [.search, .browse])
+                let stage = await RoomPageStage(page, size: size)
+                let title = try #require(stage.frames["vod.results.title"]), summary = try #require(stage.frames["vod.summary"])
+                let field = try #require(stage.frames["vod.search"])
+                #expect(title.minY > field.maxY && summary.width > 0 && !summary.intersects(title), "\(language) \(size)")
+                #expect(title.maxX <= size.width && summary.maxX <= size.width)
+                try await stage.click("vod.results.charts")
+                #expect(asked == 1)
+                try await stage.click("roomWords.\(FL("热门"))")
+                #expect(asked == 2, "热门 pressed over results goes back to the charts")
+                stage.close()
             }
-            // Even when squeezed tighter than the wide breakpoint, the summary yields first and the source button is never cut.
-            let tight = headerFrames(VodPageFixture(data: slow, draft: "星环战记"), width: FlayerMetrics.vodNarrowBreakpoint) // l10n-ignore
-            #expect(abs(tight.sources.width - tight.sourcesWidth) <= 1)
-            #expect(tight.field.width > 0 && tight.summary.maxX <= tight.field.minX + 1)
         }
-    }
-
-    @Test(arguments: [FlayerL10n.Language.zhHans, .de, .ru])
-    func chartLinkKeepsSummaryUnderTitleAndAlignsItsTextWithSources(_ language: FlayerL10n.Language) throws {
-        try FlayerL10n.$override.withValue(language) {
-            var fixture = try #require(FlayerRenderSurfaces.vodPageFixture(named: "vod-search-results-charts-link"))
-            let withLink = headerFrames(fixture, width: 1100)
-            fixture.data.availability.charts = false
-            let plain = headerFrames(fixture, width: 1100)
-            #expect(withLink.link.width > 0 && plain.link == .zero)
-            #expect(withLink.summary.height > 0 && plain.summary.height > 0)
-            #expect(abs(withLink.summary.minY - plain.summary.minY) <= 1)
-            #expect(abs(withLink.summary.minY - withLink.title.maxY - FlayerSpace.xxs) <= 1)
-            #expect(abs(withLink.link.maxX - withLink.sources.maxX) <= 1)
-            #expect(abs(withLink.link.width + FlayerMetrics.chipPadding - withLink.linkWidth) <= 1)
-        }
-    }
-
-    @Test func narrowEmptySummaryLeavesOnlyOneLargeGapAfterSearch() throws {
-        let fixture = try #require(FlayerRenderSurfaces.vodPageFixture(named: "vod-modes-narrow-640"))
-        let empty = headerFrames(fixture, width: 640)
-        #expect(empty.field.height > 0 && empty.summary == .zero && empty.link == .zero)
-        #expect(abs(empty.header.maxY - empty.field.maxY - FlayerSpace.lg) <= 1)
-        let results = try #require(FlayerRenderSurfaces.vodPageFixture(named: "vod-search-variant"))
-        let filled = headerFrames(results, width: 640)
-        #expect(filled.summary.height > 0 && filled.summary.minY >= filled.field.maxY)
     }
 
     @Test func onlyRowsAndShelvesWithWrappingPostersReserveTheExtraLine() {
         let short = Self.title.title, long = String(repeating: short, count: 6)
         let titles = [short, short, long, short, short]
-        let width = 2 * FlayerMetrics.posterWidth + FlayerSpace.md
-        let two = VodPosterRows.columnCount(width: width)
-        let one = VodPosterRows.columnCount(width: width - 1)
-        #expect(two == 2 && one == 1)
+        let width = 3 * FlayerMetrics.homeTileMin + 2 * FlayerMetrics.homeTileGap
+        let three = VodPosterRows.columnCount(width: width)
+        let two = VodPosterRows.columnCount(width: width - 1)
+        let atThree = HomeLayout.tileWidth(innerWidth: width, columns: three)
+        let atTwo = HomeLayout.tileWidth(innerWidth: width - 1, columns: two)
+        #expect(three == 3 && two == 2 && atThree == FlayerMetrics.homeTileMin && atTwo == FlayerMetrics.homeTileMax)
         for scale: CGFloat in [1, 1.4] {
-            #expect(VodPosterRows.reservations(titles: titles, columns: two, textScale: scale) == [false, true, false])
-            #expect(VodPosterRows.reservations(titles: titles, columns: one, textScale: scale) == [false, false, true, false, false])
+            #expect(VodPosterRows.reservations(titles: titles, columns: two, titleWidth: atTwo, textScale: scale) == [false, true, false])
+            #expect(VodPosterRows.reservations(titles: titles, columns: three, titleWidth: atThree, textScale: scale) == [true, false])
             #expect(!VodPosterRows.shelfReservesTitleLines(titles: [short, short], textScale: scale))
             #expect(VodPosterRows.shelfReservesTitleLines(titles: titles, textScale: scale))
         }
         let medium = short + short
-        #expect(VodPosterRows.reservations(titles: [medium], columns: 1, textScale: 1) == [false])
-        #expect(VodPosterRows.reservations(titles: [medium], columns: 1, textScale: 1.4) == [true])
+        #expect(VodPosterRows.reservations(titles: [medium], columns: 1, titleWidth: FlayerMetrics.posterWidth, textScale: 1) == [false])
+        #expect(VodPosterRows.reservations(titles: [medium], columns: 1, titleWidth: FlayerMetrics.posterWidth, textScale: 1.4) == [true])
+    }
+
+    @Test func posterTitleMeasurementsAreReusedAcrossWidthsAndInvalidatedByTitlesOrScale() {
+        let cache = VodPosterTitleWidthCache()
+        let short = Self.title.title, long = String(repeating: short, count: 6)
+        let titles = [short, short, long, short, short]
+        let width = 3 * FlayerMetrics.homeTileMin + 2 * FlayerMetrics.homeTileGap
+        let three = VodPosterRows.columnCount(width: width)
+        let two = VodPosterRows.columnCount(width: width - 1)
+        let atThree = HomeLayout.tileWidth(innerWidth: width, columns: three)
+        let atTwo = HomeLayout.tileWidth(innerWidth: width - 1, columns: two)
+        #expect(cache.reservations(titles: titles, columns: three, titleWidth: atThree, textScale: 1) == [true, false])
+        #expect(cache.measurementCount == 1)
+        #expect(cache.reservations(titles: titles, columns: two, titleWidth: atTwo, textScale: 1) == [false, true, false])
+        #expect(cache.measurementCount == 1)
+        let changed = [short, long, short, short, short]
+        #expect(cache.reservations(titles: changed, columns: two, titleWidth: atTwo, textScale: 1) == [true, false, false])
+        #expect(cache.measurementCount == 2)
+        #expect(cache.reservations(titles: changed, columns: three, titleWidth: atThree, textScale: 1.4) == [true, false])
+        #expect(cache.measurementCount == 3)
+        #expect(cache.reservations(titles: changed, columns: two, titleWidth: atTwo, textScale: 1.4) == [true, false, false])
+        #expect(cache.measurementCount == 3)
+        #expect(cache.reservations(titles: [], columns: two, titleWidth: atTwo, textScale: 1.4).isEmpty)
+        #expect(cache.measurementCount == 4)
     }
 
     @Test func pageSurfacesAreRegisteredExactlyOnce() {

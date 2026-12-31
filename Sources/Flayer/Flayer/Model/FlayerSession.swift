@@ -14,6 +14,25 @@ final class FlayerSession {
     var onShowSettings: ((FlayerSettingsPane?) -> Void)?
     var onShowPlayInfo: (() -> Void)?
     var onWindowCommand: ((FlayerWindowCommand) -> Void)?
+    /// Moves the main window into the film and back (set by the window; none without one).
+    weak var roomCamera: RoomCamera?
+    /// Counts the orders to play that the camera was told of (`cameraBegins`).
+    var cameraOrder = 0
+    /// The pages keep what they show until the camera has taken them away (`settlePages`), and the film that is to be the current one then.
+    var pagesAreHeld = false
+    var playedWhileHeld: (url: URL, before: HomeSelection?)?
+    /// Names the film of the ground while the pages are out of the tree (`followWatchedFilm`).
+    var watchedFilm: Task<Void, Never>?
+    /// What was chosen on the home page when the film was left (`pagesFollow`).
+    var selectionWhenLeft: HomeSelection?
+    /// The player's numbers before and after the film that was left was closed on arrival (`isStill`).
+    var closedOnArrival: (before: UInt64, after: UInt64)?
+    /// How often a film was left: what was ordered before that is withdrawn (`isStill`).
+    var timesLeft = 0
+    /// What a page could not play while the camera was on the way back, and the player's number then (`closeOnArrival`).
+    var failedOnTheWay: (error: FlayerError, generation: UInt64)?
+    /// The shape of the films played in this run, by address (`noteAspect`). In memory only.
+    var knownAspects: [URL: Double] = [:]
     /// User-defined shortcut lookup (settings › 键盘与鼠标); consulted before defaults.
     var customBinding: ((NSEvent) -> FlayerCommandID?)?
     private var eventTask: Task<Void, Never>?
@@ -159,6 +178,7 @@ final class FlayerSession {
                                       queueWidener: { [weak self] title, detail, playingURL, queue in
                                           self?.widenTileQueue(title: title, detail: detail, playingURL: playingURL, queue: queue)
                                       },
+                                      lastGroundRemover: { [weak self] in self?.historyClearedAt = Date(); self?.forgetPictures(); self?.forgetShareFolders() },
                                       thumbnailCacheClearer: { [weak self] in
                                           FlayerThumbnailCache.shared.clear()
                                           self?.cinemaStorage?.artwork.clearRemoteCache()
@@ -169,6 +189,9 @@ final class FlayerSession {
                                       playlistAutosaveClearer: controller.playlist.clearAutosave,
                                       artworkPlaybackCaptureInvalidator: { [weak controller] in controller?.invalidateArtworkPlaybackCapture() },
                                       remoteCacheClearer: { [weak controller] in controller?.clearRemoteCache() })
+
+    /// When the history was cleared last, for this session. The home page reads the library again a moment later, and shows older plays until then.
+    private(set) var historyClearedAt: Date?
 
     /// Hand-off of magnet links, `.torrent` files and cloud share links to another application (Flayer/Handoff).
     lazy var handoff: HandoffCoordinator = makeHandoffCoordinator()
@@ -184,10 +207,13 @@ final class FlayerSession {
     let slots = FlayerSessionSlots()
     /// The cinema page's key handler, registered while the page is on screen. The window calls it and knows nothing of the page itself.
     var cinemaPageKeys: ((CinemaPageKey) -> Bool)?
+    /// Closes the chart that stands open as a wall on the 影视 page; nil while none does.
+    var closeVodWall: (() -> Void)?
     /// Builds the 影视 store for the follow feature at launch (see `startFollowLaunch`).
     private(set) var followLaunchTask: Task<Void, Never>?
     /// The PanSou connection the 影视 settings and the 网盘资源 tab of the 影视 detail share.
-    lazy var vodPanSou = VodPanSouConnection(preferences: { [weak self] in self?.attachedPreferences ?? FlayerPreferencesStore.shared })
+    lazy var vodPanSou = VodPanSouConnection(preferences: { [weak self] in self?.attachedPreferences ?? FlayerPreferencesStore.shared },
+                                             writer: QuarkFSSaveChannel(discovery: .system))
 
     /// True once `driveBrowser` has been created or replaced (lets window/menu hooks skip lazy creation at launch).
     var hasDriveBrowserLoaded: Bool { driveBrowserStorage != nil }
@@ -216,10 +242,15 @@ final class FlayerSession {
                                                   to: controller.playlist, activeURL: playingURL) else {
             return false
         }
-        ui.navigation.widenOrigin(key: title.key, urls: TitleDetailQueueBuilder.originURLs(for: detail))
+        ui.updateNavigation { $0.widenOrigin(key: title.key, urls: TitleDetailQueueBuilder.originURLs(for: detail)) }
         return true
     }
 
+    /// Where the saved shares were opened last goes with the history, when it is cleared and when it is switched off; and what was opened
+    /// without one when it is switched on.
+    func forgetShareFolders() {
+        driveBrowserStorage?.forgetShareFolders()
+    }
     func disarmDriveDoubleClick() { driveBrowserStorage?.disarmDoubleClick() }
 
     /// The drive browser's state. It lives here, not in its view, so that it survives playback (the page host is torn down while media
@@ -227,9 +258,10 @@ final class FlayerSession {
     var driveBrowser: NASBrowserState {
         get {
             if let existing = driveBrowserStorage { return existing }
-            let state = NASBrowserState(environment: .live(session: self),
-                                        services: .live(library: controller.library, online: home.online,
-                                                        remoteCache: controller.remoteCache ?? (ArtworkOnlineEnvironment.isIsolated ? nil : .shared)))
+            var services = DriveBrowserServices.live(library: controller.library, online: home.online,
+                                                     remoteCache: controller.remoteCache ?? (ArtworkOnlineEnvironment.isIsolated ? nil : .shared))
+            services.art = driveArt
+            let state = NASBrowserState(environment: .live(session: self), services: services)
             state.openDetail = { [weak state] entry in state?.showDetail(entry) }
             state.onMarkRefused = { [weak self] in self?.ui.showOSD(FL("无法更新观看状态"), symbol: "exclamationmark.triangle") }
             driveBrowserStorage = state
@@ -241,7 +273,7 @@ final class FlayerSession {
     /// 文件 › NAS 与媒体库…, ⌘⇧N, the sidebar row and the search entry: the page of the home column while nothing plays, the panel over the video
     /// while media is open (drive-browser spec 1.2).
     func presentDriveBrowser() {
-        switch DriveBrowserHost.forEntryPoint(hasMedia: hasMedia) {
+        switch DriveBrowserHost.forEntryPoint(hasMedia: filmIsHere) {
         case .overlay: ui.overlay = .nasBrowser
         case .page:
             ui.overlay = .none
@@ -262,7 +294,7 @@ final class FlayerSession {
     /// so nothing happens (`CinemaPageAccess` is the rule; the sidebar does not list the row then either). Nothing plays over it.
     func presentCinema() {
         let enabled = (attachedPreferences ?? FlayerPreferencesStore.shared).value.allowsLocal(.cinema)
-        guard CinemaPageAccess.page(.cinema, cinemaEnabled: enabled) == .cinema, !hasMedia else { return }
+        guard CinemaPageAccess.page(.cinema, cinemaEnabled: enabled) == .cinema, !filmIsHere else { return }
         ui.overlay = .none
         ui.navigation.select(.cinema)
     }
@@ -316,11 +348,13 @@ final class FlayerSession {
         let ui = ui ?? FlayerUIState()
         self.ui = ui
         self.clearClassicRecentURLs = clearClassicRecentURLs
+        controller.allowsSystemPlaybackCommand = { [weak self] in self?.ui.roomMove != .leaving }
         ui.video = controller.currentVideoAdjustments
         ui.audio = controller.currentAudioSettings
         // Auto-hide follows playback that is really running (playing, or a short buffering stall), not the pause control:
         // while a source opens or loads the controls stay visible.
         ui.isPlaying = { [weak controller] in controller?.isPlaybackRunning ?? false }
+        ui.isPressed = { NSEvent.pressedMouseButtons & 1 != 0 }
         ui.onDisarmDoubleClick = { [weak self] in
             self?.disarmDriveDoubleClick()
             self?.cinemaDisarm()
@@ -347,6 +381,12 @@ final class FlayerSession {
             self?.ui.showOSD(FL("缓存好了，开始播放"), symbol: "checkmark.circle")
         }
         installCommandRuntime()
+        ui.roomChanged = { [weak self] in self?.settlePages() }
+        ui.stage.provider = RoomPictureProvider(session: self)
+        ui.stage.keepsLastGround = { [weak self] in
+            guard let self, !FlayerSnapshotMode.isActive else { return false }
+            return (self.attachedPreferences ?? FlayerPreferencesStore.shared).value.persistHistory && self.controller.configuration.persistHistory
+        }
         controller.vodPlayer = vodPlayback
         consumeEvents()
         observeMedia()
@@ -354,7 +394,7 @@ final class FlayerSession {
     }
 
     deinit {
-        eventTask?.cancel(); openTask?.cancel(); mediaTask?.cancel(); holdTask?.cancel(); mediaServer.pending?.cancel()
+        eventTask?.cancel(); openTask?.cancel(); mediaTask?.cancel(); holdTask?.cancel(); watchedFilm?.cancel(); mediaServer.pending?.cancel()
         // A media-server stream still reports stopped and deletes its subtitle files.
         if let stream = mediaServer.active { Task { @MainActor in stream.finish() } }
     }
@@ -408,8 +448,10 @@ final class FlayerSession {
                 guard let self else { return }
                 self.mediaServerMediaChanged()
                 self.vodStallWatcher?.sync(session: self)
-                self.ui.navigation.mediaChanged(url: model.media?.sourceURL, hasMedia: self.hasMedia)
-                if self.hasMedia { self.disarmDriveDoubleClick() }
+                self.ui.updateNavigation { $0.mediaChanged(url: model.media?.sourceURL, hasMedia: self.filmIsHere) }
+                if self.hasMedia, let url = model.media?.sourceURL { self.pagesFollow(url) }
+                self.settlePages()
+                if self.filmIsHere { self.disarmDriveDoubleClick() }
                 if model.phase == .playing, let url = model.media?.sourceURL {
                     self.driveBrowserStorage?.playbackSucceeded(url: url)
                 }
@@ -468,6 +510,7 @@ final class FlayerSession {
             }
         }
         openTask = task
+        cameraFollows(.init(source: .url(url), startTime: startTime), task)
         return task
     }
 
@@ -476,6 +519,9 @@ final class FlayerSession {
                             autoplay: Bool = true, startTime: Double? = nil,
                             enginePreference: FlayerEngineKind? = nil) async throws {
         openTask?.cancel()
+        // The address of the episode is the store's business; without it the camera goes in without a still.
+        let order = cameraBegins(.init(source: .text(""), autoplay: autoplay, startTime: startTime))
+        defer { if let order { cameraEnds(order) } }
         try await controller.openOfflineEpisode(identity, using: store, autoplay: autoplay, startTime: startTime,
                                                  enginePreference: enginePreference)
     }
@@ -547,6 +593,7 @@ final class FlayerSession {
             }
         }
         openTask = task
+        cameraFollows(request, task)
         return task
     }
 
@@ -787,7 +834,7 @@ final class FlayerSession {
         return Task { [weak self] in
             await opening?.value
             guard let self, opening?.isCancelled != true else { return }
-            guard let media = self.model.media, !media.isStillImage else {
+            guard self.filmIsHere, let media = self.model.media, !media.isStillImage else {
                 self.ui.showOSD(FL("请先打开视频，再加载字幕"), symbol: "captions.bubble")
                 return
             }
@@ -976,7 +1023,7 @@ final class FlayerSession {
 
     /// 文件 › 加载弹幕文件… : Bilibili XML or ASS comments timed to the current media.
     func presentDanmakuFilePanel() {
-        guard let media = model.media?.sourceURL, model.live == nil else {
+        guard filmIsHere, let media = model.media?.sourceURL, model.live == nil else {
             ui.showOSD(FL("先打开要配弹幕的视频"), symbol: "text.bubble")
             return
         }
@@ -1067,9 +1114,20 @@ final class FlayerSession {
         return LinkExtractor.url(in: text)?.absoluteString ?? ""
     }
 
+    /// ⌘L, the sidebar's 直播, the palette and the search: the page of the home column while nothing plays, the dialog over the film while
+    /// media is open. An address in the clipboard that is a live room stands in the field either way.
     func presentLive(prefill: String? = nil) {
-        ui.pendingURLText = prefill ?? clipboardLiveURL() ?? ""
-        ui.overlay = .live
+        let address = prefill ?? clipboardLiveURL()
+        if filmIsHere {
+            ui.pendingURLText = address ?? ""
+            ui.overlay = .live
+        } else {
+            // What was typed on the page stays when there is nothing to put in its place.
+            if let address, !address.isEmpty { ui.liveAddress = address }
+            ui.overlay = .none
+            ui.navigation.select(.live)
+            ui.liveFieldWantsFocus = true
+        }
     }
 
     func presentURL() {
@@ -1080,7 +1138,7 @@ final class FlayerSession {
     // MARK: - Transport intents
 
     /// Whether the inspector is drawn at all: only while media is shown and not in mini mode.
-    var inspectorCanShow: Bool { FlayerMenuBuilder.inspectorItemEnabled(hasMedia: hasMedia, isMiniMode: ui.isMiniMode) }
+    var inspectorCanShow: Bool { FlayerMenuBuilder.inspectorItemEnabled(hasMedia: filmIsHere, isMiniMode: ui.isMiniMode) }
 
     var hasMedia: Bool {
         switch model.phase {
@@ -1092,7 +1150,8 @@ final class FlayerSession {
     /// A failed open clears model.media, so the home page shows instead of the
     /// player; this is the error the home page must still present.
     var openFailure: FlayerError? {
-        guard !hasMedia else { return nil }
+        // Nor is a film told of that was left while it was opening and has failed on the way: the player is closed on arrival.
+        guard !hasMedia, roomCamera?.closesOnArrival != true else { return nil }
         // A media-server item that failed before it reached the player is newer than a failed open.
         if let failure = mediaServer.last?.failure, currentError == failure { return failure }
         if case .failed(let error) = model.phase { return error }
@@ -1169,7 +1228,29 @@ final class FlayerSession {
 
     /// Picks a quality of the open web video (nil: automatic). The coordinator reports the new
     /// quality in the OSD; a failure (it has fallen back to the previous stream) is shown here.
-    func selectWebQuality(_ entryID: String?) { runWebQualitySwitch { try await $0.selectWebQuality(entryID) } }
+    func selectWebQuality(_ entryID: String?) {
+        runWebQualitySwitch { [weak self] controller in try await self?.choosing { try await controller.selectWebQuality(entryID) } }
+    }
+
+    func selectLiveVariant(_ id: String) { switchLive { try await $0.selectLiveVariant(id) } }
+    func selectLiveLine(_ id: String) { switchLive { try await $0.selectLiveLine(id) } }
+
+    private func switchLive(_ body: @escaping @MainActor (PlaybackCoordinator) async throws -> Void) {
+        Task { do { try await choosing { try await body(controller) } } catch { ui.showOSD(error.localizedDescription, symbol: "exclamationmark.triangle") } }
+    }
+
+    /// Tells of a choice once the player has taken it, which is when it first waits for something. One that it turns down, or that plays already, comes back
+    /// at once and has changed nothing.
+    private func choosing(_ body: @MainActor () async throws -> Void) async throws {
+        let taken = Task { if !Task.isCancelled { noteStreamChoice() } }
+        defer { taken.cancel() }
+        try await body()
+    }
+
+    /// A stream that still loads makes way for the one chosen now, and the player looks the same as before.
+    func noteStreamChoice() {
+        ui.bufferMemory.noteChoice(waiting: .of(self), of: bufferStatus, item: controller.generation, now: ui.bufferMemory.clock())
+    }
 
     private func runWebQualitySwitch(_ body: @escaping @MainActor (PlaybackCoordinator) async throws -> Void) {
         Task { @MainActor [weak self] in
@@ -1378,8 +1459,30 @@ final class FlayerSession {
     func perform(_ id: FlayerCommandID) {
         // A key binding, the menu, the palette and the status item reach the toggle here: while the wait runs it is 现在就播 too. The
         // coordinator's own toggle would see the phase "buffering" as playing and pause, which leaves the wait running.
+        if ui.roomMove == .leaving {
+            if isForTheFilm(id) { return }
+            // 打开链接… of the session itself: an answer to the runtime's own prompt counts only while the player has the same film.
+            if let action = controller.commandRuntime?.catalog.record(for: id)?.action, action.name == "requestUI", let name = action.parameter,
+               handleFrontendAction(name) { return }
+        }
         if bufferStatus.isBufferingAhead, isPlayPauseToggle(id) { playNowFromBufferAhead(); return }
         controller.perform(id)
+    }
+
+    /// Whether a command has to wait while a film is being left: it does something to the film itself, asks for something that counts only
+    /// while the player has the same film (`input`), or has the player open a file without the camera, which would close that on arrival.
+    /// The others are for the pages, the window, the list or the settings; a recording can still be ended. A command that the catalog does
+    /// not know is one of the coordinator's own, and those are all for the film.
+    func isForTheFilm(_ id: FlayerCommandID) -> Bool {
+        guard let action = controller.commandRuntime?.catalog.record(for: id)?.action else { return true }
+        switch action.name {
+        case "input", "system.favoriteFolder", "system.abSubtitle", "playlistNext", "playlistPrevious", "playlistReopen", "playlistPlaySelected",
+             "system.openDevice": return true
+        case "system.playlist": return action.parameter == "playAlbum"
+        case "requestUI": return action.parameter?.hasPrefix("load") ?? false
+        case "captureFormat", "skipToggle", "engineAutomatic", "advancedDeinterlace": return false
+        default: return !action.name.contains(".") && !["request", "playlist", "record"].contains { action.name.hasPrefix($0) }
+        }
     }
 
     private func installCommandRuntime() {

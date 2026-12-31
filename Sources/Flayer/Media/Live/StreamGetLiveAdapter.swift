@@ -131,7 +131,7 @@ public struct StreamGetLiveAdapter: LiveSiteAdapter {
         let result = try await bridge.resolve(url: match.normalizedURL, platformID: platform.id, cookie: cookie)
         guard result.isLive else { throw NativeLiveError(.liveOffline, FL("此直播间当前未开播")) }
         return .init(platform: platform, roomID: match.roomID ?? "", pageURL: match.normalizedURL, title: result.title,
-            streamer: result.streamer, status: .live, sourceData: result.payload)
+            streamer: result.streamer, status: .live, sourceData: result.payload, titleIsFallback: result.title.isEmpty)
     }
     public func fetchStreams(_ room: LiveRoomInfo, session: LiveHTTPSession) async throws -> [LiveStreamCandidate] {
         guard let data = room.sourceData else { throw NativeLiveError(.livePlatformChanged, FL("第三解析器的房间数据已失效")) }

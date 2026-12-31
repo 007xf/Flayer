@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 extension FlayerMetrics {
-    /// Width of the hand-off sheet: the width of the utility panels, which holds the two buttons side by side in German.
-    static let handoffSheetWidth: CGFloat = 480
+    /// Width of the hand-off dialog: the room's dialog column and its padding.
+    static let handoffSheetWidth: CGFloat = 560
     /// The glyph that says what was recognised (link, torrent file, share link), in the recognised card.
     static let handoffKindGlyph: CGFloat = 28
     /// The icon of the application an item goes to.
@@ -56,8 +56,8 @@ struct PanSouSheetInfo: Equatable {
     }
 }
 
-/// The words of the 网盘资源 variant. Flayer hands the link over; it cannot save anything or learn whether anything was saved, and the
-/// sheet says so.
+/// The words of the 网盘资源 variant. This manual path only hands the link over: it saves nothing and cannot learn whether anything was
+/// saved, and the sheet says so.
 enum HandoffPanSouRules {
     static func watchState(cloudFolderName: String?, reminds: Bool) -> PanSouSheetInfo.WatchState {
         guard let name = cloudFolderName, !name.isEmpty else { return .noFolder }
@@ -181,31 +181,34 @@ struct HandoffConfirmSheet: View {
     // MARK: Body
 
     var body: some View {
-        UtilityPanelPage(title: Self.title(for: kind, panSou: panSou), titleInset: FlayerMetrics.settingsCardInset) {
-            Section { recognisedCard }
-            if let target {
-                Section {
+        RoomDialogColumn(title: Self.title(for: kind, panSou: panSou)) {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                recognisedCard
+                if let target {
                     if offersMethods { methodRow }
+                    Divider().overlay(FlayerPalette.hairline)
                     handoverRow(target)
-                    SettingsNote(text: note(for: target))
+                    noteText(note(for: target))
                     if let panSou {
+                        Divider().overlay(FlayerPalette.hairline)
                         panSouWatchRows(panSou)
                     }
                     rememberChoiceControl(isOn: $rememberBox.value)
-                }
-            } else {
-                Section {
+                } else {
+                    Divider().overlay(FlayerPalette.hairline)
                     warningRow
-                    SettingsNote(text: Self.noApplicationNote(for: kind))
-                    if panSou != nil {
-                        SettingsNote(text: HandoffPanSouRules.cannotSaveNote)
-                    }
+                    noteText(Self.noApplicationNote(for: kind))
+                    if panSou != nil { noteText(HandoffPanSouRules.cannotSaveNote) }
                 }
             }
-        } footer: {
+        } buttons: {
             buttons
         }
         .defaultFocus($primaryFocused, true)
+    }
+
+    private func noteText(_ text: String) -> some View {
+        Text(text).flayerFont(.roomNote).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder func rememberChoiceControl(isOn: Binding<Bool>) -> some View {
@@ -218,7 +221,6 @@ struct HandoffConfirmSheet: View {
 
     // MARK: Recognised card
 
-    /// One form row inside the group: the group is the only surface, so the card's left edge lines up with the rows below it.
     /// Read by VoiceOver as one element: the names of the listed items, and their second lines with the count of the rest.
     @ViewBuilder private var recognisedCard: some View {
         if let panSou { panSouCard(panSou) } else { itemsCard }
@@ -238,13 +240,13 @@ struct HandoffConfirmSheet: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
                     Text(verbatim: lines[0])
-                        .flayerFont(.rowLabel)
+                        .flayerFont(.roomButton)
                         .foregroundStyle(FlayerPalette.textPrimary)
                         .lineLimit(2)
                         .truncationMode(.middle)
                         .flayerFullText(lines[0])
                     Text(verbatim: caption)
-                        .flayerFont(.cardCaption)
+                        .flayerFont(.roomCaption)
                         .foregroundStyle(FlayerPalette.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -253,7 +255,7 @@ struct HandoffConfirmSheet: View {
             }
             if let more {
                 Text(more)
-                    .flayerFont(.cardCaption)
+                    .flayerFont(.roomCaption)
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .padding(.leading, FlayerMetrics.handoffKindGlyph + FlayerSpace.md)
             }
@@ -269,16 +271,16 @@ struct HandoffConfirmSheet: View {
     @ViewBuilder private func panSouWatchRows(_ info: PanSouSheetInfo) -> some View {
         LabeledContent {
             Text(verbatim: HandoffPanSouRules.folderValue(info.watch))
-                .flayerFont(.rowLabel)
+                .flayerFont(.roomButton)
                 .foregroundStyle(FlayerPalette.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .flayerFullText(HandoffPanSouRules.folderValue(info.watch))
         } label: {
-            Text(FL("Flayer 正在留意的文件夹")).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
+            Text(FL("Flayer 正在留意的文件夹")).flayerFont(.roomButton).foregroundStyle(FlayerPalette.textPrimary)
         }
-        SettingsNote(text: HandoffPanSouRules.watchNote(info.watch))
-        SettingsNote(text: HandoffPanSouRules.cannotSaveNote)
+        noteText(HandoffPanSouRules.watchNote(info.watch))
+        noteText(HandoffPanSouRules.cannotSaveNote)
     }
 
     private var itemsCard: some View {
@@ -292,7 +294,7 @@ struct HandoffConfirmSheet: View {
             }
             if let more {
                 Text(more)
-                    .flayerFont(.cardCaption)
+                    .flayerFont(.roomCaption)
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .padding(.leading, FlayerMetrics.handoffKindGlyph + FlayerSpace.md)
             }
@@ -315,14 +317,14 @@ struct HandoffConfirmSheet: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
                 Text(verbatim: name)
-                    .flayerFont(.rowLabel)
+                    .flayerFont(.roomButton)
                     .foregroundStyle(FlayerPalette.textPrimary)
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .flayerFullText(name)
                 if !caption.isEmpty {
                     Text(verbatim: caption)
-                        .flayerFont(.cardCaption)
+                        .flayerFont(.roomCaption)
                         .foregroundStyle(FlayerPalette.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -377,7 +379,7 @@ struct HandoffConfirmSheet: View {
         // An HStack, not LabeledContent: the label stays centred on the taller icon.
         HStack(spacing: FlayerSpace.sm) {
             Text(FL("交给"))
-                .flayerFont(.rowLabel)
+                .flayerFont(.roomButton)
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .fixedSize()
             Spacer(minLength: FlayerSpace.md)
@@ -385,7 +387,7 @@ struct HandoffConfirmSheet: View {
             HStack(spacing: FlayerSpace.sm) {
                 HandoffAppIconView(icon: services.icon(target))
                 Text(verbatim: target.displayName)
-                    .flayerFont(.rowLabel)
+                    .flayerFont(.roomButton)
                     .foregroundStyle(FlayerPalette.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -417,9 +419,8 @@ struct HandoffConfirmSheet: View {
                         .background(Capsule().fill(FlayerPalette.selectedFill))
                     }
                     // The borderless menu style draws only its own accent-coloured text and chevron and ignores the label's pill.
-                    .menuStyle(.button)
-                    .buttonStyle(FlayerPlainButtonStyle(focusShape: .capsule)).focusEffectDisabled()
-                    .menuIndicator(.hidden)
+                    .menuStyle(.button).menuIndicator(.hidden)
+                    .buttonStyle(FlayerPressStyle(focusShape: .capsule)).focusEffectDisabled()
                     .fixedSize()
                 }
             }
@@ -510,7 +511,7 @@ struct HandoffConfirmSheet: View {
                 .foregroundStyle(FlayerPalette.warning)
                 .accessibilityHidden(true)
             Text(Self.noApplicationWarning(for: kind))
-                .flayerFont(.rowLabel)
+                .flayerFont(.roomButton)
                 .foregroundStyle(FlayerPalette.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -520,42 +521,19 @@ struct HandoffConfirmSheet: View {
     // MARK: Buttons
 
     @ViewBuilder private var buttons: some View {
-        let cancel = SettingsButton(FL("取消"), isCancel: true) { finish(nil) }
-        Group {
-            if let target {
-                let primary = SettingsButton(Self.primaryTitle(for: target), prominent: true, isDefault: true) {
-                    finish(.confirm(target: target, remember: showsRememberToggle && remember))
-                }
-                .flayerLayoutProbe("handoff.primary")
-                .focused($primaryFocused)
-                arranged(cancel, primary)
-            } else {
-                let primary = SettingsButton(kind == .torrentFile ? FL("在访达中显示") : FL("复制链接"), prominent: true, isDefault: true) {
-                    finish(.fallback)
-                }
-                .flayerLayoutProbe("handoff.primary")
-                .focused($primaryFocused)
-                arranged(cancel, primary)
+        FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero, isCancel: true) { finish(nil) }
+        if let target {
+            FlayerPillButton(title: Self.primaryTitle(for: target), style: .prominent, size: .hero, isDefault: true) {
+                finish(.confirm(target: target, remember: showsRememberToggle && remember))
             }
-        }
-        .padding(.horizontal, FlayerMetrics.settingsCardInset)
-        .padding(.bottom, FlayerSpace.lg)
-        .padding(.top, FlayerSpace.xs)
-    }
-
-    /// Side by side when they fit, one above the other when a long language needs the room; the main button stays the default.
-    private func arranged<A: View, B: View>(_ cancel: A, _ primary: B) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: FlayerSpace.sm) {
-                Spacer(minLength: 0)
-                cancel
-                primary
+            .flayerLayoutProbe("handoff.primary")
+            .focused($primaryFocused)
+        } else {
+            FlayerPillButton(title: kind == .torrentFile ? FL("在访达中显示") : FL("复制链接"), style: .prominent, size: .hero, isDefault: true) {
+                finish(.fallback)
             }
-            VStack(alignment: .trailing, spacing: FlayerSpace.sm) {
-                primary
-                cancel
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .flayerLayoutProbe("handoff.primary")
+            .focused($primaryFocused)
         }
     }
 }
@@ -572,7 +550,7 @@ struct HandoffAppIconView: View {
             case .symbol(let name):
                 Image(systemName: name)
                     .flayerFont(size: FlayerMetrics.handoffAppIconGlyphPointSize, weight: .semibold)
-                    .foregroundStyle(FlayerPalette.accent)
+                    .foregroundStyle(FlayerPalette.mark)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
             }

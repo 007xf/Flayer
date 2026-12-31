@@ -17,10 +17,14 @@ public struct HDRDisplayCapability: Equatable, Sendable {
     public static let sdr = HDRDisplayCapability(potentialHeadroom: 1, currentHeadroom: 1, systemEligible: false)
 
     @MainActor public static func current(for screen: NSScreen?) -> HDRDisplayCapability {
+        current(for: screen, readEligibility: { AVPlayer.eligibleForHDRPlayback })
+    }
+
+    @MainActor static func current(for screen: NSScreen?, readEligibility: @MainActor () -> Bool) -> HDRDisplayCapability {
         guard let screen = screen ?? NSScreen.main else { return .sdr }
         return .init(potentialHeadroom: Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue),
                      currentHeadroom: Double(screen.maximumExtendedDynamicRangeColorComponentValue),
-                     systemEligible: AVPlayer.eligibleForHDRPlayback)
+                     systemEligible: readEligibility())
     }
 }
 

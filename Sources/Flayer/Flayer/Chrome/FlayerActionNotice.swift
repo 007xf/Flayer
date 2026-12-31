@@ -127,7 +127,7 @@ struct FlayerActionNoticeBody: View {
         HStack(spacing: FlayerSpace.sm) {
             Image(systemName: data.symbol)
                 .font(.flayerGlyph(FlayerGlyph.sm + 1, weight: .semibold))
-                .foregroundStyle(FlayerPalette.accent)
+                .foregroundStyle(FlayerPalette.mark)
                 .accessibilityHidden(true)
             message
                 .flayerFont(.cardCaption)
@@ -137,12 +137,10 @@ struct FlayerActionNoticeBody: View {
             actionButton
             FlayerIconButton(symbol: "xmark", label: FL("关闭提示"), size: FlayerMetrics.rowButton, action: actions.dismiss)
         }
-        .padding(.horizontal, FlayerSpace.pill)
-        .padding(.vertical, FlayerSpace.gap)
+        .padding(EdgeInsets(top: FlayerSpace.gap, leading: FlayerSpace.pill, bottom: FlayerSpace.gap, trailing: FlayerSpace.gap))
         .frame(minHeight: FlayerMetrics.osdMinHeight)
         .fixedSize(horizontal: false, vertical: true)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-        .flayerShadow(.hud)
+        .roomGlass(in: RoundedRectangle(cornerRadius: RoomMetrics.toastHeight / 2, style: .continuous), tint: RoomGlassTint.toast, interactive: false, neutral: true)
         .onHover { actions.hover($0) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(FlayerActionNoticeData.spokenText(data.text))
@@ -165,7 +163,7 @@ struct FlayerActionNoticeBody: View {
 
     /// The button keeps its own width in every language: a long sentence wraps before the button is squeezed.
     private var actionButton: some View {
-        FlayerPillButton(title: data.actionTitle, style: .secondary, size: .compact, onGlass: true, action: actions.perform)
+        FlayerPillButton(title: data.actionTitle, style: .secondary, size: .compact, action: actions.perform)
             .fixedSize(horizontal: true, vertical: false)
     }
 }
@@ -249,6 +247,7 @@ private struct FlayerMeasuredActionNotice: View {
     var body: some View {
         notice
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height.value = $0 }
+            .flayerLayoutProbe("player.notice")
             .opacity(fits ? 1 : 0)
             .allowsHitTesting(fits)
             .accessibilityHidden(!fits)
@@ -263,6 +262,6 @@ private struct FlayerMeasuredActionNotice: View {
             .onChange(of: fits) { _, visible in
                 if !visible { onGone() }
             }
-            .onDisappear(perform: onGone)
+            .onDisappear { onGone() }
     }
 }

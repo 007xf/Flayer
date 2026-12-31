@@ -170,9 +170,145 @@ struct FlayerTextScaleTests {
         #expect(height(search, scale: 1.5) >= 30)
         #expect(height(FlayerField(placeholder: "名称", text: .constant(""), minHeight: FlayerMetrics.compactFieldHeight), scale: 1) == 30)
         let chips = FlowChips(items: [("哔哩哔哩", 0xFB7299), ("斗鱼", 0xFF7700)])
-        // Platform chips are 26 high like the chip capsule (they were 22).
-        #expect(height(chips, scale: 1) == 26)
-        #expect(height(chips, scale: 1.5) > 26)
+        // The platforms are words without a capsule (which was 26 high): one line of text.
+        #expect(height(chips, scale: 1) == 16)
+        #expect(height(chips, scale: 1.5) == 24)
+    }
+
+    /// By its type alone, whatever is typed and whatever the system's field says of itself.
+    @Test func aFieldIsOneLineOfItsTypeHigh() {
+        for (scale, line) in [(CGFloat(1), CGFloat(16)), (FlayerTextSize.largest.scale, 23)] {
+            #expect(FlayerFit.lineHeight(FlayerFit.nsFont(spec: FlayerFontSpec(size: FlayerTextStyle.body.baseSize), scale: scale)) == line)
+            for text in ["", "a", "夸克网盘", "ไทยกู้", "Ǻ̂g"] {
+                for isSecure in [false, true] {
+                    let field = FlayerField(placeholder: "名称", text: .constant(text), isSecure: isSecure, minHeight: 0)
+                    #expect(height(field, scale: scale) == line + FlayerSpace.xs * 2, "\(text) \(isSecure) at \(scale)")
+                }
+            }
+        }
+    }
+
+    /// The system's field itself, not only the room it is given: SwiftUI now and then lays it out with the line height of another
+    /// size of text, and the letters are then cut off or sit too high.
+    @Test func theFieldInsideIsOneLineHighAlsoWhenTheSystemWasWrong() throws {
+        for scale in [CGFloat(1), FlayerTextSize.largest.scale] {
+            let stage = FieldStage(scale: scale)
+            #expect(try stage.field().frame.height == stage.line)
+        }
+        let fault = try #require(WrongLineHeight()); defer { fault.end() }
+        let stage = FieldStage(scale: FieldStage.unusedScales[0])
+        #expect(fault.told == 1, "SwiftUI was told a wrong height")
+        #expect(try stage.field().frame.height == stage.line)
+    }
+
+    /// Seen without any help from a test: three new fields in a row were as wrong as the first.
+    @Test func aWrongHeightThatStaysWithTheFontIsLeftBehindWithIt() throws {
+        let scale = FieldStage.unusedScales[4], size = FlayerTextStyle.scaledSize(FlayerTextStyle.body.baseSize, scale: scale)
+        let fault = try #require(WrongLineHeight(ofSize: size)); defer { fault.end() }
+        let stage = FieldStage(scale: scale), field = try stage.field()
+        #expect(fault.told > 0, "SwiftUI was told a wrong height")
+        #expect(field.frame.height == stage.line)
+        let font = try #require(field.font)
+        #expect(font.pointSize != size && abs(font.pointSize - size) < 0.02 && FlayerFit.lineHeight(font) == stage.line, "\(font.pointSize)")
+    }
+
+    /// The system measures a password field in another way: it is a point higher at some sizes, and always right.
+    @Test func aPasswordFieldIsNeverMadeAgain() throws {
+        let stage = FieldStage(scale: 1, isSecure: true), before = try stage.field()
+        stage.model.scale = FlayerTextSize.largest.scale; stage.settle()
+        #expect(before.frame.height == before.intrinsicContentSize.height && before.frame.height != stage.line)
+        #expect(try stage.field() === before)
+    }
+
+    @Test func aFieldOfAnotherHeightIsMadeAgainAtMostThreeTimes() {
+        let remake = FlayerFieldRemake()
+        remake.see(.init(height: 16, line: 16)); remake.see(.init(height: 16.4, line: 16))
+        #expect(remake.count == 0)
+        for _ in 0..<5 { remake.see(.init(height: 23, line: 16)) }
+        #expect(remake.count == 3)
+        remake.see(.init(height: 16, line: 23))
+        #expect(remake.count == 4, "another size of text starts afresh")
+        remake.see(.init(height: 23, line: 23))
+        for _ in 0..<5 { remake.see(.init(height: 16, line: 23)) }
+        #expect(remake.count == 7, "and so does a field that was right")
+        remake.see(.init(height: 23, line: 16, isEditing: true))
+        #expect(remake.count == 7)
+    }
+
+    /// A new field would lose the insertion point and what an input method is composing.
+    @Test func aFieldBeingEditedIsMadeAgainOnlyAfterwards() async throws {
+        let stage = FieldStage(scale: 1), before = try stage.field()
+        #expect(stage.window.makeFirstResponder(before)); stage.settle()
+        #expect(before.currentEditor() != nil)
+
+        let fault = try #require(WrongLineHeight()); defer { fault.end() }
+        stage.model.scale = FieldStage.unusedScales[1]; stage.settle()
+        #expect(fault.told == 1)
+        #expect(try stage.field() === before && before.currentEditor() != nil, "it is still being edited")
+
+        #expect(stage.window.makeFirstResponder(nil)); stage.settle()
+        #expect(try stage.field() !== before)
+        #expect(try stage.field().frame.height == stage.line)
+        #expect(await !stage.settle { stage.window.firstResponder is NSTextView }, "it does not call the keyboard back")
+    }
+
+    /// The page asks once. When the field is made again in the same pass, the new one has to be asked too.
+    @Test func aFieldMadeAgainWhileTheKeyboardIsOnItsWayGetsIt() async throws {
+        let stage = FieldStage(scale: 1), before = try stage.field()
+        let fault = try #require(WrongLineHeight(times: 3)); defer { fault.end() }
+        stage.model.scale = FieldStage.unusedScales[2]; stage.model.focusRequest += 1
+        #expect(await stage.settle { stage.window.firstResponder is NSTextView }, "the keyboard is in the field")
+        #expect(fault.told > 0)
+        let field = try stage.field()
+        #expect(field !== before && field.currentEditor() != nil && field.frame.height == stage.line)
+    }
+
+    /// Only a request that is still open counts: a field that is made again later leaves the keyboard where it is.
+    @Test func aFieldMadeAgainAfterTheKeyboardLeftDoesNotTakeItBack() async throws {
+        let stage = FieldStage(scale: 1), before = try stage.field()
+        stage.model.focusRequest += 1
+        #expect(await stage.settle { before.currentEditor() != nil })
+        #expect(stage.window.makeFirstResponder(nil)); stage.settle()
+
+        let fault = try #require(WrongLineHeight()); defer { fault.end() }
+        stage.model.scale = FieldStage.unusedScales[3]
+        #expect(await stage.settle { (try? stage.field()) !== before }, "it is made again")
+        #expect(await !stage.settle { stage.window.firstResponder is NSTextView })
+    }
+
+    /// ⌘F in a search field that already has the keyboard: there is nothing on its way that a new field would have to be given.
+    @Test func aRequestInAFieldThatHasTheKeyboardIsNotKeptForANewOne() async throws {
+        let stage = FieldStage(scale: 1), before = try stage.field()
+        stage.model.focusRequest += 1
+        #expect(await stage.settle { before.currentEditor() != nil })
+        stage.model.focusRequest += 1; stage.settle()
+        #expect(stage.window.makeFirstResponder(nil)); stage.settle()
+
+        let fault = try #require(WrongLineHeight()); defer { fault.end() }
+        stage.model.scale = FieldStage.unusedScales[5]
+        #expect(await stage.settle { (try? stage.field()) !== before }, "it is made again")
+        #expect(await !stage.settle { stage.window.firstResponder is NSTextView })
+    }
+
+    /// Nobody asked for the keyboard here: somebody clicked into the field just as it was made again.
+    @Test(arguments: [1, 3]) func aFieldClickedIntoJustAsItIsMadeAgainKeepsTheKeyboard(wrongAnswers: Int) async throws {
+        let stage = FieldStage(scale: 1), before = try stage.field()
+        let fault = try #require(WrongLineHeight(times: wrongAnswers)); defer { fault.end() }
+        stage.model.scale = FieldStage.unusedScales[wrongAnswers == 1 ? 6 : 7]
+        #expect(stage.window.makeFirstResponder(before))
+        #expect(await stage.settle { (try? stage.field()) !== before }, "it is made again")
+        #expect(await stage.settle { stage.window.firstResponder is NSTextView }, "the keyboard is in the field")
+        let field = try stage.field()
+        #expect(field.currentEditor() != nil && field.frame.height == stage.line)
+    }
+
+    @Test func aRequestForTheKeyboardIsForgottenOnceItArrivedOrAfterAWhile() {
+        let remake = FlayerFieldRemake(), now = Date()
+        #expect(!remake.awaitsKeyboard(at: now))
+        remake.keyboardAsked(at: now)
+        #expect(remake.awaitsKeyboard(at: now.addingTimeInterval(0.5)) && !remake.awaitsKeyboard(at: now.addingTimeInterval(FlayerFieldRemake.keyboardWait)))
+        remake.keyboardArrived()
+        #expect(!remake.awaitsKeyboard(at: now))
     }
 
     @Test func transportRowsFitAtTheLargestSize() {
@@ -183,6 +319,93 @@ struct FlayerTextScaleTests {
         #expect(height(Text("1.25×").flayerFont(.caption), scale: scale) <= 32)
         #expect(height(Text("第 3 章 · 片尾").flayerFont(.caption), scale: scale) <= 32)
     }
+}
+
+/// A `FlayerField` laid out in a window that is not shown.
+@MainActor private final class FieldStage {
+    final class Model: ObservableObject {
+        @Published var scale: CGFloat
+        @Published var focusRequest = 0
+        init(scale: CGFloat) { self.scale = scale }
+    }
+    private struct Page: View {
+        @ObservedObject var model: Model
+        let isSecure: Bool
+        var body: some View {
+            FlayerField(placeholder: "名称", text: .constant("夸克Ágjy"), isSecure: isSecure, focusRequest: model.focusRequest)
+                .environment(\.flayerTextScale, model.scale)
+        }
+    }
+
+    /// SwiftUI does not ask for the line height of a size that another field on the screen has: no other test uses these.
+    static let unusedScales: [CGFloat] = [1.42, 1.46, 1.34, 1.58, 1.54, 1.27, 1.04, 1.19]
+
+    let model: Model, window: NSWindow
+    var line: CGFloat { FlayerFit.lineHeight(FlayerFit.nsFont(spec: FlayerFontSpec(size: FlayerTextStyle.body.baseSize), scale: model.scale)) }
+
+    init(scale: CGFloat, isSecure: Bool = false) {
+        model = Model(scale: scale)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Page(model: model, isSecure: isSecure))
+        settle()
+    }
+
+    func settle() {
+        for _ in 0..<4 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            _ = RunLoop.main.run(mode: .default, before: .distantPast)
+        }
+    }
+
+    /// Until the condition holds; false when it does not within half a second. It has to be awaited: what the field puts off to the
+    /// main queue does not run while a test holds that queue.
+    func settle(until condition: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(0.5)
+        repeat {
+            settle()
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < end
+        return false
+    }
+
+    func field() throws -> NSTextField {
+        func find(_ view: NSView) -> NSTextField? { (view as? NSTextField) ?? view.subviews.lazy.compactMap(find).first }
+        return try #require(window.contentView.flatMap(find))
+    }
+}
+
+/// Answers SwiftUI's next questions about the height of a line with that of another size of text, as it now and then does to itself;
+/// with a size, every question about a font of exactly that size.
+/// Only SwiftUI is answered so, never `FlayerFit`; ending it puts the system's own answer back.
+@MainActor private final class WrongLineHeight {
+    private typealias Ask = @convention(c) (AnyObject, Selector, NSFont) -> CGFloat
+    private let method: Method, original: IMP
+    private(set) var told = 0
+
+    init?(times: Int = 1, ofSize size: CGFloat? = nil) {
+        let selector = #selector(NSLayoutManager.defaultLineHeight(for:))
+        guard let method = class_getInstanceMethod(NSLayoutManager.self, selector) else { return nil }
+        self.method = method; original = method_getImplementation(method)
+        let ask = unsafeBitCast(original, to: Ask.self)
+        let answer: @convention(block) @Sendable (AnyObject, NSFont) -> CGFloat = { [weak self] manager, font in
+            let height = ask(manager, selector, font)
+            guard Thread.isMainThread else { return height }
+            let isSwiftUI = Thread.callStackReturnAddresses.dropFirst().prefix(3).contains { address in
+                var info = Dl_info()
+                return dladdr(UnsafeRawPointer(bitPattern: address.uintValue), &info) != 0 && String(cString: info.dli_fname).contains("/SwiftUI")
+            }
+            return MainActor.assumeIsolated {
+                guard let self, isSwiftUI, size.map({ $0 == font.pointSize }) ?? (self.told < times) else { return height }
+                self.told += 1
+                return height - 6
+            }
+        }
+        method_setImplementation(method, imp_implementationWithBlock(answer))
+    }
+
+    func end() { method_setImplementation(method, original) }
 }
 
 /// Every Flayer surface follows 界面文字大小: no fixed fonts left in the scaled folders and

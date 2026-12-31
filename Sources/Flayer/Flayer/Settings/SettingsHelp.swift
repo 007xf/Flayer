@@ -19,7 +19,7 @@ enum SettingsHelpText {
     static var overrideASS: String { FL("关闭时保留特效字幕的原始排版（推荐）；开启后统一使用上面的字体和颜色。") }
     static var liveQuality: String { FL("线路自动测速择优；播放中可在检查器的“直播”页切换画质和线路。") }
     static var webVideoQuality: String { LiveSettingsPane.webVideoQualityNote }
-    static var interfaceTextSize: String { FL("影响控制栏、检查器、浮层、对话框与工具面板；字幕、弹幕字号在各自设置里调整；设置窗口沿用系统字号。") }
+    static var interfaceTextSize: String { FL("影响控制栏、检查器、浮层、对话框、工具面板与设置；字幕、弹幕字号在各自设置里调整。") }
     static var keyboardNavigation: String { FL("开启后可用 Tab 在顶栏、控制台与检查器之间移动焦点，空格与方向键操作焦点控件，Esc 把按键还给播放器。") }
 
     /// The moved texts of one pane, for the sidebar search.
@@ -64,12 +64,13 @@ struct SettingsHelpButton: View {
         Button { open.value.toggle() } label: {
             Image(systemName: isOpen ? "info.circle.fill" : "info.circle")
                 .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(isOpen ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(FlayerPalette.textSecondary))
+                .foregroundStyle(isOpen ? AnyShapeStyle(FlayerPalette.mark) : AnyShapeStyle(FlayerPalette.textSecondary))
                 .frame(width: SettingsHelp.buttonSize, height: SettingsHelp.buttonSize)
                 .contentShape(Circle())
         }
         .buttonStyle(FlayerPlainButtonStyle(focusShape: .circle)).focusEffectDisabled()
         .fixedSize()
+        .preference(key: RoomFormLabelHasControl.self, value: true)
         // Sit on the label's baseline: the symbol's bottom edge is a little below its visual baseline.
         .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 }
         .help(tooltip)
@@ -102,12 +103,16 @@ struct SettingsHelpPopover: View {
 struct SettingsHelpLabel: View {
     let title: String
     let help: [String]
+    /// For a row whose container already speaks the title; the help button stays reachable.
+    var hidesSpokenTitle = false
 
-    init(_ title: String, help: String...) { self.title = title; self.help = help }
+    init(_ title: String, help: String..., hidesSpokenTitle: Bool = false) {
+        self.title = title; self.help = help; self.hidesSpokenTitle = hidesSpokenTitle
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
-            Text(title)
+            Text(title).roomFormTitle().accessibilityHidden(hidesSpokenTitle)
             SettingsHelpButton(help).layoutPriority(1)
         }
         .help(SettingsHelp.combined(help))

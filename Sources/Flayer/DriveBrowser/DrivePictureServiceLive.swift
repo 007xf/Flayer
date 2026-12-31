@@ -604,7 +604,13 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         }
     }
 
+    /// Stream values (tile states and session status) are yielded inside `lock` to guarantee FIFO order;
+    /// therefore no termination handler may acquire `lock` on the calling thread (handlers hand off to
+    /// `terminationQueue` instead to avoid an AB-BA deadlock with the Swift task status lock).
     private let lock = NSLock()
+    /// Serial queue that executes `AsyncStream` termination work in order without taking `lock` on the
+    /// cancelling thread.
+    private let terminationQueue = DispatchQueue(label: "Flayer.DrivePicture.Termination")
     private var state: State
     private let lookup: (any DriveOnlineLookup)?
     private let frameCache: DriveFrameCache
@@ -776,10 +782,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
         let key = request.identity.cacheKey
         let subscriberID = UUID()
+        let queue = terminationQueue
         var immediate: DrivePictureState?
         var evicted: [(Entry, [Subscriber])] = []
+        var cancelledWait: Task<Void, Never>?
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         let oldStatus = state.status
@@ -792,10 +799,13 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         } else if let existing = state.entries[key] {
             // core:S-3: yield initial state and install `onTermination` inside the lock BEFORE exposing the
             // subscriber to any worker, so `[final, .loading]` out-of-order delivery cannot happen.
+            // `onTermination` hands off to `terminationQueue` rather than taking `lock` on the cancelling thread.
             // live:F4: when the entry already passed the 30 s wait, yield `.generated(.waitedTooLong)` as
             // the first state so a returning tile never flickers back through `.loading`.
             continuation.onTermination = { [weak self] _ in
-                self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                queue.async { [weak self] in
+                    self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                }
             }
             if existing.didYieldWaitedTooLong {
                 continuation.yield(.generated(.waitedTooLong))
@@ -822,7 +832,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     state.status.driveReadsTotal += 1
                 }
                 if !existing.didYieldWaitedTooLong {
-                    scheduleWaitTimeoutLocked(for: existing)
+                    cancelledWait = scheduleWaitTimeoutLocked(for: existing)
                 }
                 coordinatorTransition.append(pumpLocked())
             } else if existing.stage == .frameQueued && existing.isRemote {
@@ -836,7 +846,9 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                    (0, request.order) < (worst.requeueGeneration, worst.request.order) {
                     evicted.append(removeQueuedEntryLocked(worst))
                     continuation.onTermination = { [weak self] _ in
-                        self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                        queue.async { [weak self] in
+                            self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                        }
                     }
                     continuation.yield(.loading)
                     insertNewEntryLocked(key: key, request: request, subscriberID: subscriberID, continuation: continuation)
@@ -845,7 +857,9 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 }
             } else {
                 continuation.onTermination = { [weak self] _ in
-                    self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                    queue.async { [weak self] in
+                        self?.subscriberTerminated(key: key, subscriberID: subscriberID)
+                    }
                 }
                 continuation.yield(.loading)
                 insertNewEntryLocked(key: key, request: request, subscriberID: subscriberID, continuation: continuation)
@@ -853,9 +867,10 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             recordMaxQueueCountLocked()
             coordinatorTransition.append(pumpLocked())
         }
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
+        cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
         for (entry, subs) in evicted {
             entry.waitTask?.cancel()
@@ -864,7 +879,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 sub.continuation.finish()
             }
         }
-        broadcast(statusBroadcast)
 
         if let immediate {
             if immediate == .generated(.waitedTooLong) { continuation.yield(.loading) }
@@ -888,14 +902,17 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     func statusUpdates() -> AsyncStream<DrivePictureSessionStatus> {
         let (stream, continuation) = AsyncStream.makeStream(of: DrivePictureSessionStatus.self)
         let id = UUID()
+        let queue = terminationQueue
         continuation.onTermination = { [weak self] _ in
-            self?.lock.withLock { self?.state.statusListeners[id] = nil }
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.lock.withLock { self.state.statusListeners[id] = nil }
+            }
         }
-        let current = lock.withLock { () -> DrivePictureSessionStatus in
+        lock.withLock {
             state.statusListeners[id] = continuation
-            return state.status
+            continuation.yield(state.status)
         }
-        continuation.yield(current)
         return stream
     }
 
@@ -904,7 +921,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         var completedOff: [(Entry, [Subscriber])] = []
         var cancelledRemoteTasks: [Task<Void, Never>] = []
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
         var discardDirtyIndex = false
 
         policyBox?.current = policy
@@ -968,7 +984,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             state.memorySmallStates.removeAll()
         }
         coordinatorTransition.append(pumpLocked())
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         for task in cancelledRemoteTasks { task.cancel() }
@@ -988,20 +1004,18 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             let cache = frameCache
             enqueueDiskTask { cache.removeSource(.remote(driveID: driveID)) }
         }
-        broadcast(statusBroadcast)
     }
 
     func allowMeteredReadsForSession() {
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             let oldStatus = state.status
             state.status.meteredReadsAllowed = true
             state.memorySmallStates = state.memorySmallStates.filter { $0.value.state != .generated(.metered) }
             coordinatorTransition.append(pumpLocked())
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
     }
 
     func readAgain(_ identities: [DriveFileIdentity]) {
@@ -1010,7 +1024,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         let keySet = Set(keys)
         let driveIDs = Set(identities.compactMap { $0.source.driveID })
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             let oldStatus = state.status
             let coveredAllCountedFailures = !state.countedFailureKeys.isEmpty
                 && state.countedFailureKeys.keys.allSatisfy { keySet.contains($0) }
@@ -1037,10 +1051,9 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 coordinatorTransition.append(driveCoordinator.resetDrive(driveID, exceptObserverID: coordinatorObserverID))
             }
             coordinatorTransition.append(pumpLocked())
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
         let cache = frameCache
         enqueueDiskTask { [weak self] in
             cache.clearFailures(for: keys, isPersistAllowed: { [weak self] in
@@ -1058,14 +1071,14 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     }
 
     func retainFolderBatch(keeping keys: Set<String>) {
-        let update: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             // A relist is not navigation. Keep surviving requests (including queued ones) in
             // the batch so they finish exactly once. Retired reads may still fill their own
             // cache or report session bytes, but must not affect the new folder summary.
             let previous = state.folderBatchEpoch
             guard !state.countedFinishedKeys.isSubset(of: keys) || state.entries.values.contains(where: {
                 $0.folderBatchEpoch == previous && $0.isRemote && !keys.contains($0.key)
-            }) else { return nil }
+            }) else { return }
             let old = state.status
             state.folderBatchEpoch &+= 1
             state.countedFinishedKeys.formIntersection(keys)
@@ -1079,13 +1092,12 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             }
             state.status.driveReadsFinished = state.countedFinishedKeys.count
             state.status.driveReadsTotal = state.countedFinishedKeys.count + pending
-            return statusBroadcastIfChangedLocked(since: old)
+            statusBroadcastIfChangedLocked(since: old)
         }
-        broadcast(update)
     }
 
     func resetFolderBatch() {
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             state.folderBatchEpoch &+= 1
             let oldStatus = state.status
             state.status.driveReadsFinished = 0
@@ -1093,15 +1105,14 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             state.status.readFailures = DrivePictureFailureCounts()
             state.countedFailureKeys.removeAll()
             state.countedFinishedKeys.removeAll()
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
-        broadcast(statusBroadcast)
     }
 
     func recordRememberedFailures(_ identities: [DriveFileIdentity], known: [DriveFileIdentity: DrivePictureFailure]) {
         guard !identities.isEmpty else { return }
         let now = clock()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             syncCacheGenerationLocked()
             let oldStatus = state.status
             for identity in identities where identity.source.isRemote {
@@ -1115,14 +1126,12 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     recordBatchFailureLocked(mem.failure, forKey: key, countAsFinishedRead: true)
                 }
             }
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
-        broadcast(statusBroadcast)
     }
 
     func endSession() {
         var dropped: [(Entry, [Subscriber])] = []
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         state.sessionEpoch &+= 1
@@ -1150,9 +1159,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             // only and are dropped when the browser closes.
             state.memorySmallStates.removeAll()
         }
-        if state.status != oldStatus {
-            statusBroadcast = (state.status, Array(state.statusListeners.values))
-        }
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         for (entry, subs) in dropped {
@@ -1165,7 +1172,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         let cache = frameCache
         let allowFlush = makePersistHistoryCheck()
         enqueueDiskTask { cache.flush(isPersistAllowed: allowFlush) }
-        broadcast(statusBroadcast)
     }
 
     // MARK: External change observers (metered path, playback scheduler, source removal, full clear, coordinator)
@@ -1173,7 +1179,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
     private func meteredPathChanged(_ isMetered: Bool) {
         var rejectedMetered: [(Entry, [Subscriber])] = []
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         let oldStatus = state.status
@@ -1186,7 +1191,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             state.memorySmallStates = state.memorySmallStates.filter { $0.value.state != .generated(.metered) }
         }
         coordinatorTransition.append(pumpLocked())
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         cancelAndNotify(coordinatorTransition)
@@ -1197,7 +1202,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 sub.continuation.finish()
             }
         }
-        broadcast(statusBroadcast)
     }
 
     private func schedulerPlaybackChanged() {
@@ -1205,22 +1209,20 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         // under the service lock (lock order: service -> scheduler; scheduler never calls out while locked).
         // Performs zero disk I/O on the playback open/close path.
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             let oldStatus = state.status
             let hasPlayer = hostScheduler?.hasAnyActivePlayer ?? false
             state.schedulerHasPlayer = hasPlayer
             state.status.pausedForNetworkPlayback = state.policy.networkMediaOpen || hasPlayer
             coordinatorTransition.append(pumpLocked())
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
     }
 
     private func sourceRemovedFromCache(sourceHash: String) {
         var dropped: [(Entry, [Subscriber], DrivePictureState)] = []
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         let oldStatus = state.status
@@ -1245,7 +1247,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             dropped.append((removed, subs, reason))
         }
         coordinatorTransition.append(pumpLocked())
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         cancelAndNotify(coordinatorTransition)
@@ -1256,31 +1258,28 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 sub.continuation.finish()
             }
         }
-        broadcast(statusBroadcast)
     }
 
     private func fullClearObserved() {
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             let oldStatus = state.status
             syncCacheGenerationLocked()
             coordinatorTransition = driveCoordinator.resetAllBackoffs(exceptObserverID: coordinatorObserverID)
             coordinatorTransition.append(pumpLocked())
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
     }
 
     private func coordinatorStateChanged() {
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? = lock.withLock {
+        lock.withLock {
             let oldStatus = state.status
             coordinatorTransition.append(pumpLocked())
-            return statusBroadcastIfChangedLocked(since: oldStatus)
+            statusBroadcastIfChangedLocked(since: oldStatus)
         }
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
     }
 
     private func cancelAndNotify(_ transition: RemoteDrivePictureCoordinator.TransitionResult) {
@@ -1430,13 +1429,13 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         let entry = Entry(key: key, request: request, arrivalSeq: seq, sessionEpoch: state.sessionEpoch, folderBatchEpoch: state.folderBatchEpoch)
         entry.subscribers.append(Subscriber(id: subscriberID, continuation: continuation))
         state.entries[key] = entry
-        scheduleWaitTimeoutLocked(for: entry)
+        _ = scheduleWaitTimeoutLocked(for: entry)
     }
 
-    private func scheduleWaitTimeoutLocked(for entry: Entry) {
-        entry.waitTask?.cancel()
+    private func scheduleWaitTimeoutLocked(for entry: Entry) -> Task<Void, Never>? {
+        let previous = entry.waitTask
         entry.waitTask = nil
-        guard !entry.didYieldWaitedTooLong else { return }
+        guard !entry.didYieldWaitedTooLong else { return previous }
         let key = entry.key
         let epoch = entry.sessionEpoch
         let limit = queueWaitLimit
@@ -1446,6 +1445,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             guard !Task.isCancelled else { return }
             self?.queueWaitExpired(key: key, epoch: epoch)
         }
+        return previous
     }
 
     private func refreshSlowDrivePauseStatusLocked(at now: Date) -> RemoteDrivePictureCoordinator.TransitionResult {
@@ -1484,16 +1484,17 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         if currentQueued > state.maxObservedQueueCount { state.maxObservedQueueCount = currentQueued }
     }
 
-    private func statusBroadcastIfChangedLocked(since oldStatus: DrivePictureSessionStatus)
-        -> (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])? {
-        guard state.status != oldStatus, !state.statusListeners.isEmpty else { return nil }
-        return (state.status, Array(state.statusListeners.values))
+    private func statusBroadcastIfChangedLocked(since oldStatus: DrivePictureSessionStatus) {
+        guard state.status != oldStatus, !state.statusListeners.isEmpty else { return }
+        let status = state.status
+        for listener in state.statusListeners.values {
+            listener.yield(status)
+        }
     }
 
     private func subscriberTerminated(key: String, subscriberID: UUID) {
         var cancelledWait: Task<Void, Never>?
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         let oldStatus = state.status
@@ -1526,12 +1527,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 }
             }
         }
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
     }
 
     private func queueWaitExpired(key: String, epoch: UInt64) {
@@ -1858,11 +1858,12 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
         // Transition entry into the frame-read queue (bounded by concurrency limits and playback gate).
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let (evicted, staleSubs, budgetTimedOutSubs, queuedWaiters, statusBroadcast): ([(Entry, [Subscriber])], [Subscriber], [Subscriber], [CheckedContinuation<Void, Never>], (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) = lock.withLock {
+        let (evicted, staleSubs, budgetTimedOutSubs, queuedWaiters, cancelledWaits): ([(Entry, [Subscriber])], [Subscriber], [Subscriber], [CheckedContinuation<Void, Never>], [Task<Void, Never>]) = lock.withLock {
             var evicted: [(Entry, [Subscriber])] = []
             var staleSubs: [Subscriber] = []
             var budgetTimedOutSubs: [Subscriber] = []
             var queuedWaiters: [CheckedContinuation<Void, Never>] = []
+            var cancelledWaits: [Task<Void, Never>] = []
             let oldStatus = state.status
             if releasePreStage {
                 state.activePreStage = max(0, state.activePreStage - 1)
@@ -1878,7 +1879,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 if !entry.isRemote && state.abandonedLocal >= maxAbandonedLocal {
                     // Re-check R2-B2 under lock so concurrent abandonments cannot sneak a local entry into the queue.
                     let (removed, subs) = removeQueuedEntryLocked(entry)
-                    removed.waitTask?.cancel()
+                    if let waitTask = removed.waitTask { cancelledWaits.append(waitTask) }
                     budgetTimedOutSubs = subs
                 } else {
                     entry.stage = .frameQueued
@@ -1900,15 +1901,17 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     recordMaxQueueCountLocked()
                 }
             } else if let entry = state.entries[entryKey], entry.sessionEpoch == epoch {
-                entry.waitTask?.cancel()
+                if let waitTask = entry.waitTask { cancelledWaits.append(waitTask) }
                 staleSubs = entry.subscribers
                 entry.subscribers.removeAll()
                 state.entries[entryKey] = nil
             }
             coordinatorTransition.append(pumpLocked())
-            return (evicted, staleSubs, budgetTimedOutSubs, queuedWaiters, statusBroadcastIfChangedLocked(since: oldStatus))
+            statusBroadcastIfChangedLocked(since: oldStatus)
+            return (evicted, staleSubs, budgetTimedOutSubs, queuedWaiters, cancelledWaits)
         }
 
+        for waitTask in cancelledWaits { waitTask.cancel() }
         cancelAndNotify(coordinatorTransition)
         for (entry, subs) in evicted {
             entry.waitTask?.cancel()
@@ -1923,15 +1926,15 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         }
         for sub in staleSubs { sub.continuation.finish() }
         for waiter in queuedWaiters { waiter.resume() }
-        broadcast(statusBroadcast)
     }
 
     private func transitionPreStageToCachedBytesQueued(entryKey: String, coveredIdentity: RemoteCacheIdentity?,
                                                        epoch: UInt64) {
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let (evicted, staleSubs, statusBroadcast): ([(Entry, [Subscriber])], [Subscriber], (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) = lock.withLock {
+        let (evicted, staleSubs, cancelledWait): ([(Entry, [Subscriber])], [Subscriber], Task<Void, Never>?) = lock.withLock {
             var evicted: [(Entry, [Subscriber])] = []
             var staleSubs: [Subscriber] = []
+            var cancelledWait: Task<Void, Never>?
             let oldStatus = state.status
             state.activePreStage = max(0, state.activePreStage - 1)
             if let entry = state.entries[entryKey],
@@ -1947,15 +1950,17 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 }
                 recordMaxQueueCountLocked()
             } else if let entry = state.entries[entryKey], entry.sessionEpoch == epoch {
-                entry.waitTask?.cancel()
+                cancelledWait = entry.waitTask
                 staleSubs = entry.subscribers
                 entry.subscribers.removeAll()
                 state.entries[entryKey] = nil
             }
             coordinatorTransition.append(pumpLocked())
-            return (evicted, staleSubs, statusBroadcastIfChangedLocked(since: oldStatus))
+            statusBroadcastIfChangedLocked(since: oldStatus)
+            return (evicted, staleSubs, cancelledWait)
         }
 
+        cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
         for (entry, subs) in evicted {
             entry.waitTask?.cancel()
@@ -1965,7 +1970,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             }
         }
         for sub in staleSubs { sub.continuation.finish() }
-        broadcast(statusBroadcast)
     }
 
     private func shouldAbortBeforeFrameRead(entryKey: String, epoch: UInt64) -> Bool {
@@ -1981,7 +1985,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         var subs: [Subscriber] = []
         var waitTask: Task<Void, Never>?
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
         lock.lock()
         let oldStatus = state.status
         if releasePreStage {
@@ -1997,12 +2000,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             state.entries[entryKey] = nil
         }
         coordinatorTransition.append(pumpLocked())
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
         waitTask?.cancel()
         cancelAndNotify(coordinatorTransition)
         for sub in subs { sub.continuation.finish() }
-        broadcast(statusBroadcast)
     }
 
     private func finishStage(entryKey: String, result: DrivePictureState, storeInMemory: Bool,
@@ -2011,7 +2013,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         var subs: [Subscriber] = []
         var waitTask: Task<Void, Never>?
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        var statusBroadcast: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
 
         lock.lock()
         let oldStatus = state.status
@@ -2046,7 +2047,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             }
         }
         coordinatorTransition.append(pumpLocked())
-        statusBroadcast = statusBroadcastIfChangedLocked(since: oldStatus)
+        statusBroadcastIfChangedLocked(since: oldStatus)
         lock.unlock()
 
         waitTask?.cancel()
@@ -2055,7 +2056,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             sub.continuation.yield(result)
             sub.continuation.finish()
         }
-        broadcast(statusBroadcast)
     }
 
     private func fetchOnlinePicture(query: DriveLookupQuery, request: DrivePictureRequest,
@@ -2095,7 +2095,8 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         // (core:N-4), so it reads cleanly once playback finishes (or yields `.waitedTooLong` if playback runs past the wait limit).
         if sample.failure == .deferredForPlayback || wasDeferredByPolicy {
             var cancelledWait: Task<Void, Never>?
-            let (droppedSubs, queuedWaiters, coordinatorTransition, statusBroadcast): ([Subscriber], [CheckedContinuation<Void, Never>], RemoteDrivePictureCoordinator.TransitionResult, (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) = lock.withLock {
+            var droppedState: DrivePictureState = .generated(.notRead)
+            let (droppedSubs, queuedWaiters, coordinatorTransition): ([Subscriber], [CheckedContinuation<Void, Never>], RemoteDrivePictureCoordinator.TransitionResult) = lock.withLock {
                 var droppedSubs: [Subscriber] = []
                 var queuedWaiters: [CheckedContinuation<Void, Never>] = []
                 let oldStatus = state.status
@@ -2108,16 +2109,23 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     if stillSameSession {
                         state.status.bytesRead += sample.bytesRead
                     }
-                    if stillSameSession && (!entry.subscribers.isEmpty || entry.wasRequeued) {
+                    let adoptedByCurrentBatch = entry.folderBatchEpoch == state.folderBatchEpoch && !entry.subscribers.isEmpty
+                    let mayRequeue = (stillSameSession && (!entry.subscribers.isEmpty || entry.wasRequeued)) || adoptedByCurrentBatch
+                    if mayRequeue && state.policy.readsFrames(from: source) {
+                        // The retry and its wait timer belong to the reopened session, not to the old attempt.
+                        entry.sessionEpoch = state.sessionEpoch
                         entry.stage = .frameQueued
                         entry.workTask = nil
-                        if !entry.subscribers.isEmpty && !entry.didYieldWaitedTooLong && entry.waitTask == nil {
-                            scheduleWaitTimeoutLocked(for: entry)
+                        if !entry.subscribers.isEmpty && !entry.didYieldWaitedTooLong && (entry.waitTask == nil || !stillSameSession) {
+                            cancelledWait = scheduleWaitTimeoutLocked(for: entry)
                         }
                         if let waiters = state.frameQueuedWaiters.removeValue(forKey: entryKey) {
                             queuedWaiters = waiters
                         }
                     } else {
+                        // A retired batch must not start another read; a disabled drive follows the
+                        // same terminal state as entries removed by apply(_:).
+                        if mayRequeue { droppedState = .generated(.frameReadingOff) }
                         let (removed, subs) = removeQueuedEntryLocked(entry)
                         cancelledWait = removed.waitTask
                         removed.waitTask = nil
@@ -2125,13 +2133,16 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     }
                 }
                 transition.append(pumpLocked())
-                return (droppedSubs, queuedWaiters, transition, statusBroadcastIfChangedLocked(since: oldStatus))
+                statusBroadcastIfChangedLocked(since: oldStatus)
+                return (droppedSubs, queuedWaiters, transition)
             }
             cancelledWait?.cancel()
             cancelAndNotify(coordinatorTransition)
-            for sub in droppedSubs { sub.continuation.finish() }
+            for sub in droppedSubs {
+                sub.continuation.yield(droppedState)
+                sub.continuation.finish()
+            }
             for waiter in queuedWaiters { waiter.resume() }
-            broadcast(statusBroadcast)
             return
         }
 
@@ -2169,7 +2180,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
         }
 
         var cancelledWait: Task<Void, Never>?
-        let (subs, coordinatorTransition, statusBroadcast): ([Subscriber], RemoteDrivePictureCoordinator.TransitionResult, (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) = lock.withLock {
+        let (subs, coordinatorTransition): ([Subscriber], RemoteDrivePictureCoordinator.TransitionResult) = lock.withLock {
             var subs: [Subscriber] = []
             var slotOutcome: RemoteDrivePictureCoordinator.SlotOutcome = .neutral
             let oldStatus = state.status
@@ -2181,7 +2192,8 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 subs = entry.subscribers
                 let stillSameSession = entry.sessionEpoch == state.sessionEpoch
                 let readsFrames = state.policy.readsFrames(from: source)
-                let stillSameBatch = stillSameSession && entry.folderBatchEpoch == state.folderBatchEpoch
+                // A new subscriber can adopt an in-flight read without adopting the old session's bytes or RAM.
+                let stillSameBatch = entry.folderBatchEpoch == state.folderBatchEpoch
                 if stillSameSession {
                     state.status.bytesRead += sample.bytesRead
                 }
@@ -2239,12 +2251,12 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             var transition = driveCoordinator.finishSlot(driveID: driveID, outcome: slotOutcome,
                                                          at: now, exceptObserverID: coordinatorObserverID)
             transition.append(pumpLocked())
-            return (subs, transition, statusBroadcastIfChangedLocked(since: oldStatus))
+            statusBroadcastIfChangedLocked(since: oldStatus)
+            return (subs, transition)
         }
 
         cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
         for sub in subs {
             sub.continuation.yield(finalState)
             sub.continuation.finish()
@@ -2291,7 +2303,7 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
         var cancelledWait: Task<Void, Never>?
         var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-        let (subs, fastFailedLocal, statusBroadcast): ([Subscriber], [(Entry, [Subscriber])], (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) = lock.withLock {
+        let (subs, fastFailedLocal): ([Subscriber], [(Entry, [Subscriber])]) = lock.withLock {
             var subs: [Subscriber] = []
             var fastFailedLocal: [(Entry, [Subscriber])] = []
             let oldStatus = state.status
@@ -2333,12 +2345,12 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                 }
             }
             coordinatorTransition.append(pumpLocked())
-            return (subs, fastFailedLocal, statusBroadcastIfChangedLocked(since: oldStatus))
+            statusBroadcastIfChangedLocked(since: oldStatus)
+            return (subs, fastFailedLocal)
         }
 
         cancelledWait?.cancel()
         cancelAndNotify(coordinatorTransition)
-        broadcast(statusBroadcast)
         for sub in subs {
             sub.continuation.yield(finalState)
             sub.continuation.finish()
@@ -2368,12 +2380,11 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
             let finish: @Sendable (PosterFrameOutcome, Bool) -> Void = { [weak self] outcome, timedOut in
                 guard let self else { return }
                 var coordinatorTransition = RemoteDrivePictureCoordinator.TransitionResult()
-                let (shouldResume, timerToCancel, fastFailedLocal, waiters, statusBroadcast): (
+                let (shouldResume, timerToCancel, fastFailedLocal, waiters): (
                     Bool,
                     Task<Void, Never>?,
                     [(Entry, [Subscriber])],
-                    [CheckedContinuation<Void, Never>],
-                    (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?
+                    [CheckedContinuation<Void, Never>]
                 ) = self.lock.withLock {
                     let oldStatus = self.state.status
                     if call.done {
@@ -2389,9 +2400,10 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                                 ready = []
                             }
                             coordinatorTransition.append(self.pumpLocked())
-                            return (false, nil, [], ready, self.statusBroadcastIfChangedLocked(since: oldStatus))
+                            self.statusBroadcastIfChangedLocked(since: oldStatus)
+                            return (false, nil, [], ready)
                         }
-                        return (false, nil, [], [], nil)
+                        return (false, nil, [], [])
                     }
                     call.done = true
                     call.timedOut = timedOut
@@ -2409,7 +2421,8 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                             }
                         }
                     }
-                    return (true, timer, fastFailed, [], self.statusBroadcastIfChangedLocked(since: oldStatus))
+                    self.statusBroadcastIfChangedLocked(since: oldStatus)
+                    return (true, timer, fastFailed, [])
                 }
                 timerToCancel?.cancel()
                 self.cancelAndNotify(coordinatorTransition)
@@ -2424,7 +2437,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
                     }
                 }
                 for waiter in waiters { waiter.resume() }
-                self.broadcast(statusBroadcast)
             }
             // R2-B2 / core:S-6: unstructured race (never a task group) so a hung SMB mount cannot pin
             // the continuation past `localDeadline`. Synchronous blocking readers dispatch onto
@@ -2474,11 +2486,6 @@ final class LiveDrivePictureService: DrivePictureService, @unchecked Sendable {
 
     private func liveCanPersistFrame(for source: DriveBrowserSource) -> Bool {
         lock.withLock { state.policy.persistHistory && state.policy.readsFrames(from: source) }
-    }
-
-    private func broadcast(_ update: (DrivePictureSessionStatus, [AsyncStream<DrivePictureSessionStatus>.Continuation])?) {
-        guard let (status, listeners) = update else { return }
-        for listener in listeners { listener.yield(status) }
     }
 
     private func enqueueDiskTask(_ work: @escaping @Sendable () -> Void) {
@@ -2542,6 +2549,15 @@ extension LiveDrivePictureService {
             let tasks = lock.withLock { Array(state.backgroundDiskTasks.values) }
             guard !tasks.isEmpty else { return }
             for task in tasks { await task.value }
+        }
+    }
+
+    /// Test-only: awaits all already-submitted stream termination hand-offs on `terminationQueue`.
+    func drainTerminationsForTesting() async {
+        await withCheckedContinuation { continuation in
+            terminationQueue.async {
+                continuation.resume()
+            }
         }
     }
 }

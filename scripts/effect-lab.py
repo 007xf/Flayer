@@ -1268,7 +1268,7 @@ def main(argv):
             p.add_argument("--repeat", type=int, default=3, help="runs per cell; the spread between runs is reported and flagged above 15 percent")
             p.add_argument("--hwdec", choices=["no", "auto"], default="no", help="hardware decode: no (software) or auto (the player's VideoToolbox path)")
         else:
-            p.add_argument("--work", required=True, help="work directory (under the lab folder, never /private/tmp)")
+            p.add_argument("--work", required=True, help="work directory for temporary files (never /private/tmp)")
         if name in ("upscale", "chroma", "native"):
             p.add_argument("--refs", required=True, help="directory of reference images")
             p.add_argument("--limit", type=int, help="use only the first N reference images")

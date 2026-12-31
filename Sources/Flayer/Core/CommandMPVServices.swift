@@ -81,12 +81,8 @@ public final class CommandMPVServices {
     /// Sets (or clears with nil/empty) a labelled lavfi fragment and re-composes `vf`.
     /// Labels order the chain: "10-…" runs before "90-…".
     public func setVideoFilter(_ label: String, _ fragment: String?) async throws {
-        guard let c = coordinator else { throw unavailable() }
-        guard isAvailable else { throw unavailable() }
-        let previous = c.auxiliaryVideoFilters[label]
-        c.auxiliaryVideoFilters[label] = (fragment?.isEmpty ?? true) ? nil : fragment
-        do { try await c.applyComposedVideoFilters() }
-        catch { c.auxiliaryVideoFilters[label] = previous; throw error }
+        guard let c = coordinator, isAvailable else { throw unavailable() }
+        try await c.applyComposedVideoFilters { $0[label] = (fragment?.isEmpty ?? true) ? nil : fragment }
     }
 
     /// Sets (or clears) a labelled lavfi audio fragment and re-composes `af`.
@@ -132,16 +128,6 @@ extension PlaybackCoordinator {
         return "lavfi=[" + graph + "]"
     }
 
-    /// Re-applies the composed `vf` (base adjustments + auxiliary fragments).
-    func applyComposedVideoFilters() async throws {
-        guard model.engine == .mpv, let core = mpv else { return }
-        let filters = PlaybackCoordinator.appendMPVFilter(PlaybackCoordinator.composeFilters(PlaybackFilterBuilder.videoFilters(currentVideoAdjustments),
-                                                         extra: auxiliaryVideoFilters), configuration.extraMPVVideoFilter)
-        if !configuration.softwareRendering {
-            try await core.setProperty("hwdec", string: mpvHWDec(deinterlace: advancedMedia.nativeDeinterlaceMode(base: currentVideoAdjustments.deinterlace)))
-        }
-        try await core.setProperty("vf", string: filters)
-    }
 
     /// Re-applies the composed `af` (EQ/normalizer + advanced DSP + auxiliary fragments).
     func applyComposedAudioFilters() async throws {

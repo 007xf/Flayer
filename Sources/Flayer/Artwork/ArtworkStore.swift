@@ -9,6 +9,9 @@ public struct ArtworkDirectories: Equatable, Sendable {
     var titleDetails: URL {
         cache.deletingLastPathComponent().appendingPathComponent(cache.lastPathComponent + "-TitleDetails", isDirectory: true)
     }
+    var titleStills: URL {
+        cache.deletingLastPathComponent().appendingPathComponent(cache.lastPathComponent + "-TitleStills", isDirectory: true)
+    }
     var driveFrames: URL {
         cache.appendingPathComponent(DriveFrameCache.folderName, isDirectory: true)
     }
@@ -437,7 +440,9 @@ public final class ArtworkStore: @unchecked Sendable {
         ensureFilmCollectionTable()
         removeRetiredFolders(for: directories.cache)
         removeRetiredFolders(for: directories.titleDetails)
+        removeRetiredFolders(for: directories.titleStills)
         detailCache.prune(generation: clears.value)
+        stillCache.prune(generation: clears.value)
     }
 
     public func close() {
@@ -701,6 +706,11 @@ public final class ArtworkStore: @unchecked Sendable {
     func hasPlaybackFrame(for url: URL) -> Bool {
         let target = playbackFrameURL(for: url)
         return lock.withLock { frameWorkEnabled && fileManager.fileExists(atPath: target.path) }
+    }
+
+    var stillCache: TitleDetailCache {
+        TitleDetailCache(directory: directories.titleStills, clears: clears,
+                         policy: .init(maxAge: 30 * 86_400, maxBytes: 200 * 1024 * 1024), files: detailFiles, clock: clock)
     }
 
     var detailCache: TitleDetailCache {
@@ -1321,7 +1331,10 @@ public final class ArtworkStore: @unchecked Sendable {
     }
 
     private func clearDetailCache() {
-        clears.increment { retireCacheFolder(directories.titleDetails, removeNowOnFailure: true) }
+        clears.increment {
+            retireCacheFolder(directories.titleDetails, removeNowOnFailure: true)
+            retireCacheFolder(directories.titleStills, removeNowOnFailure: true)
+        }
     }
 
     // MARK: Files
@@ -1406,6 +1419,25 @@ public final class ArtworkStore: @unchecked Sendable {
             return nil
         }
         return record.isExpired(at: clock()) ? nil : record
+    }
+
+    /// The unexpired matches (and misses) of many titles, of both kinds: what `onlineMatch(forKey:kind:)` answers for each of them, 500 keys a
+    /// statement. The lock is let go between two statements, so that a long list does not hold up the resolver.
+    public func onlineMatches(forKeys keys: [String]) -> [OnlineMatchCacheRecord] {
+        var result: [OnlineMatchCacheRecord] = []
+        var remaining = Array(Set(keys.filter { !$0.isEmpty }))[...]
+        while !remaining.isEmpty {
+            let chunk = Array(remaining.prefix(500))
+            remaining = remaining.dropFirst(chunk.count)
+            lock.lock(); defer { lock.unlock() }
+            guard hasOnlineMatchCacheTable else { return result }
+            let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            guard let rows = try? database.query("SELECT * FROM online_match_cache WHERE title_key IN (\(marks)) AND kind IN ('series', 'film')",
+                                                 chunk.map { .text($0) }) else { continue }
+            let now = clock()
+            result += rows.compactMap(Self.onlineMatchRecord(from:)).filter { !$0.isExpired(at: now) }
+        }
+        return result
     }
 
     /// Reads the persisted TMDB image configuration `(secureBaseURL, posterSize)` when unexpired (30-day TTL, D5.5).

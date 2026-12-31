@@ -69,16 +69,17 @@ struct OpenSubtitlesRESTTests {
         #expect(String(decoding: try await client.download(hits[0]), as: UTF8.self).contains("Fixture"))
         #expect(paths == ["/api/v1/subtitles", "/api/v1/download", "/file.ass"])
     }
-    @Test func missingKeyUnsafeLinkAndQuotaAreActionableWithoutBodyLeak() async throws {
+    @Test func missingKeyUnsafeLinkAndUnclassified406AreActionableWithoutBodyLeak() async throws {
         let hit = OnlineSubtitleHit(id: "1", language: "en", fileName: "f.srt", release: "f", rating: 0, downloads: 0, format: "srt", downloadID: "1")
         await #expect(throws: OpenSubtitlesRESTError.self) { try await makeClient(missing: true).download(hit) }
         SubtitleRESTFixtureProtocol.handler = { _ in (200, Data(#"{"link":"https://not-subtitles.example/f.srt?secret=token"}"#.utf8)) }
         defer { SubtitleRESTFixtureProtocol.handler = nil }
         await #expect(throws: OpenSubtitlesRESTError.self) { try await makeClient().download(hit) }
         SubtitleRESTFixtureProtocol.handler = { _ in (406, Data("sensitive user response".utf8)) }
-        do { _ = try await makeClient().download(hit); Issue.record("Expected quota failure") }
+        do { _ = try await makeClient().download(hit); Issue.record("Expected unclassified HTTP 406") }
         catch {
-            #expect(error.localizedDescription.contains("额度"))
+            #expect((error as? OpenSubtitlesRESTError) == .http(406))
+            #expect(error.localizedDescription == OpenSubtitlesRESTError.http(406).localizedDescription)
             #expect(!error.localizedDescription.contains("sensitive"))
         }
     }

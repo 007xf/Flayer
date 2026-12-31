@@ -36,10 +36,10 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     /// Validated initializer from user-entered address text.
     public init(id: UUID = UUID(), name: String = "", address: String, enabled: Bool = true) throws {
-        let parts = try Self.addressComponents(address)
-        let normalized = try Self.normalizedBase(parts)
+        let (parts, hasExplicitScheme) = try Self.addressComponents(address)
+        let normalized = try Self.normalizedBase(parts, allowSingleLabel: hasExplicitScheme)
         self.init(id: id, name: name, baseURL: normalized, enabled: enabled)
-        if let exact = Self.directEndpoint(parts) {
+        if let exact = Self.directEndpoint(parts, allowSingleLabel: hasExplicitScheme) {
             // Keep the established canonical route for a manually pasted standard /vod[/at/json].
             let path = parts.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let canonical = Self.apiSuffixRange(in: "/" + path) != nil
@@ -51,20 +51,22 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let id = try container.decode(UUID.self, forKey: .id)
         let rawURL = try container.decode(URL.self, forKey: .baseURL)
-        let validated = try Self.validatedBaseURL(rawURL.absoluteString)
+        let restricted = (try? container.decode(Bool.self, forKey: .publicNetworkOnly)) ?? false
+        let decodedOrigin = (try? container.decode(VodSourceOrigin.self, forKey: .origin))
+            ?? (restricted ? .importedConfig : .manual)
+        // A provenance label can never revoke the public-address restriction, including on old data.
+        let isPublicOnly = restricted || decodedOrigin != .manual
+        let validated = try Self.validatedBaseURL(rawURL.absoluteString, allowSingleLabel: !isPublicOnly)
         let rawName = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? ""
         let enabled = (try? container.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
         self.init(id: id, name: rawName, baseURL: validated, enabled: enabled)
-        let restricted = (try? container.decode(Bool.self, forKey: .publicNetworkOnly)) ?? false
-        origin = (try? container.decode(VodSourceOrigin.self, forKey: .origin))
-            ?? (restricted ? .importedConfig : .manual)
-        // A provenance label can never revoke the public-address restriction, including on old data.
-        publicNetworkOnly = restricted || origin != .manual
+        origin = decodedOrigin
+        publicNetworkOnly = isPublicOnly
         if container.contains(.importedEndpoint), try !container.decodeNil(forKey: .importedEndpoint) {
             let stored = try container.decode(URL.self, forKey: .importedEndpoint)
             guard let parts = URLComponents(url: stored, resolvingAgainstBaseURL: false),
-                  let exact = Self.directEndpoint(parts),
-                  let root = try? Self.normalizedBase(parts),
+                  let exact = Self.directEndpoint(parts, allowSingleLabel: !publicNetworkOnly),
+                  let root = try? Self.normalizedBase(parts, allowSingleLabel: !publicNetworkOnly),
                   Self.addressKey(root) == Self.addressKey(validated),
                   !publicNetworkOnly || VodPublicMetadataTransport().permitted(exact)
             else { throw Self.invalidAddress() }
@@ -153,17 +155,23 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
     ///   and strips that suffix back to the site base URL;
     /// - strips trailing slashes and normalizes scheme and host to lowercase.
     public static func validatedBaseURL(_ text: String) throws -> URL {
-        try normalizedBase(addressComponents(text))
+        try validatedBaseURL(text, allowSingleLabel: true)
     }
 
-    private static func addressComponents(_ text: String) throws -> URLComponents {
+    private static func validatedBaseURL(_ text: String, allowSingleLabel: Bool) throws -> URL {
+        let (parts, hasExplicitScheme) = try addressComponents(text, allowSingleLabel: allowSingleLabel)
+        return try normalizedBase(parts, allowSingleLabel: allowSingleLabel && hasExplicitScheme)
+    }
+
+    private static func addressComponents(_ text: String, allowSingleLabel: Bool = true) throws -> (URLComponents, Bool) {
         var raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty,
               !raw.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
             throw invalidAddress()
         }
 
-        if !raw.contains("://") {
+        let hasExplicitScheme = raw.contains("://")
+        if !hasExplicitScheme {
             // Reject non-http(s) URI schemes without `//` (such as `javascript:…`, `file:/…`, `mailto:…`),
             // while still allowing `host:port` and bare IPv6 literals like `::1`, `::1/`, or `[::1]:8080`.
             let hostPrefixEnd = raw.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? raw.endIndex
@@ -196,7 +204,7 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
         guard parts.port.map({ (1...65535).contains($0) }) ?? true else {
             throw invalidAddress()
         }
-        guard isValidHost(rawHost) else {
+        guard isValidHost(rawHost, allowSingleLabel: allowSingleLabel && hasExplicitScheme) else {
             throw invalidAddress()
         }
 
@@ -205,15 +213,15 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
         if (rawScheme == "https" && parts.port == 443) || (rawScheme == "http" && parts.port == 80) {
             parts.port = nil
         }
-        return parts
+        return (parts, hasExplicitScheme)
     }
 
-    private static func normalizedBase(_ components: URLComponents) throws -> URL {
+    private static func normalizedBase(_ components: URLComponents, allowSingleLabel: Bool = false) throws -> URL {
         var parts = components
         guard let u = parts.url, u.user == nil, u.password == nil, u.fragment == nil,
               !MediaPersistence.hasCredentialEvidence(u) else { throw invalidAddress() }
         if parts.query != nil {
-            guard directEndpoint(parts) != nil else { throw invalidAddress() }
+            guard directEndpoint(parts, allowSingleLabel: allowSingleLabel) != nil else { throw invalidAddress() }
             parts.query = nil
         }
         var path = parts.percentEncodedPath
@@ -229,10 +237,10 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     /// Declarative MacCMS data routes only. The caller still applies its original network policy.
-    static func directEndpoint(_ input: URLComponents) -> URL? {
+    static func directEndpoint(_ input: URLComponents, allowSingleLabel: Bool = false) -> URL? {
         guard let raw = input.url, raw.absoluteString.utf8.count <= 4096,
               let scheme = input.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              let host = input.host, isValidHost(host),
+              let host = input.host, isValidHost(host, allowSingleLabel: allowSingleLabel),
               input.port.map({ (1...65535).contains($0) }) ?? true,
               input.user == nil, input.password == nil, input.fragment == nil,
               !MediaPersistence.hasCredentialEvidence(raw) else { return nil }
@@ -276,7 +284,8 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
         var seenAddresses = Set<String>()
         var kept: [VodSource] = []
         for source in sources {
-            guard let url = try? validatedBaseURL(source.baseURL.absoluteString),
+            let isPublicOnly = source.publicNetworkOnly || source.origin != .manual
+            guard let url = try? validatedBaseURL(source.baseURL.absoluteString, allowSingleLabel: !isPublicOnly),
                   seenIDs.insert(source.id).inserted,
                   seenAddresses.insert(addressKey(url)).inserted else {
                 continue
@@ -331,7 +340,7 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
         return match
     }
 
-    private static func isValidHost(_ host: String) -> Bool {
+    private static func isValidHost(_ host: String, allowSingleLabel: Bool = false) -> Bool {
         guard !host.isEmpty, host.utf8.count <= 253 else { return false }
         if host.hasPrefix("[") && host.hasSuffix("]") {
             return ipv6Address(String(host.dropFirst().dropLast())) != nil
@@ -346,17 +355,23 @@ public struct VodSource: Codable, Equatable, Hashable, Identifiable, Sendable {
             return ipv4Address(lower) != nil
         }
         let labels = lower.split(separator: ".", omittingEmptySubsequences: false)
-        // Require at least two DNS labels so accidental search words/garbage are rejected.
-        guard labels.count >= 2, labels.allSatisfy({ label in
+        // Require at least two DNS labels unless an explicit scheme allows a single local label.
+        guard (labels.count >= 2 || (allowSingleLabel && labels.count == 1)), labels.allSatisfy({ label in
             (1...63).contains(label.count)
                 && !label.hasPrefix("-") && !label.hasSuffix("-")
                 && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
         }) else {
             return false
         }
-        // TLD cannot be purely numeric.
+        // TLD (or single local label) cannot be purely numeric.
         guard let tld = labels.last, tld.contains(where: { $0.isASCII && $0.isLetter }) else {
             return false
+        }
+        if labels.count == 1 {
+            let isHex = lower.hasPrefix("0x") && lower.count > 2
+                && lower.dropFirst(2).utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            var address = in_addr()
+            guard !isHex, inet_aton(lower, &address) != 1 else { return false }
         }
         return true
     }

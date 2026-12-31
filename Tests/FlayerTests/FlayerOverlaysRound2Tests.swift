@@ -46,9 +46,14 @@ struct FlayerOverlaysRound2Tests {
             let text = try source(file)
             #expect(!text.contains("asyncAfter"), "\(file) still focuses through a timed delay")
             #expect(!text.contains("Task.sleep"), "\(file) still focuses through a sleep")
-            #expect(text.contains(".defaultFocus($focused, true)"), "\(file) sets the default focus")
-            #expect(text.contains("focused = true"), "\(file) focuses on appear")
+            #expect(text.contains(".takesKeys($focused)"), "\(file) takes the keys when it appears")
         }
+        // Both ask through this one: the next turn of the main queue, and no time to wait for.
+        let shared = try source("DesignSystem/FlayerComponents.swift")
+        let start = try #require(shared.range(of: "func takesKeys(")?.lowerBound)
+        let body = try #require(shared[start...].range(of: "\n    }\n").map { shared[start ..< $0.lowerBound] })
+        #expect(body.contains("onAppear { DispatchQueue.main.async { focus.wrappedValue = true } }"), "takesKeys focuses on appear")
+        #expect(!body.contains("asyncAfter") && !body.contains("Task.sleep"), "takesKeys waits for a time")
     }
 
     // MARK: R17

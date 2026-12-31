@@ -50,14 +50,7 @@ extension FlayerRenderSurfaces {
             let model = WhisperModelListModel(folder: modelsFolder, listFiles: { _ in files })
             model.searchesOnAppear = false
             if let found { model.apply(WhisperModelInventory(modelFolder: modelsFolder, models: found)) }
-            let content = Form { WhisperModelsSettingsSection(model: model) }
-                .formStyle(.grouped)
-                .tint(FlayerPalette.accent)
-                .flayerTextScaleRoot()
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = CGSize(width: width, height: height)
-            built.titled = true
-            built.title = FL("Flayer 设置")
+            var built = settingsForm(env, size: CGSize(width: width, height: height)) { WhisperModelsSettingsSection(model: model) }
             built.notes.append("The Downloaded Models section of Settings › Extensions on its own, with the list injected; no folder was read.")
             built.notes.append(note)
             return built

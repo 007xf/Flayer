@@ -91,20 +91,19 @@ enum HomeBackdrop {
         return Result(image: NSImage(cgImage: graded, size: NSSize(width: drawn.width, height: drawn.height)), gain: gain)
     }
 
-    private final class CachedResult { let value: Result; init(_ value: Result) { self.value = value } }
-    nonisolated(unsafe) private static let cache = NSCache<NSImage, CachedResult>()
+    private static let notes = PictureNote<Result>()
 
     /// The graded copy of a picture when `prepareOffMain` has made it before (no work).
-    static func cachedResult(for image: NSImage) -> Result? { cache.object(forKey: image)?.value }
+    static func cachedResult(for image: NSImage) -> Result? { notes[image] }
 
-    /// `prepare` on a background thread, for the views. The result is cached per picture: the hero and the colour wash share it, and
+    /// `prepare` on a background thread, for the views. The result stays with the picture: the hero and the colour wash share it, and
     /// a picture that comes back is not blurred and graded again.
     static func prepareOffMain(_ image: NSImage) async -> Result? {
-        if let cached = cache.object(forKey: image) { return cached.value }
+        if let known = notes[image] { return known }
         struct Box: @unchecked Sendable { let image: NSImage }
         let box = Box(image: image)
         let result = await Task.detached(priority: .userInitiated) { prepare(from: box.image) }.value
-        if let result { cache.setObject(CachedResult(result), forKey: image) }
+        if let result { notes[image] = result }
         return result
     }
 

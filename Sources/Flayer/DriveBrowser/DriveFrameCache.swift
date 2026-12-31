@@ -536,6 +536,55 @@ final class DriveFrameCache: @unchecked Sendable {
         return directory.appendingPathComponent(cacheKey + ".jpg")
     }
 
+    enum StoredStillResult: Sendable {
+        case found(picture: DrivePicture, file: URL)
+        case absent
+        case unavailable
+    }
+
+    /// Non-mutating frame lookup for a title still: never samples, fetches, ages the index,
+    /// repairs a corrupt directory, or serves an online image as a consent-free frame.
+    /// Run off the main actor; a caller with history off must withhold the file URL.
+    func storedStill(for identity: DriveFileIdentity) -> (picture: DrivePicture, file: URL)? {
+        if case .found(let picture, let file) = storedStillResult(for: identity) {
+            return (picture, file)
+        }
+        return nil
+    }
+
+    /// Distinguishes an absent stored frame from a corrupt/unreadable cache file or recorded frame failure.
+    func storedStillResult(for identity: DriveFileIdentity) -> StoredStillResult {
+        guard identity.mayReuseFileFrame, let file = frameURL(for: identity.cacheKey) else { return .absent }
+        guard !Task.isCancelled else { return .unavailable }
+        let key = identity.cacheKey, source = identity.source.storageHash, version = coordinator.currentVersion
+        return coordinator.ioLock.withLock {
+            guard coordinator.retiredUpToGeneration == version.fullClearGeneration,
+                  !coordinator.wasInvalidated(sourceHash: source, since: version) else { return .unavailable }
+            let index: Index
+            if coordinator.loaded {
+                index = coordinator.index
+            } else {
+                // loadLocked() would purge an invalid index; a still subscription is read-only here.
+                guard fileSystem.fileExists(atPath: indexURL.path) else { return .absent }
+                guard let raw = try? fileSystem.readData(at: indexURL),
+                      let disk = try? JSONDecoder().decode(Index.self, from: raw) else { return .unavailable }
+                index = disk
+            }
+            if let entry = index.frames[key], entry.sourceHash == source, entry.lastShownAt > clock().addingTimeInterval(-maxAge),
+               let kind = DrivePictureKind(rawValue: entry.kind), [.driveFrame, .shareFrame, .cachedBytesFrame].contains(kind) {
+                guard let data = try? fileSystem.readData(at: file), let size = DriveFrameEncoder.dimensions(of: data),
+                      size.width <= DriveFrameEncoder.maximumWidth, !Task.isCancelled,
+                      !coordinator.wasInvalidated(sourceHash: source, since: version) else { return .unavailable }
+                return .found(picture: DrivePicture(kind: kind, imageData: data, pixelWidth: size.width, pixelHeight: size.height,
+                                                    cacheKey: "drive-frame:" + key), file: file)
+            }
+            if let failure = index.failures[key], failure.sourceHash == source, failure.expiresAt > clock() {
+                return .unavailable
+            }
+            return .absent
+        }
+    }
+
     /// Flushes any dirty in-memory index updates to `index.json`, honoring `isPersistAllowed` (F4).
     /// Safe to call at `endSession` or app exit.
     func flush(isPersistAllowed: (@Sendable () -> Bool)? = nil) {

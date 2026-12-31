@@ -166,10 +166,16 @@ public final class VodStore {
     @ObservationIgnored private var mappedFollowRoute: (url: URL, line: VodLineSelection, logical: Int)?
     @ObservationIgnored private var discoveryRead: (@MainActor (VodFollowFeature) -> Bool)?
     @ObservationIgnored private var discoveryWrite: (@MainActor (VodFollowFeature, Bool) throws -> Void)?
+    @ObservationIgnored private var discoveryTMDBAllowed: (@MainActor () -> Bool)?
+    @ObservationIgnored var chartQueue: ArtworkRequestQueue?
+    @ObservationIgnored var chartKeyLookup: MetadataKeyLookup
     /// Subscription and chart façade; constructing it does not contact a provider or create an empty database.
     public var discovery: VodDiscoveryCenter {
         if let discoveryStorage { return discoveryStorage }
-        let probe = self.probe, queue = ArtworkRequestQueue()
+        let probe = self.probe, defaultQueue = ArtworkRequestQueue()
+        let tmdbAllowed = discoveryTMDBAllowed ?? { [weak self] in
+            self?.preferencesProvider().value.allowsOnlinePosterMatching == true
+        }
         let center = VodDiscoveryCenter(
             file: library.databaseURL.appendingPathExtension("vod-follow.sqlite"),
             master: { [weak self] in self?.isEnabled == true && self?.discoveryStorage != nil },
@@ -180,11 +186,22 @@ public final class VodStore {
                     options: self.supplyOptions, onPage: { [weak self] result, attempted in
                         self?.recordSearchHealth(result, attempted: attempted)
                     }, allowed: allowed)
-            }, charts: { kind, allowed in try await VodBangumiCharts.fetch(kind, queue: queue, permitted: allowed) })
+            }, charts: { [weak self] kind, allowed in
+                let (queue, keys) = await MainActor.run { (self?.chartQueue ?? defaultQueue, self?.chartKeyLookup ?? MetadataKeyLookup()) }
+                return try await VodBangumiCharts.fetch(kind, queue: queue, keyLookup: keys, permitted: allowed)
+            },
+            allowsTMDBCharts: tmdbAllowed)
         discoveryStorage = center
         if let discoveryRead, let discoveryWrite { center.installPolicy(read: discoveryRead, write: discoveryWrite) }
         else { center.configurationChanged() }
         return center
+    }
+    func installDiscoveryTMDBPolicy(_ allowed: @escaping @MainActor () -> Bool) {
+        discoveryTMDBAllowed = allowed
+        discoveryStorage?.installTMDBChartsPolicy(allowed)
+    }
+    func clearTMDBChartsIfLoaded() {
+        discoveryStorage?.clearTMDBCharts()
     }
     public func installDiscoveryPolicy(
         read: @escaping @MainActor (VodFollowFeature) -> Bool,
@@ -209,12 +226,28 @@ public final class VodStore {
         return discoveryStorage?.isOn(feature) == true
     }
     public func subscriptionLine(for title: VodTitle, episode: Int) -> VodLineSelection? {
-        subscriptionRecommendation(for: title, episode: episode)?.line
-    }
-    func subscriptionRecommendation(for title: VodTitle, episode: Int) -> (line: VodLineSelection, isUpgrade: Bool)? {
         guard permitsPassiveDiscovery(.subscriptions),
               permitsPassiveDiscovery(.preferences) || permitsPassiveDiscovery(.upgrades) else { return nil }
-        return discovery.recommendation(for: title, episode: episode, probes: probeResultsByTitleKey[title.titleKey] ?? [:])
+        let order = decisions(for: title, episode: episode, honorManual: false).compactMap { $0.eligible ? $0.line : nil }
+        return subscriptionRecommendation(for: title, episode: episode, order: order)?.line
+    }
+    private var playbackFaultSourceIDs: Set<UUID> {
+        Set(sourceHealth.compactMap { ($0.value.playback?.count ?? 0) > 0 ? $0.key : nil })
+    }
+    func subscriptionRecommendation(
+        for title: VodTitle, episode: Int,
+        order: [VodLineSelection]? = nil,
+        playbackFaults: [UUID: Int]? = nil
+    ) -> (line: VodLineSelection, isUpgrade: Bool)? {
+        guard permitsPassiveDiscovery(.subscriptions),
+              permitsPassiveDiscovery(.preferences) || permitsPassiveDiscovery(.upgrades) else { return nil }
+        let faultIDs: Set<UUID> = if let playbackFaults {
+            Set(playbackFaults.compactMap { $0.value > 0 ? $0.key : nil })
+        } else {
+            playbackFaultSourceIDs
+        }
+        return discovery.recommendation(for: title, episode: episode, probes: probeResultsByTitleKey[title.titleKey] ?? [:],
+                                        order: order, playbackFaultSourceIDs: faultIDs)
     }
     /// Preparing a source is not playback. Bind this candidate to just one resolution/open attempt.
     func beginLinePromotion(for url: URL) -> VodLinePromotionAttempt? {
@@ -238,9 +271,11 @@ public final class VodStore {
               row.sourceID == attempt.selection.sourceID, row.vodID == attempt.selection.vodID,
               row.line == attempt.selection.lineName, row.episode == attempt.episode,
               enabledSources.contains(where: { $0.id == row.sourceID }) else { return nil }
+        let order = decisions(for: title, episode: attempt.episode, honorManual: false).compactMap { $0.eligible ? $0.line : nil }
         return discoveryStorage?.confirmedPromotion(
             for: title, episode: attempt.episode, line: attempt.selection,
-            probes: probeResultsByTitleKey[title.titleKey] ?? [:], observedHeight: observedHeight)
+            probes: probeResultsByTitleKey[title.titleKey] ?? [:], observedHeight: observedHeight,
+            order: order, playbackFaultSourceIDs: playbackFaultSourceIDs)
     }
 
     func allowsLinePromotion(_ signal: VodLinePromotion) -> Bool {
@@ -318,6 +353,8 @@ public final class VodStore {
         client: VodCMSClient = VodCMSClient(),
         catalog: VodCatalog? = nil,
         probe: VodProbe = VodProbe(),
+        chartQueue: ArtworkRequestQueue? = nil,
+        metadataKeys: MetadataKeyLookup = MetadataKeyLookup(),
         automaticSourceMaintenance: Bool = true,
         currentPlaybackURL: @escaping @MainActor () -> URL? = { nil },
         currentPlaybackPosition: @escaping @MainActor () -> Double? = { nil },
@@ -340,6 +377,8 @@ public final class VodStore {
         self.client = boundClient
         self.catalog = catalog ?? VodCatalog(client: boundClient)
         self.probe = probe
+        self.chartQueue = chartQueue
+        self.chartKeyLookup = metadataKeys
         self.automaticMaintenance = automaticSourceMaintenance
         self.currentPlaybackURLProvider = currentPlaybackURL
         self.currentPlaybackPositionProvider = currentPlaybackPosition
@@ -355,6 +394,7 @@ public final class VodStore {
             onRemovePaths: { [weak self] paths in self?.handleRemovedHistoryPaths(paths) }
         )
         scheduleSourceMaintenance()
+        installDiscoveryTMDBPolicy { preferences().value.allowsOnlinePosterMatching }
         installDiscoveryPolicy(read: { f in preferences().value.allowsVod(f.appFeature) },
                                write: { f, enabled in try preferences().setVodFeature(f.appFeature, enabled: enabled) })
     }
@@ -1504,7 +1544,8 @@ public final class VodStore {
         let manual = manualSelections[title.titleKey]
         let ranked = decisions(for: title, episode: requested, honorManual: true, byFollowLabel: logical != nil)
         guard let first = ranked.first(where: { $0.eligible })?.line else { return nil }
-        if manual == nil, let upgrade = subscriptionRecommendation(for: title, episode: requested),
+        let eligibleOrder = ranked.compactMap { $0.eligible ? $0.line : nil }
+        if manual == nil, let upgrade = subscriptionRecommendation(for: title, episode: requested, order: eligibleOrder),
            upgrade.isUpgrade, upgrade.line == first, let slot = followPosition(requested, in: title, on: first), slot != position {
             return (requested, slot, nil, true)
         }

@@ -8,7 +8,7 @@ public final class FlayerVideoPreferenceChanges {
 
 /// State and native application for classic 视频 / 帧位 / 比例 / 特效 commands.
 /// Persistent choices (3D output, filters, margins, shader stacks…) survive restarts;
-/// per-file conditions (3D from file name, resize thresholds, auto rotation, filter
+/// per-file conditions (3D from file name, resize thresholds, filter
 /// gates) are re-evaluated by `mediaDidOpen()`. Filters go into labelled slots that the
 /// coordinator composes with its own `vf`, so no feature wipes another.
 @MainActor
@@ -124,8 +124,9 @@ public final class FlayerVideoCommandService {
     private var plannedShaderFailuresTold = Set<String>()
     private var subtitlesHidden = false
     private var rotationBeforeAutomatic: Int?
-    /// The angle auto-rotation last applied; a restore is skipped once the rotation differs (set by hand).
-    private var automaticRotation: Int?
+    /// A new open or a new mode gets one decision. A manual turn also settles it, even before metadata arrives.
+    private var rotationRequest: (generation: UInt64, mode: AutoRotate, waiting: Bool)?
+    private var writingAutomaticAngle = false
 
     public init(coordinator: PlaybackCoordinator, defaults: UserDefaults = .standard, shaderCacheRoot: URL? = nil) {
         self.coordinator = coordinator
@@ -289,8 +290,6 @@ public final class FlayerVideoCommandService {
     public func mediaDidOpen() async {
         nullRenderer = false
         await applyAll()
-        // With auto-rotation off this applies a restore left pending while nothing was open.
-        try? applyAutoRotate()
         await pictureEffects.fileDidOpen()
     }
 
@@ -599,35 +598,45 @@ public final class FlayerVideoCommandService {
         c.setVideoAdjustments(adjustments)
     }
 
+    /// Called only for an actual angle change accepted by the coordinator, not brightness, zoom, etc.
+    func rotationDidChange() {
+        guard !writingAutomaticAngle, let c = coordinator else { return }
+        rotationBeforeAutomatic = nil
+        if preferences.autoRotate != .none { rotationRequest = (c.generation, preferences.autoRotate, false) }
+    }
+
+    func sourceOrientationArrived() {
+        guard let request = rotationRequest, request.waiting, request.generation == coordinator?.generation,
+              request.mode == preferences.autoRotate else { return }
+        try? applyAutoRotate()
+    }
+
     func applyAutoRotate() throws {
         guard let c = coordinator else { return }
+        let mode = preferences.autoRotate
         var adjustments = c.currentVideoAdjustments
-        if preferences.autoRotate == .none {
-            // Switched off: put the earlier angle back. With nothing open the coordinator drops
-            // geometry changes at the next open, so the restore stays pending until a file is open.
+        if mode == .none {
+            rotationRequest = nil
             guard let previous = rotationBeforeAutomatic else { return }
-            guard automaticRotation == nil || adjustments.rotationDegrees == automaticRotation else {
-                rotationBeforeAutomatic = nil; automaticRotation = nil   // rotated by hand since: keep that
+            adjustments.rotationDegrees = previous
+            // The next open can drop a geometry transaction issued with no film. Repeat the restore at commit.
+            if media != nil { rotationBeforeAutomatic = nil }
+        } else {
+            if let request = rotationRequest, request.generation == c.generation, request.mode == mode, !request.waiting { return }
+            guard let portrait = c.sourceIsPortrait else {
+                rotationRequest = (c.generation, mode, true)
                 return
             }
-            adjustments.rotationDegrees = previous
-            if media != nil { rotationBeforeAutomatic = nil; automaticRotation = nil }
-            c.setVideoAdjustments(adjustments)
-            return
-        }
-        guard let size = videoSize else { return }
-        let portrait = size.height > size.width
-        switch preferences.autoRotate {
-        case .none:
-            return
-        case .quarter:
+            rotationRequest = (c.generation, mode, false)
             if rotationBeforeAutomatic == nil { rotationBeforeAutomatic = adjustments.rotationDegrees }
-            adjustments.rotationDegrees = portrait ? 90 : 0
-        case .threeQuarter:
-            if rotationBeforeAutomatic == nil { rotationBeforeAutomatic = adjustments.rotationDegrees }
-            adjustments.rotationDegrees = portrait ? 270 : 180
+            switch mode {
+            case .none: return
+            case .quarter: adjustments.rotationDegrees = portrait ? 90 : 0
+            case .threeQuarter: adjustments.rotationDegrees = portrait ? 270 : 180
+            }
         }
-        automaticRotation = adjustments.rotationDegrees
+        writingAutomaticAngle = true
+        defer { writingAutomaticAngle = false }
         c.setVideoAdjustments(adjustments)
     }
 

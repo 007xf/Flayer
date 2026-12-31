@@ -2,7 +2,7 @@ import Foundation
 
 /// The 网盘资源 shares the user handed to the cloud-drive app in this run (memory only, never written to disk). The home screen and the
 /// 影视 detail read it to tell the user what is waiting for confirmation. It keeps the title and whether a code existed, never the link
-/// or the code.
+/// or the code. This manual path saves nothing; a save through QuarkFS is `VodPanSouSaveCenter`.
 @MainActor @Observable final class PanSouHandoffLog {
     struct Entry: Identifiable, Equatable {
         /// The id of the `HandoffRequest`.

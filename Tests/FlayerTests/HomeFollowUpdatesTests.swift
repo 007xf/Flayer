@@ -263,13 +263,11 @@ struct HomeFollowUpdatesTests {
         return store
     }
 
-    private func host<V: View>(_ view: V) {
-        let hosting = NSHostingView(rootView: view.frame(width: 900, height: 400).flayerTextScaleRoot().flayerHostedRoot())
-        hosting.frame = NSRect(x: 0, y: 0, width: 900, height: 400)
+    private func host<V: View>(_ view: V, width: CGFloat = 900) {
+        let hosting = NSHostingView(rootView: view.frame(width: width, height: 400).flayerTextScaleRoot().flayerHostedRoot())
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: 400)
         hosting.layoutSubtreeIfNeeded()
     }
-
-    private let frame = HomeLayout.frame(windowWidth: 1180)
 
     enum Off: CaseIterable { case follow, master }
 
@@ -282,7 +280,7 @@ struct HomeFollowUpdatesTests {
         #expect(prefs.value.allowsVod(.seriesSubscriptions) == false)
         let s = session(folder, preferences: prefs)
         defer { withExtendedLifetime(prefs) {} }
-        host(HomeFollowUpdatesLive(session: s, layout: frame))
+        host(HomeFollowUpdatesLive(session: s))
         #expect(!s.hasVodLoaded, "switch \(off): the block never builds the 影视 store")  // l10n-ignore
         // The control: with both switches on the very same block does build the store, so the switch is what kept it away.
         let onFolder = try ArtworkTestSupport.scratchFolder("home-follow-gate-on")
@@ -291,7 +289,7 @@ struct HomeFollowUpdatesTests {
         #expect(on.value.allowsVod(.seriesSubscriptions))
         let live = session(onFolder, preferences: on)
         defer { withExtendedLifetime(on) {} }
-        host(HomeFollowUpdatesLive(session: live, layout: frame))
+        host(HomeFollowUpdatesLive(session: live))
         #expect(live.hasVodLoaded, "with the switches on the block reads the follow centre")
     }
 
@@ -303,8 +301,8 @@ struct HomeFollowUpdatesTests {
         defer { withExtendedLifetime(prefs) {} }
         s.snapshotFollowUpdates = FlayerRenderSurfaces.shellHomeFollowRows(count: 5)
         #expect(s.snapshotFollowUpdates?.rows.count == 3 && s.snapshotFollowUpdates?.totalRows == 5)
-        for width in [1180.0, 520.0] {
-            host(HomeFollowUpdatesLive(session: s, layout: HomeLayout.frame(windowWidth: width)))
+        for width: CGFloat in [1180, 520] {
+            host(HomeFollowUpdatesLive(session: s), width: width)
         }
         s.bindFollowNotificationOpened()
         #expect(!s.hasVodLoaded && !s.hasCinemaLoaded && s.offlineIfLoaded == nil, "a fixture builds no back-end object")
@@ -313,18 +311,27 @@ struct HomeFollowUpdatesTests {
     }
 
     @Test(arguments: [false, true])
-    func aVisibleScrollViewActuallyReachesItsTop(flipped: Bool) {
+    func aVisibleScrollViewActuallyReachesTheBlock(flipped: Bool) {
         final class Flipped: NSView { override var isFlipped: Bool { true } }
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 200))
         let bounds = NSRect(x: 0, y: 0, width: 500, height: 1000)
         let document = flipped ? Flipped(frame: bounds) : NSView(frame: bounds)
         scroll.documentView = document
         let clip = scroll.contentView
-        clip.scroll(to: NSPoint(x: 0, y: 440))
-        let top = flipped ? document.bounds.minY : document.bounds.maxY - clip.bounds.height
-        #expect(clip.bounds.minY != top)
-        HomeFollowScrollTarget.scrollToTop(clip)
-        #expect(clip.bounds.minY == top)
+        // The block: 100 high, its top 600 below the top of the page.
+        let block = NSView(frame: NSRect(x: 0, y: flipped ? 600 : 300, width: 500, height: 100))
+        document.addSubview(block)
+        let first = NSView(frame: NSRect(x: 0, y: flipped ? 20 : 880, width: 500, height: 100))
+        document.addSubview(first)
+        for start in [CGFloat(0), 440, 800] {
+            clip.scroll(to: NSPoint(x: 0, y: start))
+            HomeFollowScrollTarget.scroll(clip, to: block)
+            let above = flipped ? block.frame.minY - clip.bounds.minY : clip.bounds.maxY - block.frame.maxY
+            #expect(above == RoomMetrics.pageTop, "from \(start): the title stands under the top row")
+        }
+        // A block at the head of the page asks for no more than its top.
+        HomeFollowScrollTarget.scroll(clip, to: first)
+        #expect(clip.bounds.minY == (flipped ? 0 : 800))
     }
 
     // MARK: The click on a system notification (app-shell 5.12)
@@ -438,8 +445,7 @@ struct HomeFollowUpdatesTests {
         let opened = try #require(notifier.onNotificationOpened)
         let pending = try center.pendingEvents()
         let event = try #require(pending.first { $0.subscriptionID == followed.id })
-        let layout = HomeLayout.frame(windowWidth: 1180)
-        host(HomeFollowUpdatesLive(session: s, layout: layout))
+        host(HomeFollowUpdatesLive(session: s))
         s.ui.navigation.select(.drives)
         s.ui.homeScrollOffsets[.home] = 480
         let before = s.homeFollowScrollRequest.serial
@@ -473,7 +479,7 @@ struct HomeFollowUpdatesTests {
         func follow() -> VodFollowListData {
             VodFollowListLive.snapshot(discovery: discovery, availability: access, noSources: true)
         }
-        host(HomeFollowUpdatesLive(session: s, layout: frame))
+        host(HomeFollowUpdatesLive(session: s))
         host(VodFollowListLive(session: s))
         let h = try #require(try home().rows.first { $0.id == followed.id })
         let f = try #require(follow().rows.first { $0.id == followed.id })

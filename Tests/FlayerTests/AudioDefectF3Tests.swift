@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Flayer
 
-/// Defects of the audio review (lab/impl/audio-01 section 6), each shown on the real libmpv (silent: `ao=pcm`
+/// Regression tests for audio filter defects, each shown on the real libmpv (silent: `ao=pcm`
 /// into a scratch file or `ao=null`) before it was fixed.
 @Suite("Audio defect F3: stored settings reach a new core", .serialized)
 struct AudioDefectF3Tests {

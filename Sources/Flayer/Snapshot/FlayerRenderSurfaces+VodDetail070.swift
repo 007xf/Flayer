@@ -45,15 +45,44 @@ enum VodDetailSample: String, CaseIterable, Sendable {
     case pansouFailed = "vod-detail-pansou-failed"
     case followNarrow520 = "vod-detail-follow-narrow-520"
     case pansouNarrow520 = "vod-detail-pansou-narrow-520"
+    case pansouSaveIdle = "vod-detail-pansou-save-idle"
+    case pansouSaveChecking = "vod-detail-pansou-save-checking"
+    case pansouSaveDisabled = "vod-detail-pansou-save-disabled"
+    case pansouSaveUnavailable = "vod-detail-pansou-save-unavailable"
+    case pansouSaveRefused = "vod-detail-pansou-save-refused"
+    case pansouSaveSaving = "vod-detail-pansou-save-saving"
+    case pansouSaveSaved = "vod-detail-pansou-save-saved"
+    case pansouSaveSavedList = "vod-detail-pansou-save-saved-list"
+    case pansouSaveSavedPartial = "vod-detail-pansou-save-saved-partial"
+    case pansouSaveNoFiles = "vod-detail-pansou-save-no-files"
+    case pansouSaveUnknown = "vod-detail-pansou-save-unknown"
+    case pansouSavePlayBlocked = "vod-detail-pansou-save-play-blocked"
+    case pansouSaveNarrow520 = "vod-detail-pansou-save-narrow-520"
+    case pansouSaveConfirm = "vod-pansou-save-confirm"
+    case pansouSaveConfirmNotes = "vod-pansou-save-confirm-notes"
+    case pansouSaveFolder = "vod-pansou-save-folder"
+    case pansouSaveFolderLoading = "vod-pansou-save-folder-loading"
+    case pansouSaveFolderEmpty = "vod-pansou-save-folder-empty"
+    case pansouSaveFolderError = "vod-pansou-save-folder-error"
+    case pansouSaveFolderNew = "vod-pansou-save-folder-new"
+    case pansouSavePasscode = "vod-pansou-save-passcode"
+    case pansouSavePasscodeWrong = "vod-pansou-save-passcode-wrong"
+    case pansouSaveOpening = "vod-detail-pansou-save-opening"
+    case filmHalfWatched = "vod-detail-film-half-watched"
+    case episodes240 = "vod-detail-episodes-240"
+    case episodes1200 = "vod-detail-episodes-1200"
+    case episodesNamed = "vod-detail-episodes-named"
+    case linesFailed = "vod-detail-lines-failed"
 
     @MainActor var size: CGSize {
         switch self {
-        case .followNarrow520, .pansouNarrow520: return CGSize(width: 520, height: 1500)
+        case .followNarrow520, .pansouNarrow520, .pansouSaveNarrow520: return CGSize(width: 520, height: 1500)
         case .followPreferences: return CGSize(width: 340, height: 380)
         case .followPreferencesText: return CGSize(width: 340, height: 300)
         case .followPreferencesUpgradeOnly: return CGSize(width: 340, height: 200)
         case .followPreferencesError: return CGSize(width: 340, height: 460)
         case .followUnfollowDialog: return CGSize(width: FlayerMetrics.dialogWidth, height: 220)
+        case .pansouSaveConfirm, .pansouSaveConfirmNotes, .pansouSaveFolder, .pansouSaveFolderLoading, .pansouSaveFolderEmpty, .pansouSaveFolderError, .pansouSaveFolderNew, .pansouSavePasscode, .pansouSavePasscodeWrong: return CGSize(width: FlayerMetrics.dialogWidth, height: 620)
         default: return CGSize(width: 1180, height: 1200)
         }
     }
@@ -61,6 +90,8 @@ enum VodDetailSample: String, CaseIterable, Sendable {
     enum Presentation {
         case detail(VodDetailFixture)
         case panel(AnyView)
+        /// A dialog of the given width.
+        case window(CGFloat, AnyView)
     }
 
     @MainActor func presentation() -> Presentation {
@@ -71,6 +102,9 @@ enum VodDetailSample: String, CaseIterable, Sendable {
         case .followUnfollowDialog:
             let dialog = VodUnfollowDialogContent(name: "时轨之门", onCancel: {}, onConfirm: {})  // l10n-ignore
             return .panel(AnyView(dialog))
+        case .pansouSaveConfirm, .pansouSaveConfirmNotes, .pansouSaveFolder, .pansouSaveFolderLoading, .pansouSaveFolderEmpty, .pansouSaveFolderError, .pansouSaveFolderNew, .pansouSavePasscode, .pansouSavePasscodeWrong:
+            let window = VodPanSouSaveSamples.window(self)
+            return .window(window.width, window.view)
         default: return .detail(VodDetailExamples.detail(self))
         }
     }
@@ -92,11 +126,12 @@ enum VodDetailSample: String, CaseIterable, Sendable {
 
 extension FlayerRenderSurfaces {
     static let vodDetail070: [FlayerRenderSurface] = VodDetailSample.allCases.map { sample in
-        FlayerRenderSurface(name: sample.rawValue, group: "vod", size: sample.size) { env in
+        FlayerRenderSurface(name: sample.rawValue, group: "vod", size: sample.size, usesWindowSize: sample.size.width == 1180) { env in
             var built: FlayerRenderBuilt
             switch sample.presentation() {
-            case .detail(let fixture):
-                built = homeStage(env, .many) { session in
+            case .detail(var fixture):
+                fixture.ownRow = true
+                built = homeStage(env, .many) { [fixture] session in
                     FlayerPreferencesStore.shared.value.vodEnabled = true
                     session.snapshotVodDetail = fixture
                     session.ui.navigation.select(.vod)
@@ -113,6 +148,8 @@ extension FlayerRenderSurfaces {
                     built.titled = false
                     built.notes.append("Popover content drawn on its own, without the system arrow.")
                 }
+            case .window(let width, let view):
+                built = dialog(env, width: width) { view }
             }
             built.notes += sample.notes
             return built
@@ -202,9 +239,64 @@ extension FlayerRenderSurfaces {
                      failure: sample == .followPreferencesError ? VodFollowPreferencesRules.failureText(.storage) : nil)
     }
 
+    /// A film, a very long series, one whose episodes have names, and a title no line of which opens.
+    private static func special(_ sample: VodDetailSample) -> VodDetailFixture? {
+        var fixture: VodDetailFixture
+        switch sample {
+        case .filmHalfWatched:
+            let name = "星环战记", line = vodLine(0, episodes: 1), other = vodLine(1, episodes: 1)  // l10n-ignore
+            let offer = vodOffer(vodA, name, year: 2021, lines: [line, other], overview: vodOverview)
+            var data = VodDetailData(title: .init(id: "m-film", titleKey: "film", title: name, year: 2021, offers: [offer]))
+            data.title.overview = vodOverview
+            for (line, height, speed) in [(line, 2160, 9_400_000.0), (other, 1080, 1_900_000.0)] {
+                let probe = vodProbe(offer, line, height: height, speed: speed, ratio: line.index == 0 ? 3 : 0.7)
+                data.probes[probe.0] = probe.1
+            }
+            data.chosen = vodSelection(offer, line)
+            data.watch.progressByEpisode = [0: 0.34]
+            data.watch.resumeEpisode = 0
+            data.watch.resumePosition = 2_760
+            fixture = VodDetailFixture(data: data, poster: vodPoster(5))
+        case .episodes240, .episodes1200, .episodesNamed:
+            let name = "雾港的回声", count = sample == .episodes240 ? 240 : sample == .episodes1200 ? 1_200 : 14  // l10n-ignore
+            var line = vodLine(0, episodes: count)
+            if sample == .episodesNamed {
+                let names = ["先导预告", "幕后特辑：雾中的钟楼", "2024-03-02", "番外 上", "番外 下"]  // l10n-ignore
+                line = VodPlayLine(index: 0, name: "", episodes: line.episodes.map { episode in
+                    let label = episode.number > 9 ? names[episode.number - 10] : episode.label
+                    return VodEpisode(number: episode.number, label: label, streamURL: episode.streamURL)
+                })
+            }
+            let offer = vodOffer(vodA, name, year: 2023, lines: [line], overview: vodOverview)
+            var data = VodDetailData(title: .init(id: "m-long", titleKey: "long", title: name, year: 2023, offers: [offer]))
+            data.title.overview = vodOverview
+            let probe = vodProbe(offer, line)
+            data.probes[probe.0] = probe.1
+            data.chosen = vodSelection(offer, line)
+            let last = sample == .episodes240 ? 126 : sample == .episodes1200 ? 1_126 : 4
+            data.watch.watchedEpisodes = Set(1...last)
+            data.watch.progressByEpisode = [last + 1: 0.4]
+            data.watch.resumeEpisode = last + 1
+            data.watch.resumePosition = 560
+            fixture = VodDetailFixture(data: data, poster: vodPoster(7))
+        case .linesFailed:
+            fixture = vodSeries()
+            for (index, selection) in VodDetailRules.allSelections(fixture.data.title).enumerated() {
+                let reasons: [VodProbeFailure] = [.timeout, .unreachable, .notVideo]
+                fixture.data.probes[selection] = VodLineProbeResult(selection: selection, playable: false, episodeCount: 24, failure: reasons[index % reasons.count])
+            }
+            fixture.data.isProbing = false
+            fixture.data.chosen = nil
+            fixture.data.otherEnabledSourceCount = 3
+        default: return nil
+        }
+        return fixture
+    }
+
     static func detail(_ sample: VodDetailSample) -> VodDetailFixture {
         var fixture = vodSeries()
         if sample == .allOff { return fixture }
+        if let special = special(sample) { return special }
         fixture.data.isProbing = false
         if sample == .upcoming || sample == .waitingPremiere {
             let name = "晴空物语"  // l10n-ignore
@@ -219,7 +311,11 @@ extension FlayerRenderSurfaces {
         if sample.rawValue.hasPrefix("vod-detail-pansou-") {
             fixture.data.showsPanSouTab = true
             fixture.tab = .panSou
-            fixture.panSou = cloud(sample, query: fixture.data.title.title)
+            var panSou = cloud(sample, query: fixture.data.title.title)
+            if sample.rawValue.hasPrefix("vod-detail-pansou-save-") {
+                VodPanSouSaveSamples.tab(sample, into: &panSou, query: fixture.data.title.title)
+            }
+            fixture.panSou = panSou
             return fixture
         }
         if sample.rawValue.hasPrefix("vod-detail-follow") {

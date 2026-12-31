@@ -130,6 +130,23 @@ extension CloudError {
     private static let signInDetail = "cloud-sign-in-required"
     static let signInActionID = "cloud-sign-in"
 
+    /// Typed failure for library scans, preserving HTTP status without going through localized text.
+    var scanError: RemoteDriveScanError {
+        let reason: RemoteDriveScanReason
+        switch category {
+        case .network: reason = .unreachable
+        case .timeout: reason = .timedOut
+        case .tooLarge: reason = .tooLarge
+        case .redirectRefused, .invalidResponse: reason = .unreadable
+        case .unauthorized, .needsSignIn: reason = .signInNeeded
+        case .forbidden: reason = .forbidden
+        case .notFound: reason = .vanished
+        case .rateLimited, .server: reason = .serverBusy
+        case .rejected, .keychain, .notConfigured: reason = .other
+        }
+        return RemoteDriveScanError(reason: reason, httpStatus: status)
+    }
+
     /// The drive browser and coordinator share this localized error, including the browser's repair action.
     var driveError: FlayerError {
         let mapped: FlayerError.Category

@@ -166,6 +166,71 @@ enum CatalogArtwork {
         return .init(video:file, root:root, initial:parsed, sidecars:session)
     }
 
+    enum BackdropResult: Sendable {
+        case found(file: URL, artwork: NormalizedArtwork, stamp: String)
+        case absent
+        case unavailable
+    }
+
+    /// Preserve existing callers; a new service must distinguish an unreachable source from no image.
+    static func backdrop(for video: URL, parsed: ParsedMediaTitle) async -> (file: URL, artwork: NormalizedArtwork)? {
+        if case .found(let file, let artwork, _) = await backdropResult(for: video, parsed: parsed) {
+            return (file, artwork)
+        }
+        return nil
+    }
+
+    /// Reopens the confined file and rechecks ownership for every subscription. A dead share cannot
+    /// hold a cooperative Swift thread or take another volume's two read slots.
+    static func backdropResult(for video: URL, parsed: ParsedMediaTitle, pool: StillLocalIOPool = .shared,
+                               read: @escaping @Sendable (URL, ParsedMediaTitle) -> BackdropResult = readBackdrop) async -> BackdropResult {
+        await backdropProbe(for: video, parsed: parsed, pool: pool, read: read).result
+    }
+
+    /// Distinguishes an unresponsive volume (pool timeout/saturation) from a local per-file issue on a healthy volume.
+    static func backdropProbe(for video: URL, parsed: ParsedMediaTitle, pool: StillLocalIOPool = .shared,
+                              read: @escaping @Sendable (URL, ParsedMediaTitle) -> BackdropResult = readBackdrop) async -> (result: BackdropResult, volumeUnresponsive: Bool) {
+        guard video.isFileURL else { return (.absent, false) }
+        guard !Task.isCancelled else { return (.unavailable, false) }
+        guard let value = await pool.read(at: video, { read(video, parsed) }) else {
+            return (.unavailable, !Task.isCancelled)
+        }
+        guard !Task.isCancelled else { return (.unavailable, false) }
+        return (value, false)
+    }
+
+    @Sendable static func readBackdrop(_ video: URL, _ parsed: ParsedMediaTitle) -> BackdropResult {
+        guard var scope = automaticScope(video, parsed: parsed) else { return .unavailable }
+        // A missing candidate is affirmative only in a directory we could inspect. Capture both
+        // the video's directory and the series parent, since generic art can depend on both.
+        let parent = video.deletingLastPathComponent()
+        let directories = scope.root.path == parent.path ? [parent] : [parent, scope.root]
+        let before = directories.compactMap { scope.sidecars.directoryStamp($0) }
+        guard before.count == directories.count else { return .unavailable }
+        var unavailable = false
+        let found: BackdropResult? = LocalArtworkProbe.lookup(for: video, parsed: parsed, role: .backdrop) { url in
+            switch scope.sidecars.presence(url) {
+            case .missing: return nil
+            case .unusable: unavailable = true; return nil
+            case .regular: break
+            }
+            switch scope.backdropDecision(url) {
+            case .found: break
+            case .ambiguousDirectory, .notFound: return nil
+            case .unverifiedDirectory, .invalidOrUnreadable: unavailable = true; return nil
+            }
+            guard let stamp = scope.sidecars.stamp(url),
+                  let data = scope.sidecars.read(url, limit: ArtworkImageNormalizer.maximumInputBytes),
+                  scope.sidecars.stamp(url) == stamp else { unavailable = true; return nil }
+            guard let artwork = try? ArtworkImageNormalizer.normalize(data, boxWidth: 2400, boxHeight: 2400),
+                  artwork.width >= 960, artwork.width * 10 >= artwork.height * 13 else { return nil }
+            guard scope.sidecars.stamp(url) == stamp else { unavailable = true; return nil }
+            return .found(file: url, artwork: artwork, stamp: stamp)
+        }
+        guard directories.compactMap({ scope.sidecars.directoryStamp($0) }) == before else { return .unavailable }
+        return found ?? (unavailable ? .unavailable : .absent)
+    }
+
     static func automaticNFO(_ parsed: ParsedMediaTitle, video: URL) -> ParsedMediaTitle {
         guard var scope = automaticScope(video, parsed:parsed) else { return parsed }
         return NFOReader.apply(to: parsed, videoURL: video, loadNFO: { candidate in

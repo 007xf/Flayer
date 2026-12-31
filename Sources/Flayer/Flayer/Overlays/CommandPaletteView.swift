@@ -12,6 +12,8 @@ final class CommandPaletteIndex {
         /// text the haystack already holds.
         var localized = ""
         var localizedTitle = ""
+        /// Entries with the same title and action that the list leaves out; a key may be bound to one of them.
+        var mergedIDs: [FlayerCommandID] = []
         var id: FlayerCommandID { entry.id }
     }
 
@@ -25,25 +27,31 @@ final class CommandPaletteIndex {
 
     static var cache: [Item]?
     static var cacheKey: CacheKey?
+    private static weak var cachedBindings: FlayerKeyBindings?
     /// How many times the index was built (tests check that a change is not served from the cache).
     private(set) static var buildCount = 0
 
     /// The searchable items: every listed command (implemented or partial, see `FlayerCommandListing`) that has
     /// a title. Commands that are planned or do not apply to macOS are not part of the index at all.
-    static func items(for entries: [FlayerCommandEntry], actionKey: (FlayerCommandEntry) -> String? = { _ in nil }) -> [Item] {
+    static func items(for entries: [FlayerCommandEntry], bindings: FlayerKeyBindings = .shared,
+                      actionKey: (FlayerCommandEntry) -> String? = { _ in nil }) -> [Item] {
+        var merged: [FlayerCommandID: [FlayerCommandID]] = [:]
         let listed = collapsingSameAction(FlayerCommandListing.listed(entries).filter { !FlayerCommandText.title($0.titleZH).trimmingCharacters(in: .whitespaces).isEmpty },
-                                          actionKey: actionKey)
-        let key = CacheKey(count: listed.count, language: FlayerL10n.current, bindingsRevision: FlayerKeyBindings.shared.revision)
-        if let cache, cacheKey == key { return cache }
+                                          actionKey: actionKey) { kept, dropped in merged[kept, default: []].append(dropped) }
+        let key = CacheKey(count: listed.count, language: FlayerL10n.current, bindingsRevision: bindings.revision)
+        if let cache, cacheKey == key, cachedBindings === bindings { return cache }
         let showsOtherLanguage = ![.zhHans, .en].contains(FlayerL10n.current)
         let built = listed.map { entry -> Item in
             let zh = (entry.path + [entry.titleZH]).joined(separator: " ")
             let pinyin = latin(zh)
             let syllables = pinyin.split(separator: " ")
             let initials = syllables.compactMap(\.first).map(String.init).joined()
-            let haystack = [zh, entry.titleEN, pinyin.replacingOccurrences(of: " ", with: ""), entry.defaultShortcut ?? ""]
+            let aliasIDs = merged[entry.id] ?? []
+            let shortcuts = PaletteRow.shortcuts(of: [entry.id] + aliasIDs, bindings: bindings)
+            let haystack = ([zh, entry.titleEN, pinyin.replacingOccurrences(of: " ", with: "")] + shortcuts)
                 .joined(separator: " ").lowercased()
             var item = Item(entry: entry, haystack: haystack, initials: initials.lowercased())
+            item.mergedIDs = aliasIDs
             if showsOtherLanguage {
                 item.localizedTitle = FlayerL10n.searchKey(FlayerCommandText.title(entry))
                 item.localized = FlayerL10n.searchKey((FlayerCommandText.path(entry) + [FlayerCommandText.title(entry)]).joined(separator: " "))
@@ -52,17 +60,22 @@ final class CommandPaletteIndex {
         }
         cache = built
         cacheKey = key
+        cachedBindings = bindings
         buildCount += 1
         return built
     }
 
     /// The catalogue repeats a menu entry where the classic player's menus did (打开文件… sits in the popup menu and in its
     /// 打开 submenu, both running the same action). The palette lists such an entry once, the first in catalogue order.
-    static func collapsingSameAction(_ entries: [FlayerCommandEntry], actionKey: (FlayerCommandEntry) -> String?) -> [FlayerCommandEntry] {
-        var seen = Set<String>()
+    static func collapsingSameAction(_ entries: [FlayerCommandEntry], actionKey: (FlayerCommandEntry) -> String?,
+                                     merged: (_ kept: FlayerCommandID, _ dropped: FlayerCommandID) -> Void = { _, _ in }) -> [FlayerCommandEntry] {
+        var seen: [String: FlayerCommandID] = [:]
         return entries.filter { entry in
             guard let key = actionKey(entry) else { return true }
-            return seen.insert(entry.titleZH + "\u{1F}" + key).inserted
+            let same = entry.titleZH + "\u{1F}" + key
+            if let kept = seen[same] { merged(kept, entry.id); return false }
+            seen[same] = entry.id
+            return true
         }
     }
 
@@ -117,39 +130,41 @@ private final class PaletteState: ObservableObject {
 
 struct CommandPaletteView: View {
     let session: FlayerSession
+    var bindings: FlayerKeyBindings = .shared
     @StateObject private var state = PaletteState()
     @FocusState private var focused: Bool
     @AppStorage("flayer.palette.recent") private var recentRaw = ""
 
+    private var recentIDs: [String] { recentRaw.split(separator: "|").map(String.init) }
+
     var body: some View {
-        let items = CommandPaletteIndex.items(for: session.commandEntries, actionKey: session.commandActionKey)
-        let results = CommandPaletteIndex.search(state.query, in: items, recent: recentRaw.split(separator: "|").map(String.init))
-        VStack(spacing: 0) {
-            searchRow(results: results, total: items.count)
-            Divider().overlay(FlayerPalette.hairline)
-            resultList(results)
+        let items = CommandPaletteIndex.items(for: session.commandEntries, bindings: bindings, actionKey: session.commandActionKey)
+        let results = CommandPaletteIndex.search(state.query, in: items, recent: recentIDs)
+        RoomListScreen(close: close) { frame in
+            VStack(alignment: .leading, spacing: 0) {
+                searchRow(frame: frame, results: results, total: items.count)
+                PaletteList(session: session, all: items, results: results, query: state.query, recent: recentIDs, selection: state.selection,
+                            bindings: bindings) { index in
+                    state.selection = index
+                    run(results)
+                }
+                .roomRise()
+            }
+            .environment(\.roomFrame, frame)
         }
-        .frame(minWidth: FlayerMetrics.paletteMinWidth, idealWidth: FlayerMetrics.paletteWidth, maxWidth: FlayerMetrics.paletteWidth)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.popover)
-        .padding(.horizontal, FlayerSpace.lg)
-        // The search field takes focus with the first frame: no timed delay, which races a slow first layout.
-        .defaultFocus($focused, true)
-        .onAppear { focused = true }
+        .takesKeys($focused)
     }
+
+    private func close() { session.ui.overlay = .none }
 
     /// The count beside the search field: the number of results while a query is typed, the total of commands when it is empty.
     static func shownCount(query: String, resultCount: Int, total: Int) -> Int {
         query.trimmingCharacters(in: .whitespaces).isEmpty ? total : resultCount
     }
 
-    private func searchRow(results: [CommandPaletteIndex.Item], total: Int) -> some View {
-        HStack(spacing: FlayerSpace.control) {
-            Image(systemName: "magnifyingglass").flayerFont(size: FlayerMetrics.overlaySearchGlyph, weight: .medium).foregroundStyle(FlayerPalette.textTertiary)
+    private func searchRow(frame: RoomLayout.Frame, results: [CommandPaletteIndex.Item], total: Int) -> some View {
+        RoomSearchBox(frame: frame, symbol: "command", isEmpty: state.query.isEmpty, clear: { state.query = ""; focused = true }, close: close) {
             TextField(FL("搜索全部功能"), text: $state.query)
-                .textFieldStyle(.plain)
-                .flayerFont(size: FlayerMetrics.overlaySearchText, weight: .regular)
-                .foregroundStyle(FlayerPalette.textPrimary)
                 .focused($focused)
                 .onSubmit {
                     guard !FlayerInputOwnership.composingForCurrentEvent else { return }
@@ -175,52 +190,17 @@ struct CommandPaletteView: View {
                     return .handled
                 }
                 .onChange(of: state.query) { state.selection = 0; state.navigated = false }
+        } extras: {
             let shown = Self.shownCount(query: state.query, resultCount: results.count, total: total)
-            Text(FL("\(shown) 项")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
+            Text(FL("\(shown) 项"))
         }
-        .padding(.horizontal, FlayerSpace.lg)
-        .frame(minHeight: FlayerMetrics.paletteSearchHeight)
-    }
-
-    private func resultList(_ results: [CommandPaletteIndex.Item]) -> some View {
-        ScrollViewReader { proxy in
-            FlayerScrollView {
-                // Search is bounded to sixty rows. Keep their identity tied
-                // to the command, never the changing rank in the results.
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
-                        PaletteRow(item: item.entry, state: paletteState(item.id),
-                                   isSelected: index == state.selection) {
-                            state.selection = index
-                            run(results)
-                        }
-                        .id(item.id)
-                    }
-                    if results.isEmpty {
-                        FlayerEmptyState(symbol: "magnifyingglass", title: FL("没有找到“\(state.query)”"), minHeight: FlayerMetrics.paletteEmptyHeight)
-                    }
-                }
-                .padding(FlayerSpace.gap)
-            }
-            .frame(maxHeight: FlayerMetrics.paletteListMaxHeight)
-            .onChange(of: state.selection) {
-                guard results.indices.contains(state.selection) else { return }
-                proxy.scrollTo(results[state.selection].id, anchor: .center)
-            }
-        }
-    }
-
-    private func paletteState(_ id: FlayerCommandID) -> FlayerCommandState {
-        var state = session.controller.state(of: id)
-        if let checked = session.frontendChecked(id) { state.isChecked = checked }
-        return state
     }
 
     private func run(_ results: [CommandPaletteIndex.Item], keepOpen: Bool = false) {
         guard results.indices.contains(state.selection) else { return }
         let item = results[state.selection]
         guard session.controller.state(of: item.id).isEnabled else { NSSound.beep(); return }
-        var recent = recentRaw.split(separator: "|").map(String.init).filter { $0 != item.id.rawValue }
+        var recent = recentIDs.filter { $0 != item.id.rawValue }
         recent.insert(item.id.rawValue, at: 0)
         recentRaw = recent.prefix(12).joined(separator: "|")
         if !keepOpen { session.ui.overlay = .none }
@@ -228,59 +208,155 @@ struct CommandPaletteView: View {
     }
 }
 
-/// One command on a single line, 34 high: its symbol, its title and a check mark when the command is on, and at the trailing end its
-/// path and alias in the caption style (one line, cut at the end). Commands that cannot run right now (no media, for instance) stay
-/// listed and are dimmed, with the reason in that detail.
+/// The commands as lines, for the palette and for the search with `>` in front. Without a query they stand in groups: the ones used last,
+/// then the menus they belong to. The results of a query are ranked, so they are one list.
+struct PaletteList: View {
+    let session: FlayerSession
+    /// Every command: the shortcut column is as wide for all of them, so that it does not move while a query is typed.
+    let all: [CommandPaletteIndex.Item]
+    let results: [CommandPaletteIndex.Item]
+    let query: String
+    let recent: [String]
+    let selection: Int
+    let bindings: FlayerKeyBindings
+    let run: (Int) -> Void
+    @Environment(\.flayerTextScale) private var textScale
+
+    struct Group: Equatable {
+        var title: String?
+        /// The places of its rows in the results.
+        var rows: Range<Int>
+    }
+
+    static func groups(_ results: [CommandPaletteIndex.Item], query: String, recent: [String]) -> [Group] {
+        guard query.trimmingCharacters(in: .whitespaces).isEmpty else { return [Group(title: nil, rows: results.indices)] }
+        let used = results.prefix { recent.contains($0.id.rawValue) }.count
+        var groups = used > 0 ? [Group(title: FL("最近使用"), rows: 0..<used)] : []
+        for index in used..<results.count {
+            let title = FlayerCommandText.path(results[index].entry).first
+            // A command without a menu belongs to the group it stands beside, and never opens one without a heading.
+            if groups.count > (used > 0 ? 1 : 0), title == nil || groups[groups.count - 1].title == nil || groups[groups.count - 1].title == title {
+                groups[groups.count - 1].title = groups[groups.count - 1].title ?? title
+                groups[groups.count - 1].rows = groups[groups.count - 1].rows.lowerBound..<index + 1
+            } else {
+                groups.append(Group(title: title, rows: index..<index + 1))
+            }
+        }
+        return groups
+    }
+
+    var body: some View {
+        let shortcutWidth = PaletteRow.shortcutColumnWidth(for: all, bindings: bindings, textScale: textScale)
+        let groups = Self.groups(results, query: query, recent: recent)
+        RoomFinderList(selection: results.indices.contains(selection) ? results[selection].id : nil) {
+            ForEach(groups, id: \.rows.lowerBound) { group in
+                if let title = group.title { RoomFinderHead(title: title, isFirst: group.rows.lowerBound == 0) }
+                // Their identity is the command, never the changing rank in the results.
+                ForEach(results[group.rows], id: \.id) { item in
+                    PaletteRow(item: item.entry, mergedIDs: item.mergedIDs, state: state(item.id), shortcutWidth: shortcutWidth, bindings: bindings) {
+                        if let index = results.firstIndex(where: { $0.id == item.id }) { run(index) }
+                    }
+                    .id(item.id)
+                    .roomBeamRow(item.id)
+                }
+            }
+            if results.isEmpty { RoomFinderNote(title: FL("没有找到“\(query)”")) }
+        }
+        .padding(.top, RoomMetrics.finderListGap)
+        .flayerLayoutProbe("palette.viewport")
+    }
+
+    private func state(_ id: FlayerCommandID) -> FlayerCommandState {
+        var state = session.controller.state(of: id)
+        if let checked = session.frontendChecked(id) { state.isChecked = checked }
+        return state
+    }
+}
+
+/// One command on a single line, 44 high: its title, a check mark when the command is on, its path, and at the trailing end the key bound to
+/// it in a fixed column. The path gives way first. The English name is searched and shown in the tooltip only. Commands that cannot run
+/// right now (no media, for instance) stay listed and are dimmed, with the reason beside the path.
 struct PaletteRow: View {
     let item: FlayerCommandEntry
+    var mergedIDs: [FlayerCommandID] = []
     let state: FlayerCommandState
-    let isSelected: Bool
+    var shortcutWidth: CGFloat = FlayerMetrics.paletteShortcutMinWidth
+    var bindings: FlayerKeyBindings = .shared
     let action: () -> Void
-    @StateObject private var hovering = FlayerLocal(false)
+    @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.roomFrame) private var frame
+
+    /// The displayed bindings in row order. All of them are searchable; the column shows the first.
+    static func shortcuts(of ids: [FlayerCommandID], bindings: FlayerKeyBindings) -> [String] {
+        ids.compactMap { bindings.effectiveChord(for: $0)?.display }
+    }
+
+    /// The width of the shortcut column: the longest binding the rows of `items` show, at least `paletteShortcutMinWidth`.
+    static func shortcutColumnWidth(for items: [CommandPaletteIndex.Item], bindings: FlayerKeyBindings, textScale: CGFloat) -> CGFloat {
+        let font = FlayerFit.nsFont(.roomCaption, scale: textScale)
+        let widest = items.compactMap { shortcuts(of: [$0.id] + $0.mergedIDs, bindings: bindings).first }
+            .map { FlayerFit.textWidth($0, font: font) }.max() ?? 0
+        return max(FlayerMetrics.paletteShortcutMinWidth, ceil(widest))
+    }
+
+    var shortcut: String? {
+        Self.shortcuts(of: [item.id] + mergedIDs, bindings: bindings).first
+    }
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: FlayerSpace.control) {
-                Image(systemName: item.symbolName ?? "command")
-                    .font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
-                    .foregroundStyle(FlayerPalette.style(isSelected, FlayerPalette.accent, else: FlayerPalette.textSecondary))
-                    .frame(width: FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph)
-                Text(state.title.flatMap { $0.isEmpty ? nil : FlayerCommandText.stateTitle($0) } ?? FlayerCommandText.title(item))
-                    .flayerFont(.rowLabel, emphasized: isSelected)
-                    .foregroundStyle(state.isEnabled ? FlayerPalette.textPrimary : FlayerPalette.textDisabled)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if state.isChecked { Image(systemName: "checkmark").flayerFont(size: FlayerMetrics.rowCheckmarkSize, weight: .bold).foregroundStyle(FlayerPalette.accent) }
-                Spacer(minLength: FlayerSpace.sm)
+            HStack(spacing: FlayerSpace.sm) {
+                HStack(spacing: FlayerSpace.control) {
+                    if let symbol = item.symbolName {
+                        Image(systemName: symbol).font(.flayerGlyph(FlayerMetrics.rowSymbolSize)).foregroundStyle(FlayerPalette.textSecondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(state.title.flatMap { $0.isEmpty ? nil : FlayerCommandText.stateTitle($0) } ?? FlayerCommandText.title(item))
+                        .flayerFont(.roomLine)
+                        .foregroundStyle(state.isEnabled ? FlayerPalette.textPrimary : FlayerPalette.textDisabled)
+                        .lineLimit(1)
+                        .flayerLayoutProbe("palette.title.\(item.id.rawValue)")
+                    if state.isChecked { Image(systemName: "checkmark").flayerFont(size: FlayerMetrics.rowCheckmarkSize, weight: .bold).foregroundStyle(FlayerPalette.mark) }
+                }
+                .frame(minWidth: RoomFinderRow.titleWidth(frame, scale: textScale) - FlayerSpace.sm, alignment: .leading)
+                .layoutPriority(1)
                 hint
+                Spacer(minLength: 0)
+                Text(shortcut ?? "").flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    .lineLimit(1)
+                    .frame(width: shortcutWidth, alignment: .trailing)
+                    .flayerLayoutProbe("palette.shortcut.\(item.id.rawValue)")
             }
-            .padding(.horizontal, FlayerSpace.control)
-            .frame(minHeight: FlayerMetrics.paletteRowHeightSingleLine)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-                .fill(isSelected ? AnyShapeStyle(FlayerPalette.selectedFill) : (hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear))))
+            .padding(.leading, RoomMetrics.beamLead)
+            .padding(.trailing, RoomMetrics.beamLead)
+            .frame(maxWidth: .infinity, minHeight: RoomMetrics.lineHeight, alignment: .leading)
             .contentShape(Rectangle())
+            .flayerLayoutProbe("palette.row.\(item.id.rawValue)")
         }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-        .help(FlayerFullText.help(subtitle) ?? (state.isEnabled ? FlayerCommandText.title(item) : (state.disabledReason.map(FlayerL10n.display) ?? FlayerCommandText.title(item))))
-        .flayerFullText(subtitle)
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+        .flayerFullText(helpText)
     }
 
-    /// One line, cut at the end, and the last thing to get room (D19): the title keeps its priority and the row keeps its height, in
-    /// every language and at every text size. The full text is the help.
+    /// One line, cut at the end, and the first thing to give way: the title keeps its priority and the row keeps its height, in
+    /// every language and at every text size. The full text is in the help.
     private var hint: some View {
-        Text(subtitle).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-            .lineLimit(1).truncationMode(.tail).multilineTextAlignment(.trailing)
-            .frame(maxWidth: FlayerMetrics.paletteDetailMaxWidth, alignment: .trailing)
+        Text(detail).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+            .lineLimit(1).truncationMode(.tail)
             .layoutPriority(-1)
     }
 
-    private var subtitle: String {
+    /// The path, with the reason when the command cannot run.
+    var detail: String {
         let path = FlayerCommandText.path(item).joined(separator: " › ")
         if !state.isEnabled, let reason = state.disabledReason.map(FlayerL10n.display) { return path.isEmpty ? reason : "\(path) · \(reason)" }
-        // The title is already shown in the interface language; the English one is added unless it is the same text.
+        return path
+    }
+
+    /// The English name, where it is not the title itself, over the full detail.
+    var helpText: String {
+        let title = FlayerCommandText.title(item)
         let english = FlayerCommandText.title(item.titleEN)
-        if FlayerL10n.current == .en || english == FlayerCommandText.title(item) { return path }
-        return path.isEmpty ? english : "\(path) · \(english)"
+        let name = FlayerL10n.current == .en || english == title ? nil : english
+        return [name, FlayerFullText.help(detail) ?? title].compactMap { $0 }.joined(separator: "\n")
     }
 }

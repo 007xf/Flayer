@@ -129,9 +129,9 @@ struct VodHLSRulesFooter<Actions: View>: View {
             Spacer()
             actions()
         }
-        .padding(.horizontal, FlayerMetrics.settingsCardInset)
-        .padding(.vertical, FlayerSpace.lg)
-        .overlay(alignment: .top) { Divider() }
+        .flayerLayoutProbe("utility.footer.content")
+        .padding(.horizontal, RoomMetrics.toolInset)
+        .padding(.top, FlayerSpace.md).padding(.bottom, RoomMetrics.toolFooterBottom)
     }
 }
 
@@ -178,7 +178,7 @@ struct VodHLSRulesSheet: View {
     }
 
     var body: some View {
-        UtilityPanelPage(title: FL("广告规则")) {
+        UtilityPanelPage(title: FL("广告规则"), inRoom: true) {
             if page.value.adding {
                 editor.transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             } else {
@@ -200,6 +200,7 @@ struct VodHLSRulesSheet: View {
             guard !FlayerInputOwnership.composingForCurrentEvent else { return }
             if page.value.adding { switchPage(adding: false) } else { close() }
         }
+        .modifier(VodSourceSheetGround())
         .flayerTextScaleRoot().flayerHostedRoot()
     }
 

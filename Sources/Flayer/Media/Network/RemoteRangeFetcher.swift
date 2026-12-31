@@ -128,6 +128,11 @@ actor RemoteRangeFetcher {
         var headCommitted = false
         var awaitingFirstByte = false
         var waitingForBytes = false
+        /// Only while a raw (non-range) GET is asking the transport for headers or body bytes.
+        var rawRequestBeganAt: TimeInterval?
+        var rawWaitSince: TimeInterval?
+        /// Earliest time this reader (as opposed to an older reader sharing the run) could have waited.
+        var meterJoinedAt: TimeInterval = 0
         var run: UUID?
         var raw: RawBody?
         var stretchEnd: Int64?
@@ -147,6 +152,8 @@ actor RemoteRangeFetcher {
         let timer: Task<Void, Never>
     }
 
+    private enum PacingStop { case horizon, memory }
+
     private final class Run {
         let id = UUID()
         let priority: RemoteCachePriority
@@ -155,6 +162,8 @@ actor RemoteRangeFetcher {
         let start: Int64
         let total: Int64
         let requestedAt: TimeInterval
+        /// Start of the current uninterrupted demand. Kept across retries; deliberately parked runs do not wait.
+        var readWaitSince: TimeInterval?
         var limit: Int64
         let openEnded: Bool
         var registrationID: UUID?
@@ -176,7 +185,8 @@ actor RemoteRangeFetcher {
         var graceTimerToken: UUID?
         var resumeParkedTimer: Task<Void, Never>?
         var resumeParkedTimerToken: UUID?
-        var pacingSuspended = false
+        var pacingStop: PacingStop?
+        var pacingSuspended: Bool { pacingStop != nil }
         var writeQueuePaused = false
         var suspendedByGrace = false
         var preemptedBy: Set<UUID> = []
@@ -241,7 +251,11 @@ actor RemoteRangeFetcher {
 
     private struct SpeedWindow {
         let window: TimeInterval
+        // Keep the first marked demand until this meter is reset. Once a
+        // window of time is known, an empty sample array is a quiet interval,
+        // not another fresh start with a fraction-of-a-second denominator.
         private var activeSince: TimeInterval?
+        private(set) var lastByteAt: TimeInterval?
         private var samples: [(time: TimeInterval, bytes: Int64)] = []
 
         init(window: TimeInterval = RemoteRangeFetcher.speedWindowDuration) {
@@ -250,23 +264,20 @@ actor RemoteRangeFetcher {
 
         mutating func reset() {
             activeSince = nil
+            lastByteAt = nil
             samples.removeAll()
         }
 
         mutating func markStart(at now: TimeInterval) {
             prune(now: now)
-            if samples.isEmpty {
-                activeSince = now
-            }
+            if activeSince == nil { activeSince = now }
         }
 
         mutating func record(_ count: Int, at now: TimeInterval) {
             guard count > 0 else { return }
+            lastByteAt = now
             prune(now: now)
-            if activeSince == nil || (samples.last.map { now - $0.time > window } ?? false) {
-                samples.removeAll()
-                activeSince = now
-            }
+            if activeSince == nil { activeSince = now }
             let delta = Int64(count)
             if let last = samples.last, last.time == now {
                 samples[samples.count - 1].bytes += delta
@@ -293,9 +304,6 @@ actor RemoteRangeFetcher {
                 expired += 1
             }
             if expired > 0 { samples.removeFirst(expired) }
-            if samples.isEmpty, let start = activeSince, now - start > window {
-                activeSince = nil
-            }
         }
     }
 
@@ -359,6 +367,11 @@ actor RemoteRangeFetcher {
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var revision: UInt64 = 0
     private var speedWindow = SpeedWindow()
+    // A cached identity may serve overlapping playback registrations and background readers. Only
+    // bytes received while that registration owns a read belong to its playback telemetry.
+    private var meterIDs: [URL: UUID] = [:]
+    private var playerWindows: [UUID: SpeedWindow] = [:]
+
     private var deliveredBytes: Int64 = 0
     private var deliveredPrefix = false
     private var fallbackEarlyBodyEnd = false
@@ -440,7 +453,8 @@ actor RemoteRangeFetcher {
         let lease = identity.isCacheable && persistent && !invalidated ? await store.pin(identity) : nil
         readers[id] = Reader(upstream: upstream, refresh: refresh, priority: priority, cacheOnly: cacheOnly,
                              transcriptionScope: transcriptionScope, lease: lease, contentTypeHint: contentTypeHint,
-                             acknowledgeDelivery: acknowledgeDelivery, registrationID: registrationID)
+                             acknowledgeDelivery: acknowledgeDelivery, registrationID: registrationID,
+                             meterJoinedAt: clock())
         if priority == .player && !cacheOnly {
             let exclusive = exclusivePlayer || upstream.authorize?.quarkFSReadScope != nil
             transport.registerPlayer(id, at: upstream.url, exclusive: exclusive)
@@ -512,11 +526,15 @@ actor RemoteRangeFetcher {
             }
         }
         if let registrationID {
+            if let url = meterIDs.first(where: { $0.value == registrationID })?.key { meterIDs.removeValue(forKey: url) }
+            playerWindows.removeValue(forKey: registrationID)
             earlyBodyEnds.remove(registrationID)
             quarkFSReadRefusals.remove(registrationID)
             upstreamNetworkFailures.removeValue(forKey: registrationID)
             playerAwaitingFirstByteSince.removeValue(forKey: registrationID)
         } else {
+            meterIDs.removeAll()
+            playerWindows.removeAll()
             quarkFSReadRefusals.removeAll()
             earlyBodyEnds.removeAll()
             fallbackEarlyBodyEnd = false
@@ -571,6 +589,81 @@ actor RemoteRangeFetcher {
     }
 
     func speed() -> Double { speedWindow.bytesPerSecond(at: clock()) }
+
+    private var readObservationSequence: UInt64 = 0
+    struct ReadMeasurement: Sendable {
+        let sequence: UInt64
+        let bytesPerSecond: Double
+        let waitingSince: TimeInterval?
+        var sampledAt: TimeInterval? = nil
+    }
+
+    func registerReadMeter(_ id: UUID, for url: URL) {
+        meterIDs[url] = id
+        playerWindows[id] = SpeedWindow()
+    }
+
+    /// Unscoped calls are for a standalone fetcher. Playback always identifies its own registration.
+    /// One actor turn; no store/transport calls, no requests, and no updates to transport control.
+    func readMeasurement(for url: URL? = nil) -> ReadMeasurement {
+        readObservationSequence &+= 1
+        let now = clock()
+        let registration = url.flatMap { meterIDs[$0] }
+        if url != nil && registration == nil {
+            return ReadMeasurement(sequence: readObservationSequence, bytesPerSecond: 0, waitingSince: nil, sampledAt: now)
+        }
+        let rate: Double, lastByte: TimeInterval?
+        if let registration {
+            rate = playerWindows[registration]?.bytesPerSecond(at: now) ?? 0
+            lastByte = playerWindows[registration]?.lastByteAt
+        } else {
+            rate = speedWindow.bytesPerSecond(at: now)
+            lastByte = speedWindow.lastByteAt
+        }
+        var since: TimeInterval?
+        for run in runs.values where run.priority == .player && !run.finished && !run.suspendedTimedOut
+            && !run.isSuspended && run.failure == nil && run.fallback == nil && !run.owners.isEmpty && run.position < run.limit {
+            guard let demand = run.readWaitSince else { continue }
+            var start = demand
+            if let registration {
+                var joined: TimeInterval?
+                for owner in run.owners {
+                    guard let r = readers[owner], r.priority == .player, !r.cacheOnly, r.registrationID == registration else { continue }
+                    joined = min(joined ?? r.meterJoinedAt, r.meterJoinedAt)
+                }
+                guard let joined else { continue }
+                start = max(start, joined)
+            }
+            since = min(since ?? start, start)
+        }
+        for reader in readers.values where reader.priority == .player && !reader.cacheOnly
+            && (registration == nil || reader.registrationID == registration) {
+            if let start = reader.rawWaitSince { since = min(since ?? start, start) }
+        }
+        let start = since.map { max($0, lastByte ?? $0) }
+        return ReadMeasurement(sequence: readObservationSequence, bytesPerSecond: rate, waitingSince: start, sampledAt: now)
+    }
+
+    /// Update only registered players which share this actual upstream transfer. The usual single-owner
+    /// case allocates nothing. The independent transfer/scheduler estimator is left untouched.
+    private func noteWindow(_ bytes: Int?, for reader: Reader?, at now: TimeInterval) {
+        guard let reader, reader.priority == .player, !reader.cacheOnly, let id = reader.registrationID else { return }
+        if let bytes { playerWindows[id]?.record(bytes, at: now) }
+        else { playerWindows[id]?.markStart(at: now) }
+    }
+
+    private func noteWindow(_ bytes: Int?, for run: Run, at now: TimeInterval) {
+        if run.owners.count == 1, let owner = run.owners.first {
+            noteWindow(bytes, for: readers[owner], at: now)
+        } else {
+            var credited: Set<UUID> = []
+            for owner in run.owners {
+                guard let reader = readers[owner], reader.priority == .player, !reader.cacheOnly,
+                      let id = reader.registrationID, credited.insert(id).inserted else { continue }
+                noteWindow(bytes, for: reader, at: now)
+            }
+        }
+    }
 
     func didEndBodyEarly(for registrationID: UUID? = nil) -> Bool {
         guard !deliveredPrefix else { return false }
@@ -685,15 +778,9 @@ actor RemoteRangeFetcher {
         self.readAhead = readAhead
         for run in runs.values where !run.finished {
             evictConsumedBlocks(of: run)
-            let highWater = diskHorizonHighWater(for: run)
-            if !run.pacingSuspended,
-               let lead = pacingMeasurements(for: run),
-               lead.total >= highWater || lead.memory >= pacingHighWater {
-                run.pacingSuspended = true
+            if let stop = beginPacingStopIfNeeded(run) {
                 syncSuspensionState(run)
-                if lead.total >= highWater || highWater == pacingHighWater {
-                    onPacing?(run.position, lead.anchor)
-                }
+                if stop.publish { onPacing?(run.position, stop.anchor) }
             } else {
                 resumeIfBelowLowWater(run)
             }
@@ -1356,12 +1443,15 @@ actor RemoteRangeFetcher {
         } else {
             let resumingSuspended = run.wasSuspended
             run.wasSuspended = false
+            if resumingSuspended && run.readWaitSince != nil { run.readWaitSince = clock() }
             if resumingSuspended && run.exchange != nil {
                 run.awaitingPostResumeByte = true
             }
             if run.headers != nil {
                 resumeRateClock(of: run)
-                speedWindow.markStart(at: clock())
+                let now = clock()
+                speedWindow.markStart(at: now)
+                noteWindow(nil, for: run, at: now)
             }
             run.exchange?.setSuspended(false)
             run.requestHandle?.setPreemptionKind(run.currentPreemptionKind)
@@ -1388,9 +1478,14 @@ actor RemoteRangeFetcher {
         existing.preemptedBy.remove(id)
         cancelGraceTimer(for: existing)
         readers[id]?.run = existing.id
-        if existing.pacingSuspended, canResumeFromPacing(existing) {
-            existing.pacingSuspended = false
+        // A new registration can join an already active transfer during its
+        // quiet spell. It gets the known measurement span, not the earlier
+        // bytes. A parked run has no active segment; its existing resume path
+        // below marks a fresh start when it really begins reading again.
+        if !existing.finished, let start = existing.activeSegmentStart {
+            noteWindow(nil, for: reader, at: start)
         }
+        _ = resumePacingIfAllowed(existing)
         syncSuspensionState(existing)
         return existing
     }
@@ -1659,11 +1754,33 @@ actor RemoteRangeFetcher {
                 max(0, run.position - max(anchor, run.firstHeld)) + queued)
     }
 
-    private func canResumeFromPacing(_ run: Run) -> Bool {
-        guard let lead = pacingMeasurements(for: run) else { return false }
-        let lowWater = diskHorizonLowWater(for: run)
-        let memReady = pacingLowWater > 0 ? lead.memory < pacingLowWater : lead.memory == 0
-        return lead.total < lowWater && memReady
+    private func beginPacingStopIfNeeded(_ run: Run) -> (anchor: Int64, publish: Bool)? {
+        guard !run.pacingSuspended, let lead = pacingMeasurements(for: run) else { return nil }
+        let high = diskHorizonHighWater(for: run)
+        guard lead.total >= high || lead.memory >= pacingHighWater else { return nil }
+        let horizon = lead.total >= high || high == pacingHighWater
+        run.pacingStop = horizon ? .horizon : .memory
+        return (lead.anchor, horizon)
+    }
+
+    /// Evaluate the resume threshold for a stop already classified at this measured lead.
+    private func canResumeFromPacing(_ run: Run, totalLead: Int64, memoryLead: Int64) -> Bool {
+        let memReady = pacingLowWater > 0 ? memoryLead < pacingLowWater : memoryLead == 0
+        return memReady && (run.pacingStop == .memory || totalLead < diskHorizonLowWater(for: run))
+    }
+
+    /// Reclassify and, if allowed, clear the pacing stop in one actor-local decision.
+    private func resumePacingIfAllowed(_ run: Run) -> Bool {
+        guard run.pacingSuspended, let lead = pacingMeasurements(for: run) else { return false }
+        if run.pacingStop == .memory {
+            let high = diskHorizonHighWater(for: run)
+            // A smaller target or refused store write can put an already parked run at its horizon.
+            // Keep horizon hysteresis even if a later handoff moves just below high water.
+            if high == pacingHighWater || lead.total >= high { run.pacingStop = .horizon }
+        }
+        guard canResumeFromPacing(run, totalLead: lead.total, memoryLead: lead.memory) else { return false }
+        run.pacingStop = nil
+        return true
     }
 
     private var writeQueueResumeThreshold: Int64 {
@@ -1672,11 +1789,7 @@ actor RemoteRangeFetcher {
 
     private func resumeIfBelowLowWater(_ run: Run) {
         guard !run.finished, !run.suspendedTimedOut else { return }
-        var changed = false
-        if run.pacingSuspended, canResumeFromPacing(run) {
-            run.pacingSuspended = false
-            changed = true
-        }
+        var changed = resumePacingIfAllowed(run)
         if run.writeQueuePaused && queuedWriteBytes <= writeQueueResumeThreshold {
             run.writeQueuePaused = false
             changed = true
@@ -1710,7 +1823,7 @@ actor RemoteRangeFetcher {
             guard run.isSuspended else { return }
         }
         run.suspendedTimedOut = true
-        run.pacingSuspended = false
+        run.pacingStop = nil
         run.writeQueuePaused = false
         run.suspendedByGrace = false
         run.preemptedBy.removeAll()
@@ -1757,13 +1870,9 @@ actor RemoteRangeFetcher {
         while !run.suspendedTimedOut && !Task.isCancelled && !invalidated {
             var newlySuspended = false
             var pacingAnchorToPublish: Int64?
-            let highWater = diskHorizonHighWater(for: run)
-            if !run.pacingSuspended,
-               let lead = pacingMeasurements(for: run),
-               lead.total >= highWater || lead.memory >= pacingHighWater {
-                run.pacingSuspended = true
+            if let stop = beginPacingStopIfNeeded(run) {
                 newlySuspended = true
-                if lead.total >= highWater || highWater == pacingHighWater { pacingAnchorToPublish = lead.anchor }
+                if stop.publish { pacingAnchorToPublish = stop.anchor }
             }
             if !run.writeQueuePaused, run.canStore, queuedWriteBytes > maxQueuedWriteBytes {
                 run.writeQueuePaused = true
@@ -1787,7 +1896,9 @@ actor RemoteRangeFetcher {
         run.buffers[block.lowerBound, default: Data()].append(bytes)
         run.position += Int64(bytes.count)
         run.rateBytes += Int64(bytes.count)
-        speedWindow.record(bytes.count, at: clock())
+        let arrival = clock()
+        speedWindow.record(bytes.count, at: arrival)
+        noteWindow(bytes.count, for: run, at: arrival)
         noteDeliveredBytes(bytes.count)
         if run.position == block.upperBound {
             let bufferStart = max(block.lowerBound, run.start)
@@ -2115,7 +2226,9 @@ actor RemoteRangeFetcher {
                         exchange.setSuspended(true)
                     } else {
                         resumeRateClock(of: run)
-                        speedWindow.markStart(at: clock())
+                        let now = clock()
+                        speedWindow.markStart(at: now)
+                        noteWindow(nil, for: run, at: now)
                     }
                     signal()
                     let stoppedEarly = try await consume(exchange, activeUpstream: activeUpstream,
@@ -2317,7 +2430,9 @@ actor RemoteRangeFetcher {
         }
         let mayStage = readers[id]?.lease != nil && range.lowerBound == 0 && range.upperBound == total && Self.storable(http)
         readers[id]?.raw = RawBody(exchange: exchange, output: range, stageLength: mayStage ? total : nil, remaining: total)
-        speedWindow.markStart(at: clock())
+        let now = clock()
+        speedWindow.markStart(at: now)
+        noteWindow(nil, for: readers[id], at: now)
         return Self.rangedResponse(range, total: total, partial: partial,
                                    contentType: response.contentType ?? readers[id]?.contentTypeHint)
     }
@@ -2373,18 +2488,25 @@ actor RemoteRangeFetcher {
             exchange.cancel()
         } else {
             readers[id]?.raw = RawBody(exchange: exchange, output: nil, stageLength: nil, remaining: response.contentLength)
-            speedWindow.markStart(at: clock())
+            let now = clock()
+            speedWindow.markStart(at: now)
+            noteWindow(nil, for: readers[id], at: now)
         }
         return response
     }
 
     private func readRaw(_ id: UUID, raw initial: RawBody, lease: RemoteByteStore.Lease?) async throws -> Data? {
         var raw = initial
+        defer { readers[id]?.rawWaitSince = nil }
         let readerPriority = readers[id]?.priority ?? .background
         let readerRegistrationID = readers[id]?.registrationID
         do {
             while (raw.output.map { raw.offset < $0.upperBound } ?? true) || raw.stageLength != nil {
-                guard let body = try await raw.exchange.next() else {
+                if raw.remaining != 0 { let start = readers[id]?.rawRequestBeganAt ?? clock(); readers[id]?.rawWaitSince = start }
+                let next = try await raw.exchange.next()
+                readers[id]?.rawWaitSince = nil
+                readers[id]?.rawRequestBeganAt = nil
+                guard let body = next else {
                     guard raw.remaining == nil || raw.remaining == 0 else { throw RemoteCacheFetchError.invalidResponse }
                     noteDeliveredBytes(0, complete: true)
                     break
@@ -2396,7 +2518,9 @@ actor RemoteRangeFetcher {
                     throw RemoteCacheFetchError.invalidResponse
                 }
                 noteDeliveredBytes(body.count)
-                speedWindow.record(body.count, at: clock())
+                let now = clock()
+                speedWindow.record(body.count, at: now)
+                noteWindow(body.count, for: readers[id], at: now)
                 if let remaining = raw.remaining { raw.remaining = remaining - size }
                 let start = raw.offset
                 raw.offset += size
@@ -2471,6 +2595,7 @@ actor RemoteRangeFetcher {
         guard let reader = readers[id] else { throw CancellationError() }
         let playerReader = reader.priority == .player ? id : nil
         let handle = reader.transcriptionScope.map { _ in RemoteCacheRequestHandle(kind: .background) }
+        defer { readers[id]?.rawWaitSince = nil }
         notePlayerAwaitingFirstByte(priority: reader.priority, registrationID: reader.registrationID)
         do {
             return try await openWithRefresh(original: reader.upstream, refresh: reader.refresh, method: method, range: range,
@@ -2525,6 +2650,18 @@ actor RemoteRangeFetcher {
         try checkRegistration()
         let previous = renewals.last(where: { $0.original == original && $0.result != nil })
         let attempted = previous?.result ?? original
+        // Mark when the fetcher submits the request, not when a reader opens or a cache hit is served.
+        if method == "GET", let runID, let run = runs[runID], run.readWaitSince == nil {
+            run.readWaitSince = clock()
+        }
+        if method == "GET", let playerReader {
+            let now = clock()
+            if let runID { readers[playerReader]?.rawRequestBeganAt = runs[runID]?.readWaitSince }
+            else {
+                readers[playerReader]?.rawRequestBeganAt = now
+                readers[playerReader]?.rawWaitSince = now
+            }
+        }
         let exchange = try await transport.open(attempted, method: method, range: range,
                                                 priority: priority, playerReader: playerReader,
                                                 firstByteToken: firstByteToken, requestHandle: requestHandle,

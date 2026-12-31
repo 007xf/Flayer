@@ -81,13 +81,11 @@ extension FlayerRenderSurfaces {
             } else {
                 if let effectiveTextSize { FlayerPreferencesStore.shared.value.interfaceTextSize = effectiveTextSize }
                 // The rule of FlayerUtilityWindows.growToFit, for a state that is the window's content from the start.
-                let needed = FlayerUtilityWindows.fittingHeight(of: content(env.session).tint(FlayerPalette.accent), width: designed.width)
+                let needed = FlayerUtilityWindows.fittingHeight(of: RoomToolWindow(stage: nil) { content(env.session) }, width: designed.width)
                 height = FlayerUtilityWindows.grownHeight(current: designed.height, needed: needed, visibleHeight: visibleHeight)
             }
             let size = CGSize(width: designed.width, height: height)
-            var built = titledWindow(env, title: FL("AI 字幕识别"), size: size, hidesTitle: true) {
-                content(env.session).tint(FlayerPalette.accent).flayerTextScaleRoot()
-            }
+            var built = toolWindow(env, title: FL("AI 字幕识别"), size: size) { content(env.session) }
             // Re-apply after `titledWindow` (whose `fixture.apply(.playing)` resets shared preferences and snapshot hooks).
             OpenAICompatiblePreferences.snapshotSummary = "DeepSeek · deepseek-chat"
             if let effectiveTextSize { FlayerPreferencesStore.shared.value.interfaceTextSize = effectiveTextSize }

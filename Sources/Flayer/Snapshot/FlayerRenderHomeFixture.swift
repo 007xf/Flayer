@@ -22,8 +22,10 @@ final class FlayerRenderHomeFixture {
         case few
         /// Nothing played.
         case first
-        /// A single full row of mixed cards on Recently Played: poster + episode caption, frame picture + one line, placeholder + one line.
+        /// Four days on Recently Played with every kind of picture a film may have: a still, a frame, a poster, none.
         case mixedRecents
+        /// The same titles and one file with a very long name on Recently Played.
+        case longRecents
     }
 
     // Invented names. Chinese ones carry the marker the localisation check expects on a literal that is data, not text.
@@ -67,14 +69,29 @@ final class FlayerRenderHomeFixture {
         Spec(file: "Night Harbor (2022).mkv", duration: 6600, resume: 0, watched: true, hoursAgo: 70),
     ] }
 
-    /// Six titles in one full row on Recently Played: poster + episode caption ("第 1 集"), frame picture + one line, placeholder + one line.
+    /// The titles of today and yesterday on Recently Played; `FlayerRenderRecents` says which picture each of them has.
     static var mixedRecents: [Spec] { [
         Spec(file: SampleText.pick("夜班医生 第01集.mkv", latin: "Night Ward S01E01.mkv"), duration: 2700, resume: 1200, watched: false, hoursAgo: 1),  // l10n-ignore
         Spec(file: SampleText.pick("山间航拍记录.mkv", latin: "Mountain Aerial Footage.mkv"), duration: 1820, resume: 640, watched: false, hoursAgo: 2),  // l10n-ignore
         Spec(file: SampleText.pick("未命名录像.mkv", latin: "Untitled Recording.mkv"), duration: 1560, resume: 0, watched: false, hoursAgo: 3),  // l10n-ignore
-        Spec(file: SampleText.pick("第七号站台 (2020).mkv", latin: "Platform Seven (2020).mkv"), duration: 7200, resume: 3480, watched: false, hoursAgo: 4),  // l10n-ignore
-        Spec(file: SampleText.pick("海边日落片段.mkv", latin: "Seaside Sunset Clip.mkv"), duration: 1240, resume: 0, watched: true, hoursAgo: 5),  // l10n-ignore
-        Spec(file: SampleText.pick("会议录屏.mkv", latin: "Meeting Screen Capture.mkv"), duration: 960, resume: 0, watched: false, hoursAgo: 6),  // l10n-ignore
+        Spec(file: SampleText.pick("第七号站台 (2020).mkv", latin: "Platform Seven (2020).mkv"), duration: 7200, resume: 3480, watched: false, hoursAgo: 26),  // l10n-ignore
+        Spec(file: SampleText.pick("海边日落片段.mkv", latin: "Seaside Sunset Clip.mkv"), duration: 1240, resume: 0, watched: true, hoursAgo: 28),  // l10n-ignore
+        Spec(file: SampleText.pick("会议录屏.mkv", latin: "Meeting Screen Capture.mkv"), duration: 960, resume: 0, watched: false, hoursAgo: 30),  // l10n-ignore
+    ] }
+
+    /// The days before those.
+    static var earlierRecents: [Spec] { [
+        Spec(file: SampleText.pick("时轨之门 (2011).mkv", latin: "Chrono Gate (2011).mkv"), duration: 6900, resume: 0, watched: true, hoursAgo: 34),  // l10n-ignore
+        Spec(file: SampleText.pick("星环战记 S02E05.mkv", latin: "Star Ring Chronicle S02E05.mkv"), duration: 1440, resume: 720, watched: false, hoursAgo: 80),  // l10n-ignore
+        Spec(file: SampleText.pick("雾港的回声 (2016).mkv", latin: "Echo of Fog Harbor (2016).mkv"), duration: 7020, resume: 4740, watched: false, hoursAgo: 400),  // l10n-ignore
+    ] }
+
+    /// A name that is no film title: it is cut under its picture and moves nothing. And the longest caption an episode has.
+    static var longRecents: [Spec] { mixedRecents + earlierRecents + [
+        Spec(file: SampleText.pick("白塔档案 S02E12.mkv", latin: "White Tower Files S02E12.mkv"), duration: 5400, resume: 1080, watched: false, hoursAgo: 0.5),  // l10n-ignore
+        Spec(file: SampleText.pick("晴空物语 导演剪辑版 收藏纪念珍藏 蓝光原盘 第一次放映的完整录像与幕后花絮以及主创访谈合集.mkv",  // l10n-ignore
+                                   latin: "Clear Sky Story the whole recording of the first screening with everything from behind the scenes and all interviews.mkv"),
+             duration: 5400, resume: 1800, watched: false, hoursAgo: 1.5),
     ] }
 
     let library: MediaLibrary
@@ -82,11 +99,14 @@ final class FlayerRenderHomeFixture {
     let coordinator: PlaybackCoordinator
     let session: FlayerSession
     private let files: [String: URL]
+    /// Where a scene writes the pictures its tiles read.
+    let pictures: URL
 
     init(work: URL) throws {
         let folder = work.appendingPathComponent("home-fixture", isDirectory: true)
         let media = folder.appendingPathComponent("media", isDirectory: true)
         try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        pictures = folder.appendingPathComponent("pictures", isDirectory: true)
         let defaults = FlayerUITestEnvironment.defaults ?? .standard
         library = MediaLibrary(databaseURL: folder.appendingPathComponent("library.sqlite"))
         playlist = PlaylistStore(fileURL: folder.appendingPathComponent("playlist.json"), defaults: defaults)
@@ -95,7 +115,7 @@ final class FlayerRenderHomeFixture {
         session = FlayerSession(controller: coordinator)
         session.handoff = FlayerRenderSurfaces.standInHandoffCoordinator()
         var urls: [String: URL] = [:]
-        for spec in Self.many + Self.few + Self.mixedRecents where urls[spec.file] == nil {
+        for spec in Self.many + Self.few + Self.longRecents where urls[spec.file] == nil {
             let url = media.appendingPathComponent(spec.file)
             if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: Data()) }
             urls[spec.file] = url
@@ -104,6 +124,33 @@ final class FlayerRenderHomeFixture {
         for url in urls.values.sorted(by: { $0.path < $1.path }) { library.noteOpened(source: MediaSource(url: url, kind: .file)) }
         // Let the background metadata probes of the placeholder files finish before their values are written.
         RunLoop.main.run(until: Date().addingTimeInterval(2))
+    }
+
+    // MARK: Live rooms
+
+    /// A room as the library keeps it: with the streamer and a picture of the last time, or (an old record) with nothing but its address.
+    struct LiveRoomSpec {
+        let url: String
+        var title = ""
+        var streamer = ""
+        var cover: (film: FlayerRenderTileArt.Film, size: CGSize)?
+        let hoursAgo: Double
+    }
+
+    private var liveRooms: [URL] = []
+
+    /// Puts rooms into the library as watched so many hours ago; the next scene takes them out again.
+    func watchLiveRooms(_ rooms: [LiveRoomSpec]) {
+        for room in rooms {
+            guard let url = URL(string: room.url) else { continue }
+            library.noteOpened(source: MediaSource(url: url, kind: .url, title: room.title))
+            liveRooms.append(url)
+            guard let id = library.item(for: url)?.id else { continue }
+            let cover = room.cover.map { FlayerRenderTileArt.write(FlayerRenderTileArt.cover($0.film, size: $0.size), to: pictures.appendingPathComponent("room-\(id).jpg")).path }
+            _ = try? library.database?.run("UPDATE media SET last_played = ?, artist = ?, thumbnail_path = ? WHERE id = ?",
+                                           [.real(Date().timeIntervalSince1970 - room.hoursAgo * 3600), .text(room.streamer), cover.map { .text($0) } ?? .null, .integer(id)])
+        }
+        library.refreshAll()
     }
 
     // MARK: Scenes
@@ -116,21 +163,28 @@ final class FlayerRenderHomeFixture {
 
     /// Writes the rows of a scene: the files of the scene are played at the given times, every other file is not played at all.
     func install(_ scene: Scene) {
+        for url in liveRooms { library.database.flatMap { _ = try? $0.run("UPDATE media SET last_played = NULL WHERE path = ?", [.text(url.absoluteString)]) } }
         let specs: [Spec]
         switch scene {
         case .many: specs = Self.many
         case .few: specs = Self.few
         case .first: specs = []
-        case .mixedRecents: specs = Self.mixedRecents
+        case .mixedRecents: specs = Self.mixedRecents + Self.earlierRecents
+        case .longRecents: specs = Self.longRecents
         }
         // The notice about online matching is part of the few-titles picture only (and dedicated online-notice surfaces).
         FlayerPreferencesStore.shared.value.onlinePosterNoticeDismissed = scene != .few
         FlayerPreferencesStore.shared.value.onlinePosterNoticeVersion = scene == .few ? 0 : FlayerPreferences.currentOnlinePosterNoticeVersion
-        let now = Date().timeIntervalSince1970
         let chosen = Dictionary(specs.map { ($0.file, $0) }, uniquingKeysWith: { first, _ in first })
-        for (file, url) in files {
+        Self.writePlayRecords(files.map { ($0.value, chosen[$0.key]) }, into: library)
+    }
+
+    /// Writes duration, position and play time of files the library already holds; a nil record marks a file as never played.
+    static func writePlayRecords(_ records: [(URL, Spec?)], into library: MediaLibrary) {
+        let now = Date().timeIntervalSince1970
+        for (url, spec) in records {
             guard let id = library.item(for: url)?.id else { continue }
-            if let spec = chosen[file] {
+            if let spec {
                 _ = try? library.database?.run("UPDATE media SET duration = ?, resume_position = ?, watched = ?, last_played = ? WHERE id = ?",
                                                [.real(spec.duration), .real(spec.resume), .integer(spec.watched ? 1 : 0), .real(now - spec.hoursAgo * 3600), .integer(id)])
             } else {
@@ -262,6 +316,35 @@ enum FlayerRenderHome {
         guard let image = GeneratedPosterRenderer.render(GeneratedPosterContent(title: title.displayTitle, seed: title.key), width: FlayerMetrics.posterPixelWidth) else { return nil }
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
+}
+
+/// The pictures of 最近播放 as they are once the page has its answers: nothing is read out of the fixture's library, and no video is opened.
+@MainActor
+enum FlayerRenderRecents {
+    private enum Kind { case still, frame, poster, none }
+
+    static func install(_ scene: FlayerRenderHomeFixture.Scene, in fixture: FlayerRenderHomeFixture) {
+        let session = fixture.session, posters = session.home.posters, films = FlayerRenderTileArt.Film.allCases
+        let kinds: [Kind] = scene == .many ? [.still, .still, .still, .poster, .still, .still, .poster] : [.still, .frame, .none, .poster, .still, .none, .still, .poster, .still, .frame]
+        var stills: [String: URL] = [:], frames: [String: NSImage] = [:]
+        posters.clearSeeded()
+        for (index, title) in session.home.model.model.allTitles.sorted(by: { $0.lastPlayed > $1.lastPlayed }).enumerated() {
+            let film = films[index % films.count]
+            switch kinds[index % kinds.count] {
+            case .still: stills[title.key] = FlayerRenderTileArt.write(FlayerRenderTileArt.still(film), to: fixture.pictures.appendingPathComponent("recents-\(film.rawValue).jpg"))
+            case .frame: frames[title.key] = picture(FlayerRenderTileArt.still(film))
+            case .poster: posters.seed(picture(FlayerRenderTileArt.poster(film, title: title.displayTitle)), forKey: title.key)
+            case .none: break
+            }
+        }
+        // The films of the home page have a still in memory, which comes first: with every kind of picture only the one on the ground keeps it.
+        let ground = session.home.model.model.hero.flatMap { hero in session.ui.stage.provider?.cached(RoomSubject(id: hero.key, source: .title(hero))).map { (hero.key, $0.image) } }
+        if scene != .many, let ground { stills[ground.0] = FlayerRenderTileArt.write(ground.1, to: fixture.pictures.appendingPathComponent("recents-ground.jpg")) }
+        session.slots.set(RecentsArt(posters: posters, sources: .init(pictures: { [weak session] in scene == .many ? session?.ui.stage.provider : nil }, stored: { [stills] _ in StoredStills(files: stills) },
+                                                                     mayShowStored: { true }, frame: { [frames] in frames[$0.key] })), for: FlayerSession.recentsArtSlot)
+    }
+
+    private static func picture(_ image: CGImage) -> NSImage { NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)) }
 }
 
 extension FlayerRenderFixture {

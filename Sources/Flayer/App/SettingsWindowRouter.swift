@@ -1,6 +1,6 @@
 import Foundation
 
-/// Which settings window a launch mode owns. The current interface has the Flayer settings
+/// Which settings a launch mode owns. The current interface shows the Flayer settings in the main
 /// window; the legacy AppKit window belongs to the classic interface (`--classic-ui`) only.
 enum SettingsWindowKind: Equatable {
     case flayer

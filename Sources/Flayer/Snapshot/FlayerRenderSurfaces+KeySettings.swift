@@ -7,13 +7,9 @@ extension FlayerRenderSurfaces {
     private static func keySettingsBuiltInOff(_ name: String, language: FlayerL10n.Language? = nil, note: String) -> FlayerRenderSurface {
         let size = CGSize(width: 720, height: 880)
         return .init(name: name, group: "settings", size: size, language: language) { env in
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: size) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .pane(.input)
-                    env.session.ui.options.ignoreDefaultShortcuts = true
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: size) { state in
+                state.selection = .pane(.input)
+                env.session.ui.options.ignoreDefaultShortcuts = true
             }
             built.notes.append("The key settings pane with the built-in single-key shortcuts switched off: the warning line under the switch and both reset buttons.")
             built.notes.append(note)
@@ -29,13 +25,9 @@ extension FlayerRenderSurfaces {
         return .init(name: name, group: "settings", size: size, language: language) { env in
             // Resolve translated sample values at build time, inside the render's language override, not at registry creation.
             let sample = try bossKeySample(data(), session: env.session, commandOverlap: commandOverlap)
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: size) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .pane(.input)
-                    state.bossKeyFixture = sample
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: size) { state in
+                state.selection = .pane(.input)
+                state.bossKeyFixture = sample
             }
             built.notes.append("The key settings pane with the global boss key's rows at the end of its key-bindings group, from a fixture.")
             built.notes.append(note)

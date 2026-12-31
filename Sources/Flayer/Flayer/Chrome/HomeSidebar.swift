@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// The pages of the home column: 首页, 最近播放 and (while the cinema is on) 影院 form the sidebar's page group; the drive browser and
-/// 影视 are pages too, reached through the opening actions.
-enum HomePage: Hashable { case home, recents, drives, vod, cinema }
+/// The pages of the home column: 首页, 最近播放 and (while the cinema is on) 影院 form the sidebar's page group; the drive browser,
+/// 影视 and 直播 are pages too, reached through the opening actions; 设置 has the row at the foot of the sidebar.
+enum HomePage: Hashable { case home, recents, drives, vod, cinema, live, settings }
 
 extension HomePage {
     /// The pages of the page group in the sidebar and in the narrow top row, in display order. 影院 is there only while it is on.
@@ -15,6 +15,8 @@ extension HomePage {
         case .cinema: return FL("影院")
         case .vod: return FL("影视")
         case .drives: return FL("NAS 与媒体库")
+        case .live: return FL("直播")
+        case .settings: return FL("设置")
         }
     }
 
@@ -25,6 +27,8 @@ extension HomePage {
         case .cinema: return "popcorn"
         case .vod: return "film.stack"
         case .drives: return "server.rack"
+        case .live: return "dot.radiowaves.left.and.right"
+        case .settings: return "gearshape"
         }
     }
 
@@ -35,7 +39,7 @@ extension HomePage {
         case .home: return FL("首页")
         case .recents: return FL("最近播放")
         case .cinema: return FL("影院")
-        case .vod, .drives: return nil
+        case .vod, .drives, .live, .settings: return nil
         }
     }
 
@@ -44,13 +48,13 @@ extension HomePage {
         case .home: return FL("返回首页")
         case .recents: return FL("返回最近播放")
         case .cinema: return FL("返回影院")
-        case .vod, .drives: return nil
+        case .vod, .drives, .live, .settings: return nil
         }
     }
 }
 
-/// The opening actions of the home screen, in the order the sidebar lists them: the sidebar carries all four, the narrow top row
-/// carries the same four as icon buttons, and the first three are also cards (see `HomeView.card(for:)`).
+/// The sidebar and compact toolbar group destinations (VOD when enabled, Live, NAS) before File and URL.
+/// The three opening cards keep their separate order: File, URL, Live.
 enum HomeOpenAction: String, CaseIterable {
     case open, url, live, vod, nas
 
@@ -80,9 +84,19 @@ enum HomeOpenAction: String, CaseIterable {
         switch self {
         case .open: return (FL("打开文件或文件夹"), FL("选中文件夹就播放整个文件夹"))
         case .url: return (FL("粘贴网址"), FL("视频页、直播间或分享文字都可以"))
-        case .live: return (FL("看直播"), FL("在直播浏览器里挑一个平台"))
+        case .live: return (FL("看直播"), FL("看过的直播间和全部平台"))
         case .vod, .nas: return nil
         }
+    }
+
+    /// Display order is independent of the stable identifiers and of the three opening cards.
+    static func browsing(in available: [HomeOpenAction]) -> [HomeOpenAction] {
+        [.vod, .live, .nas].filter(available.contains)
+    }
+
+    static let opening: [HomeOpenAction] = [.open, .url]
+    static func ordered(_ available: [HomeOpenAction]) -> [HomeOpenAction] {
+        browsing(in: available) + opening.filter(available.contains)
     }
 
     static let cards: [HomeOpenAction] = [.open, .url, .live]
@@ -91,7 +105,7 @@ enum HomeOpenAction: String, CaseIterable {
         switch self {
         case .open: session.presentOpenMediaPanel()
         case .url: session.presentURL()
-        case .live: LiveBrowserWindowController.show(session: session)
+        case .live: session.presentLive()
         case .vod: session.presentVod()
         case .nas: session.presentDriveBrowser()
         }
@@ -105,29 +119,32 @@ extension HomeView {
 
 // MARK: - Sidebar
 
-/// The sidebar: window buttons, the brand row, the two pages, the opening actions under their group label, and the settings
-/// entry pinned at the bottom.
+/// The sidebar: window buttons, the brand row, the pages, the opening actions under their group labels, and the settings entry pinned
+/// at the bottom. It has no ground and no edge: the rows lie on the film, and one band of light glides to the page that is open.
+/// In a narrow window the same view stands in the drawer (`RoomDrawer`).
 struct HomeSidebar: View {
     let page: HomePage
     let select: (HomePage) -> Void
     let openAction: (HomeOpenAction) -> Void
     let openSettings: () -> Void
-    /// The width the language needs (`HomeSidebar.width(textScale:)`); today's 208 pt when every entry fits in it (G6).
+    /// The width the language needs (`HomeSidebar.width(textScale:)`); the least one when every entry fits in it (G6).
     var width: CGFloat = FlayerMetrics.homeSidebarWidth
     /// 影院 has a row of the page group while it is on.
     var cinemaEnabled: Bool = FlayerPreferencesStore.shared.value.allowsLocal(.cinema)
+    /// The first row takes the keyboard focus when the sidebar appears (the drawer).
+    var focusesFirstRow = false
 
     /// Every entry's text, in the order they are listed.
     /// `cinemaEnabled` nil = what the preferences say now.
     @MainActor static func entryTitles(cinemaEnabled: Bool? = nil) -> [String] {
-        HomePage.pageGroup(cinemaEnabled: cinemaEnabled ?? FlayerPreferencesStore.shared.value.allowsLocal(.cinema)).map(\.title) + HomeOpenAction.shown.map(\.title) + [FL("设置")]
+        HomePage.pageGroup(cinemaEnabled: cinemaEnabled ?? FlayerPreferencesStore.shared.value.allowsLocal(.cinema)).map(\.title) + HomeOpenAction.ordered(HomeOpenAction.shown).map(\.title) + [FL("设置")]
     }
 
     /// The row's own insets: the sidebar's padding, the row's padding, the icon and the gap after it.
-    static let rowChrome = FlayerMetrics.homeSidebarPadding * 2 + FlayerSpace.control * 2 + FlayerMetrics.sidebarRowGlyph + FlayerSpace.control
+    static let rowChrome = RoomMetrics.sidebarInset + RoomMetrics.sidebarTrailing + FlayerSpace.control * 2 + FlayerMetrics.sidebarRowGlyph + FlayerSpace.control
         + FlayerSpace.md  // slack: CJK text is drawn a little wider than it measures
 
-    /// The sidebar is as wide as its widest entry (the selected, bold weight counts) in the language in use, within today's width
+    /// The sidebar is as wide as its widest entry (the selected, bold weight counts) in the language in use, between the least width
     /// and 264 pt (G6); a longer entry wraps onto a second line.
     @MainActor static func width(titles: [String]? = nil, textScale: CGFloat = 1) -> CGFloat {
         let titles = titles ?? entryTitles()
@@ -135,108 +152,131 @@ struct HomeSidebar: View {
                                minimum: FlayerMetrics.homeSidebarWidth, maximum: FlayerFit.SidebarMaximum.home, chrome: rowChrome)
     }
 
+    /// A row's name in the list. 影视 and NAS 与媒体库 are pages as well as actions, so the light finds them by their page.
+    enum Entry: Hashable { case page(HomePage), action(HomeOpenAction), settings }
+
+    static func entry(of action: HomeOpenAction) -> Entry { action.page.map(Entry.page) ?? .action(action) }
+
     var body: some View {
+        let chosen: Entry = page == .settings ? .settings : .page(page)
+        RoomBeamList(selection: chosen, takesFocus: focusesFirstRow) {
+            HomeBrandRow().fixedSize(horizontal: false, vertical: true).flayerLayoutProbe("home.side.brand")
+            ViewThatFits(in: .vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    groups.fixedSize(horizontal: false, vertical: true).flayerLayoutProbe("home.side.static")
+                    Spacer(minLength: FlayerSpace.lg)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    FlayerScrollView(.vertical) {
+                        // The part that scrolls carries its own light, so that it scrolls and is cut off with its row.
+                        RoomBeamList(selection: chosen) { groups.fixedSize(horizontal: false, vertical: true) }
+                    }
+                    .flayerLayoutProbe("home.side.scroll")
+                    Color.clear.frame(height: FlayerSpace.lg).accessibilityHidden(true)
+                }
+            }
+            HomeSidebarRow(symbol: "gearshape", title: FL("设置"), isSelected: page == .settings, action: openSettings)
+                .roomBeamRow(Entry.settings, perform: openSettings)
+                .fixedSize(horizontal: false, vertical: true).flayerLayoutProbe("home.side.settings")
+        }
+        .padding(.leading, RoomMetrics.sidebarInset)
+        .padding(.trailing, RoomMetrics.sidebarTrailing)
+        .padding(.top, FlayerMetrics.homeSidebarTopInset)
+        .padding(.bottom, FlayerMetrics.homeSidebarBottomInset)
+        .frame(width: width)
+        .frame(maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var groups: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HomeBrandRow()
             VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
                 ForEach(HomePage.pageGroup(cinemaEnabled: cinemaEnabled), id: \.self) { entry in
                     HomeSidebarRow(symbol: entry.symbol, title: entry.title, isSelected: page == entry) { select(entry) }
+                        .roomBeamRow(Entry.page(entry)) { select(entry) }
+                        .flayerLayoutProbe("home.side.page." + entry.symbol)
                 }
             }
-            Text(FL("打开"))
-                .flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textTertiary)
-                .padding(.horizontal, FlayerSpace.control)
-                .padding(.top, FlayerMetrics.homeSidebarGroupTop).padding(.bottom, FlayerMetrics.homeSidebarGroupBottom)
-                .accessibilityAddTraits(.isHeader)
-            VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
-                ForEach(HomeOpenAction.shown, id: \.rawValue) { action in
-                    HomeSidebarRow(symbol: action.symbol, title: action.title, isSelected: action.page == page) { openAction(action) }
-                }
-            }
-            Spacer(minLength: FlayerSpace.lg)
-            HomeSidebarRow(symbol: "gearshape", title: FL("设置"), action: openSettings)
+            actionGroup(FL("浏览", context: "sidebar-group"), id: "browse", actions: HomeOpenAction.browsing(in: HomeOpenAction.shown))
+            actionGroup(FL("打开"), id: "open", actions: HomeOpenAction.opening)
         }
-        .padding(.horizontal, FlayerMetrics.homeSidebarPadding)
-        .padding(.top, FlayerMetrics.homeSidebarTopInset)
-        .padding(.bottom, FlayerSpace.md)
-        .frame(width: width)
-        .frame(maxHeight: .infinity)
-        .background(FlayerSidebarBackground())
-        .overlay(alignment: .trailing) { Rectangle().fill(FlayerPalette.hairline).frame(width: FlayerMetrics.outlineWidth).ignoresSafeArea(.container, edges: .top) }
-        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private func actionGroup(_ title: String, id: String, actions: [HomeOpenAction]) -> some View {
+        Text(title)
+            .flayerFont(size: FlayerMetrics.minimumTextSize, weight: .semibold).foregroundStyle(FlayerPalette.textTertiary)
+            .padding(.horizontal, FlayerSpace.control)
+            .padding(.top, FlayerMetrics.homeSidebarGroupTop).padding(.bottom, FlayerMetrics.homeSidebarGroupBottom)
+            .accessibilityAddTraits(.isHeader)
+            .flayerLayoutProbe("home.side.heading." + id)
+        VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
+            ForEach(actions, id: \.rawValue) { action in
+                HomeSidebarRow(symbol: action.symbol, title: action.title, isSelected: action.page == page) { openAction(action) }
+                    .roomBeamRow(Self.entry(of: action)) { openAction(action) }
+                    .flayerLayoutProbe("home.side.action." + action.rawValue)
+            }
+        }
     }
 }
 
-/// A sidebar row of the home screen: `FlayerSidebarRow` with the entry's text allowed a second line (tail truncation after that,
-/// the full text as tooltip, G6) instead of being cut on one. The design system's row is not changed; this one draws the same row
-/// (glyph, 10 pt gaps, 34 pt minimum height, 8 % selected fill, hover fill).
+/// A sidebar row of the home screen: icon and text, 34 pt at least. The text may take a second line (tail truncation after that, the full
+/// text as tooltip, G6). The light behind it, chosen or hovered, is the list's (`roomBeamRow`).
 struct HomeSidebarRow: View {
     let symbol: String
     let title: String
     var isSelected = false
     let action: () -> Void
 
-    @StateObject private var hovering = FlayerLocal(false)
-    @Environment(\.flayerHoverOverride) private var hoverOverride
-    @Environment(\.flayerReduceMotion) private var reduceMotion
-
-    private var isHovering: Bool { hoverOverride ?? hovering.value }
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous) }
-
     var body: some View {
         Button(action: action) {
             HStack(spacing: FlayerSpace.control) {
                 Image(systemName: symbol)
-                    .font(.flayerGlyph(FlayerMetrics.sidebarRowSymbolSize))
-                    .foregroundStyle(isSelected ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(FlayerPalette.textSecondary))
+                    .font(.flayerGlyph(FlayerMetrics.sidebarRowSymbolSize, weight: isSelected ? .semibold : .regular))
                     .frame(width: FlayerMetrics.sidebarRowGlyph, height: FlayerMetrics.sidebarRowGlyph)
                     .accessibilityHidden(true)
                 FlayerSidebarEntryText(text: title, style: .rowLabel, emphasized: isSelected)
-                    .foregroundStyle(FlayerPalette.textPrimary)
                 Spacer(minLength: 0)
             }
+            .foregroundStyle(isSelected ? FlayerPalette.textPrimary : FlayerPalette.textSecondary)
             .padding(.horizontal, FlayerSpace.control)
             .padding(.vertical, FlayerSpace.xs)
-            .frame(maxWidth: .infinity, minHeight: FlayerMetrics.sidebarRowHeight, alignment: .leading)
-            .background(shape.fill(isSelected ? AnyShapeStyle(FlayerPalette.selectedFill) : (isHovering ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear))))
-            .contentShape(shape)
+            .frame(maxWidth: .infinity, minHeight: RoomMetrics.sidebarRow, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-        .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isHovering)
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-/// The mark at 40 pt and the wordmark at the height of 27 pt type, 6 pt apart; 20 pt above and 18 pt below.
+/// The mark at 32 pt in its own colours and the wordmark beside it in the text colour. The launch moment flies the same view to this place.
 struct HomeBrandRow: View {
     var body: some View {
-        HStack(spacing: FlayerMetrics.sidebarBrandGap) {
-            FlayerBrandImage(size: FlayerMetrics.sidebarBrandMark)
-            FlayerWordmark(cut: .small, capHeight: FlayerWordmark.capHeight(typeSize: FlayerMetrics.sidebarWordmarkType, cut: .small))
-        }
-        .padding(.horizontal, FlayerSpace.gap)
-        .padding(.top, FlayerMetrics.sidebarBrandTop)
-        .padding(.bottom, FlayerMetrics.sidebarBrandBottom)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Flayer")
+        FlayerBrandLockup()
+            .flayerLaunchLanding()
+            .padding(.horizontal, FlayerSpace.sm)
+            .padding(.bottom, FlayerMetrics.sidebarBrandBottom)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Flayer")
     }
 }
 
 // MARK: - Materials
 
-/// The system material behind the sidebar and behind the top row once the content has scrolled under it (the opaque panel colour
-/// under Reduce Transparency, a flat tint in offscreen snapshots, which cannot capture materials).
+/// The system material behind the top bar of the drive browser's panel and of the pages that still draw one (the opaque panel colour
+/// under Reduce Transparency, a flat tint in offscreen snapshots, which cannot capture materials). In the room it draws nothing.
 struct HomeMaterial: ViewModifier {
     enum Kind { case sidebar, topBar }
     let kind: Kind
     @Environment(\.flayerReduceTransparency) private var reduceTransparency
     @Environment(\.flayerSnapshot) private var snapshot
+    @Environment(\.flayerFamily) private var family
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if reduceTransparency {
+        if family == .room {
+            content
+        } else if reduceTransparency {
             content.background(kind == .sidebar ? FlayerPalette.Surface.panel : FlayerPalette.Surface.background)
         } else if snapshot?.standInGlass == true {
             content.background(kind == .sidebar ? FlayerSnapshotContext.sidebarTint : FlayerSnapshotContext.topBarTint)
@@ -248,11 +288,30 @@ struct HomeMaterial: ViewModifier {
 
 // MARK: - Top row
 
+private struct FlayerOpenSettingsKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+/// Offscreen verification observes the control that the real Home row laid out, not a second copy.
+private struct HomeSettingsControlKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (FlayerIconButton) -> Void)? = nil
+}
+
 private struct FlayerShowSidebarKey: EnvironmentKey {
     static let defaultValue: (@MainActor () -> Void)? = nil
 }
 
 extension EnvironmentValues {
+    var homeInspectSettingsControl: (@MainActor (FlayerIconButton) -> Void)? {
+        get { self[HomeSettingsControlKey.self] }
+        set { self[HomeSettingsControlKey.self] = newValue }
+    }
+
+    var flayerOpenSettings: (@MainActor () -> Void)? {
+        get { self[FlayerOpenSettingsKey.self] }
+        set { self[FlayerOpenSettingsKey.self] = newValue }
+    }
+
     /// Set by the home screen while the compact top row should carry the button that shows the sidebar again (`HomeLayout.showsSidebarButton`);
     /// nil everywhere else, so every page's top row follows without its caller passing anything.
     var flayerShowSidebar: (@MainActor () -> Void)? {
@@ -261,30 +320,44 @@ extension EnvironmentValues {
     }
 }
 
-/// The 52 pt row in line with the window buttons: the search field centred (it opens the command palette). In a narrow window
-/// the row also carries the mark and the four opening actions as icon buttons. Once the content has scrolled under it the row
-/// gains a hairline and the surface material.
+/// The row in line with the window buttons, of glass buttons that float on the film: no ground, no line under it (scrolled content fades
+/// out before it reaches the row).
+///
+/// Beside the sidebar it carries the search field (it opens the search) and the command button; on a title's page the back button at the
+/// left and, once the hero has scrolled away, the title and a play button. Without the sidebar it begins with the mark, which opens the
+/// sidebar as a drawer over the page (or, in a window wide enough for it, brings back the one the user hid), and ends with the settings.
 struct HomeTopRow: View {
     let compact: Bool
     let scrolled: Bool
-    /// The page shown and the way to change it: in the compact row (no sidebar) a two-segment switch carries what the sidebar does.
+    /// The page shown and the way to change it: the drawer carries what the sidebar does.
     let page: HomePage
     let selectPage: (HomePage) -> Void
     @Environment(\.flayerReduceMotion) private var reduceMotion
-    @Environment(\.flayerIncreaseContrast) private var increaseContrast
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerShowSidebar) private var showSidebar
+    @Environment(\.flayerOpenSettings) private var openSettings
+    @Environment(\.homeInspectSettingsControl) private var inspectSettingsControl
+    @Environment(\.roomFrame) private var roomFrame
     let openSearch: () -> Void
     let openPalette: () -> Void
     let openAction: (HomeOpenAction) -> Void
-    /// On a title's page: the back pill, and once the card's buttons have scrolled away the title and a compact play button.
+    /// On a title's page: the back button, and once the hero's buttons have scrolled away the title and a play button.
     var detail: DetailBar?
-    /// The pages of the compact row's switch (or pop-up): the page group of the sidebar. The default is what the preferences say now, so
-    /// that the callers of the row need not pass it.
+    /// The width of the search field, and a page's own buttons before the commands (`RoomBarItems`).
+    var searchWidth: CGFloat = RoomMetrics.searchWidth
+    var trailing: AnyView? = nil
+    /// A page's own field, in the place of the one that opens the search (`RoomBarItems.field`).
+    var field: AnyView? = nil
+    /// The pages of the drawer: the page group of the sidebar. The default is what the preferences say now, so that the callers of the row
+    /// need not pass it.
     var pages: [HomePage] = HomePage.pageGroup(cinemaEnabled: FlayerPreferencesStore.shared.value.allowsLocal(.cinema))
-    /// The row's content width, measured; 0 until the first layout pass, when no cap applies.
-    @StateObject private var rowWidthBox = FlayerLocal<CGFloat>(0)
-    private var rowWidth: CGFloat { rowWidthBox.value }
+    /// The row's width, measured; 0 until the first layout pass.
+    @StateObject private var rowWidth = FlayerLocal<CGFloat>(0)
+    @StateObject private var drawer = FlayerLocal(false)
+    /// Where the row stands in its window: the drawer is laid over the whole window from here.
+    @StateObject private var place = FlayerLocal(RoomWindowPlace())
+    /// The field and the round button it folds into are one thing.
+    @Namespace private var searchSpace
 
     struct DetailBar {
         struct Play {
@@ -293,270 +366,287 @@ struct HomeTopRow: View {
             var action: () -> Void
         }
 
-        /// The visible text of the back pill (the page the title page was opened from) and its spoken label.
+        /// The page the title page was opened from, and the spoken label of the back button.
         var backTitle: String
         var backLabel: String
         var back: () -> Void
-        /// Set while the card's own buttons are scrolled away.
+        /// Set while the hero's own buttons are scrolled away.
         var stickyTitle: String?
         var play: Play?
     }
 
-    /// How the compact row is drawn: the search field gives way first (it becomes the search icon button, which opens the same
-    /// command palette), then the 首页 / 最近播放 switch becomes a pop-up menu (P3). The icon buttons always stay.
-    enum CompactForm: Equatable { case fieldAndSwitch, iconAndSwitch, iconAndMenu }
+    /// 影院 has a search field of its own beside this row, and 影视 brings one for it (`field`).
+    var usesSearchIconOnly: Bool { detail == nil && (page == .vod || page == .cinema) }
+
+    private var sideMargin: CGFloat {
+        if let roomFrame { return roomFrame.margin }
+        return compact && rowWidth.value > 0 && rowWidth.value <= RoomLayout.tightUpTo ? FlayerSpace.xl : FlayerMetrics.homeMargin
+    }
 
     var body: some View {
         Group {
-            if compact {
+            // A field that is typed into is there once, in every width: the forms of the narrow row would each hold one of their own.
+            if compact, field == nil {
                 ViewThatFits(in: .horizontal) {
-                    compactRow(.fieldAndSwitch)
-                    compactRow(.iconAndSwitch)
-                    compactRow(.iconAndMenu)
+                    if detail == nil, !usesSearchIconOnly { bar(showsField: true) }
+                    bar(showsField: false)
+                    bar(showsField: false, playIsIcon: true)
                 }
-            } else if let detail {
-                detailRow(detail)
             } else {
-                ZStack {
-                    search
-                    HStack(spacing: FlayerSpace.sm) {
-                        Spacer(minLength: 0)
-                        paletteIcon
-                    }
-                }
+                bar(showsField: field != nil || (detail == nil && !usesSearchIconOnly))
             }
         }
-        .padding(.horizontal, compact ? FlayerSpace.md : FlayerMetrics.homeMargin)
-        .frame(height: FlayerMetrics.homeTopRowHeight)
+        // The row goes with the page's text while the drawer is open: two layers of words never lie over each other.
+        .opacity(drawer.value ? 0 : 1)
         .frame(maxWidth: .infinity)
-        .onGeometryChange(for: CGFloat.self, of: { [inset = compact ? FlayerSpace.md : FlayerMetrics.homeMargin] in max($0.size.width - 2 * inset, 0) }, action: { rowWidthBox.value = $0 })
-        .background {
-            if scrolled {
-                Color.clear.modifier(HomeMaterial(kind: .topBar))
-                    .overlay(FlayerPalette.Surface.background.opacity(FlayerMetrics.homeTopRowScrimOpacity))
-                    .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                    .ignoresSafeArea(.container, edges: .top)
+        .frame(height: FlayerMetrics.homeTopRowHeight, alignment: .top)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { rowWidth.value = $0 })
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: detail != nil)
+        // Nothing is drawn here. The name marks that the content has scrolled under the row.
+        .background { if scrolled { Color.clear.flayerLayoutProbe("home.top.ground").allowsHitTesting(false) } }
+        // The same as a height, 1 or 0: a mark that goes away reports nothing.
+        .background(alignment: .top) { Color.clear.frame(height: scrolled ? 1 : 0).flayerLayoutProbe("home.top.over").allowsHitTesting(false) }
+        .overlay(alignment: .topLeading) {
+            if compact {
+                RoomWindowReader { place.value = $0 }.allowsHitTesting(false).accessibilityHidden(true)
+                sidebarDrawer
             }
         }
-        .overlay(alignment: .bottom) {
-            if scrolled { Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.outlineWidth).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion)) }
-        }
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: drawer.value)
+        // The pages draw this row last, but not all of them do: the open drawer lies over everything beside it.
+        .zIndex(drawer.value ? 1 : 0)
     }
 
-    /// The back pill, never wider than `cap`: a long name is cut in the middle (a folder's identifying tail, "… 4K", stays), the full
-    /// name is in the tooltip and the spoken label.
-    @ViewBuilder private func backPill(_ detail: DetailBar, cap: CGFloat?) -> some View {
-        let pill = FlayerPillButton(title: detail.backTitle, symbol: "chevron.left", style: .secondary, size: .compact,
-                                    truncationMode: .middle, action: detail.back)
-        Group {
-            if let cap { FlayerWidthCap(cap: cap) { pill } } else { pill }
-        }
-        .help(detail.backTitle)
-        .accessibilityLabel(detail.backLabel)
-    }
-
-    private var pillMin: CGFloat { HomeBackBarGeometry.pillMin(textScale: textScale) }
-
-    private func playPill(_ play: DetailBar.Play) -> some View {
-        FlayerPillButton(title: play.title, symbol: "play.fill", style: .prominent, size: .compact, isEnabled: play.isEnabled, action: play.action)
-    }
-
-    /// The wide row of a title page: the back pill, the search field in the middle; scrolled, the title after the pill and the search
-    /// field's icon and the play button at the trailing end.
-    private func detailRow(_ detail: DetailBar) -> some View {
-        let width = rowWidth
-        let sticky = detail.stickyTitle != nil
-        let bar = HomeBackBarGeometry.wide(rowWidth: width, pillMin: pillMin, sticky: sticky)
-        return ZStack {
-            if !sticky, bar.showsSearch { search.frame(maxWidth: bar.searchWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center) }
-            HStack(spacing: FlayerSpace.md) {
-                backPill(detail, cap: bar.pillCap)
+    private func bar(showsField: Bool, playIsIcon: Bool = false) -> some View {
+        RoomTopBar(searchWidth: searchWidth, lead: compact ? FlayerMetrics.trafficLightClearance : sideMargin, margin: sideMargin) {
+            if compact { markButton }
+            if let detail {
+                backButton(detail)
                 if let title = detail.stickyTitle {
-                    Text(title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                    Text(title).flayerFont(.roomButton).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.tail)
+                        .frame(minWidth: 0, idealWidth: FlayerMetrics.homeStickyTitleMin, maxWidth: .infinity, alignment: .leading)
+                        .flayerLayoutProbe("home.top.stickyTitle")
                         .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                 }
-                Spacer(minLength: 0)
-                if let play = detail.play {
-                    searchIcon
-                    paletteIcon
-                    playPill(play)
-                } else if !sticky, !bar.showsSearch {
-                    searchIcon
-                    paletteIcon
-                } else if !sticky {
-                    paletteIcon
-                }
             }
-        }
-    }
-
-    /// When the sidebar was hidden by hand, let the slot (not the capped field) fill the space between the two groups.
-    /// The compact row already has a horizontal inset of FlayerSpace.md. Keep that inset on the right in the narrow forms.
-    static func compactLayout<Leading: View, Field: View, Trailing: View>(
-        _ form: CompactForm, showsSidebarButton: Bool,
-        @ViewBuilder leading: () -> Leading, @ViewBuilder field: () -> Field, @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        let wide = showsSidebarButton && form == .fieldAndSwitch
-        return HStack(spacing: form == .iconAndMenu ? FlayerSpace.sm : FlayerSpace.md) {
-            leading()
-            if wide { field().frame(maxWidth: .infinity) } else if form == .fieldAndSwitch { field() } else { Spacer(minLength: 0) }
-            trailing()
-        }
-        .padding(.leading, FlayerMetrics.trafficLightClearance - FlayerSpace.md)
-        .padding(.trailing, wide ? FlayerMetrics.homeMargin - FlayerSpace.md : 0)
-    }
-
-    private func compactRow(_ form: CompactForm) -> some View {
-        Self.compactLayout(form, showsSidebarButton: showSidebar != nil) {
-            if let showSidebar {
-                FlayerIconButton(symbol: "sidebar.leading", label: FL("显示侧栏"), size: FlayerMetrics.homeCompactButton, action: showSidebar)
-                    .help(FL("显示侧栏"))
-            }
-            if let detail {
-                backPill(detail, cap: HomeBackBarGeometry.compactCap(rowWidth: rowWidth, pillMin: pillMin))
-            } else {
-                FlayerBrandImage(size: FlayerMetrics.homeCompactMark)
-                    .accessibilityHidden(true)
-            }
-        } field: {
-            search
+        } search: {
+            if let field {
+                // The one field of the window: it glides here from where the page before had it.
+                field.frame(minWidth: FlayerMetrics.homeCompactSearchMin, maxWidth: .infinity).modifier(morph("own"))
+            } else if showsField { searchField.modifier(morph("field")) }
         } trailing: {
-            if form != .fieldAndSwitch { searchIcon }
+            if let play = detail?.play { playButton(play, icon: playIsIcon).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion)) }
+            if let trailing { trailing.transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion)) }
+            // 影院 and 影视 search in a field of their own; two magnifiers side by side would say the same.
+            if !showsField, detail != nil || (page != .cinema && page != .vod) { searchIcon.modifier(morph(playIsIcon ? "icon.narrow" : "icon")) }
             paletteIcon
-            if let play = detail?.play { playPill(play) }
-            if form == .iconAndMenu { pageMenu } else { switchSlot }
-            HStack(spacing: FlayerSpace.xxs) {
-                ForEach(HomeOpenAction.shown, id: \.rawValue) { action in
-                    FlayerIconButton(symbol: action.symbol, label: action.title.replacingOccurrences(of: "…", with: ""),
-                                     size: FlayerMetrics.homeCompactButton) { openAction(action) }
-                }
+            if compact { settingsControl.flayerLayoutProbe("home.top.settings") }
+        }
+    }
+
+    /// `form`: which of the things that may stand there at once this is.
+    private func morph(_ form: String) -> HomeSearchMorph {
+        HomeSearchMorph(space: searchSpace, form: compact || reduceMotion ? form : nil)
+    }
+
+    // MARK: Leading
+
+    private func backButton(_ detail: DetailBar) -> some View {
+        FlayerIconButton(symbol: "chevron.left", label: detail.backLabel, size: FlayerMetrics.homeCompactButton, monochrome: true, action: detail.back)
+            .modifier(HomeTopGlass())
+            .help(detail.backTitle)
+            .flayerLayoutProbe("home.top.back")
+    }
+
+    /// The mark stands for the sidebar: it opens the drawer, or brings back the sidebar the user hid. VoiceOver also hears the page shown.
+    private var markButton: some View {
+        Button {
+            if let showSidebar { showSidebar() } else { drawer.value = true }
+        } label: {
+            FlayerBrandImage(size: RoomMetrics.drawerMark)
+                .frame(width: FlayerMetrics.homeCompactButton, height: FlayerMetrics.homeCompactButton)
+                .roomGlass(in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
+        .help(FL("显示侧栏"))
+        .accessibilityLabel(FL("显示侧栏"))
+        .accessibilityValue(Self.pageMenuItems(page: page, pages: pages).first { $0.0 == page }?.1 ?? page.title)
+        .flayerLayoutProbe("home.top.selector")
+    }
+
+    // MARK: Trailing
+
+    @ViewBuilder private func playButton(_ play: DetailBar.Play, icon: Bool) -> some View {
+        if icon {
+            FlayerIconButton(symbol: "play.fill", label: play.title, size: FlayerMetrics.homeCompactButton,
+                             isEnabled: play.isEnabled, monochrome: true, action: play.action)
+                .modifier(HomeTopGlass())
+                .flayerLayoutProbe("home.top.playIcon").flayerLayoutProbe("home.top.play")
+        } else {
+            FlayerPillButton(title: play.title, symbol: "play.fill", style: .prominent, size: .hero, isEnabled: play.isEnabled, action: play.action)
+                .flayerLayoutProbe("home.top.playPill").flayerLayoutProbe("home.top.play")
+        }
+    }
+
+    @ViewBuilder private var settingsControl: some View {
+        let button = Self.settingsButton(openSettings)
+        if let inspectSettingsControl {
+            button.modifier(HomeTopGlass()).onGeometryChange(for: Bool.self, of: { $0.size.width > 0 && $0.size.height > 0 }) { visible in
+                if visible { inspectSettingsControl(button) }
             }
+        } else {
+            button.modifier(HomeTopGlass())
         }
     }
 
-    /// 首页 / 最近播放 (and 影院 while it is on) as the design system's compact segmented control. Each segment is a button that Tab
-    /// reaches and Space presses; VoiceOver hears its label and, on the chosen one, "selected".
-    private var pageSwitch: some View {
-        FlayerSegmented(selection: Binding(get: { page }, set: selectPage),
-                        items: pages.map { FlayerSegmentItem(value: $0, title: $0.title) },
-                        compact: true)
-            .fixedSize(horizontal: true, vertical: false)
+    static func settingsButton(_ open: (@MainActor () -> Void)?) -> FlayerIconButton {
+        FlayerIconButton(symbol: "gearshape", label: FL("设置"), size: FlayerMetrics.homeCompactButton, monochrome: true) { open?() }
     }
 
-    /// The least width of the compact switch: each segment's text with the control's padding, the gaps and the plate.
-    static func switchWidth(titles: [String], textScale: CGFloat) -> CGFloat {
-        let font = FlayerFit.nsFont(.caption, scale: textScale)
-        let segments = titles.map { FlayerFit.textWidth($0, font: font) + FlayerSpace.sm * 2 }.reduce(0, +)
-        return ceil(segments + FlayerSpace.xxs * CGFloat(max(titles.count - 1, 0)) + FlayerSpace.xxs * 2)
-    }
-
-    /// The switch with a floor under its width: what the two segments need side by side, so that the row's choice (switch or menu)
-    /// is made on the width the switch really takes.
-    private var switchSlot: some View {
-        ZStack(alignment: .leading) {
-            Color.clear.frame(width: Self.switchWidth(titles: pages.map(\.title), textScale: textScale), height: 1)
-            pageSwitch
-        }
-    }
-
-    /// The same pages as a pop-up menu (same binding, same label), when the switch does not fit.
-    private var pageMenu: some View {
-        FlayerChoiceMenu(label: FL("首页"), selection: Binding(get: { page }, set: selectPage), items: Self.pageMenuItems(page: page, pages: pages))
-    }
-
-    /// The pop-up's rows: the pages of the switch. On the drive page (NAS 与媒体库) and on the 影视 page the selected page has a row
-    /// too, so that the menu names it (it showed the raw value `drives` or `vod` before). The 影视 row exists only while the 影视
-    /// master switch is on, like its entry in the sidebar.
+    /// The pages this row can name: those of the drawer, and on the drive page (NAS 与媒体库) and the 影视 page that page itself. 影视 is there
+    /// only while its master switch is on, like its entry in the sidebar.
     @MainActor static func pageMenuItems(page: HomePage, vodEnabled: Bool? = nil, pages: [HomePage]? = nil) -> [(HomePage, String)] {
         let vodEnabled = vodEnabled ?? FlayerPreferencesStore.shared.value.vodEnabled
         let pages = pages ?? HomePage.pageGroup(cinemaEnabled: FlayerPreferencesStore.shared.value.allowsLocal(.cinema))
         var items = pages.map { ($0, $0.title) }
-        if page == .drives { items.append((HomePage.drives, FL("NAS 与媒体库"))) }
-        if page == .vod, vodEnabled { items.append((HomePage.vod, HomeOpenAction.vod.title)) }
+        for entry in HomeOpenAction.browsing(in: HomeOpenAction.entries(vodEnabled: vodEnabled)) where entry.page == page {
+            items.append((page, entry.title))
+        }
         return items
     }
 
     /// The search field's collapsed form: the magnifier as an icon button that opens unified media search.
     private var searchIcon: some View {
-        FlayerIconButton(symbol: "magnifyingglass", label: FL("搜索影视"), size: FlayerMetrics.homeCompactButton, action: openSearch)
+        FlayerIconButton(symbol: "magnifyingglass", label: FL("搜索影视"), size: FlayerMetrics.homeCompactButton, monochrome: true, action: openSearch)
+            .modifier(HomeTopGlass())
+            .flayerLayoutProbe("home.top.searchIcon")
             .help(FL("搜索影视"))
             .accessibilityHint(FL("打开影视搜索"))
     }
 
     /// Lightweight trailing trigger for the Command Palette (⌘K).
     private var paletteIcon: some View {
-        FlayerIconButton(symbol: "command", label: FL("命令面板"), size: FlayerMetrics.homeCompactButton, action: openPalette)
+        FlayerIconButton(symbol: "command", label: FL("命令面板"), size: FlayerMetrics.homeCompactButton, monochrome: true, action: openPalette)
+            .modifier(HomeTopGlass())
+            .flayerLayoutProbe("home.top.commands")
             .help(FL("⌘K 命令面板"))
             .accessibilityHint(FL("打开命令面板"))
     }
 
-    private var search: some View {
-        Button(action: openSearch) {
-            HStack(spacing: FlayerSpace.sm) {
-                Image(systemName: "magnifyingglass").font(.flayerGlyph(FlayerGlyph.sm, weight: .medium))
-                Text(FL("搜索影视")).flayerFont(.callout).lineLimit(1)
-                Spacer(minLength: 0)
+    private var searchField: some View {
+        RoomSearchButton(title: FL("搜索影视"), hint: FL("打开影视搜索"), action: openSearch)
+            // The same wish in every language, so that the length of the label does not decide which form of the row is used.
+            .frame(minWidth: FlayerMetrics.homeCompactSearchMin, idealWidth: FlayerMetrics.homeCompactSearchMin, maxWidth: .infinity)
+            .flayerLayoutProbe("home.top.field")
+    }
+
+    // MARK: Drawer
+
+    /// The sidebar over the page, laid from the window's own corner over the whole window.
+    @ViewBuilder private var sidebarDrawer: some View {
+        if drawer.value, place.value.size.height > 0 {
+            let width = HomeSidebar.width(textScale: textScale)
+            RoomDrawer(width: width, close: { drawer.value = false }) {
+                HomeSidebar(page: page, select: { close(then: selectPage, $0) }, openAction: { close(then: openAction, $0) },
+                            openSettings: { close(then: { openSettings?() }, ()) }, width: width, cinemaEnabled: pages.contains(.cinema),
+                            focusesFirstRow: true)
             }
-            .foregroundStyle(FlayerPalette.textTertiary)
-            .padding(.horizontal, FlayerSpace.control)
-            .frame(height: FlayerMetrics.homeSearchHeight)
-            .frame(maxWidth: FlayerMetrics.homeSearchWidth)
-            .background(RoundedRectangle(cornerRadius: FlayerMetrics.homeSearchRadius, style: .continuous).fill(FlayerPalette.quietFill))
-            // Under Increase Contrast the field is outlined: a 5 % fill alone is not an edge.
-            .overlay { if increaseContrast { RoundedRectangle(cornerRadius: FlayerMetrics.homeSearchRadius, style: .continuous).strokeBorder(FlayerPalette.hairlineStrong, lineWidth: FlayerMetrics.outlineWidth) } }
-            .contentShape(RoundedRectangle(cornerRadius: FlayerMetrics.homeSearchRadius, style: .continuous))
+            .frame(width: place.value.size.width, height: place.value.size.height)
+            .offset(x: -place.value.origin.x, y: -place.value.origin.y)
+            .flayerLayoutProbe("home.top.drawer")
+            .transition(FlayerMotion.transition(.slide(-RoomMetrics.drawerSlide), reduceMotion: reduceMotion))
         }
-        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerMetrics.homeSearchRadius))).focusEffectDisabled()
-        .frame(minWidth: FlayerMetrics.homeCompactSearchMin)
-        .help(FL("搜索影视"))
-        .accessibilityLabel(FL("搜索影视"))
-        .accessibilityHint(FL("打开影视搜索"))
+    }
+
+    /// A second click while the drawer fades away does nothing.
+    private func close<Value>(then run: (Value) -> Void, _ value: Value) {
+        guard drawer.value else { return }
+        drawer.value = false
+        run(value)
     }
 }
 
-/// How wide the back pill may be in the top row of a title page, so that it never meets the search field (or the icon that replaces it).
-/// The pill shrinks first, down to `pillMin` (the chevron, the padding and four glyphs); only then does the search field shrink from
-/// its 420 pt, centred, down to `homeCompactSearchMin`; below that the field gives way to the search icon button. With the title
-/// shown after the pill (the page scrolled) and in a bar without a search field, the pill takes at most 40 % of the row.
+/// The search field folding into its button and out again. Not in the compact row, which tries several forms of itself at once, and not with
+/// Reduce Motion: each form then goes by its own name. Only the name changes: another branch here would build the field again when the
+/// sidebar comes or goes, and whoever types in it would lose the caret and what an input method is composing.
+private struct HomeSearchMorph: ViewModifier {
+    let space: Namespace.ID
+    let form: String?
+
+    func body(content: Content) -> some View {
+        content.matchedGeometryEffect(id: form ?? "search", in: space).transition(.opacity)
+    }
+}
+
+/// The glass of the top row's round buttons. In the room `FlayerIconButton` draws it itself.
+private struct HomeTopGlass: ViewModifier {
+    @Environment(\.flayerFamily) private var family
+
+    func body(content: Content) -> some View {
+        if family == .room { content } else { content.roomGlass(in: Circle()) }
+    }
+}
+
+/// Where a view stands in its window.
+struct RoomWindowPlace: Equatable {
+    /// The view's top left corner, from the window content's.
+    var origin = CGPoint.zero
+    var size = CGSize.zero
+}
+
+/// Reports where it stands in its window and how large the window's content is, now and whenever the window changes size.
+struct RoomWindowReader: NSViewRepresentable {
+    let changed: (RoomWindowPlace) -> Void
+
+    func makeNSView(context: Context) -> ReaderView { ReaderView(changed: changed) }
+    func updateNSView(_ view: ReaderView, context: Context) { view.changed = changed }
+
+    final class ReaderView: NSView {
+        var changed: (RoomWindowPlace) -> Void
+        private var last = RoomWindowPlace()
+
+        init(changed: @escaping (RoomWindowPlace) -> Void) {
+            self.changed = changed
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(windowChanged), name: NSWindow.didResizeNotification, object: window)
+            report()
+        }
+
+        override func layout() {
+            super.layout()
+            report()
+        }
+
+        @objc private func windowChanged(_ note: Notification) { report() }
+
+        private func report() {
+            guard let content = window?.contentView, content.bounds.height > 0 else { return }
+            let corner = convert(NSPoint(x: bounds.minX, y: isFlipped ? bounds.minY : bounds.maxY), to: content)
+            let place = RoomWindowPlace(origin: CGPoint(x: corner.x, y: content.isFlipped ? corner.y : content.bounds.height - corner.y), size: content.bounds.size)
+            guard place != last else { return }
+            last = place
+            // Not inside the layout pass that asked.
+            DispatchQueue.main.async { [weak self] in self?.changed(place) }
+        }
+    }
+}
+
+/// The share of the top bar the back pill of the drive browser's panel may take: its sticky title and play button keep the rest.
 enum HomeBackBarGeometry {
-    static let gap = FlayerSpace.md
     static let stickyShare: CGFloat = 0.4
-
-    struct Wide: Equatable {
-        /// nil: no cap (the row has not been measured).
-        var pillCap: CGFloat?
-        /// nil: the field keeps its own width (at most 420 pt).
-        var searchWidth: CGFloat?
-        var showsSearch: Bool
-    }
-
-    /// The least width of the pill: the chevron, the padding and four glyphs of the pill's text.
-    static func pillMin(textScale: CGFloat) -> CGFloat {
-        // The pill draws its label emphasised; the sample is four glyphs and the ellipsis the middle truncation puts in.
-        let font = FlayerFit.nsFont(.cardCaption, scale: textScale, emphasized: true)
-        let sample = "雾港的回…"  // l10n-ignore: a measuring sample, never shown
-        return ceil(FlayerMetrics.chipPadding * 2 + FlayerMetrics.capsuleGlyph + FlayerMetrics.capsuleGap + FlayerFit.textWidth(sample, font: font))
-    }
-
-    static func wide(rowWidth: CGFloat, pillMin: CGFloat, sticky: Bool, searchWidth ideal: CGFloat = FlayerMetrics.homeSearchWidth) -> Wide {
-        guard rowWidth > 0 else { return Wide(pillCap: nil, searchWidth: nil, showsSearch: !sticky) }
-        if sticky { return Wide(pillCap: rowWidth * stickyShare, searchWidth: nil, showsSearch: false) }
-        let search = min(ideal, rowWidth - 2 * (pillMin + gap))
-        guard search >= FlayerMetrics.homeCompactSearchMin else {
-            // No room for the field: the icon button takes its place at the trailing end.
-            return Wide(pillCap: max(pillMin, rowWidth - gap - FlayerMetrics.homeCompactButton), searchWidth: nil, showsSearch: false)
-        }
-        return Wide(pillCap: max(pillMin, (rowWidth - search) / 2 - gap), searchWidth: search, showsSearch: true)
-    }
-
-    /// The cap in the compact row, against the field's least width.
-    static func compactCap(rowWidth: CGFloat, pillMin: CGFloat) -> CGFloat? {
-        guard rowWidth > 0 else { return nil }
-        return max(pillMin, (rowWidth - FlayerMetrics.homeCompactSearchMin) / 2 - gap)
-    }
 }
 
-/// Limits a view's width without widening it: the child is offered at most `cap`, reports its own size, and sits at the leading edge.
 /// (`frame(maxWidth:)` would make a flexible frame that takes the whole cap and centres a narrower child.)
 struct FlayerWidthCap<Content: View>: View {
     let cap: CGFloat

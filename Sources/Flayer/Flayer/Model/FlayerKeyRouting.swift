@@ -12,6 +12,10 @@ enum FlayerKeyRoute: Equatable {
     case closeOverlay
     /// Escape takes keyboard focus off a control and gives the keys back to the player.
     case resignControlFocus
+    /// Escape closes the drawer (the sidebar of a narrow window), whatever page lies under it.
+    case closeDrawer
+    /// Escape on the settings: ends the editing of a field, clears the search, or leaves them.
+    case escapeSettings
     /// Player shortcuts: custom bindings first, then the built-in keys.
     case player
 }
@@ -29,6 +33,12 @@ struct FlayerKeyContext: Equatable {
     var cinemaOnScreen = false
     /// A skip (or the removal of a skip point) can be undone from the action notice: ⌘Z must reach the menu item 编辑 › 撤销….
     var skipUndoPending = false
+    /// The sidebar lies over the page as a drawer.
+    var drawerOpen = false
+    /// The settings are on screen, as a page or over the film: every key is theirs, only the menus' chords are not.
+    var settingsOnScreen = false
+    /// A popover is open over them (the text behind an info button): Escape closes that first.
+    var popoverOpen = false
 }
 
 extension FlayerUIState {
@@ -69,6 +79,11 @@ enum FlayerKeyRouting {
     }
 
     static func route(keyCode: UInt16, flags: NSEvent.ModifierFlags, _ context: FlayerKeyContext) -> FlayerKeyRoute {
+        if context.drawerOpen, keyCode == escape, chordModifiers(flags).isEmpty, !context.markedText { return .closeDrawer }
+        if context.settingsOnScreen {
+            guard keyCode == escape, chordModifiers(flags).isEmpty, !context.markedText, !context.popoverOpen else { return .passThrough }
+            return .escapeSettings
+        }
         if keyCode == escape {
             if context.overlayActive && !context.markedText { return .closeOverlay }
             if context.textEditing { return .passThrough }
@@ -172,8 +187,14 @@ final class FlayerKeyboardFocus {
     var focusMovedByKeyboard: Bool { parent?.focusMovedByKeyboard ?? movedByKeyboard }
 
     func setFocusMovedByKeyboard(_ value: Bool) {
-        if let parent { parent.setFocusMovedByKeyboard(value) } else { movedByKeyboard = value }
+        if let parent { parent.setFocusMovedByKeyboard(value) } else { movedByKeyboard = value; moves &+= 1 }
     }
+
+    @ObservationIgnored private var moves = 0
+
+    /// Grows whenever the person moves the focus or lets go of it (Tab, a click, Escape), and not when SwiftUI finds a new place for it
+    /// because the control that had it is gone.
+    var focusMoves: Int { parent?.focusMoves ?? moves }
 
     /// A control holds focus the user reached with the keyboard: it keeps Space, Return and the arrows, and the chrome
     /// stays up for it.

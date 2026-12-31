@@ -3084,6 +3084,193 @@ struct DrivePictureServiceTests {
         #expect(histCache.loadFrame(for: reqOn.identity, persistHistory: true)?.kind == .driveFrame)
     }
 
+    enum ReopenedRemoteRead: CaseIterable, Sendable {
+        case picture, noData, deferredThenPicture, retiredDeferred, disabledDeferred
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ReopenedRemoteRead.allCases)
+    func reopenedFolderAdoptsAnInFlightFrameRead(_ result: ReopenedRemoteRead) async throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-picture-reopened-read")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = ControlledGate()
+        let sleeper = ControlledSleeper()
+        let service = LiveDrivePictureService(
+            lookup: nil, frameCache: DriveFrameCache(directory: root.appendingPathComponent("frames")),
+            meteredMonitor: StaticDriveMeteredPathMonitor(),
+            remoteReader: { _, _, _ in
+                await gate.enter(key: "read", bucket: "drive")
+                defer { gate.exit(bucket: "drive") }
+                switch result {
+                case .noData:
+                    return RemotePosterSampleResult(outcome: .none(reason: "drive sent no data", candidates: []),
+                                                    failure: .noData, bytesRead: 0)
+                case .deferredThenPicture, .retiredDeferred, .disabledDeferred:
+                    if gate.started.count == 1 {
+                        return RemotePosterSampleResult(outcome: .none(reason: "remote sampling deferred during playback", candidates: []),
+                                                        failure: .deferredForPlayback, bytesRead: 0)
+                    }
+                    fallthrough
+                case .picture:
+                    return RemotePosterSampleResult(outcome: syntheticOutcome(), failure: nil, bytesRead: 2_048)
+                }
+            },
+            cachedBytesReader: { _, _ in nil }, sleep: { try await sleeper.sleep($0) }
+        )
+        service.apply(DrivePicturePolicy(persistHistory: false, onlineMatching: false))
+        let url = URL(string: "https://example.org")!.appendingPathComponent("时轨之门.mkv")
+        var source = MediaSource(url: url, kind: .url)
+        source.driveID = "drive"
+        let identity = DriveFileIdentity(source: .remote(driveID: "drive"),
+                                         libraryPath: DriveFileIdentity.libraryPath(for: source), size: 5_000_000,
+                                         modified: Date(timeIntervalSince1970: 1_750_000_000))
+        let request = DrivePictureRequest(identity: identity, source: source)
+        let oldStream = service.pictureStates(for: request)
+        let oldTile = Task { await collectStates(oldStream) }
+        await gate.waitUntilStarted(key: "read")
+        oldTile.cancel()
+        _ = await oldTile.value
+        await service.drainTerminationsForTesting()
+        service.endSession()
+
+        let reopened = service.pictureStates(for: request)
+        #expect(service.status.driveReadsTotal == 1 && service.status.driveReadsFinished == 0)
+        if result == .retiredDeferred {
+            service.resetFolderBatch()
+        } else if result == .disabledDeferred {
+            service.apply(DrivePicturePolicy(persistHistory: false, onlineMatching: false, frameReading: ["drive": false]))
+        }
+        gate.releaseAllAndAutoRelease()
+        let states = await collectStates(reopened)
+        #expect(states.first == .loading)
+        #expect(states.last?.isFinal == true)
+        let status = service.status
+        #expect(!status.isReading)
+        switch result {
+        case .retiredDeferred, .disabledDeferred:
+            #expect(states == [.loading, .generated(result == .retiredDeferred ? .notRead : .frameReadingOff)])
+            #expect(status.driveReadsFinished == 0 && status.driveReadsTotal == 0)
+            #expect(status.bytesRead == 0 && status.readFailures.isEmpty)
+            #expect(gate.started.count == 1)
+            #expect(service.memoryPictureBytesForTesting == 0)
+        case .noData:
+            #expect(states.last == .noData)
+            #expect(status.driveReadsFinished == 1 && status.driveReadsTotal == 1)
+            #expect(status.readFailures == DrivePictureFailureCounts(noData: 1))
+            #expect(gate.started.count == 1)
+        case .picture, .deferredThenPicture:
+            #expect(states.last?.extractedPicture?.kind == .driveFrame)
+            #expect(status.driveReadsFinished == 1 && status.driveReadsTotal == 1)
+            #expect(status.readFailures.isEmpty)
+            #expect(gate.started.count == (result == .picture ? 1 : 2))
+            #expect(status.bytesRead == (result == .picture ? 0 : 2_048))
+            if result == .picture {
+                #expect(service.memoryPictureBytesForTesting == 0)
+            }
+        }
+        await service.drainBackgroundDiskWorkForTesting()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func reopenedDeferredReadReplacesOldSessionWaitTimer() async throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-picture-reopened-wait-timer")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = ControlledGate()
+        defer { gate.releaseAllAndAutoRelease() }
+        let sleeper = ControlledSleeper()
+        let scheduler = RemoteCacheHostScheduler()
+        let playerID = UUID()
+        let (timerCancellations, cancellationEvents) = AsyncStream.makeStream(of: Duration.self)
+        defer { cancellationEvents.finish() }
+
+        let service = LiveDrivePictureService(
+            lookup: nil, frameCache: DriveFrameCache(directory: root.appendingPathComponent("frames")),
+            hostScheduler: scheduler, meteredMonitor: StaticDriveMeteredPathMonitor(),
+            remoteReader: { _, _, _ in
+                await gate.enter(key: "read", bucket: "drive")
+                defer { gate.exit(bucket: "drive") }
+                if gate.started.count == 1 {
+                    return RemotePosterSampleResult(outcome: .none(reason: "remote sampling deferred during playback", candidates: []),
+                                                    failure: .deferredForPlayback, bytesRead: 0)
+                }
+                return RemotePosterSampleResult(outcome: syntheticOutcome(), failure: nil, bytesRead: 2_048)
+            },
+            cachedBytesReader: { _, _ in nil },
+            sleep: { duration in
+                do {
+                    try await sleeper.sleep(duration)
+                } catch {
+                    cancellationEvents.yield(duration)
+                    throw error
+                }
+            },
+            queueWaitLimit: .seconds(30)
+        )
+        service.apply(DrivePicturePolicy(persistHistory: false, onlineMatching: false))
+
+        let url = URL(string: "https://example.org")!.appendingPathComponent("时轨之门.mkv")
+        var source = MediaSource(url: url, kind: .url)
+        source.driveID = "drive"
+        let identity = DriveFileIdentity(source: .remote(driveID: "drive"),
+                                         libraryPath: DriveFileIdentity.libraryPath(for: source), size: 5_000_000,
+                                         modified: Date(timeIntervalSince1970: 1_750_000_000))
+        let request = DrivePictureRequest(identity: identity, source: source)
+        let origin = try #require(RemoteCacheHostScheduler.originKey(for: url))
+
+        let oldStream = service.pictureStates(for: request)
+        let oldTile = Task { await collectStates(oldStream) }
+        await gate.waitUntilStarted(key: "read")
+        await sleeper.waitForActiveWaiters(1, matching: .seconds(30))
+        #expect(sleeper.activeCount(matching: .seconds(30)) == 1)
+        oldTile.cancel()
+        _ = await oldTile.value
+        await service.drainTerminationsForTesting()
+        service.endSession()
+
+        let reopened = service.pictureStates(for: request)
+        var iterator = reopened.makeAsyncIterator()
+        #expect(await iterator.next() == .loading)
+        #expect(sleeper.cancelledCount(matching: .seconds(30)) == 0)
+        scheduler.register(playerID, host: origin)
+        defer { scheduler.unregister(playerID) }
+        #expect(service.status.pausedForNetworkPlayback)
+        gate.release(key: "read")
+
+        // The old sleeper was deliberately left active across endSession(). Its captured epoch is no
+        // longer valid. The cancellation event (not just a snapshot of the queue) proves replacement.
+        // With the old timer left in place this await cannot succeed before the test's time limit.
+        var cancellations = timerCancellations.makeAsyncIterator()
+        try #require(await cancellations.next() == .seconds(30))
+        await sleeper.waitForActiveWaiters(1, matching: .seconds(30))
+        #expect(sleeper.cancelledCount(matching: .seconds(30)) == 1)
+        #expect(sleeper.activeCount(matching: .seconds(30)) == 1)
+        #expect(service.queuedCountForTesting == 1 && gate.started.count == 1)
+        #expect(service.status.driveReadsFinished == 0 && service.status.driveReadsTotal == 1)
+
+        // A fresh subscriber to the queued entry still sees loading until the new timer is fired.
+        let observer = service.pictureStates(for: request)
+        var observerIterator = observer.makeAsyncIterator()
+        #expect(await observerIterator.next() == .loading)
+        sleeper.fireAll(matching: .seconds(30))
+        #expect(await iterator.next() == .generated(.waitedTooLong))
+        #expect(await observerIterator.next() == .generated(.waitedTooLong))
+        #expect(sleeper.activeCount(matching: .seconds(30)) == 0)
+        #expect(service.status.driveReadsFinished == 0 && service.status.driveReadsTotal == 1)
+        #expect(service.status.readFailures.isEmpty)
+
+        // Each stream got one provisional state, then exactly one final picture and no extra state.
+        gate.releaseAllAndAutoRelease()
+        scheduler.unregister(playerID)
+        #expect((await iterator.next())?.extractedPicture?.kind == .driveFrame)
+        #expect((await observerIterator.next())?.extractedPicture?.kind == .driveFrame)
+        #expect(await iterator.next() == nil)
+        #expect(await observerIterator.next() == nil)
+        #expect(gate.started.count == 2)
+        #expect(service.status.driveReadsFinished == 1 && service.status.driveReadsTotal == 1)
+        #expect(service.status.bytesRead == 2_048 && service.status.readFailures.isEmpty)
+        #expect(sleeper.cancelledCount(matching: .seconds(30)) == 1)
+        await service.drainBackgroundDiskWorkForTesting()
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func removingOneDrivePreservesOtherDrives24HourFailureMemory() async throws {
         // core:S-8 & core:N-4: removing/disabling drive A clears ONLY drive A and leaves drive B's
@@ -4121,6 +4308,7 @@ struct DrivePictureServiceTests {
             // (b1) Tile scrolls away before its read starts -> consumer cancelled, read completes into cache later.
             awayTask.cancel()
             await awayTask.value
+            await service.drainTerminationsForTesting()
             gateB.release(key: "a1.mkv")
             _ = await t1.value
             await gateB.waitUntilStarted(key: "away.mkv")
@@ -4141,6 +4329,7 @@ struct DrivePictureServiceTests {
             await gateB.waitUntilStarted(key: "running-away.mkv")
             runAwayTask.cancel()
             await runAwayTask.value
+            await service.drainTerminationsForTesting()
             gateB.release(key: "running-away.mkv")
             for await status in service.statusUpdates() {
                 if status.driveReadsFinished == 3 { break }
@@ -5223,6 +5412,7 @@ struct DrivePictureServiceTests {
         #expect(service.status.driveReadsTotal == 2, "dropped entry must enter frameQueued and be counted before cancellation")
         tDropped.cancel()
         _ = await tDropped.value
+        await service.drainTerminationsForTesting()
         gate.release("hold1.mkv")
         _ = await t1.value
         #expect(service.status.driveReadsFinished == 1 && service.status.driveReadsTotal == 1)
@@ -5490,6 +5680,7 @@ struct DrivePictureServiceTests {
         // 1. Cancel X's stream (provisional scroll-away before read starts): total drops 2 -> 1 while X stays queued.
         tX1.cancel()
         _ = await tX1.value
+        await service.drainTerminationsForTesting()
         #expect(service.status.driveReadsTotal == 1 && service.status.driveReadsFinished == 0,
                 "provisional scroll-away must decrement the current folder batch's total")
 
@@ -5523,6 +5714,7 @@ struct DrivePictureServiceTests {
         #expect(service.status.driveReadsTotal == 2)
         tX2Extra.cancel()
         _ = await tX2Extra.value
+        await service.drainTerminationsForTesting()
         #expect(service.status.driveReadsTotal == 2)
 
         // 3. Leave the folder (`resetFolderBatch()`), enqueue Y in the NEW batch (total == 1),
@@ -5535,6 +5727,7 @@ struct DrivePictureServiceTests {
 
         tX2.cancel()
         _ = await tX2.value
+        await service.drainTerminationsForTesting()
         #expect(service.status.driveReadsTotal == 1 && service.status.driveReadsFinished == 0,
                 "cancelling a provisional tile from the left folder must not decrement the new folder's total")
 

@@ -47,7 +47,7 @@ struct SettingsHelpTests {
             let text = try String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8)
             total += text.components(separatedBy: "SettingsNote(text:").count - 1
         }
-        #expect(total == 63, "50 call sites before; 11 moved behind an info button (压缩音频直通 and HTTP 代理 stay visible again: a consequence warning and traffic routing); the audio pane then gained six visible notes by design (audio-ui-design 2.2-2.7: smart mode, surround, system spatial, remembered devices, its empty state, audio processing); the keyboard pane then gained one visible note by design (what the 长按 → / ← switch does); the general/privacy TMDB key block then gained one visible note by design (TMDB key settings: Keychain storage and built-in key fallback when the key field is open); the accounts pane then lost one by design (browser sign-in redesign: the line that repeated the browser list notice is replaced by result rows under the 读取 row); the network video cache section then gained one visible note by design (spec 5.2: inline SettingsNote 网络视频缓存已清除 shown after clearing the cache); the general/privacy online-posters block split its paragraph into two short notes by design (T24 consent:S2: title search vs TMDB detail-page requests and 7-day cache); the library pane then gained one visible note by design (films-061: clearing play history keeps manual placements while 清除手动归类 deletes all of them); the 影视 pane (VodSettingsPane, three notes) then moved into the Settings directory by design (070 foundation, app-shell file ownership), and the general pane gained one visible note by design (the subtitle note of 14.1); the keyboard pane then gained one by design (070 spec-keys 2: the hint under the hide-key controls) and the subtitles pane one (070 spec-local-tools 2: what the OpenSubtitles sign-in token is kept for and that it expires); the 影视 pane then gained eight by design (070 spec-vod-settings: the page is one section per group of features, and what a feature connects to, what a rule covers and what is kept only until the app quits stay visible)")
+        #expect(total == 58, "50 call sites before; 11 moved behind an info button (压缩音频直通 and HTTP 代理 stay visible again: a consequence warning and traffic routing); the audio pane then gained six visible notes by design (audio-ui-design 2.2-2.7: smart mode, surround, system spatial, remembered devices, its empty state, audio processing); the keyboard pane then gained one visible note by design (what the 长按 → / ← switch does); the general/privacy TMDB key block then gained one visible note by design (TMDB key settings: Keychain storage and built-in key fallback when the key field is open); the accounts pane then lost one by design (browser sign-in redesign: the line that repeated the browser list notice is replaced by result rows under the 读取 row); the network video cache section then gained one visible note by design (spec 5.2: inline SettingsNote 网络视频缓存已清除 shown after clearing the cache); the general/privacy online-posters block split its paragraph into two short notes by design (T24 consent:S2: title search vs TMDB detail-page requests and 7-day cache); the library pane then gained one visible note by design (films-061: clearing play history keeps manual placements while 清除手动归类 deletes all of them); the 影视 pane (VodSettingsPane, three notes) then moved into the Settings directory by design (070 foundation, app-shell file ownership), and the general pane gained one visible note by design (the subtitle note of 14.1); the keyboard pane then gained one by design (070 spec-keys 2: the hint under the hide-key controls) and the subtitles pane one (070 spec-local-tools 2: what the OpenSubtitles sign-in token is kept for and that it expires); the 影视 pane then gained eight by design (070 spec-vod-settings: the page is one section per group of features, and what a feature connects to, what a rule covers and what is kept only until the app quits stay visible); five notes that explain one control then moved under that control's title (0.8.0 S10: the default engine, hardware decoding, the hold-arrow switch, the headphone-surround switch and system spatial audio), while group notes stayed as section footers")
     }
 
     /// The notes about what leaves the machine, what stops working and how traffic is routed stay in the pane, and none of the
@@ -88,8 +88,8 @@ struct SettingsHelpTests {
             #expect(FlayerSettingsPage.matching("Пункте управления").contains(.pane(.audio)))
         }
 
-        let font = FlayerFit.nsFont(.cardCaption)
-        /// The real horizontal text width of a row in the detail column: a grouped Form (as `FlayerSettingsDetail` builds it) at the
+        let font = FlayerFit.nsFont(.roomNote)
+        /// The real horizontal text width of a row on the page: its form (as `FlayerSettingsDetail` builds it) at the
         /// pane width, with an empty probe row in the same Section as the note whose width is read from its geometry.
         func realRowWidth(paneWidth: CGFloat) -> CGFloat {
             var measured: CGFloat = 0
@@ -101,7 +101,7 @@ struct SettingsHelpTests {
                             .background(GeometryReader { proxy in Color.clear.preference(key: SettingsRowWidthKey.self, value: proxy.size.width) })
                     }
                 }
-                .formStyle(.grouped)
+                .settingsPageForm(width: paneWidth)
                 .onPreferenceChange(SettingsRowWidthKey.self) { measured = $0 }
                 .frame(width: paneWidth, height: 300, alignment: .topLeading)
             ))
@@ -117,25 +117,32 @@ struct SettingsHelpTests {
             return measured
         }
 
-        // Narrowest supported pane: the 720-pt minimum window (FlayerSettingsWindow `minSize`) minus the sidebar at its ideal width.
-        for windowWidth in [CGFloat(860), 720] {
-            for language in FlayerL10n.Language.allCases {
-                FlayerL10n.$override.withValue(language) {
-                    let paneWidth = windowWidth - FlayerSettingsSidebarMetrics.current.ideal
+        for language in FlayerL10n.Language.allCases {
+            FlayerL10n.$override.withValue(language) {
+                for paneWidth in SettingsPaneTestWidths.pages {
                     let textWidth = realRowWidth(paneWidth: paneWidth)
-                    #expect(textWidth > 0 && textWidth < paneWidth, "\(language.rawValue): probe row \(textWidth) in pane \(paneWidth)")
+                    #expect(textWidth > 0 && textWidth <= paneWidth, "\(language.rawValue): probe row \(textWidth) in pane \(paneWidth)")
                     let caption = FL("打开后，多声道声音交给 macOS，由系统决定是否做空间音频；Flayer 自己的耳机环绕随之关闭。")
                     let shown = FlayerFit.displayText(caption, font: font, width: textWidth, language: language)
                     let lines = FlayerFit.lineCount(shown, font: font, width: textWidth)
-                    #expect(lines <= 3, "\(language.rawValue) at window \(windowWidth) (pane \(paneWidth), real text width \(textWidth) pt): caption takes \(lines) lines")
+                    #expect(lines <= 3, "\(language.rawValue) at \(paneWidth) (real text width \(textWidth) pt): caption takes \(lines) lines")
 
-                    // Also verify the real hosted SettingsNote inside a grouped Form never exceeds 3 lines.
-                    let threeLineRef = NSHostingView(rootView: Form { Section { SettingsNote(text: "A\nB\nC") } }.formStyle(.grouped)
-                        .frame(width: paneWidth, alignment: .topLeading))
-                    let actual = NSHostingView(rootView: Form { Section { SettingsNote(text: caption) } }.formStyle(.grouped)
-                        .frame(width: paneWidth, alignment: .topLeading))
-                    #expect(actual.fittingSize.height <= threeLineRef.fittingSize.height + 2,
-                            "\(language.rawValue) hosted at window \(windowWidth): \(actual.fittingSize.height) vs 3-line \(threeLineRef.fittingSize.height)")
+                    // Also verify the real hosted SettingsNote on the page never exceeds 3 lines.
+                    @MainActor func height(_ text: String) -> CGFloat {
+                        let host = NSHostingView(rootView: Form { Section { SettingsNote(text: text) } }.settingsPageForm(width: paneWidth)
+                            .frame(width: paneWidth, height: 300, alignment: .topLeading))
+                        host.frame = NSRect(x: 0, y: 0, width: paneWidth, height: 300)
+                        // The rows of a scroll view exist only in a window.
+                        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                        window.isReleasedWhenClosed = false
+                        window.contentView = host
+                        defer { window.contentView = nil; window.close() }
+                        for _ in 0..<3 { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+                        return host.settingsFormHeight
+                    }
+                    let actual = height(caption), threeLines = height("A\nB\nC")
+                    #expect(actual > 0 && actual <= threeLines + 2,
+                            "\(language.rawValue) hosted at \(paneWidth): \(actual) vs 3-line \(threeLines)")
                 }
             }
         }

@@ -53,7 +53,7 @@ struct FlayerAboutView: View {
                 ForEach(Array(FlayerAboutPanel.noticeLines().enumerated()), id: \.offset) { Text($0.element) }
             }
             .foregroundStyle(FlayerPalette.textSecondary)
-            .tint(FlayerPalette.accent)
+            .tint(FlayerPalette.linkTint)
             .flayerFont(.cardCaption)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
@@ -75,8 +75,7 @@ struct FlayerAboutView: View {
         .padding(.bottom, FlayerMetrics.aboutBottom)
         .padding(.horizontal, FlayerSpace.xl)
         .frame(width: FlayerMetrics.aboutWidth)
-        .background(FlayerPalette.Surface.background)
-        .flayerFamilyRoot(.surface)
+        .flayerFamilyRoot(.room)
     }
 }
 
@@ -101,7 +100,10 @@ final class FlayerAboutWindowController: NSWindowController {
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: FlayerAboutView().tint(FlayerPalette.accent).flayerTextScaleRoot().flayerHostedRoot())
+        // The About window is opened from places without a session: it takes the ground of the main window there is.
+        let stage = NSApp.windows.lazy.compactMap { $0.windowController as? FlayerWindowController }.first?.session.ui.stage
+        RoomToolWindow<FlayerAboutView>.configure(window, stage: stage)
+        let host = NSHostingView(rootView: RoomToolWindow(stage: stage) { FlayerAboutView() }.flayerTextScaleRoot().flayerHostedRoot())
         window.contentView = host
         window.setContentSize(host.fittingSize)
         window.center()

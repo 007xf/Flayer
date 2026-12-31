@@ -10,6 +10,8 @@ final class CatalogFixtureController: FlayerPlayerControlling {
     let events = AsyncStream<FlayerEvent> { $0.finish() }
     var trace: [String] = []
     var recursivePerformCalls = 0
+    var performedCommands: [FlayerCommandID] = []
+    var seekTargets: [FlayerSeekTarget] = []
     var requests: [FlayerOpenRequest] = []
     var lastVideo = FlayerVideoAdjustments()
     var lastAudio = FlayerAudioSettings()
@@ -33,7 +35,7 @@ final class CatalogFixtureController: FlayerPlayerControlling {
     func pause() { trace.append("pause") }
     func togglePlayPause() { trace.append("toggle") }
     func stop() { trace.append("stop") }
-    func seek(_ target: FlayerSeekTarget) { trace.append("seek"); if case .absolute(let value) = target { model.position = value } }
+    func seek(_ target: FlayerSeekTarget) { trace.append("seek"); seekTargets.append(target); if case .absolute(let value) = target { model.position = value } }
     func setRate(_ rate: Double) { trace.append("rate"); model.rate = rate }
     func setVolume(_ volume: Double) { trace.append("volume"); model.volume = volume }
     func setMuted(_ muted: Bool) { trace.append("muted"); model.isMuted = muted }
@@ -55,7 +57,7 @@ final class CatalogFixtureController: FlayerPlayerControlling {
     func thumbnail(at seconds: Double, maxPixelWidth: Int) async -> CGImage? { nil }
     func addBookmark(title: String?) { trace.append("bookmark") }
     func removeBookmark(_ id: UUID) { trace.append("removeBookmark") }
-    func perform(_ command: FlayerCommandID) { recursivePerformCalls += 1 }
+    func perform(_ command: FlayerCommandID) { recursivePerformCalls += 1; performedCommands.append(command) }
     func state(of command: FlayerCommandID) -> FlayerCommandState { .init() }
 }
 

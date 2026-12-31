@@ -15,101 +15,89 @@ struct QuickSearchView: View {
     let initialScope: FlayerQuickSearchScope
     @StateObject private var state = QuickSearchState()
     @FocusState private var focused: Bool
-    @Environment(\.flayerTextScale) private var textScale
+    @StateObject private var window = FlayerDialogWindowHolder()
 
     var body: some View {
-        GeometryReader { proxy in
-            panel(in: proxy.size).frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func panel(in size: CGSize) -> some View {
         let options = session.ui.options
         let results = state.results(session: session)
-        // The category column is as wide as its widest category in the language in use (G6).
-        let scopeWidth = QuickSearchLayout.scopeWidth(titles: FlayerQuickSearchScope.allCases.map(\.title), textScale: textScale)
-        let layout = QuickSearchLayout.make(availableWidth: size.width, availableHeight: size.height - FlayerMetrics.overlayEdgeInset * 2,
-                                            scopeWidth: scopeWidth, wantsScope: options.quickSearchLeftPane,
-                                            wantsPreview: options.quickSearchRightPane && options.quickSearchPreview && results.indices.contains(state.selection))
-        return HStack(spacing: 0) {
-            if layout.showsScope {
-                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    ForEach(FlayerQuickSearchScope.allCases) { scope in
-                        // A category name wraps onto a second line instead of being cut in the middle.
-                        FlayerWrapRow(title: scope.title, symbol: scope.symbol, isSelected: scope == state.scope) {
-                            state.scope = scope; state.selection = 0
+        RoomListScreen(close: close) { frame in
+            VStack(alignment: .leading, spacing: 0) {
+                searchRow(frame: frame, results: results)
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                    // The categories are one line of words; it scrolls where the window is too narrow for all of them.
+                    if options.quickSearchLeftPane {
+                        RoomWords(items: FlayerQuickSearchScope.allCases.map { RoomWord(id: $0, title: $0.title) },
+                                  selection: Binding(get: { state.scope }, set: { state.scope = $0; state.selection = 0 }), style: .small,
+                                  clicked: typeOn)
+                            .flayerLayoutProbe("quickSearch.scopes")
+                    }
+                    RoomFinderList(selection: results.indices.contains(state.selection) ? results[state.selection].id : nil) {
+                        if results.isEmpty { RoomFinderNote(title: FL("没有匹配的\(state.scope.title)")) }
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
+                                // The detail is the trailing text and gives way to the title (D6): it takes at most 45 % of the row and at
+                                // least 120 pt, and is left out of a row whose title would be cut for it. A path, an address or a
+                                // hint that is the same on every row of a category is one line (a path cut in the middle, a hint at its
+                                // end); only a hint that differs per row may take two. The whole text is the tooltip and, for the
+                                // selected row, the preview beside the list.
+                                QuickSearchRow(item: item, action: {
+                                    state.selection = index
+                                    activate(results)
+                                })
+                                .flayerFullText(item.subtitle)
+                                .frame(minHeight: options.quickSearchLargeItems ? FlayerMetrics.quickSearchLargeRow : 0)
+                                .id(item.id)
+                                .roomBeamRow(item.id)
+                            }
                         }
                     }
-                    Spacer()
                 }
-                .padding(FlayerSpace.sm)
-                .frame(width: scopeWidth)
-                Divider().overlay(FlayerPalette.hairline)
+                .padding(.top, RoomMetrics.finderTop - RoomMetrics.scrollFadeEnd)
+                .roomRise()
             }
-            VStack(spacing: 0) {
-                HStack(spacing: FlayerSpace.sm) {
-                    Image(systemName: "magnifyingglass").flayerFont(size: FlayerMetrics.overlaySearchGlyph, weight: .medium).foregroundStyle(FlayerPalette.textTertiary)
-                    TextField(FL("在\(state.scope.title)中搜索"), text: $state.query)
-                        .textFieldStyle(.plain)
-                        .flayerFont(size: FlayerMetrics.overlaySearchText, weight: .regular)
-                        .foregroundStyle(FlayerPalette.textPrimary)
-                        .focused($focused)
-                        .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { activate(results) } }
-                        .onKeyPress(.downArrow) {
-                            guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
-                            state.selection = min(state.selection + 1, max(results.count - 1, 0)); return .handled
-                        }
-                        .onKeyPress(.upArrow) {
-                            guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
-                            state.selection = max(state.selection - 1, 0); return .handled
-                        }
-                    Text(FL("\(results.count) 项")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
-                }
-                .padding(.horizontal, FlayerSpace.pill)
-                .frame(minHeight: FlayerMetrics.quickSearchSearchHeight)
-                Divider().overlay(FlayerPalette.hairline)
-                FlayerScrollView {
-                    LazyVStack(spacing: FlayerSpace.xxs) {
-                        ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
-                            // The detail is the trailing text and gives way to the title (D6): it takes at most 45 % of the row and at
-                            // least 120 pt, and is left out of a row whose title would be cut for it. A path, an address or a
-                            // hint that is the same on every row of a category is one line (a path cut in the middle, a hint at its
-                            // end); only a hint that differs per row may take two. The whole text is the tooltip and, for the
-                            // selected row, the preview pane.
-                            QuickSearchRow(item: item, isSelected: index == state.selection, action: {
-                                state.selection = index
-                                activate(results)
-                            })
-                            .flayerFullText(item.subtitle)
-                            .frame(minHeight: options.quickSearchLargeItems ? FlayerMetrics.quickSearchLargeRow : 0)
-                        }
-                    }
-                    .padding(FlayerSpace.gap)
-                }
-                // An empty pane is not a row in the list: outside the scroll view it fills the pane, and the large block shows when
-                // the pane is at least 480 x 320.
-                .overlay {
-                    if results.isEmpty {
-                        FlayerEmptyState(symbol: state.scope.symbol, title: FL("没有匹配的\(state.scope.title)"), scale: .adaptive)
-                    }
-                }
-            }
-            .frame(minWidth: layout.mainMinWidth)
-            if layout.showsPreview {
-                Divider().overlay(FlayerPalette.hairline)
-                QuickSearchPreview(item: results[state.selection]).frame(width: FlayerMetrics.quickSearchPreviewWidth)
+            .environment(\.roomFrame, frame)
+        } aside: { width in
+            if options.quickSearchRightPane, options.quickSearchPreview, results.indices.contains(state.selection) {
+                QuickSearchPreview(item: results[state.selection], width: width)
             }
         }
-        .frame(height: layout.height)
-        .flayerGlass(.chrome, cornerRadius: FlayerRadius.panel, reading: true)
-        .flayerShadow(.popover)
-        .defaultFocus($focused, true)
+        .background { FlayerDialogWindowReader(holder: window) }
+        .takesKeys($focused)
         .onAppear {
             state.scope = initialScope
             state.load(session: session)
-            focused = true
         }
         .onChange(of: state.query) { state.selection = 0 }
+    }
+
+    private func close() { session.ui.overlay = .none }
+
+    /// A click on a category leaves the keyboard with the field. The field selects its whole text when it gets the keyboard back, and the
+    /// next letter would replace what was typed: the insertion point goes to the end instead.
+    private func typeOn() {
+        focused = true
+        DispatchQueue.main.async { [window] in
+            guard let editor = window.window?.firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText() else { return }
+            editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        }
+    }
+
+    private func searchRow(frame: RoomLayout.Frame, results: [QuickSearchItem]) -> some View {
+        RoomSearchBox(frame: frame, isEmpty: state.query.isEmpty, clear: { state.query = ""; focused = true }, close: close) {
+            TextField(FL("在\(state.scope.title)中搜索"), text: $state.query)
+                .focused($focused)
+                .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { activate(results) } }
+                .onKeyPress(.downArrow) {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                    state.selection = min(state.selection + 1, max(results.count - 1, 0)); return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    guard !FlayerInputOwnership.composingForCurrentEvent else { return .ignored }
+                    state.selection = max(state.selection - 1, 0); return .handled
+                }
+        } extras: {
+            Text(FL("\(results.count) 项"))
+        }
     }
 
     private func activate(_ results: [QuickSearchItem]) {
@@ -137,44 +125,44 @@ struct QuickSearchItem: Identifiable {
     var action: @MainActor (FlayerSession) -> Void
 }
 
-/// One result row: the symbol, the title and the hint (D6). It is `FlayerRow`'s plate with the title and the hint laid out by
-/// `QuickSearchTitleHintLayout`, which a `FlayerRow` accessory cannot do because it does not know the title's width.
+/// One result row: the symbol, the title and the hint (D6), laid out by `QuickSearchTitleHintLayout`. The list it stands in draws the
+/// band of light.
 struct QuickSearchRow: View {
     let item: QuickSearchItem
-    let isSelected: Bool
     let action: () -> Void
-    @StateObject private var hovering = FlayerLocal(false)
-    @Environment(\.flayerHoverOverride) private var hoverOverride
 
     /// The row's padding on both sides, the symbol and the gap after it.
-    private static let chrome = FlayerSpace.control * 3 + FlayerMetrics.rowGlyph
+    private static let chrome = RoomMetrics.beamLead * 2 + FlayerSpace.control + FlayerMetrics.rowGlyph
 
-    private var isHovering: Bool { hoverOverride ?? hovering.value }
     private var detail: String? { item.subtitle.flatMap { $0.isEmpty ? nil : $0 } }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: FlayerSpace.control) {
-                Image(systemName: item.symbol)
-                    .font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
-                    .foregroundStyle(isSelected ? AnyShapeStyle(FlayerPalette.accent) : AnyShapeStyle(FlayerPalette.textSecondary))
+                // A command without a symbol of its own has an empty one: nothing is drawn and the space stays.
+                Group {
+                    if item.symbol.isEmpty {
+                        Color.clear
+                    } else {
+                        Image(systemName: item.symbol)
+                            .font(.flayerGlyph(FlayerMetrics.rowSymbolSize))
+                            .foregroundStyle(FlayerPalette.textSecondary)
+                    }
+                }
                     .frame(width: FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph)
+                    .flayerLayoutProbe("quickSearch.symbol.\(item.id)")
                     .accessibilityHidden(true)
                 content
             }
-            .padding(.horizontal, FlayerSpace.control)
-            .frame(maxWidth: .infinity, minHeight: FlayerMetrics.rowHeight, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous)
-                .fill(isSelected ? AnyShapeStyle(FlayerPalette.selectedFill) : (isHovering ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear))))
+            .padding(.horizontal, RoomMetrics.beamLead)
+            .frame(maxWidth: .infinity, minHeight: RoomMetrics.lineHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
     }
 
     private var title: some View {
-        Text(item.title).flayerFont(.rowLabel, emphasized: isSelected).foregroundStyle(FlayerPalette.textPrimary)
+        Text(item.title).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary)
             .lineLimit(1).truncationMode(.middle)
     }
 
@@ -184,7 +172,7 @@ struct QuickSearchRow: View {
             ViewThatFits(in: .horizontal) {
                 QuickSearchTitleHintLayout(chrome: Self.chrome) {
                     title
-                    Text(detail).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    Text(detail).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
                         .lineLimit(oneLine ? 1 : 2).truncationMode(item.subtitleIsPath ? .middle : .tail)
                         .multilineTextAlignment(.trailing)
                 }
@@ -231,30 +219,31 @@ private struct QuickSearchTitleHintLayout: Layout {
 
 private struct QuickSearchPreview: View {
     let item: QuickSearchItem
+    let width: CGFloat
     @StateObject private var image = FlayerLocal<NSImage?>(nil)
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.control) {
-            ZStack {
-                RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill)
-                if let picture = image.value {
-                    Image(nsImage: picture).resizable().aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
-                } else {
-                    Image(systemName: item.symbol).font(.flayerGlyph(FlayerMetrics.actionIconSymbolSize))
-                        .foregroundStyle(FlayerPalette.accent)
-                        .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                        .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
+            // A command without a symbol has nothing to show here (and no file to picture): no plate at all.
+            if !item.symbol.isEmpty {
+                Group {
+                    if let picture = image.value {
+                        let shape = RoundedRectangle(cornerRadius: RoomMetrics.stillRadius, style: .continuous)
+                        Image(nsImage: picture).resizable().aspectRatio(contentMode: .fit).clipShape(shape).flayerShadow(.roomStillCurrent)
+                    } else {
+                        Image(systemName: item.symbol).font(.flayerGlyph(FlayerMetrics.quickSearchPreviewGlyph)).foregroundStyle(FlayerPalette.textTertiary)
+                    }
                 }
+                .frame(width: width, height: FlayerMetrics.previewPlateHeight, alignment: .bottomLeading)
+                .accessibilityHidden(true)
+                .flayerLayoutProbe("quickSearch.preview.plate")
             }
-            .frame(height: FlayerMetrics.previewPlateHeight)
-            Text(item.title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(3)
+            Text(item.title).flayerFont(.roomButton).foregroundStyle(FlayerPalette.textPrimary).lineLimit(3)
+                .flayerLayoutProbe("quickSearch.preview.title")
             if let subtitle = item.subtitle {
-                Text(subtitle).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(4)
+                Text(subtitle).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(4)
             }
-            Spacer()
         }
-        .padding(FlayerSpace.md)
         .task(id: item.id) {
             image.value = nil
             if let url = item.previewURL {
@@ -388,7 +377,7 @@ final class QuickSearchState: ObservableObject {
             return CommandPaletteIndex.search(query, in: index, recent: []).prefix(80).map { item in
                 QuickSearchItem(id: "m" + item.id.rawValue, title: FlayerCommandText.title(item.entry),
                                 subtitle: FlayerCommandText.path(item.entry).joined(separator: " › "), subtitleIsUniform: true,
-                                symbol: item.entry.symbolName ?? "command") { s in
+                                symbol: item.entry.symbolName ?? "") { s in
                     s.perform(item.id)
                 }
             }

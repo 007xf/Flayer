@@ -70,7 +70,7 @@ struct RemoteCacheHandoffPriorityTests {
         let payload = RemoteCacheWiringTests.payload(0xA202, count: 16 * Self.mib)
         let drive = ScriptedStreamDrive(payload: payload, etag: "\"s1b-obc\"",
                                         firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-                                        holdHeadersForRequestIndices: [1])
+                                        holdHeadersForRequestIndices: [1], catchUpLateChunks: false)
         defer { drive.stop() }
         let base = try await drive.start()
         let url = base.appendingPathComponent("movie.mkv")
@@ -138,7 +138,7 @@ struct RemoteCacheHandoffPriorityTests {
         let payload = RemoteCacheWiringTests.payload(0xB101, count: 16 * Self.mib)
         let drive = ScriptedStreamDrive(payload: payload, etag: "\"s2-obc\"",
                                         firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-                                        holdHeadersForRequestIndices: [1])
+                                        holdHeadersForRequestIndices: [1], catchUpLateChunks: false)
         defer { drive.stop() }
         let base = try await drive.start()
         let url = base.appendingPathComponent("movie.mkv")
@@ -201,7 +201,7 @@ struct RemoteCacheHandoffPriorityTests {
         let payload = RemoteCacheWiringTests.payload(0xB202, count: 16 * Self.mib)
         let drive = ScriptedStreamDrive(payload: payload, etag: "\"s2-cbo\"",
                                         firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-                                        holdHeadersForRequestIndices: [1])
+                                        holdHeadersForRequestIndices: [1], catchUpLateChunks: false)
         defer { drive.stop() }
         let base = try await drive.start()
         let url = base.appendingPathComponent("movie.mkv")
@@ -863,7 +863,7 @@ struct RemoteCacheHandoffPriorityTests {
         let drive = ScriptedStreamDrive(
             payload: payload, etag: "\"slow-s1b-obc\"",
             firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-            holdHeadersForRequestIndices: [1]
+            holdHeadersForRequestIndices: [1], catchUpLateChunks: false
         )
         defer { drive.stop() }
         let base = try await drive.start()
@@ -942,7 +942,7 @@ struct RemoteCacheHandoffPriorityTests {
         let drive = ScriptedStreamDrive(
             payload: payload, etag: "\"slow-s1b-cbo\"",
             firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-            holdHeadersForRequestIndices: [1]
+            holdHeadersForRequestIndices: [1], catchUpLateChunks: false
         )
         defer { drive.stop() }
         let base = try await drive.start()
@@ -1014,13 +1014,14 @@ struct RemoteCacheHandoffPriorityTests {
                 "Old head run sent \(sentAtBHeaders - sentAtB) B during \(Int(delaySeconds)) s CBO wait (limit 1 MiB)")
     }
 
-    @Test(arguments: [25.0, 45.0])
-    func seekOpenBeforeCloseSuspendsOldRunAcrossSlowFirstByteThenExpiresAfterGrace(delaySeconds: Double) async throws {
+    @Test(arguments: [25.0, 45.0], [false, true])
+    func seekOpenBeforeCloseSuspendsOldRunAcrossSlowFirstByteThenExpiresAfterGrace(delaySeconds: Double, lateChunk: Bool) async throws {
         let payload = RemoteCacheWiringTests.payload(0xE303, count: 16 * Self.mib)
         let drive = ScriptedStreamDrive(
             payload: payload, etag: "\"slow-s2-obc\"",
             firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-            holdHeadersForRequestIndices: [1]
+            holdHeadersForRequestIndices: [1], catchUpLateChunks: false,
+            chunkLateness: { lateChunk && $0 == 8 ? 0.12 : 0 }
         )
         defer { drive.stop() }
         let base = try await drive.start()
@@ -1096,7 +1097,7 @@ struct RemoteCacheHandoffPriorityTests {
         let drive = ScriptedStreamDrive(
             payload: payload, etag: "\"slow-s2-cbo\"",
             firstByteDelay: .zero, bytesPerSecond: 12 * Double(Self.mib),
-            holdHeadersForRequestIndices: [1]
+            holdHeadersForRequestIndices: [1], catchUpLateChunks: false
         )
         defer { drive.stop() }
         let base = try await drive.start()
@@ -1738,7 +1739,7 @@ struct RemoteCacheHandoffPriorityTests {
         let drive = ScriptedStreamDrive(
             payload: payload, etag: "\"fix2-3c\"",
             firstByteDelay: .zero, bytesPerSecond: 16 * Double(Self.mib),
-            holdHeadersForRequestIndices: [1]
+            holdHeadersForRequestIndices: [1], holdFirstBodyAfter: 512 * Self.kib
         )
         defer { drive.stop() }
         let base = try await drive.start()
@@ -1768,6 +1769,7 @@ struct RemoteCacheHandoffPriorityTests {
         let clientA = try await LoopbackStreamClient.open(local, range: "bytes=0-")
         #expect(try await clientA.readExactly(256 * Self.kib) == payload.subdata(in: 0..<(256 * Self.kib)))
         clientA.close()
+        try await Self.waitUntil { clock.pendingCount(duration: 2.0) >= 2 }
 
         // 2. Open index reader B at last 1 MiB; hold its first byte for 25 s -> head survives.
         let indexOffset = 15 * Self.mib
@@ -1799,8 +1801,9 @@ struct RemoteCacheHandoffPriorityTests {
         #expect(idxPart1 + idxPart2 == payload.subdata(in: indexOffset..<(indexOffset + Self.mib)))
         clientB.close()
 
-        // 5. Open C to resume head at 256 KiB (outside block 0's cached range because non-persistent).
+        // 5. C resumes at 256 KiB: the gate keeps non-persistent block 0 in memory until C attaches.
         let clientC = try await LoopbackStreamClient.open(local, range: "bytes=\(256 * Self.kib)-")
+        drive.releaseFirstBody() // After expiry the original request is already closed.
         #expect(clientC.status == 206)
         #expect(try await clientC.readExactly(Self.mib) == payload.subdata(in: (256 * Self.kib)..<(256 * Self.kib + Self.mib)))
         clientC.close()
@@ -2007,6 +2010,42 @@ struct RemoteCacheHandoffPriorityTests {
         }
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func scriptedDriveWaitsFailOnCancellation(waitForArrival: Bool, cancelBeforeRegistration: Bool) async throws {
+        let drive = ScriptedStreamDrive(payload: Data(), etag: "\"cancel-wait\"", firstByteDelay: .zero, bytesPerSecond: 1)
+        defer { drive.stop() }
+        let registration = AsyncStream<Void>.makeStream()
+        defer { registration.continuation.finish() }
+        let waiter = Task<Void, Error> {
+            if cancelBeforeRegistration { withUnsafeCurrentTask { $0?.cancel() } }
+            let onRegistered: @Sendable () -> Void = { _ = registration.continuation.yield(()) }
+            if waitForArrival {
+                try await drive.waitForArrival(ofRequestIndex: 0, onRegistered: onRegistered)
+            } else {
+                try await drive.waitUntilClosed(requestIndex: 0, onRegistered: onRegistered)
+            }
+        }
+        try await withTaskCancellationHandler {
+            if !cancelBeforeRegistration {
+                var iterator = registration.stream.makeAsyncIterator()
+                let registered = await iterator.next()
+                try #require(registered != nil)
+                waiter.cancel()
+            }
+            do {
+                try await waiter.value
+                Issue.record("A cancelled drive wait must throw CancellationError")
+            } catch is CancellationError {
+                // Expected: no request arrives or closes, and stop() has not been called.
+            }
+            try Task.checkCancellation()
+        } onCancel: {
+            waiter.cancel()
+            // A regression must not leave the test's timeout parked behind the child task.
+            drive.stop()
+        }
+    }
+
     // MARK: - Helpers
 
     /// Deterministic virtual clock & timer queue so slow-drive tests verify exact 2 s / 20 s / 25 s / 45 s
@@ -2206,6 +2245,8 @@ struct RemoteCacheHandoffPriorityTests {
             var firstChunkSentAt: Double?
             var lastChunkSentAt: Double?
             var chunks: [(at: Double, bytes: Int)] = []
+            var bodyHeld = false
+            var bodyReleased = false
             /// System uptime at which the next body chunk is due on the byte-rate schedule (nil before the first chunk).
             var nextDue: Double?
             var done = false
@@ -2227,6 +2268,8 @@ struct RemoteCacheHandoffPriorityTests {
         private let bytesPerSecond: Double
         private let failStartOffset: Int64?
         private let holdHeadersForRequestIndices: Set<Int>
+        private let holdFirstBodyAfter: Int?
+        private let catchUpLateChunks: Bool
         private let chunkLateness: (@Sendable (Int) -> Double)?
         private let queue = DispatchQueue(label: "Flayer.Tests.ScriptedStreamDrive")
         private let lock = NSLock()
@@ -2235,24 +2278,27 @@ struct RemoteCacheHandoffPriorityTests {
         private var entries: [Entry] = []
         private var heldHeaderEntries: [Int: Entry] = [:]
         private var releasedHeaderIndices: Set<Int> = []
-        private var arrivalWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
-        private var closeWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
+        private enum WaitEvent: Hashable, Sendable {
+            case arrival(Int)
+            case close(Int)
+        }
+        private typealias WaitContinuation = CheckedContinuation<Void, Error>
+        private var waiters: [WaitEvent: [UUID: WaitContinuation]] = [:]
 
         /// Chunk size of the paced body.
         static let chunkSize = 64 * 1024
-        /// Pacing follows elapsed time: chunk k is due at `first chunk + k x chunkSize / bytesPerSecond`, whether or not the
-        /// previous chunks were sent on time, so a late tick (a loaded machine) is caught up and the long-run rate equals the
-        /// cap. A drive that fell further behind than `maxBurstBytes` of credit drops the rest, so a stall of any length is
-        /// followed by a catch-up burst of `maxBurstBytes` plus one chunk (256 KiB + 64 KiB = 320 KiB, under a third of the
-        /// 1 MiB allowance the pause tests use): the credit is `maxBurstBytes` of chunks that are already due, and the
-        /// chunk whose due time equals the stalled completion goes out with no delay as well.
+        /// By default pacing follows the elapsed-time schedule: a late tick can catch up within `maxBurstBytes`
+        /// of credit (plus one due chunk). The rate checks rely on that credit. Suspension byte-allowance
+        /// tests disable catch-up: a burst before suspension can change the amount accepted by the
+        /// connection afterwards, independent of whether the product suspended on time.
         static let maxBurstBytes = 256 * 1024
 
         /// `chunkLateness` is a test hook: seconds added to the wait before body chunk `n` (0-based, per request) on top of
-        /// its due time, standing in for a late timer tick. It never changes the due schedule itself.
+        /// its due time, standing in for a late timer tick. Only catch-up mode keeps the old due schedule after a late chunk.
         init(payload: Data, etag: String, firstByteDelay: Duration, bytesPerSecond: Double,
-             failStartOffset: Int64? = nil, holdHeadersForRequestIndices: Set<Int> = [],
-             chunkLateness: (@Sendable (Int) -> Double)? = nil) {
+             failStartOffset: Int64? = nil, holdHeadersForRequestIndices: Set<Int> = [], holdFirstBodyAfter: Int? = nil,
+             catchUpLateChunks: Bool = true, chunkLateness: (@Sendable (Int) -> Double)? = nil) {
+            self.catchUpLateChunks = catchUpLateChunks
             self.chunkLateness = chunkLateness
             self.payload = payload
             self.etag = etag
@@ -2260,6 +2306,7 @@ struct RemoteCacheHandoffPriorityTests {
             self.bytesPerSecond = bytesPerSecond
             self.failStartOffset = failStartOffset
             self.holdHeadersForRequestIndices = holdHeadersForRequestIndices
+            self.holdFirstBodyAfter = holdFirstBodyAfter
         }
 
         deinit { stop() }
@@ -2278,12 +2325,11 @@ struct RemoteCacheHandoffPriorityTests {
         }
 
         func stop() {
-            let (active, all, waiters) = lock.withLock { () -> (NWListener?, [Entry], [CheckedContinuation<Void, Never>]) in
+            let (active, all, waiters) = lock.withLock { () -> (NWListener?, [Entry], [WaitContinuation]) in
                 stopped = true
                 let active = listener; listener = nil
-                let w = arrivalWaiters.values.flatMap { $0 } + closeWaiters.values.flatMap { $0 }
-                arrivalWaiters.removeAll()
-                closeWaiters.removeAll()
+                let w = self.waiters.values.flatMap { $0.values }
+                self.waiters.removeAll()
                 heldHeaderEntries.removeAll()
                 return (active, entries, w)
             }
@@ -2318,26 +2364,41 @@ struct RemoteCacheHandoffPriorityTests {
             lock.withLock { entries.indices.contains(index) ? entries[index].bytesSent : 0 }
         }
 
-        func waitForArrival(ofRequestIndex index: Int) async throws {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                let ready: Bool = lock.withLock {
-                    if stopped || entries.count > index { return true }
-                    arrivalWaiters[index, default: []].append(continuation)
-                    return false
-                }
-                if ready { continuation.resume() }
-            }
-            try Task.checkCancellation()
+        func waitForArrival(ofRequestIndex index: Int, onRegistered: (@Sendable () -> Void)? = nil) async throws {
+            try await wait(for: .arrival(index), onRegistered: onRegistered)
         }
 
-        func waitUntilClosed(requestIndex index: Int) async throws {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                let ready: Bool = lock.withLock {
-                    if stopped || (entries.indices.contains(index) && entries[index].done) { return true }
-                    closeWaiters[index, default: []].append(continuation)
-                    return false
+        func waitUntilClosed(requestIndex index: Int, onRegistered: (@Sendable () -> Void)? = nil) async throws {
+            try await wait(for: .close(index), onRegistered: onRegistered)
+        }
+
+        private func wait(for event: WaitEvent, onRegistered: (@Sendable () -> Void)?) async throws {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: WaitContinuation) in
+                    let result: Result<Void, Error>? = lock.withLock {
+                        // Cancellation can precede registration. Checking under the same lock closes that race.
+                        if Task.isCancelled { return .failure(CancellationError()) }
+                        if stopped { return .success(()) }
+                        switch event {
+                        case .arrival(let index):
+                            if entries.count > index { return .success(()) }
+                        case .close(let index):
+                            if entries.indices.contains(index) && entries[index].done { return .success(()) }
+                        }
+                        waiters[event, default: [:]][id] = continuation
+                        return nil
+                    }
+                    if let result { continuation.resume(with: result) }
+                    else { onRegistered?() }
                 }
-                if ready { continuation.resume() }
+            } onCancel: {
+                let removed: WaitContinuation? = self.lock.withLock {
+                    let waiter = self.waiters[event]?.removeValue(forKey: id)
+                    if self.waiters[event]?.isEmpty == true { self.waiters.removeValue(forKey: event) }
+                    return waiter
+                }
+                removed?.resume(throwing: CancellationError())
             }
             try Task.checkCancellation()
         }
@@ -2354,6 +2415,18 @@ struct RemoteCacheHandoffPriorityTests {
             queue.async { [weak self] in
                 self?.dispatchResponse(for: entry)
             }
+        }
+
+        /// Release before parking is remembered; release after close never revives a request.
+        func releaseFirstBody() {
+            let parked: Entry? = lock.withLock {
+                guard !stopped, let first = entries.first, !first.done, !first.bodyReleased else { return nil }
+                first.bodyReleased = true
+                guard first.bodyHeld else { return nil }
+                first.bodyHeld = false
+                return first
+            }
+            if let parked { queue.async { [weak self] in self?.sendNextChunk(parked) } }
         }
 
         private func accept(_ connection: NWConnection) {
@@ -2379,7 +2452,7 @@ struct RemoteCacheHandoffPriorityTests {
         private func handle(_ request: LoopbackHTTPServer.Request, on connection: NWConnection) {
             let range = request.header("range").flatMap { LoopbackHTTPServer.byteRange($0, length: payload.count) }
             let span = range ?? 0..<payload.count
-            let (entry, hold, waiters): (Entry, Bool, [CheckedContinuation<Void, Never>]) = lock.withLock {
+            let (entry, hold, waiters): (Entry, Bool, [WaitContinuation]) = lock.withLock {
                 let idx = entries.count
                 for existing in entries {
                     existing.bytesSentAtOtherStart[idx] = existing.bytesSent
@@ -2392,7 +2465,7 @@ struct RemoteCacheHandoffPriorityTests {
                 entries.append(created)
                 let shouldHold = holdHeadersForRequestIndices.contains(idx) && !releasedHeaderIndices.contains(idx)
                 if shouldHold { heldHeaderEntries[idx] = created }
-                let w = arrivalWaiters.removeValue(forKey: idx) ?? []
+                let w = self.waiters.removeValue(forKey: .arrival(idx)).map { Array($0.values) } ?? []
                 return (created, shouldHold, w)
             }
             connection.stateUpdateHandler = { [weak self] state in
@@ -2448,8 +2521,13 @@ struct RemoteCacheHandoffPriorityTests {
             let slice: (Data, Bool)? = lock.withLock {
                 guard !stopped, !entry.done else { return nil }
                 guard entry.cursor < entry.end else { return (Data(), true) }
+                var count = chunkSize
+                if entry.index == 0, let limit = holdFirstBodyAfter, !entry.bodyReleased {
+                    guard entry.bytesSent < limit else { entry.bodyHeld = true; return nil }
+                    count = min(count, limit - entry.bytesSent)
+                }
                 if entry.nextDue == nil { entry.nextDue = ProcessInfo.processInfo.systemUptime }
-                let nextEnd = min(entry.end, entry.cursor + Int64(chunkSize))
+                let nextEnd = min(entry.end, entry.cursor + Int64(count))
                 let data = payload.subdata(in: Int(entry.cursor)..<Int(nextEnd))
                 entry.cursor = nextEnd
                 entry.bytesSent += data.count
@@ -2478,13 +2556,17 @@ struct RemoteCacheHandoffPriorityTests {
                     self.finish(entry)
                     return
                 }
-                // The next chunk is due one chunk-time after THIS chunk was due, not after it finished (a timer that fired late
-                // must not slow the stream). Credit that is more than `maxBurstBytes` behind is dropped.
                 let (delay, index): (Double, Int) = self.lock.withLock {
                     let interval = Double(data.count) / self.bytesPerSecond
-                    let due = (entry.nextDue ?? now) + interval
-                    let earliest = now - Double(Self.maxBurstBytes) / self.bytesPerSecond
-                    entry.nextDue = max(due, earliest)
+                    if self.catchUpLateChunks {
+                        // Rate tests keep the elapsed-time schedule, dropping credit beyond maxBurstBytes.
+                        let due = (entry.nextDue ?? now) + interval
+                        let earliest = now - Double(Self.maxBurstBytes) / self.bytesPerSecond
+                        entry.nextDue = max(due, earliest)
+                    } else {
+                        // No backlog credit: a late completion moves the schedule forward.
+                        entry.nextDue = max(entry.nextDue ?? now, now) + interval
+                    }
                     return (max(0, (entry.nextDue ?? now) - now), entry.chunks.count)
                 }
                 let late = self.chunkLateness?(index) ?? 0
@@ -2496,10 +2578,10 @@ struct RemoteCacheHandoffPriorityTests {
         }
 
         private func finish(_ entry: Entry) {
-            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            let waiters: [WaitContinuation] = lock.withLock {
                 guard !entry.done else { return [] }
                 entry.done = true
-                return closeWaiters.removeValue(forKey: entry.index) ?? []
+                return self.waiters.removeValue(forKey: .close(entry.index)).map { Array($0.values) } ?? []
             }
             entry.timer?.cancel()
             entry.connection.cancel()

@@ -18,6 +18,26 @@ public enum CommandInputPurpose: String, Sendable {
     case shutdownTask
     case renameFile
     case confirmAction
+
+    /// The chooser may stay open across an automatic advance. Queue and application
+    /// edits survive it; a reply for the old film must never reach the new one.
+    var requiresSameMediaAfterInput: Bool {
+        switch self {
+        case .openFiles, .openFolder, .openURL, .openPlaylist, .savePlaylist,
+             .appendFiles, .appendFolder, .appendURL, .appendText, .createAlbum,
+             .renameAlbum, .deleteAlbum, .renamePlaylistItems, .mergeTimeline, .shaderStack:
+            false
+        case .aspectRatio, .subtitleDelay, .audioDelay, .seekTime, .skipSettings,
+             .introSeconds, .outroSeconds, .editABPresets, .saveABPreset, .applyABPreset,
+             .loadSubtitle, .loadSecondarySubtitle, .loadAudio, .recordVideo, .recordAudio,
+             .recordPackets, .saveSnapshot, .saveDisplaySnapshot, .exportFrames, .subtitleTiming:
+            true
+        // Area actions implement their own prompts. A misrouted reply never follows a film change.
+        case .framePresets, .saveSubtitle, .equalizerPresetName, .chooseFolder,
+             .captureDevice, .shutdownTask, .renameFile, .confirmAction:
+            true
+        }
+    }
 }
 
 /// 关机设置: run an action at a time of day or after a period without input.

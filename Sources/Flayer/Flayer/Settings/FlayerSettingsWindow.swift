@@ -2,55 +2,18 @@ import AppKit
 import CoreAudio
 import SwiftUI
 
-/// The Flayer settings window: sidebar + search like System Settings, native grouped forms,
-/// follows the system appearance.
-@MainActor
-final class FlayerSettingsWindowController: NSWindowController, NSWindowDelegate {
-    private static var shared: FlayerSettingsWindowController?
-    private let state: FlayerSettingsState
-
-    static func show(pane: FlayerSettingsPane? = nil, session: FlayerSession) {
-        show(page: pane.map(FlayerSettingsPage.pane), session: session)
-    }
-
-    /// `focus` names one control on the page that is scrolled into view and briefly marked.
-    static func show(page: FlayerSettingsPage?, focus: FlayerSettingsFocus? = nil, session: FlayerSession) {
-        let controller = shared ?? FlayerSettingsWindowController(session: session)
-        shared = controller
-        if let page { controller.state.selection = page }
-        controller.state.focus = focus
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private init(session: FlayerSession) {
-        state = FlayerSettingsState(session: session)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.title = FL("Flayer 设置")
-        window.titlebarAppearsTransparent = true
-        window.toolbarStyle = .unified
-        window.minSize = NSSize(width: 720, height: 480)
-        window.isReleasedWhenClosed = false
-        window.setFrameAutosaveName("FlayerSettingsWindow")
-        window.contentView = NSHostingView(rootView: FlayerSettingsRoot(state: state).flayerHostedRoot())
-        if !window.setFrameUsingName("FlayerSettingsWindow") { window.center() }
-        super.init(window: window)
-        window.delegate = self
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-}
-
 @MainActor
 @Observable
 final class FlayerSettingsState {
     let session: FlayerSession
     var selection: FlayerSettingsPage = .pane(.general) { didSet { FlayerUITestSupport.recordSettings(selection.rawValue) } }
     var search = ""
+    /// Bumped by ⌘F: the search field takes the cursor.
+    var searchFocus = 0
     /// A control the pane should bring into view and mark once (it is cleared by the pane that handled it).
     var focus: FlayerSettingsFocus?
+    /// What lay over the film when the settings were opened over it: it comes back when they are left.
+    @ObservationIgnored var behind = FlayerOverlay.none
     /// Snapshots only: stand-ins for the accounts pane's stores and for the system's browser registry.
     @ObservationIgnored var accountsFixture: AccountsPaneFixture?
     /// Snapshots only: the sources the 影视 page lists, in place of the session's store.
@@ -63,6 +26,8 @@ final class FlayerSettingsState {
     @ObservationIgnored var audioFixture: AudioSettingsEnvironment?
     /// Snapshots only: stand-in for the network cache section's usage provider (no real cache folder is read).
     @ObservationIgnored var networkCacheFixture: RemoteCacheSettingsEnvironment?
+    /// Snapshots only: the applications of the hand-off group, in place of asking this Mac.
+    @ObservationIgnored var handoffFixture: HandoffSettingsInputs?
     init(session: FlayerSession) { self.session = session }
 }
 
@@ -124,7 +89,7 @@ extension FlayerSettingsPane {
         case .engine: return FL("mpv avfoundation 内核 解码 硬件解码 videotoolbox 着色器 shader 着色器链 glsl 我的着色器 预设 锐化 放大 anime4k artcnn ravu fsrcnnx cfl nlmeans denoise ssim 画质 画质预设 画质优先 均衡 性能优先 ewa lanczos 画面效果 智能 轻量 动画 锐利 电池 降档")
         case .video: return FL("反交错 插帧 显示重采样 色调映射 色彩 hdr icc 显示器 视频输出 宽高比 比例 分辨率 图像缩放 屏幕边距 3d 立体 红蓝 左右 上下 图像处理 去色带 edr 原生显示 杜比视界")
         case .audio: return FL("输出设备 均衡器 eq 直通 标准化 声道 低音 高音 回放增益 音频处理 纯音频 可视化 频谱 封面 专辑") + " " + FL("音效 模式 音量标准化 夜间 人声 耳机环绕 环绕声 空间音频 airpods 已记住的设备 设备延迟 响度")
-        case .subtitles: return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles") + " " + FL("登录令牌 简体 繁体 语音对齐")
+        case .subtitles: return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles") + " " + FL("登录令牌 简体 繁体 语音对齐") + " API Key"
         case .translation: return FL("deeplx apple 翻译 双语 排版 词汇表 术语表 令牌 token")
         case .live: return FL("画质 清晰度 网页视频 youtube 线路 弹幕 字号 密度 屏蔽 屏蔽词 正则 弹幕文件 xml ass 不透明度 登录 浏览器 直播间 cookie 解析 组件 ffmpeg yt-dlp streamlink 版本 deno 检查更新 回退")
         case .library: return FL("历史 缓存 缩略图 播放列表 样式 简索 搜索") + " " + FL("手动归类 归类 剧场版 特别篇") + " " + FL("磁力 种子 torrent magnet 转交 下载 下载文件夹 分享链接 云下载")
@@ -132,7 +97,7 @@ extension FlayerSettingsPane {
         case .network: return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache") + " " + FL("离线预取")
         case .input: return FL("快捷键 键位 经典 手势 触控板") + " " + FL("老板键 全局快捷键 隐藏窗口 boss")
         case .appearance: return FL("osd 自动隐藏 进度条 缩略图 透明度 置顶 光标 窗口 信息 文字大小 字号 界面字体 键盘导航 焦点 tab 辅助功能")
-        case .extensions: return FL("在线字幕 opensubtitles whisper ai 字幕识别 语音识别 弹弹play 弹幕 识别")
+        case .extensions: return FL("在线字幕 opensubtitles whisper ai 字幕识别 语音识别 弹弹play 弹幕 识别") + " API Key"
         case .advanced: return FL("设置文件 导出 导入 重置 诊断 日志 配置")
         }
     }
@@ -143,7 +108,7 @@ extension FlayerSettingsPane {
         case .subtitles:
             if scope.subtitleSync { return keywords }
             return FL("字体 文字 颜色 描边 阴影 背景 边距 位置 样式 ass 自动选择 首选语言 3d 字幕 立体字幕 在线字幕 opensubtitles")
-                + " " + FL("登录令牌") + " " + FL("简体") + " " + FL("繁体")
+                + " " + FL("登录令牌") + " " + FL("简体") + " " + FL("繁体") + " API Key"
         case .network:
             if scope.offlinePrefetch { return keywords }
             return FL("代理 http user-agent 连接") + " " + FL("缓存 网络视频 cache")
@@ -303,7 +268,7 @@ final class FlayerSettingsSearchScopeObserver: ObservableObject {
     }
 }
 
-/// A page of the settings sidebar: one of the contract's panes, or 账号 and 影视 (pages of this window only, because the
+/// A page of the settings: one of the contract's panes, or 账号 and 影视 (pages of this list only, because the
 /// contract's pane list is fixed). Pages other than the panes are not reachable through the command catalog's pane parameter.
 enum FlayerSettingsPage: Hashable {
     case pane(FlayerSettingsPane)
@@ -439,14 +404,15 @@ enum FlayerSettingsPage: Hashable {
     }
 }
 
+/// The settings as they stand in the main window, over the ground of the room and over a film alike: the categories in a column of
+/// words, the rows of the chosen one beside it. In a narrow window the categories are a pop-up above the rows. The search field is in
+/// the window's top row (`FlayerSettingsSearchField`).
 struct FlayerSettingsRoot: View {
     @Bindable var state: FlayerSettingsState
-    /// Holds the sidebar's search-scope observer without observing it in `FlayerSettingsRoot.body`,
+    /// Holds the categories' search-scope observer without observing it in `FlayerSettingsRoot.body`,
     /// and computes its initial scope in `init` (outside any SwiftUI `body` observation pass).
     @StateObject private var scopeBox: FlayerLocal<FlayerSettingsSearchScopeObserver>
-
-    /// The sidebar is as wide as its widest entry in the language in use (G6).
-    private let sidebarWidths = FlayerSettingsSidebarMetrics.current
+    @Environment(\.flayerTextScale) private var textScale
 
     init(state: FlayerSettingsState) {
         self.state = state
@@ -455,21 +421,25 @@ struct FlayerSettingsRoot: View {
         _scopeBox = StateObject(wrappedValue: FlayerLocal(FlayerSettingsSearchScopeObserver(store: store, initialScope: initial)))
     }
 
-    // The sidebar is always shown: the visibility is a constant, so neither the toolbar nor a drag can collapse it.
     var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-            FlayerSettingsSidebar(state: state, scopeObserver: scopeBox.value)
-                .background(FlayerSidebarBackground())
-                .toolbar(removing: .sidebarToggle)
-                .navigationSplitViewColumnWidth(min: sidebarWidths.min, ideal: sidebarWidths.ideal, max: sidebarWidths.max)
-        } detail: {
-            FlayerSettingsDetail(state: state)
-                // The pane's title is drawn by the pane itself; the window keeps it as its (accessible) title.
-                .navigationTitle(state.selection.title)
-                .toolbar(removing: .title)
-                .toolbar(removing: .sidebarToggle)
+        RoomPage(page: "settings", focus: .soft, scrolls: false) { frame in
+            let columnWidth = FlayerSettingsSidebarMetrics.width(textScale: textScale)
+            let showsColumn = FlayerSettingsLayout.showsColumn(contentWidth: frame.contentWidth, innerWidth: frame.innerWidth, columnWidth: columnWidth)
+            ZStack(alignment: .topLeading) {
+                // The one place of the rows. The column or the pop-up comes beside them; what was typed and scrolled to stays.
+                FlayerSettingsDetail(state: state, width: frame.settingsWidth, isUnderPopup: !showsColumn)
+                    .padding(.leading, showsColumn ? FlayerSettingsLayout.formLead(columnWidth: columnWidth) : 0)
+                if showsColumn {
+                    FlayerSettingsSidebar(state: state, scopeObserver: scopeBox.value)
+                        .frame(width: columnWidth)
+                        // The band of light begins left of the text's edge.
+                        .padding(.leading, -RoomMetrics.beamLead)
+                } else {
+                    FlayerSettingsSidebar(state: state, scopeObserver: scopeBox.value, isPopup: true)
+                        .padding(.top, FlayerMetrics.settingsPopupTop)
+                }
+            }
         }
-        .tint(FlayerPalette.accent)
         .onChange(of: state.search) {
             let store = state.session.attachedPreferences ?? FlayerPreferencesStore.shared
             let panes = FlayerSettingsPage.matching(state.search, scope: FlayerSettingsSearchScope(store.value))
@@ -478,24 +448,49 @@ struct FlayerSettingsRoot: View {
     }
 }
 
-private struct FlayerSettingsDetail: View {
-    let state: FlayerSettingsState
+enum FlayerSettingsLayout {
+    /// The categories fold into a pop-up below the width at which the window has no sidebar either, and also when a column of long names in
+    /// large text would leave the rows less than `RoomFormMetrics.minimumWidth`.
+    static func showsColumn(contentWidth: CGFloat, innerWidth: CGFloat, columnWidth: CGFloat) -> Bool {
+        contentWidth >= FlayerMetrics.homeContentBreakpoint && innerWidth - formLead(columnWidth: columnWidth) >= RoomFormMetrics.minimumWidth
+    }
+
+    /// Where the rows begin beside the column, from the text's left edge.
+    static func formLead(columnWidth: CGFloat) -> CGFloat { columnWidth - RoomMetrics.beamLead + FlayerMetrics.settingsColumnGap }
+
+    /// Where a section goes when another window asks for it: its first row this far down the visible part, so that its heading is read too.
+    static func revealAnchor(viewportHeight: CGFloat?) -> UnitPoint {
+        let visible = (viewportHeight ?? 0) - RoomMetrics.pageTop - RoomFormMetrics.rowMinimum
+        guard visible > 0 else { return .top }
+        let heading = RoomFormMetrics.headingTop + RoomFormMetrics.headingSize + RoomFormMetrics.headingBottom + FlayerSpace.xs
+        return UnitPoint(x: 0, y: min(heading / visible, 1))
+    }
+}
+
+/// The search of the settings, in the place the window's search field has on the other pages.
+struct FlayerSettingsSearchField: View {
+    @Bindable var state: FlayerSettingsState
 
     var body: some View {
-        let session = state.session
-        VStack(alignment: .leading, spacing: 0) {
-            Text(state.selection.title)
-                .flayerFont(.sectionTitle)
-                .foregroundStyle(FlayerPalette.textPrimary)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, FlayerMetrics.settingsPaneInset)
-                .padding(.top, FlayerMetrics.settingsPaneTitleTop)
-                .padding(.bottom, FlayerMetrics.settingsPaneTitleBottom)
-            pane(session)
-                .formStyle(.grouped)
-                .toggleStyle(SettingsSwitchToggleStyle())
-        }
-        .id(state.selection)
+        FlayerField(placeholder: FL("搜索设置"), text: $state.search, style: .search, focusRequest: state.searchFocus)
+            .flayerLayoutProbe("settings.search")
+    }
+}
+
+private struct FlayerSettingsDetail: View {
+    let state: FlayerSettingsState
+    let width: CGFloat
+    /// The pop-up of the categories stands above and says the title; the rows go away under it, not under the top row.
+    var isUnderPopup = false
+
+    var body: some View {
+        pane(state.session)
+            .formStyle(isUnderPopup
+                ? RoomFormStyle(width: width, top: FlayerMetrics.settingsPopupBottom + FlayerMetrics.settingsPopupGap, fadeEnd: FlayerMetrics.settingsPopupBottom)
+                : RoomFormStyle(title: state.selection.title, width: width))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .environment(\.handoffSettingsInputs, state.handoffFixture)
+            .id(state.selection)
     }
 
     @ViewBuilder private func pane(_ session: FlayerSession) -> some View {
@@ -547,25 +542,29 @@ struct SettingsUnsupportedRow: View {
 struct SettingsNote: View {
     let text: String
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.roomForm) private var roomForm
     var body: some View {
-        FlayerShortText(text: text, style: .cardCaption)
+        FlayerShortText(text: text, style: roomForm ? .roomNote : .cardCaption)
             .foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
+            .roomFormRow(.note)
     }
 }
 
 private struct SettingsCaptionStyle: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.roomForm) private var roomForm
 
     func body(content: Content) -> some View {
-        content.flayerFont(.cardCaption).foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
+        content.flayerFont(roomForm ? .roomNote : .cardCaption).foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
     }
 }
 
 extension View {
-    /// The one caption style of the settings window and the utility windows: small, in the secondary text token (tertiary when disabled).
+    /// The one caption style of the settings and the utility windows: small, in the secondary text token (tertiary when disabled).
+    /// A caption that is a row of its own belongs to the row above it.
     func settingsCaption() -> some View {
-        modifier(SettingsCaptionStyle())
+        modifier(SettingsCaptionStyle()).roomFormRow(.note)
     }
 }
 
@@ -577,19 +576,60 @@ struct SettingsSlider: View {
     var step: Double? = nil
     var format: (Double) -> String = { FlayerL10n.decimal("%.2f", $0) }
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.roomForm) private var roomForm
 
     var body: some View {
         LabeledContent {
             HStack {
-                if let step { Slider(value: $value, in: range, step: step) } else { Slider(value: $value, in: range) }
-                Text(format(value)).monospacedDigit()
-                    .foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
-                    .frame(width: FlayerMetrics.settingsValueWidth, alignment: .trailing)
+                slider.accessibilityLabel(title)
+                // As wide as its longest reading in the text size in use, so that it neither wraps nor pushes the slider while it moves.
+                ZStack(alignment: .trailing) {
+                    ForEach(widestReadings, id: \.self) { Text($0).hidden() }
+                    Text(format(value)).foregroundStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
+                        .flayerLayoutProbe("settings.slider.value")
+                }
+                .monospacedDigit()
+                .lineLimit(1).fixedSize()
+                .frame(minWidth: FlayerMetrics.settingsValueWidth, alignment: .trailing)
             }
-            .frame(maxWidth: FlayerMetrics.settingsSliderMaxWidth)
+            .frame(maxWidth: roomForm ? RoomFormMetrics.sliderWidth : FlayerMetrics.settingsSliderMaxWidth)
         } label: {
             Text(title).flayerDisabledLabel()
         }
+    }
+
+    private var widestReadings: [String] { Array(Set([format(range.lowerBound), format(range.upperBound)])).sorted() }
+
+    /// The system marks every step under the track, which reads as dirt when there are fifty of them. The room has the plain track of a
+    /// slider without steps, and the value is put on its step here; the arrow keys and VoiceOver move by one step as before.
+    @ViewBuilder private var slider: some View {
+        if let step, roomForm {
+            Slider(value: Binding(get: { value }, set: { value = Self.snapped($0, range: range, step: step) }), in: range)
+                .onKeyPress(keys: [.leftArrow, .downArrow, .rightArrow, .upArrow]) { press in
+                    move(by: press.key == .leftArrow || press.key == .downArrow ? -step : step, step: step)
+                    return .handled
+                }
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: move(by: step, step: step)
+                    case .decrement: move(by: -step, step: step)
+                    @unknown default: break
+                    }
+                }
+        } else if let step {
+            Slider(value: $value, in: range, step: step)
+        } else {
+            Slider(value: $value, in: range)
+        }
+    }
+
+    private func move(by change: Double, step: Double) { value = Self.snapped(value + change, range: range, step: step) }
+
+    /// The nearest step, counted from the lower end of the range, and never outside it.
+    static func snapped(_ value: Double, range: ClosedRange<Double>, step: Double) -> Double {
+        guard step > 0 else { return min(max(value, range.lowerBound), range.upperBound) }
+        let stepped = range.lowerBound + ((value - range.lowerBound) / step).rounded() * step
+        return min(max(stepped, range.lowerBound), range.upperBound)
     }
 }
 
@@ -597,8 +637,17 @@ struct SettingsSlider: View {
 struct SettingsRGBAColor: View {
     let title: String
     @Binding var rgba: UInt32
+    @Environment(\.roomForm) private var roomForm
 
     var body: some View {
+        if roomForm {
+            LabeledContent(title) { well.labelsHidden() }
+        } else {
+            well
+        }
+    }
+
+    private var well: some View {
         ColorPicker(title, selection: Binding(get: { Color(rgba: rgba) }, set: { color in
             let ns = NSColor(color).usingColorSpace(.sRGB) ?? .white
             func byte(_ v: CGFloat) -> UInt32 { UInt32(max(0, min(255, (v * 255).rounded()))) }

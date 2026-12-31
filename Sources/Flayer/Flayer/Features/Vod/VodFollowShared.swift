@@ -55,7 +55,8 @@ enum VodFollowListRules {
 
         var store: VodStore? = nil
 
-        @MainActor static func live(session: FlayerSession) -> Steps {
+        /// `opens`: the run is about to open this title's detail.
+        @MainActor static func live(session: FlayerSession, opens: @escaping @MainActor (VodTitle) -> Void = { _ in }) -> Steps {
             var departure: UInt64?
             return Steps(
                 acknowledge: { ids in try? session.vod.discovery.acknowledgeEvents(ids) },
@@ -71,12 +72,13 @@ enum VodFollowListRules {
                 },
                 userMovedAway: { title in
                     Task.isCancelled || departure != session.ui.vodDepartureGeneration || session.ui.vodPageMode != .search
-                        || session.ui.navigation.route.page != .vod || session.hasMedia
+                        || session.ui.navigation.pageBehindSettings != .vod || session.filmIsHere
                         || session.vod.lastSubmittedQuery != title.trimmingCharacters(in: .whitespacesAndNewlines)
                 },
                 matches: { record in session.vod.results.compactMap { VodFollowCatalog.candidate($0, for: record) } },
                 openDetail: { match in
                     let departure = session.ui.vodDepartureGeneration
+                    opens(match)
                     let loading = session.vod.openDetail(for: match, autoProbe: false)
                     await loading.value
                     guard !Task.isCancelled, !loading.isCancelled, session.ui.vodDepartureGeneration == departure,
@@ -93,8 +95,10 @@ enum VodFollowListRules {
 
     /// Opens the series of `record` and, with an episode, plays it. `acknowledging` are the news events the user acts on: they are
     /// marked as read after the requested title opens; an ambiguous or abandoned search leaves them pending.
-    static func open(_ record: VodFollowRecord, episode: Int?, acknowledging: Set<UUID>, session: FlayerSession) async {
-        _ = await run(record, episode: episode, acknowledging: acknowledging, steps: .live(session: session))
+    @discardableResult
+    static func open(_ record: VodFollowRecord, episode: Int?, acknowledging: Set<UUID>, session: FlayerSession,
+                     opens: @escaping @MainActor (VodTitle) -> Void = { _ in }) async -> Outcome {
+        await run(record, episode: episode, acknowledging: acknowledging, steps: .live(session: session, opens: opens))
     }
 
     @discardableResult

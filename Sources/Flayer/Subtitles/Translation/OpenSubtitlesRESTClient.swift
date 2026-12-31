@@ -12,8 +12,22 @@ struct OpenSubtitleSearchMetadata: Equatable, Sendable {
         guard let name else { return nil }
         guard name.utf8.count <= 512 else { return nil }
         if let address = URLComponents(string: name), address.scheme != nil, address.host != nil { return nil }
+        var title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isLocal(url) {
+            let pathSeparators = CharacterSet(charactersIn: "/\\")
+            let parts = title.components(separatedBy: pathSeparators)
+            if parts.count > 1, let last = parts.last {
+                let head = parts[0]
+                let drivePath = head.count == 2 && head.last == ":" && head.first.map { $0.isASCII && $0.isLetter } == true
+                let absolute = title.hasPrefix("/") || title.hasPrefix("~/") || title.hasPrefix("\\\\") || drivePath
+                if absolute || (!last.isEmpty && SubtitleLocator.isVideoFile(URL(fileURLWithPath: last, isDirectory: false))) {
+                    guard !last.isEmpty, last != ".", last != ".." else { return nil }
+                    title = last
+                }
+            }
+        }
         let separators = CharacterSet(charactersIn: "/\\@?#=%").union(.controlCharacters).union(.whitespacesAndNewlines)
-        let leaf = name.components(separatedBy: separators).filter { !$0.isEmpty }.joined(separator: " ")
+        let leaf = title.components(separatedBy: separators).filter { !$0.isEmpty }.joined(separator: " ")
         guard !leaf.isEmpty else { return nil }
         if let host = url.host, !host.isEmpty,
            leaf.caseInsensitiveCompare(host) == .orderedSame || (host.contains(".") && leaf.localizedCaseInsensitiveContains(host)) { return nil }
@@ -89,10 +103,16 @@ private final class OpenSubtitlesSignIn: @unchecked Sendable {
         }
     }
 
+    enum LocalToken: Equatable, Sendable {
+        case available, signedOut, logoutNeedsRetry, expired(UUID)
+    }
+
     struct Snapshot: Sendable {
+        // Issued requests belong to the installed bearer, not to a replacement login still in flight.
         var generation = UUID()
+        var loginAttempt: UUID?
         var serviceHost: String?
-        var signedOut = false
+        var localToken: LocalToken = .available
         var writing = false
     }
 
@@ -110,7 +130,7 @@ private final class OpenSubtitlesSignIn: @unchecked Sendable {
     func snapshot() async throws -> Snapshot {
         let current = state.withLock { $0 }
         // Do not pair a just-written bearer with the previous host. An ongoing
-        // logout has already published signedOut and does not delay key-only reads.
+        // logout has already marked the slot unavailable to requests and does not delay key-only reads.
         if !current.writing { return current }
         return try await ordered { self.state.withLock { $0 } }
     }
@@ -118,10 +138,14 @@ private final class OpenSubtitlesSignIn: @unchecked Sendable {
     func isCurrent(_ generation: UUID) -> Bool {
         state.withLock { !$0.writing && $0.generation == generation }
     }
+
+    func didExpire(_ generation: UUID) -> Bool {
+        state.withLock { $0.localToken == .expired(generation) }
+    }
 }
 
 public enum OpenSubtitlesRESTError: LocalizedError, Equatable {
-    case invalidCredentials, network, credentialUnavailable
+    case invalidCredentials, network, credentialUnavailable, signInExpired, applicationRejected, quotaExceeded(Date?)
     case missingAPIKey, unauthorized, rateLimited, http(Int), invalidResponse, unsafeDownload, tooLarge
     public var errorDescription: String? {
         switch self {
@@ -130,7 +154,13 @@ public enum OpenSubtitlesRESTError: LocalizedError, Equatable {
         case .credentialUnavailable: return FL("无法读写钥匙串中的 OpenSubtitles 凭据。")
         case .missingAPIKey: return FL("请先在字幕设置中填写 OpenSubtitles API Key。")
         case .unauthorized: return FL("OpenSubtitles 凭证无效或没有下载权限，请检查 API Key 与登录 Token。")
-        case .rateLimited: return FL("OpenSubtitles 请求或下载额度已用完，请稍后重试。")
+        case .signInExpired: return FL("登录已过期，请重新登录。")
+        case .applicationRejected: return FL("OpenSubtitles 拒绝了这次请求，请稍后重试或更新 Flayer。")
+        case .quotaExceeded(let reset):
+            guard let reset else { return FL("下载额度已用完，请稍后再试。") }
+            let time = Calendar.current.isDateInToday(reset) ? FlayerFileFacts.clock(reset) : FlayerFileFacts.date(reset)
+            return FL("下载额度已用完，将在 \(time) 恢复。")
+        case .rateLimited: return FL("请求过快，请稍后再试。")
         case .http(let code): return FL("OpenSubtitles 请求失败（HTTP \(code)）。")
         case .invalidResponse: return FL("OpenSubtitles 返回了无法识别的数据。")
         case .unsafeDownload: return FL("字幕下载地址不符合安全规则，已停止下载。")
@@ -140,47 +170,64 @@ public enum OpenSubtitlesRESTError: LocalizedError, Equatable {
 }
 
 /// Official REST login/logout and search/download API. Legacy XML-RPC is no longer used by public
-/// SubtitleOnlineService entry points. API keys/tokens live only in Keychain.
+/// SubtitleOnlineService entry points. A release may include the application's registered key; user secrets stay in Keychain.
 public final class OpenSubtitlesRESTClient {
     private let configuration: OpenSubtitlesRESTConfiguration
     private let credentials: any TranslationCredentialStoring
     private let session: URLSession
     private let signIn: OpenSubtitlesSignIn
-    private let ownsSession: Bool
-    deinit { if ownsSession { session.finishTasksAndInvalidate() } }
+    deinit { session.finishTasksAndInvalidate() }
     private let downloadHosts: [String]
+    private let keys: MetadataKeyLookup
+    private let allowsCredentials: Bool
+    private let isolated: Bool
+    private let now: () -> Date
     public init(configuration: OpenSubtitlesRESTConfiguration = .init(),
-                credentials: any TranslationCredentialStoring = TranslationCredentialStore(service: "org.flayer.subtitles"),
-                session: URLSession? = nil, allowedDownloadHosts: [String] = ["opensubtitles.com", "opensubtitles.org", "osdb.link"]) throws {
+                credentials: (any TranslationCredentialStoring)? = nil,
+                session: URLSession? = nil, allowedDownloadHosts: [String] = ["opensubtitles.com", "opensubtitles.org", "osdb.link"],
+                keys: MetadataKeyLookup? = nil, isolated: Bool = ArtworkOnlineEnvironment.isIsolated,
+                now: @escaping () -> Date = Date.init) throws {
         let endpoint = configuration.endpoint
         guard endpoint.scheme == "https", endpoint.host != nil, endpoint.user == nil, endpoint.password == nil,
               endpoint.query == nil, endpoint.fragment == nil,
               !configuration.userAgent.contains(where: { $0.isNewline || $0 == "\0" }) else {
             throw OpenSubtitlesRESTError.invalidResponse
         }
-        self.configuration = configuration; self.credentials = credentials; self.downloadHosts = allowedDownloadHosts
-        signIn = .state(for: credentials, account: configuration.tokenAccount)
-        ownsSession = session == nil
-        if let session { self.session = session }
-        else {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 25; config.timeoutIntervalForResource = 45
-            config.httpCookieStorage = nil; config.urlCache = nil; config.urlCredentialStorage = nil; config.httpShouldSetCookies = false
-            self.session = URLSession(configuration: config, delegate: OpenSubtitlesRedirectDelegate(), delegateQueue: nil)
-        }
+        let store = credentials ?? TranslationCredentialStore(service: "org.flayer.subtitles")
+        self.configuration = configuration; self.credentials = store; self.downloadHosts = allowedDownloadHosts
+        self.isolated = isolated; self.now = now
+        // Neither an isolated run nor a test runner implicitly consults the installed bundle or system Keychain.
+        self.keys = keys ?? MetadataKeyLookup(isolated: isolated || FlayerStorageLocations.isTestProcess)
+        allowsCredentials = isolated ? (credentials != nil && !(store is TranslationCredentialStore))
+            : (credentials != nil || !FlayerStorageLocations.isTestProcess)
+        signIn = .state(for: store, account: configuration.tokenAccount)
+        // The injected transport can provide URL protocols, never ambient authentication.
+        // Otherwise session headers could silently add a bearer to the anonymous GET or signed CDN link.
+        let config = BoundedHTTPTransfer.hardenedConfiguration(timeout: 25)
+        config.timeoutIntervalForResource = 45
+        if let session { config.protocolClasses = session.configuration.protocolClasses }
+        self.session = URLSession(configuration: config, delegate: OpenSubtitlesRedirectDelegate(), delegateQueue: nil)
     }
     public func saveAPIKey(_ key: String?) throws {
+        guard allowsCredentials else { throw OpenSubtitlesRESTError.credentialUnavailable }
+        let keyIsUsedForRequests = builtInKey == nil
         try signIn.mutations.sync {
-            try publish(key, account: configuration.apiKeyAccount) { _ in }
+            if keyIsUsedForRequests {
+                try publish(key, account: configuration.apiKeyAccount) { _ in }
+            } else {
+                // An explicit edit of the unused fallback is not a change of sign-in.
+                try writeCredential(key, account: configuration.apiKeyAccount)
+            }
         }
     }
 
     public func saveLoginToken(_ token: String?) throws {
+        guard allowsCredentials else { throw OpenSubtitlesRESTError.credentialUnavailable }
         let account = try loginAccount()
         try signIn.mutations.sync {
             try publish(token, account: account) {
                 $0.serviceHost = nil
-                $0.signedOut = token?.isEmpty != false
+                $0.localToken = token?.isEmpty != false ? .signedOut : .available
             }
         }
     }
@@ -204,17 +251,20 @@ public final class OpenSubtitlesRESTClient {
         }
         signIn.state.withLock {
             $0.generation = UUID()
+            $0.loginAttempt = nil
             update(&$0)
             $0.writing = false
         }
     }
 
     private func writeCredential(_ value: String?, account: String) throws {
+        guard allowsCredentials else { throw OpenSubtitlesRESTError.credentialUnavailable }
         do { try credentials.setToken(value, for: account) }
         catch { throw OpenSubtitlesRESTError.credentialUnavailable }
     }
 
     private func readCredential(_ account: String) async throws -> String? {
+        guard allowsCredentials else { return nil }
         do { return try await credentials.tokenForRequest(account) }
         catch {
             try Task.checkCancellation()
@@ -222,10 +272,32 @@ public final class OpenSubtitlesRESTClient {
         }
     }
 
-    private func apiKey() async throws -> String {
-        guard let key = try await readCredential(configuration.apiKeyAccount),
+    private var builtInKey: MetadataSecret? { isolated ? nil : keys.builtInOpenSubtitlesKey() }
+
+    var keyStatus: OpenSubtitlesKeyStatus {
+        // A presence probe can read attributes, not the Keychain value.
+        let saved = allowsCredentials && credentials.hasToken(for: configuration.apiKeyAccount)
+        return .init(source: builtInKey != nil ? .builtIn : (saved ? .saved : nil), hasSavedKey: saved)
+    }
+
+    var hasLoginToken: Bool {
+        guard allowsCredentials, let account = configuration.tokenAccount, !account.isEmpty,
+              account != configuration.apiKeyAccount else { return false }
+        switch signIn.state.withLock({ $0.localToken }) {
+        case .available: return credentials.hasToken(for: account)
+        case .logoutNeedsRetry: return true
+        case .signedOut, .expired: return false
+        }
+    }
+
+    private func apiKey() async throws -> ResolvedMetadataKey {
+        if let builtIn = builtInKey {
+            guard isOfficialEndpoint else { throw OpenSubtitlesRESTError.invalidResponse }
+            return .init(secret: builtIn, origin: .builtIn)
+        }
+        guard allowsCredentials, let key = try await readCredential(configuration.apiKeyAccount),
               Self.validCredential(key) else { throw OpenSubtitlesRESTError.missingAPIKey }
-        return key
+        return .init(secret: MetadataSecret(key), origin: .saved)
     }
 
     /// Only the two documented API origins may receive sign-in credentials.
@@ -251,6 +323,7 @@ public final class OpenSubtitlesRESTClient {
     @discardableResult
     public func login(username: String, password: String) async throws -> OpenSubtitlesToken {
         try Task.checkCancellation()
+        guard allowsCredentials else { throw OpenSubtitlesRESTError.credentialUnavailable }
         let account = try loginAccount()
         guard isOfficialEndpoint else { throw OpenSubtitlesRESTError.invalidResponse }
         guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -258,20 +331,20 @@ public final class OpenSubtitlesRESTClient {
               !password.isEmpty, password.utf8.count <= 4096 else { throw OpenSubtitlesRESTError.invalidCredentials }
         let attempt = UUID()
         let slot = signIn
-        try await slot.ordered { slot.state.withLock { $0.generation = attempt } }
+        try await slot.ordered { slot.state.withLock { $0.loginAttempt = attempt } }
         try Task.checkCancellation()
         let key = try await apiKey()
-        guard try await slot.snapshot().generation == attempt else { throw CancellationError() }
+        guard try await slot.snapshot().loginAttempt == attempt else { throw CancellationError() }
         let url = configuration.endpoint.appendingPathComponent("login")
         guard let body = try? JSONSerialization.data(withJSONObject: ["username": username, "password": password])
         else { throw OpenSubtitlesRESTError.invalidCredentials }
         let request = Self.jsonRequest(url, method: "POST", body: body, agent: configuration.userAgent,
-                                      key: key, bearer: nil)
-        let data = try await Self.accountData(request, loggingIn: true, session: session)
+                                      key: key.secret.reveal(), bearer: nil)
+        let data = try await Self.accountData(request, loggingIn: true, origin: key.origin, session: session)
         struct Reply: Decodable { let token: String; let base_url: String?; let status: Int? }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               reply.status == nil || reply.status == 200,
-              Self.validBearer(reply.token), reply.token != password, reply.token != key else {
+              Self.validBearer(reply.token), reply.token != password, reply.token != key.secret.reveal() else {
             throw OpenSubtitlesRESTError.invalidResponse
         }
         guard reply.base_url.map(Self.serviceHosts.contains) ?? true else {
@@ -286,9 +359,9 @@ public final class OpenSubtitlesRESTClient {
         do {
             try await withTaskCancellationHandler {
                 try await slot.ordered {
-                    guard slot.isCurrent(attempt), !cancelled.withLock({ $0 }) else { throw CancellationError() }
+                    guard slot.state.withLock({ $0.loginAttempt == attempt && !$0.writing }), !cancelled.withLock({ $0 }) else { throw CancellationError() }
                     try self.publish(reply.token, account: account) {
-                        $0.signedOut = false
+                        $0.localToken = .available
                         $0.serviceHost = reply.base_url
                     }
                 }
@@ -305,12 +378,13 @@ public final class OpenSubtitlesRESTClient {
     /// never retried, and cannot erase a newer session or restore an old one.
     public func logout() async throws {
         try Task.checkCancellation()
+        guard allowsCredentials else { throw OpenSubtitlesRESTError.credentialUnavailable }
         let account = try loginAccount()
         let slot = signIn
         let (token, host, localFailure) = try await slot.ordered { () -> (String?, String?, Bool) in
             let host = slot.state.withLock { state in
                 let host = state.serviceHost
-                state = .init(signedOut: true)
+                state = .init(localToken: .signedOut)
                 return host
             }
             var previous: String?
@@ -318,7 +392,14 @@ public final class OpenSubtitlesRESTClient {
             do { previous = try self.credentials.token(for: account) }
             catch { failed = true }
             do { try self.writeCredential(nil, account: account) }
-            catch { failed = true }
+            catch {
+                failed = true
+                slot.state.withLock {
+                    // Keep the sign-out action visible, not the bearer available.
+                    $0.localToken = .logoutNeedsRetry
+                    $0.serviceHost = host
+                }
+            }
             return (previous, host, failed)
         }
         // Once the slot mutation has run, caller cancellation must not strand
@@ -333,33 +414,34 @@ public final class OpenSubtitlesRESTClient {
 
     private func revoke(token: String, host: String?) async throws {
         guard isOfficialEndpoint, Self.validBearer(token) else { throw OpenSubtitlesRESTError.unauthorized }
-        let request = try await logoutRequest(token: token, host: host, key: apiKey())
-        _ = try await Self.accountData(request, loggingIn: false, session: session)
+        let key = try await apiKey()
+        let request = try logoutRequest(token: token, host: host, key: key)
+        _ = try await Self.accountData(request, loggingIn: false, origin: key.origin, session: session)
     }
 
-    private func logoutRequest(token: String, host: String?, key: String) throws -> URLRequest {
+    private func logoutRequest(token: String, host: String?, key: ResolvedMetadataKey) throws -> URLRequest {
         guard isOfficialEndpoint, Self.validBearer(token) else { throw OpenSubtitlesRESTError.unauthorized }
         let url = try routed(configuration.endpoint.appendingPathComponent("logout"), to: host)
         return Self.jsonRequest(url, method: "DELETE", body: nil, agent: configuration.userAgent,
-                                key: key, bearer: token)
+                                key: key.secret.reveal(), bearer: token)
     }
 
     /// One bounded DELETE with the issuing key and validated host, even when
     /// the parent was cancelled. Never sign out or overwrite the winning login.
-    private func discardUnpublished(_ token: String, host: String?, key: String, account: String) async {
+    private func discardUnpublished(_ token: String, host: String?, key: ResolvedMetadataKey, account: String) async {
         guard let request = try? logoutRequest(token: token, host: host, key: key) else { return }
         let adopted = try? await signIn.ordered { try self.credentials.token(for: account) == token }
         // Unknown is not unadopted: the server may have reissued the active
         // bearer, and a failed vault read cannot rule out that case.
         guard adopted == false else { return }
         await Task.detached { [session] in
-            _ = try? await Self.accountData(request, loggingIn: false, session: session)
+            _ = try? await Self.accountData(request, loggingIn: false, origin: key.origin, session: session)
         }.value
     }
 
     /// Inherit injected URL protocols, not ambient cookies, disk caches, credentials
     /// or session headers. Do not resend the password even on a same-host 307.
-    private static func accountData(_ request: URLRequest, loggingIn: Bool, session: URLSession) async throws -> Data {
+    private static func accountData(_ request: URLRequest, loggingIn: Bool, origin: MetadataKeyOrigin, session: URLSession) async throws -> Data {
         try Task.checkCancellation()
         let config = BoundedHTTPTransfer.hardenedConfiguration(timeout: 25)
         config.timeoutIntervalForResource = 45
@@ -379,8 +461,9 @@ public final class OpenSubtitlesRESTClient {
         switch response.http.statusCode {
         case 200..<300: return response.data
         case 401 where loggingIn: throw OpenSubtitlesRESTError.invalidCredentials
+        case 403 where origin == .builtIn: throw OpenSubtitlesRESTError.applicationRejected
         case 401, 403: throw OpenSubtitlesRESTError.unauthorized
-        case 406, 429: throw OpenSubtitlesRESTError.rateLimited
+        case 429: throw OpenSubtitlesRESTError.rateLimited
         case 300..<400: throw OpenSubtitlesRESTError.invalidResponse
         default: throw OpenSubtitlesRESTError.http(response.http.statusCode)
         }
@@ -397,6 +480,11 @@ public final class OpenSubtitlesRESTClient {
     }
 
     func search(mediaURL: URL, languages: [String], metadata: OpenSubtitleSearchMetadata?) async throws -> [OnlineSubtitleHit] {
+        try await searchDetails(mediaURL: mediaURL, languages: languages, metadata: metadata).hits
+    }
+
+    func searchDetails(mediaURL: URL, languages: [String], metadata: OpenSubtitleSearchMetadata? = nil,
+                       onExpiry: @MainActor () -> Void = {}) async throws -> OpenSubtitlesSearchResult {
         try Task.checkCancellation()
         let filter = try SubtitleSearchLanguages(languages)
         var components = URLComponents(url: configuration.endpoint.appendingPathComponent("subtitles"), resolvingAgainstBaseURL: false)!
@@ -415,7 +503,7 @@ public final class OpenSubtitlesRESTClient {
         guard !parameters.isEmpty else { throw SubtitleOnlineError.noResults }
         if let parameter = filter.parameter { parameters.append(.init(name: "languages", value: parameter)) }
         components.queryItems = parameters.sorted { $0.name < $1.name }
-        let data = try await requestJSON(components.url!, method: "GET")
+        let (data, expired, _) = try await requestJSON(components.url!, kind: .search, onExpiry: onExpiry)
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = root["data"] as? [[String: Any]], rows.count <= 10000 else { throw OpenSubtitlesRESTError.invalidResponse }
         var results: [(OnlineSubtitleHit, Bool)] = []
@@ -442,7 +530,7 @@ public final class OpenSubtitlesRESTClient {
             return $0.0.id < $1.0.id
         }.map(\.0)
         try Task.checkCancellation()
-        return ranked
+        return .init(hits: ranked, signInExpired: expired)
     }
     /// Search words from a release file name: separators become spaces, bracketed tags and
     /// everything from the year or a SxxExx/quality marker on is dropped, keeping title + episode.
@@ -463,11 +551,15 @@ public final class OpenSubtitlesRESTClient {
     }
     /// Finishes on the same actor as the caller's cache write and the history clear.
     @MainActor public func download(_ hit: OnlineSubtitleHit) async throws -> Data {
+        try await downloadDetails(hit).data
+    }
+
+    @MainActor func downloadDetails(_ hit: OnlineSubtitleHit, onExpiry: @MainActor () -> Void = {}) async throws -> OpenSubtitlesDownloadResult {
         let cache = FlayerSubtitleCaches.application
         let generation = cache.downloadGeneration
         guard let id = Int(hit.downloadID), id > 0 else { throw OpenSubtitlesRESTError.invalidResponse }
         let body = try JSONSerialization.data(withJSONObject: ["file_id": id])
-        let data = try await requestJSON(configuration.endpoint.appendingPathComponent("download"), method: "POST", body: body)
+        let (data, _, keyOrigin) = try await requestJSON(configuration.endpoint.appendingPathComponent("download"), kind: .download, body: body, onExpiry: onExpiry)
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let link = root["link"] as? String, let url = URL(string: link),
               url.scheme == "https", url.user == nil, url.password == nil,
@@ -477,16 +569,18 @@ public final class OpenSubtitlesRESTClient {
         // The signed download link never receives Api-Key or Authorization headers.
         var request = URLRequest(url: url)
         request.setValue(configuration.userAgent, forHTTPHeaderField: "User-Agent")
-        let payload = try await boundedData(for: request, maximumBytes: SubtitleTranslationService.maximumInputBytes)
+        let quota = OpenSubtitlesQuota(root, now: now())
+        let (payload, status) = try await response(for: request, maximumBytes: SubtitleTranslationService.maximumInputBytes)
+        try checkStatus(status, data: payload, origin: keyOrigin)
         guard !payload.isEmpty else { throw OpenSubtitlesRESTError.invalidResponse }
         guard generation == cache.downloadGeneration else { throw CancellationError() }
-        return payload
+        return .init(data: payload, remaining: quota.remaining, resetTime: quota.resetTime)
     }
     private static func jsonRequest(_ url: URL, method: String, body: Data?, agent: String,
                                     key: String, bearer: String?) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method; request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         request.setValue(key, forHTTPHeaderField: "Api-Key")
@@ -494,25 +588,49 @@ public final class OpenSubtitlesRESTClient {
         return request
     }
 
-    private func requestJSON(_ url: URL, method: String, body: Data? = nil) async throws -> Data {
-        // Refresh only the local preflight, including stale read failures. The
-        // network request is outside the loop: a download must never be replayed.
-        let request: URLRequest
+    private enum APIRequest {
+        case search, download
+        var method: String { self == .search ? "GET" : "POST" }
+    }
+
+    /// Expiry is a per-slot mutation, not a logout request. A vault failure must
+    /// not resurrect the rejected bearer for another call in this process.
+    private func expire(_ generation: UUID) async throws -> Bool {
+        guard let account = configuration.tokenAccount else { return false }
+        let slot = signIn
+        return try await slot.ordered {
+            if slot.didExpire(generation) { return true }
+            guard slot.isCurrent(generation) else { return false }
+            slot.state.withLock {
+                $0.generation = UUID(); $0.serviceHost = nil; $0.localToken = .expired(generation)
+                // A replacement login may already be in flight. Only its eventual
+                // successful publication can bring the slot out of this state.
+            }
+            try? self.writeCredential(nil, account: account)
+            return true
+        }
+    }
+
+    private func requestJSON(_ url: URL, kind: APIRequest, body: Data? = nil,
+                             onExpiry: @MainActor () -> Void) async throws -> (Data, Bool, MetadataKeyOrigin) {
+        // Retry only local preflight if a credential mutation interleaves it.
+        let request: URLRequest, issued: UUID, key: ResolvedMetadataKey
         while true {
             try Task.checkCancellation()
             let snapshot = try await signIn.snapshot()
             do {
-                let key = try await apiKey()
+                let resolved = try await apiKey()
                 var bearer: String?
-                if let account = configuration.tokenAccount, !snapshot.signedOut,
+                if let account = configuration.tokenAccount, !account.isEmpty, account != configuration.apiKeyAccount, snapshot.localToken == .available,
                    let value = try await readCredential(account) {
                     guard Self.validCredential(value) else { throw OpenSubtitlesRESTError.unauthorized }
                     bearer = value
                 }
                 guard signIn.isCurrent(snapshot.generation) else { continue }
                 let route = try routed(url, to: bearer == nil ? nil : snapshot.serviceHost)
-                request = Self.jsonRequest(route, method: method, body: body, agent: configuration.userAgent,
-                                           key: key, bearer: bearer)
+                request = Self.jsonRequest(route, method: kind.method, body: body, agent: configuration.userAgent,
+                                           key: resolved.secret.reveal(), bearer: bearer)
+                key = resolved; issued = snapshot.generation
                 break
             } catch {
                 try Task.checkCancellation()
@@ -520,23 +638,53 @@ public final class OpenSubtitlesRESTClient {
                 throw error
             }
         }
-        return try await boundedData(for: request, maximumBytes: 4 * 1024 * 1024)
+
+        let (data, status) = try await response(for: request, maximumBytes: 4 * 1024 * 1024,
+                                                errorBytes: kind == .download ? 16 * 1024 : 0)
+        if status == 401, request.value(forHTTPHeaderField: "Authorization") != nil {
+            let expired = try await expire(issued)
+            if expired { await onExpiry() }
+            guard kind == .search else {
+                if expired { throw OpenSubtitlesRESTError.signInExpired }
+                throw key.origin == .builtIn ? OpenSubtitlesRESTError.applicationRejected : .unauthorized
+            }
+            // Search is public. Repeat this same GET once on the standard origin, never /download or a VIP-only route.
+            let standard = try routed(url, to: isOfficialEndpoint ? "api.opensubtitles.com" : nil)
+            let anonymous = Self.jsonRequest(standard, method: "GET", body: nil, agent: configuration.userAgent,
+                                             key: key.secret.reveal(), bearer: nil)
+            let (retry, code) = try await response(for: anonymous, maximumBytes: 4 * 1024 * 1024)
+            try checkStatus(code, data: retry, kind: .search, origin: key.origin)
+            return (retry, expired && signIn.didExpire(issued), key.origin)
+        }
+        try checkStatus(status, data: data, kind: kind, origin: key.origin)
+        return (data, false, key.origin)
     }
 
-    private func boundedData(for request: URLRequest, maximumBytes: Int) async throws -> Data {
+    private func checkStatus(_ code: Int, data: Data, kind: APIRequest? = nil, origin: MetadataKeyOrigin? = nil) throws {
+        switch code {
+        case 200..<300: return
+        case 401, 403: throw origin == .builtIn ? OpenSubtitlesRESTError.applicationRejected : .unauthorized
+        case 406 where kind == .download:
+            guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  ["remaining", "reset_time", "reset_time_utc"].contains(where: { object[$0] != nil })
+            else { throw OpenSubtitlesRESTError.http(code) }
+            throw OpenSubtitlesRESTError.quotaExceeded(OpenSubtitlesQuota(object, now: now()).resetTime)
+        case 429: throw OpenSubtitlesRESTError.rateLimited
+        default: throw OpenSubtitlesRESTError.http(code)
+        }
+    }
+
+    private func response(for request: URLRequest, maximumBytes: Int, errorBytes: Int = 0) async throws -> (Data, Int) {
         try Task.checkCancellation()
         let data: Data, http: HTTPURLResponse
-        do { (data, http) = try await SubtitleHTTPBody(maximum: maximumBytes, redirects: .sameOrigin(maximum: 4)).read(request, using: session) }
+        do {
+            (data, http) = try await SubtitleHTTPBody(maximum: maximumBytes, errorBytes: errorBytes, ignore: [401, 403, 429],
+                                                      redirects: .sameOrigin(maximum: 4)).read(request, using: session)
+        }
         catch SubtitleHTTPBody.Failure.tooLarge { throw OpenSubtitlesRESTError.tooLarge }
         catch SubtitleHTTPBody.Failure.invalidResponse { throw OpenSubtitlesRESTError.invalidResponse }
-        switch http.statusCode {
-        case 200..<300: break
-        case 401, 403: throw OpenSubtitlesRESTError.unauthorized
-        case 406, 429: throw OpenSubtitlesRESTError.rateLimited
-        default: throw OpenSubtitlesRESTError.http(http.statusCode)
-        }
         try Task.checkCancellation()
-        return data
+        return (data, http.statusCode)
     }
     private static func validCredential(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 8192 && !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }

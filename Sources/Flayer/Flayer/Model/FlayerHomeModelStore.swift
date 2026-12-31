@@ -5,6 +5,7 @@ import Foundation
 /// built from it off the main actor, published when the result differs from what is shown. It refreshes when the library's recent
 /// list changes and when asked (the home screen asks when it appears, because a resume position is written during playback
 /// without a change notification). Requests that arrive while a build is running are folded into one more build.
+/// While it is held (`hold`, a film is starting) it goes on building, but publishes nothing until `release`.
 @MainActor
 final class FlayerHomeModelStore: ObservableObject {
     @Published private(set) var model = HomeModel.empty
@@ -18,6 +19,10 @@ final class FlayerHomeModelStore: ObservableObject {
     private var subscription: AnyCancellable?
     private var current: Task<Void, Never>?
     private var dirty = false
+    private var isHeld = false
+    /// The latest model built while held.
+    private var held: HomeModel?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     /// Builds finished (for tests).
     private(set) var builds = 0
 
@@ -50,7 +55,28 @@ final class FlayerHomeModelStore: ObservableObject {
     /// Refreshes and returns when the model reflects the library at the time of the call (for tests and for code that needs the result).
     func refreshAndWait() async {
         refresh()
-        while let running = current { await running.value }
+        while true {
+            if let running = current { await running.value }
+            else if held != nil { await withCheckedContinuation { waiting.append($0) } }
+            else { return }
+        }
+    }
+
+    /// From here on nothing is published: every publication is an evaluation of the whole page.
+    func hold() { isHeld = true }
+
+    /// Publishes what was built meanwhile.
+    func release() {
+        isHeld = false
+        if let model = held { held = nil; publish(model) }
+        let waiting = self.waiting
+        self.waiting = []
+        for one in waiting { one.resume() }
+    }
+
+    private func publish(_ built: HomeModel) {
+        if built != model { model = built }
+        if !hasLoaded { hasLoaded = true }   // Setting it again would tell every reader too.
     }
 
     private func loop() async {
@@ -59,8 +85,7 @@ final class FlayerHomeModelStore: ObservableObject {
             let reader = self.reader, builder = self.builder, limit = rowLimit
             let built = await Task.detached(priority: .userInitiated) { builder.build(rows: reader.rows(limit: limit)) }.value
             builds += 1
-            if built != model { model = built }
-            hasLoaded = true
+            if isHeld { held = built } else { publish(built) }
         } while dirty && !Task.isCancelled
         current = nil
     }

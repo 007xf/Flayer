@@ -2072,13 +2072,14 @@ struct RemoteCacheFailureRetryTests {
         let cache = RemoteMediaCache(root: dir, enabled: true, capacity: 4 * Int64(Self.mib), blockSize: Int64(blockSize),
                                      minimumFreeSpace: 1024)
 
-        let session = URLSession(configuration: .ephemeral)
+        let streamed = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let receiver = ThumbnailBodyReceiver(target: blockSize + blockSize / 2, ready: streamed.continuation)
+        let session = URLSession(configuration: .ephemeral, delegate: receiver, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let streamed = AsyncStream<Void>.makeStream()
-        var readerTask: Task<Void, Never>?
-        defer { readerTask?.cancel() }
 
         try await withCoordinator(cache: cache) { coordinator in
+            var readerTask: URLSessionDataTask?
+            defer { readerTask?.cancel() }
             coordinator.drives = Self.registry(origin: davOrigin, id: "thumb")
             let generatorCalls = OSAllocatedUnfairLock(initialState: 0)
             coordinator.thumbnails = PlaybackThumbnailService(generate: { _, _, _ in
@@ -2088,23 +2089,18 @@ struct RemoteCacheFailureRetryTests {
                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
                 return ctx.makeImage()
             })
-            let target = blockSize + blockSize / 2
             coordinator.scriptedEngineOpen = { _, media in
                 var request = URLRequest(url: media.url)
                 request.setValue("bytes=0-", forHTTPHeaderField: "Range")
                 request.timeoutInterval = 30
-                let continuation = streamed.continuation
-                readerTask = Task {
-                    guard let (bytes, _) = try? await session.bytes(for: request) else { return }
-                    var count = 0
-                    do { for try await _ in bytes { count += 1; if count == target { continuation.yield() } } } catch {}
-                }
+                readerTask = session.dataTask(with: request)
+                readerTask?.resume()
             }
             try await coordinator.open(.init(source: .url(davURL), autoplay: false, enginePreference: .mpv))
             let route = try #require(coordinator.remoteCacheRoute)
             coordinator.model.duration = 100.0
             var iterator = streamed.stream.makeAsyncIterator()
-            _ = await iterator.next() // 1.5 blocks of the run have reached the player
+            _ = try #require(await iterator.next(), "Player must receive 1.5 blocks before checking thumbnails")
             #expect(await route.cache.prefetch(Int64(9 * blockSize)..<Int64(total), for: route.identity))
             let covered = await route.cache.coveredRanges(for: route.identity)
             #expect(covered == [0..<Int64(blockSize), Int64(9 * blockSize)..<Int64(total)], "Only whole blocks are committed: \(covered)")
@@ -2113,11 +2109,35 @@ struct RemoteCacheFailureRetryTests {
             #expect(generatorCalls.withLock { $0 } == 1, "Inside the committed block 0 of the streamed run")
             #expect(await coordinator.thumbnail(at: 12.0, maxPixelWidth: 160) == nil)
             #expect(generatorCalls.withLock { $0 } == 1, "Inside the uncommitted partial block 1 no generator call")
-            readerTask?.cancel()
         }
     }
 
     // MARK: - Helpers
+
+    /// Both callbacks run on URLSession's private serial delegate queue. Only count; do not close at the threshold.
+    private final class ThumbnailBodyReceiver: NSObject, URLSessionDataDelegate {
+        private let target: Int
+        private let ready: AsyncStream<Void>.Continuation
+        private let received = OSAllocatedUnfairLock(initialState: 0)
+
+        init(target: Int, ready: AsyncStream<Void>.Continuation) {
+            self.target = target
+            self.ready = ready
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let crossed = received.withLock { count in
+                guard count < target else { return false }
+                count += data.count
+                return count >= target
+            }
+            if crossed { ready.yield(()) }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            ready.finish()
+        }
+    }
 
     private static func fetchOnce(_ url: URL) async throws -> (Data, URLResponse) {
         try await fetchOnce(URLRequest(url: url))

@@ -87,7 +87,7 @@ public actor NativeLiveResolver {
                 candidates = result.candidates; anonymousPlatform = result.anonymousPlatformID
                 browserCookieReadFailure = result.browserCookieReadFailure
                 webCacheScope = result.webCacheScope
-                if !result.title.isEmpty { room.title = result.title }
+                if !result.title.isEmpty { room.title = result.title; room.titleIsFallback = false }
                 room.status = result.isLive.map { $0 ? .live : .replay } ?? .unknown
             } else { candidates = try await adapter.fetchStreams(room, session: session) }
             streamsFinished = ProcessInfo.processInfo.systemUptime
@@ -95,12 +95,12 @@ public actor NativeLiveResolver {
         catch let error as NativeLiveError where adapter is HelperLiveAdapter { throw error }
         catch let error as NativeLiveError where error.rateLimited || [.liveOffline, .liveLoginRequired, .liveRegionBlocked, .permissionDenied, .timeout, .drmProtected].contains(error.category) { throw error }
         catch {
-            room = .init(platform: adapter.platform, roomID: match.roomID ?? "", pageURL: validated, title: adapter.platform.displayName)
+            room = .init(platform: adapter.platform, roomID: match.roomID ?? "", pageURL: validated, title: adapter.platform.displayName, titleIsFallback: true)
             let result = try await Self.helperResolution(room: room, session: session, capabilities: capabilities ?? .discover(), runner: runner ?? LiveProcessRunner(), options: options, cookieProvider: cookieProvider)
             candidates = result.candidates; anonymousPlatform = result.anonymousPlatformID
             browserCookieReadFailure = result.browserCookieReadFailure
             webCacheScope = result.webCacheScope
-            if !result.title.isEmpty { room.title = result.title }
+            if !result.title.isEmpty { room.title = result.title; room.titleIsFallback = false }
             room.status = result.isLive.map { $0 ? .live : .replay } ?? .unknown
             roomFinished = started; streamsFinished = ProcessInfo.processInfo.systemUptime
             warnings.append(FL("原生接口暂不可用，已通过本机后备解析器获取候选流。"))

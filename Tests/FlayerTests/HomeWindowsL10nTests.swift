@@ -41,7 +41,7 @@ struct HomeWindowsL10nTests {
                 #expect(width == FlayerFit.SidebarMaximum.home || width - HomeSidebar.rowChrome >= widest, "\(language): entry \(widest) in \(width)")
             }
         }
-        // Spanish and Portuguese need more than today's 208 pt for "Reproducidos recientemente" / "Reproduzidos Recentemente".
+        // Spanish and Portuguese need more than the least 216 pt for "Reproducidos recientemente" / "Reproduzidos Recentemente".
         FlayerL10n.$override.withValue(.es) { #expect(HomeSidebar.width() > FlayerMetrics.homeSidebarWidth) }
         FlayerL10n.$override.withValue(.ptBR) { #expect(HomeSidebar.width() > FlayerMetrics.homeSidebarWidth) }
     }
@@ -67,15 +67,15 @@ struct HomeWindowsL10nTests {
     @Test func theSidebarHidesAtTheSameWindowWidthInEveryLanguageAndTheContentGetsWhatIsLeft() {
         let standard = HomeLayout.frame(windowWidth: 1180)
         let wide = HomeLayout.frame(windowWidth: 1180, sidebarWidth: 264)
-        #expect(standard.contentWidth == 972 && wide.contentWidth == 916)
+        #expect(standard.contentWidth == 964 && wide.contentWidth == 916)
         #expect(wide.sidebarVisible && wide.columns >= 2)
-        for width in [520.0, 700, 967, 968, 1067, 1068] {
+        for width in [520.0, 700, 975, 976, 1075, 1076] {
             #expect(HomeLayout.frame(windowWidth: width, sidebarWidth: 264).sidebarVisible == HomeLayout.frame(windowWidth: width).sidebarVisible)
         }
         // Below the breakpoint no sidebar takes room.
         #expect(HomeLayout.frame(windowWidth: 700, sidebarWidth: 264).contentWidth == 700)
         // A sidebar narrower than today's never gives the content more than today's.
-        #expect(HomeLayout.frame(windowWidth: 1180, sidebarWidth: 100).contentWidth == 972)
+        #expect(HomeLayout.frame(windowWidth: 1180, sidebarWidth: 100).contentWidth == 964)
     }
 
     @Test func theHostedSidebarHasTheWidthItWasGivenAndHoldsEveryEntryInOneOrTwoLines() {

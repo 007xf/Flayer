@@ -356,17 +356,17 @@ struct CinemaBackendTests {
         for source in [folderSource, try resolver.source(for: media)] {
             try store.upsertSource(source)
             let progress = ProgressSamples()
-            let rows = try await scanner.scan(source) { await progress.record($0) }
+            let rows = try await scanner.scan(source) { await progress.record($0) }.entries
             let samples = await progress.values
             #expect(samples == [CinemaScanProgress(foldersScanned: 1, videosFound: 0),
                                 CinemaScanProgress(foldersScanned: 2, videosFound: 1)])
             #expect(rows.map(\.relativePath) == ["Story/Voyage.2019.mkv"])
             let entry = try #require(rows.first)
             #expect(entry.title != "Untrusted")
-            try store.commit(rows, for: source)
+            try store.commit(CinemaScanResult(entries: rows, missedPaths: []), for: source)
             var changed = entry
             changed.title = "Incomplete replacement"
-            #expect(throws: CinemaError.invalidEntry) { try store.commit([changed, changed], for: source) }
+            #expect(throws: CinemaError.invalidEntry) { try store.commit(CinemaScanResult(entries: [changed, changed], missedPaths: []), for: source) }
             #expect(try store.loadCatalog(persistHistory: true).entries.first?.title == entry.title)
             let cancelled = Task {
                 withUnsafeCurrentTask { $0?.cancel() }
@@ -508,10 +508,10 @@ struct CinemaBackendTests {
                 async let one = scanner.scan(source, onProgress: capture)
                 async let two = scanner.scan(source)
                 let (left, right) = try await (one, two)
-                #expect(left.map(\.id) == right.map(\.id))
-                entries = left
+                #expect(left.entries.map(\.id) == right.entries.map(\.id))
+                entries = left.entries
             } else {
-                entries = try await scanner.scan(source, onProgress: capture)
+                entries = try await scanner.scan(source, onProgress: capture).entries
             }
             let events = await progress.values
             #expect(events.first == CinemaScanProgress(foldersScanned: 1, videosFound: 1))
@@ -528,12 +528,12 @@ struct CinemaBackendTests {
             defer { db.close() }
             let store = try CinemaStore(database: db, volumeResolver: CinemaVolumeResolver(probe: Volumes()))
             try store.upsertSource(source)
-            try store.commit(entries, for: source)
+            try store.commit(CinemaScanResult(entries: entries, missedPaths: []), for: source)
             let (empty, _) = try fixture(source, mode: .empty)
             let blank = try await empty.scan(source)
             #expect(throws: CinemaError.emptyScan) { try store.commit(blank, for: source) }
             let (offline, disconnected) = try fixture(source, mode: .disconnected)
-            await #expect(throws: CinemaError.incompleteScan) { _ = try await offline.scan(source) }
+            await #expect(throws: CinemaScanListingError(reason: .other)) { _ = try await offline.scan(source) }
             let failed = await disconnected.meter.summary()
             #expect(failed.passive == 1 && failed.forbidden == 0)
             let saved = try store.loadCatalog(persistHistory: true)
@@ -550,7 +550,7 @@ struct CinemaBackendTests {
         try Data("<movie><title>River</title><genre>Documentary</genre></movie>".utf8).write(to: sidecar)
         let scanner = CinemaScanner(volumeResolver: CinemaVolumeResolver(probe: Volumes()))
         let source = CinemaSource(kind: .localFolder, name: "Local", path: selected.path)
-        let scanned = try await scanner.scan(source)
+        let scanned = try await scanner.scan(source).entries
         let item = try #require(scanned.first)
         #expect(CinemaCategorizer.category(for: item) == .documentary)
 
@@ -561,7 +561,7 @@ struct CinemaBackendTests {
             <movie><title>&test;</title><genre>Documentary</genre></movie>
             """
         try Data(xml.utf8).write(to: sidecar)
-        let rejected = try await scanner.scan(source)
+        let rejected = try await scanner.scan(source).entries
         let safe = try #require(rejected.first)
         #expect(safe.title != "OutsideMarker" && safe.genres.isEmpty)
     }
@@ -586,11 +586,11 @@ struct CinemaBackendTests {
         _ = try #require(lib.artworkStore)
         let store = try CinemaStore(database: db, volumeResolver: resolver, artworkDirectories: lib.artworkDirectories)
         try store.upsertSource(source)
-        let entries = try await scanner.scan(source)
+        let entries = try await scanner.scan(source).entries
         let visible = try #require(entries.first { $0.relativePath == film.lastPathComponent })
         let excluded = try #require(entries.first { $0.id != visible.id })
         let key = try #require(visible.identityKey)
-        try store.commit(entries, for: source)
+        try store.commit(CinemaScanResult(entries: entries, missedPaths: []), for: source)
         try store.exclude(entryID: excluded.id)
         try db.run("""
             INSERT INTO media(path,title,duration,resume_position,last_played,height,audio_codec)
@@ -620,7 +620,7 @@ struct CinemaBackendTests {
         #expect(unavailable.watchProgress == 0.25 && unavailable.posterURL == poster && unavailable.isPinned)
         #expect(unavailable.asHomeTitle() == nil && offline.continueWatching.isEmpty)
         #expect(throws: CinemaError.offlineVolume(volumeName: "Original")) { _ = try resolver.resolve(visible, in: source) }
-        #expect(throws: CinemaError.emptyScan) { try store.commit([], for: source) }
+        #expect(throws: CinemaError.emptyScan) { try store.commit(CinemaScanResult(entries: [], missedPaths: []), for: source) }
         #expect(try snapshot().allTitles.count == 1)
 
         // A different UUID at the original mount must not supply a playback URL
@@ -639,9 +639,9 @@ struct CinemaBackendTests {
         // erase a genuine play position retained under the verified old path.
         try db.run("INSERT INTO media(path,title) VALUES(?, 'Harbor')",
                    [.text(newFolder.appendingPathComponent(film.lastPathComponent).path)])
-        let rescanned = try await scanner.scan(source)
+        let rescanned = try await scanner.scan(source).entries
         #expect(Set(rescanned.map(\.id)) == Set(entries.map(\.id)))
-        try store.commit(rescanned, for: source)
+        try store.commit(CinemaScanResult(entries: rescanned, missedPaths: []), for: source)
         let rebound = try snapshot()
         #expect(rebound.allTitles.count == 1)
         let current = try #require(rebound.continueWatching.first)
@@ -667,8 +667,8 @@ struct CinemaBackendTests {
         let resolver = CinemaVolumeResolver(probe: Volumes())
         let store = try CinemaStore(database: db, volumeResolver: resolver)
         try store.upsertSource(source)
-        let scans = try await CinemaScanner(volumeResolver: resolver).scan(source)
-        try store.commit(scans, for: source)
+        let scans = try await CinemaScanner(volumeResolver: resolver).scan(source).entries
+        try store.commit(CinemaScanResult(entries: scans, missedPaths: []), for: source)
         try store.addManualEntry(creatorEntry())
         try store.addManualEntry(.vod(CinemaVODSnapshot(titleKey: "fixture", title: "Action", typeName: "电影")))
         try db.run("""

@@ -103,7 +103,7 @@ enum VodFeatureSettingsRules {
             .init(.search, .vod(.categoryBrowse), FL("分类浏览"),
                   FL("影视页出现“分类”，可以按源的分类、年份和类型浏览。")),
             .init(.search, .vod(.homeRankings), FL("今日放送与热门"),
-                  FL("影视页搜索前显示热门电影、电视剧、综艺以及 Bangumi 动画放送表与热门榜。开启后会连接 TMDB 与 Bangumi，不发送你的搜索或观看记录。"), visible: true),
+                  FL("影视页搜索前显示 Bangumi 动画放送表与热门榜；来自 TMDB 的电影、剧集和综艺榜单仅在开启并确认“在线匹配海报”后显示。不发送你的搜索或观看记录。"), visible: true),
             .init(.search, .animeOnlyCharts, FL("追番模式（只显示动漫）"),
                   FL("开启后只在影视页展示 Bangumi 动画今日放送与热门榜；关闭时同时展示热门电影、电视剧、综艺与动漫。"), visible: true),
             .init(.follow, .vod(.seriesSubscriptions), FL("追更"),
@@ -115,7 +115,7 @@ enum VodFeatureSettingsRules {
             .init(.follow, .vod(.subscriptionPreferences), FL("按剧设置偏好"),
                   FL("在“追更偏好…”里为每部剧指定偏好的源、线路和最低清晰度；漏掉的集补上时也会提醒。")),
             .init(.follow, .vod(.subscriptionUpgrades), FL("更清晰的线路出现时改用"),
-                  FL("追更的剧出现更清晰的线路时，下一集起自动改用，并在播放时提示一次。只换线路，不下载。")),
+                  FL("打开后，可在“追更偏好…”里让某部剧从下一集起自动改用更清晰的线路：因清晰度更高而排到第一时，播放时提示一次；测速后本来就排第一时直接使用，不提示。只换线路，不下载。")),
             .init(.follow, .vod(.upcomingSubscriptions), FL("提前追更未开播的剧"),
                   FL("可以追更还没有开播的剧，源里一出现就提醒。")),
             .init(.playback, .vod(.hlsEdits), FL("跳过插播广告"),
@@ -137,9 +137,9 @@ enum VodFeatureSettingsRules {
             .init(.playback, .local(.seriesTracks), FL("按剧记住音轨与字幕"),
                   FL("按剧记住你手动选择的音轨与主字幕语言，播放同一部剧的其他集时自动选择。只记语言，不记文件路径。")),
             .init(.panSou, .vod(.panSou), FL("网盘资源（PanSou）"),
-                  FL("在影视详情按片名搜索你自己部署的 PanSou 服务，只列出夸克分享。Flayer 不会写入你的网盘：选中的分享交给夸克 App 保存，文件出现在 Flayer 正在留意的网盘文件夹里后，由你确认再播放。"), visible: true),
+                  FL("在影视详情按片名搜索你自己部署的 PanSou 服务，只列出夸克分享。装有 QuarkFS 并允许播放器转存时，经你确认后可以存到你的夸克网盘并直接播放；也可以交给夸克 App 自己保存。"), visible: true),
             .init(.creators, .vod(.creatorSubscriptions), FL("关注的创作者与订阅链接"),
-                  FL("影视页出现“关注”，可以记录创作者的主页，并订阅任意 RSS 或 Atom 链接。刷新时只连接你添加的地址；Flayer 不预置任何订阅。"), visible: true),
+                  FL("影视页出现“创作者”，可以记录创作者的主页，并订阅任意 RSS 或 Atom 链接。刷新时只连接你添加的地址；Flayer 不预置任何订阅。"), visible: true),
             .init(.libraryTools, .local(.cinema), FL("私人影院"),
                   FL("侧栏出现“影院”，把本地文件夹、外接磁盘和已连接的网盘文件夹里的影片放在一起浏览。扫描只读取文件，不会改动它们。")),
             .init(.libraryTools, .displayMode, FL("默认显示方式")),
@@ -344,7 +344,7 @@ struct VodFeatureSettingsSections: View {
         case .search: return FL("找片")
         case .follow: return FL("追更")
         case .playback: return FL("播放", context: "playback")
-        case .creators: return FL("关注")
+        case .creators: return FL("创作者")
         case .libraryTools: return FL("片库与本地工具")
         default: return ""
         }
@@ -429,7 +429,7 @@ struct VodFeatureSettingsSections: View {
                               items: [("shelves", FL("货架")), ("posterWall", FL("海报墙"))]) { Text(row.title) }
         case .hlsRules:
             sheetRow(row.title, summary: VodHLSRulesRules.summary(count: data.ruleCount),
-                     button: FL("编辑广告规则…"), alignsButtonWithTitle: true, action: actions.showRules)
+                     button: FL("编辑广告规则…"), action: actions.showRules)
         case .offline:
             sheetRow(row.title, summary: Rules.offlineText(data.offline),
                      button: FL("管理离线剧集…"), action: actions.showOffline)
@@ -458,28 +458,9 @@ struct VodFeatureSettingsSections: View {
         }
     }
 
-    private func sheetRow(_ title: String, summary: String?, button: String, alignsButtonWithTitle: Bool = false,
-                          action: @escaping () -> Void) -> some View {
-        let caption = VStack(alignment: .leading) {
-            Text(title)
-            if let summary { Text(summary).settingsCaption() }
-        }
-        let buttonView = SettingsButton(button, action: action).accessibilityHint(summary ?? "")
-        return ViewThatFits(in: .horizontal) {
-            if alignsButtonWithTitle {
-                HStack(alignment: .top, spacing: FlayerSpace.md) {
-                    caption.fixedSize(horizontal: true, vertical: true)
-                    Spacer(minLength: 0)
-                    buttonView.fixedSize(horizontal: true, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                LabeledContent { buttonView } label: { caption.fixedSize(horizontal: true, vertical: false) }
-            }
-            VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-                caption.fixedSize(horizontal: false, vertical: true)
-                buttonView
-            }
+    private func sheetRow(_ title: String, summary: String?, button: String, action: @escaping () -> Void) -> some View {
+        FlayerSettingsActionRow(title: title, subtitle: summary) {
+            SettingsButton(button, action: action).accessibilityHint(summary ?? "")
         }
     }
 
@@ -614,7 +595,7 @@ struct VodFeatureSettingsLive: View {
                     }
                     .task(id: transfer.value) { await runTransfer() }
                     .sheet(isPresented: $rules.value, onDismiss: reloadRules) {
-                        VodHLSRulesSheet(session: session, close: { rules.value = false })
+                        VodHLSRulesSheet(session: session, close: { rules.value = false }).roomFormSheet()
                     }
             case .libraryTools:
                 rows
@@ -628,6 +609,7 @@ struct VodFeatureSettingsLive: View {
                     }
                     .sheet(isPresented: $offline.value) {
                         OfflineEpisodesSheet(session: session, close: { offline.value = false })
+                            .roomFormSheet()
                             .flayerTextScaleRoot().flayerHostedRoot()
                     }
             default:

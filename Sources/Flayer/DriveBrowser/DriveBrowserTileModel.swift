@@ -107,6 +107,12 @@ enum DriveItemText {
         return parts.joined(separator: FL("，"))
     }
 
+    /// What a screen reader says after a folder's name: its caption (how many videos or folders it has) and whether all is watched, as far as that
+    /// is known.
+    static func spokenFolder(caption: String?, isFinished: Bool) -> String {
+        [caption, isFinished ? FL("已看完") : nil].compactMap { $0 }.joined(separator: FL("，"))
+    }
+
     /// What a screen reader says as the tile's label: appends the folder kind or failure chip title when present
     /// (joined with the language's own separator; `.noData` is omitted here because the warning caption already says it).
     static func spokenTitle(title: String, kind: DriveItemKind, chip: DrivePictureChip?) -> String? {
@@ -125,10 +131,11 @@ enum DriveItemText {
         return parts.joined(separator: FL("，"))
     }
 
-    /// The caption of a folder tile: the number of its videos once the folder was opened in this session; nothing before.
-    static func folderCaption(videoCount: Int?) -> String? {
-        guard let videoCount else { return nil }
-        return videoCount == 1 ? FL("1 个视频") : FL("\(videoCount) 个视频")
+    /// The caption of a folder tile once the folder was opened in this session: the number of its videos, or of its folders where it holds only
+    /// folders. Nothing before, and nothing for an empty one: the tile then says that it is a folder.
+    static func folderCaption(videoCount: Int?, folderCount: Int = 0) -> String? {
+        if let videoCount, videoCount > 0 { return videoCount == 1 ? FL("1 个视频") : FL("\(videoCount) 个视频") }
+        return DriveFolderSummary(folders: folderCount).text
     }
 }
 
@@ -270,14 +277,13 @@ struct DriveSelection: Equatable {
 enum DriveGridMetrics {
     /// Narrowest tile; the grid is adaptive (spec 2.3). The spec says 196 and also that a 640 pt window shows 3 columns; 3 columns of 196 and
     /// two gaps of 16 are 620 pt, more than the 608 pt of content there, so the minimum is 192, which gives the 3 columns the sketch shows
-    /// (and 4 at 1180 pt, 8 at 1920 pt).
+    /// (and 4 at 1180 pt, 8 at 1920 pt). There is no widest tile: a row always reaches the right margin, under the switch.
     static let minimumTileWidth: CGFloat = 192
-    static let maximumTileWidth: CGFloat = 280
     static let spacing: CGFloat = FlayerSpace.lg
     static let rowSpacing: CGFloat = FlayerSpace.xl
-    /// The list's thumbnail: 128 x 72, 96 x 54 in a narrow window.
-    static let thumbnail = CGSize(width: 128, height: 72)
-    static let thumbnailNarrow = CGSize(width: 96, height: 54)
+    /// The list's small picture: 96 x 54, 80 x 45 in a narrow window.
+    static let thumbnail = CGSize(width: 96, height: 54)
+    static let thumbnailNarrow = CGSize(width: 80, height: 45)
 
     /// How many columns an adaptive grid with the minimum scaled by the text size puts into `contentWidth` (at least one).
     static func columnCount(contentWidth: CGFloat, textScale: CGFloat = 1) -> Int {
@@ -286,6 +292,9 @@ enum DriveGridMetrics {
     }
 
     static func thumbnailSize(narrow: Bool) -> CGSize { narrow ? thumbnailNarrow : thumbnail }
+
+    /// The width of one tile's picture in a grid of this outer width.
+    static func pictureWidth(gridWidth: CGFloat, textScale: CGFloat = 1) -> CGFloat { tileTitleWidth(gridWidth: gridWidth, textScale: textScale) }
 
     /// Effective outer width of the `LazyVGrid`: prefers the measured grid width (which reflects always-visible scroll
     /// bars or any narrower scroll content, t25-fix2:S2) and falls back to the viewport formula before the first layout pass.
@@ -297,10 +306,8 @@ enum DriveGridMetrics {
     /// The width available for one tile's title text inside the adaptive grid at its actual outer `gridWidth` and `textScale`.
     static func tileTitleWidth(gridWidth: CGFloat, textScale: CGFloat = 1) -> CGFloat {
         guard gridWidth > 0 else { return 0 }
-        let minimum = minimumTileWidth * max(textScale, 0.1)
-        let maximum = max(maximumTileWidth, minimum * 1.45)
         let columns = columnCount(contentWidth: gridWidth, textScale: textScale)
-        let columnWidth = min(maximum, (gridWidth - spacing * CGFloat(columns - 1)) / CGFloat(columns))
+        let columnWidth = (gridWidth - spacing * CGFloat(columns - 1)) / CGFloat(columns)
         return max(0, columnWidth - FlayerSpace.xs * 2)
     }
 
@@ -668,13 +675,27 @@ final class DriveTilePicture: ObservableObject {
     }
 
     /// The tile left the screen: the task is cancelled (which ends the stream and removes a queued request) and the decoded
-    /// image is dropped so decoded memory stays bounded by the shared 48 MB cache.
+    /// image is dropped so decoded memory stays bounded by the 96 MiB cache shared with media server posters.
     func disappear() {
         isVisible = false
         task?.cancel()
         task = nil
         taskToken = nil
         if !isFixed { image = nil }
+    }
+
+    /// The tiles have become wider: the picture is decoded again, and the present one stays until then.
+    func sharpen() {
+        guard isVisible, task == nil, !isFixed, image != nil, case .picture(let picture) = state else { return }
+        let token = UUID()
+        taskToken = token
+        task = Task { [weak self] in
+            guard let self else { return }
+            let decoded = await self.decode(picture)
+            guard self.taskToken == token else { return }
+            if let decoded, self.isCurrent(self) { self.image = decoded }
+            self.task = nil; self.taskToken = nil
+        }
     }
 
     /// Forgets the final state and asks again (the folder's 重新读取画面); a tile that is on screen starts its request at once (after the delay).
@@ -742,10 +763,12 @@ enum DriveFolderLookupRule {
 }
 
 /// The series backdrop of a visible folder tile (spec 2.3): obeys the same policy check, 250 ms stay-visible rule, shared
-/// 60-request gate, cancel-on-disappear and bounded 48 MB decoded cache as `DriveTilePicture`, and sends only a parsed title.
+/// 60-request gate, cancel-on-disappear and 96 MiB decoded cache shared with media server posters as `DriveTilePicture`, and sends only a parsed title.
 @MainActor
 final class DriveFolderPicture: ObservableObject {
     @Published private(set) var image: NSImage?
+    /// A picture may still come: nobody has said yet that there is none.
+    @Published private(set) var isAwaited = false
     let query: DriveLookupQuery?
 
     private let lookup: any DriveOnlineLookup
@@ -766,11 +789,11 @@ final class DriveFolderPicture: ObservableObject {
          sleep: @escaping (Duration) async throws -> Void,
          decode: @escaping @MainActor (_ cacheKey: String, _ data: Data) async -> NSImage?,
          cachedImage: @escaping @MainActor (_ cacheKey: String) -> NSImage? = { _ in nil },
-         fixed: NSImage? = nil, gate: DriveRequestGate? = nil) {
+         fixed: NSImage? = nil, awaitedForSnapshot: Bool = false, gate: DriveRequestGate? = nil) {
         self.query = query; self.lookup = lookup; self.policy = policy; self.sleep = sleep
         self.decode = decode; self.cachedImage = cachedImage; self.gate = gate
-        if let fixed {
-            image = fixed; isFixed = true
+        if fixed != nil || awaitedForSnapshot {
+            image = fixed; isAwaited = awaitedForSnapshot; isFixed = true
         } else {
             isFixed = false
         }
@@ -792,12 +815,14 @@ final class DriveFolderPicture: ObservableObject {
         guard currentPolicy.allowsOnlineLookup else { return }
         let token = UUID()
         taskToken = token
+        isAwaited = true
         task = Task { [weak self] in
             guard let self else { return }
             defer {
                 if self.taskToken == token {
                     self.task = nil
                     self.taskToken = nil
+                    self.isAwaited = false
                 }
             }
             do { try await self.sleep(DriveTilePicture.visibleDelay) } catch { return }
@@ -847,17 +872,39 @@ final class DriveFolderPicture: ObservableObject {
         }
     }
 
+    /// The tiles have become wider: the picture is decoded again from what is on this disk. The present one stays until then, and also where the file
+    /// is gone: nobody waits for a picture that is there, so nothing is fetched for it.
+    func sharpen() {
+        guard isVisible, task == nil, !isFixed, image != nil, let ref = resolvedRef, let cacheKey = resolvedCacheKey else { return }
+        let token = UUID(), policy = policy()
+        guard policy.allowsOnlineLookup else { return }
+        taskToken = token
+        task = Task { [weak self] in
+            // The tile may have left before this began.
+            guard let self, self.taskToken == token else { return }
+            if let hit = self.cachedImage(cacheKey) {
+                self.image = hit
+            } else if let data = await self.lookup.storedImageData(ref, policy: policy), self.taskToken == token,
+                      let decoded = await self.decode(cacheKey, data), self.taskToken == token {
+                self.image = decoded
+            }
+            if self.taskToken == token { self.task = nil; self.taskToken = nil }
+        }
+    }
+
     func disappear() {
         isVisible = false
         task?.cancel()
         task = nil
         taskToken = nil
-        if !isFixed { image = nil }
+        guard !isFixed else { return }
+        isAwaited = false
+        image = nil
     }
 
     func clearForPolicyChange() {
         guard !isFixed else { return }
-        task?.cancel(); task = nil; taskToken = nil
+        task?.cancel(); task = nil; taskToken = nil; isAwaited = false
         image = nil; resolvedRef = nil; resolvedCacheKey = nil; resolvedNoMatch = false
     }
 }
@@ -865,10 +912,12 @@ final class DriveFolderPicture: ObservableObject {
 
 // MARK: - Everything a tile or row shows, as plain values
 
-/// What the page knows about a folder it has listed in this session (spec 2.3): how many videos it holds and whether all are watched.
+/// What the page knows about a folder it has listed in this session (spec 2.3): how many videos it holds, whether all are watched, and how many
+/// folders it holds.
 struct DriveFolderFacts: Equatable {
     var videoCount: Int
     var allWatched: Bool
+    var folderCount = 0
 }
 
 /// One item of the folder as the grid and the list draw it. Built by `make`; nothing here reads a clock or a file.
@@ -903,7 +952,7 @@ struct DriveItemData: Identifiable, Equatable {
         switch kind {
         case .folder:
             item.title = safeName
-            item.caption = DriveItemText.folderCaption(videoCount: folder?.videoCount)
+            item.caption = DriveItemText.folderCaption(videoCount: folder?.videoCount, folderCount: folder?.folderCount ?? 0)
             item.folderAllWatched = folder?.allWatched ?? false
         case .subtitle:
             item.title = safeName
@@ -954,8 +1003,13 @@ enum DriveGeneratedGround {
 // MARK: - Decoding a frame for a tile
 
 enum DriveFrameDecoder {
-    /// The pixel width a tile's picture is decoded at: 2x the widest tile.
+    /// The pixel width a tile's picture is decoded at: enough at 2x for a tile of 280 pt. At the standard text size none is noticeably wider.
     static let pixelWidth = 560
+    /// Large text leaves one or two columns, whose tiles are up to 592 pt wide.
+    static let widePixelWidth = 1_184
+
+    /// What a picture drawn this wide is decoded at. Up to a tenth above the usual size nobody sees a difference.
+    static func pixelWidth(drawnAt width: CGFloat) -> Int { width * 2 > CGFloat(pixelWidth) * 1.1 ? widePixelWidth : pixelWidth }
 
     /// Offscreen snapshots only: the picture decoded at once.
     @MainActor static func snapshotImage(_ picture: DrivePicture) -> NSImage? {
@@ -964,7 +1018,7 @@ enum DriveFrameDecoder {
     }
 
     /// A picture at most `pixelWidth` pixels on its long side; never enlarged.
-    nonisolated static func decode(data: Data) -> DecodedPoster? {
+    nonisolated static func decode(data: Data, pixelWidth: Int = DriveFrameDecoder.pixelWidth) -> DecodedPoster? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

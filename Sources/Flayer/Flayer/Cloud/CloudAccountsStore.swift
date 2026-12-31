@@ -252,7 +252,10 @@ final class CloudAccountsStore {
     }
 
     private func setState(_ state: CloudAccountState, of key: String?) {
-        if let index = accounts.firstIndex(where: { $0.id == key }) { accounts[index].state = state }
+        guard let index = accounts.firstIndex(where: { $0.id == key }), accounts[index].state != state else { return }
+        let previous = accounts[index].state
+        accounts[index].state = state
+        if state == .needsSignIn || previous == .needsSignIn { registry.notifyReadinessChanged() }
     }
 
     private func publishProviders() {

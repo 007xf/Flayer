@@ -30,10 +30,11 @@ public struct MediaServerKeychainStore: MediaServerTokenStoring {
 /// header, never in a URL. Errors carry no URL or response text.
 public actor MediaServerClient {
     public static let clientName = "Flayer"
-    public static let clientVersion = "0.7.2"
+    public static let clientVersion = "0.8.0"
     public static let deviceName = "Mac"
     static let jsonLimit = 8 * 1024 * 1024
     static let imageLimit = 4 * 1024 * 1024
+    static let backdropLimit = 8 * 1024 * 1024
     public static let subtitleLimit = 16 * 1024 * 1024
 
     public nonisolated let account: MediaServerAccount
@@ -154,7 +155,7 @@ public actor MediaServerClient {
         var query: [URLQueryItem] = [
             .init(name: "sortBy", value: "SortName"), .init(name: "sortOrder", value: "Ascending"),
             .init(name: "startIndex", value: String(max(0, start))), .init(name: "limit", value: String(min(max(1, limit), 500))),
-            .init(name: "enableImageTypes", value: "Primary"), .init(name: "imageTypeLimit", value: "1"),
+            .init(name: "enableImageTypes", value: "Primary,Backdrop"), .init(name: "imageTypeLimit", value: "1"),
             .init(name: "enableUserData", value: "true"), .init(name: "fields", value: "Genres"),
         ]
         if let parentID { query.append(.init(name: "parentId", value: parentID)) }
@@ -169,7 +170,7 @@ public actor MediaServerClient {
     public func resumeItems(limit: Int = 12) async throws -> [MediaServerItem] {
         let uid = try userID()
         let query: [URLQueryItem] = [.init(name: "limit", value: String(min(max(1, limit), 50))),
-                                     .init(name: "mediaTypes", value: "Video"), .init(name: "enableImageTypes", value: "Primary"),
+                                     .init(name: "mediaTypes", value: "Video"), .init(name: "enableImageTypes", value: "Primary,Backdrop"),
                                      .init(name: "imageTypeLimit", value: "1"), .init(name: "fields", value: "Genres")]
         if account.kind == .jellyfin {
             let response = try await authorized("GET", url("/UserItems/Resume", [.init(name: "userId", value: uid)] + query))
@@ -178,11 +179,20 @@ public actor MediaServerClient {
         return try Self.decodePage(await authorized("GET", url("/Users/\(uid)/Items/Resume", query))).items
     }
 
-    public func image(itemID: String, tag: String?, width: Int = 320) async throws -> Data {
+    public func image(itemID: String, tag: String?, width: Int = 320,
+                      kind: MediaServerImageKind = .primary) async throws -> Data {
         guard MediaServerAccount.isSafeIdentifier(itemID) else { throw Self.invalidResponse() }
-        var query: [URLQueryItem] = [.init(name: "maxWidth", value: String(min(max(32, width), 1920))), .init(name: "quality", value: "85")]
+        let route: String, maxWidth: Int, limit: Int
+        switch kind {
+        case .primary:
+            (route, maxWidth, limit) = ("Primary", 1920, Self.imageLimit)
+        case .backdrop:
+            guard let tag, MediaServerAccount.isSafeIdentifier(tag) else { throw Self.invalidResponse() }
+            (route, maxWidth, limit) = ("Backdrop/0", 2400, Self.backdropLimit)
+        }
+        var query: [URLQueryItem] = [.init(name: "maxWidth", value: String(min(max(32, width), maxWidth))), .init(name: "quality", value: "85")]
         if let tag, MediaServerAccount.isSafeIdentifier(tag) { query.append(.init(name: "tag", value: tag)) }
-        let response = try await authorized("GET", url("/Items/\(itemID)/Images/Primary", query), limit: Self.imageLimit)
+        let response = try await authorized("GET", url("/Items/\(itemID)/Images/\(route)", query), limit: limit)
         try Self.check(response)
         return response.data
     }

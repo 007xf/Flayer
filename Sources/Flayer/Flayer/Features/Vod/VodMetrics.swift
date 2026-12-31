@@ -38,9 +38,8 @@ extension FlayerMetrics {
 }
 
 extension FlayerMetrics {
-    /// The poster behind the detail card: scaled up this much and blurred this far, under the panel fill.
-    static let vodDetailBackdropScale: CGFloat = 1.4
-    static let vodDetailBackdropBlur: CGFloat = 36
+    /// Maximum sRGB component of an isolated poster highlight after the home colour adjustment. With the hero scrim, white text keeps 4.5:1 contrast.
+    static let vodHeroHighlightCeiling: Double = 0.46
     /// The most the panel over the video grows before its lines and episodes scroll.
     static let vodLinePanelMaxHeight: CGFloat = 520
     /// The skeleton of the overview: two bars, the second shorter.

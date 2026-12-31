@@ -15,7 +15,7 @@ struct FlayerRoutePickerView: NSViewRepresentable {
         view.isRoutePickerButtonBordered = false
         view.setRoutePickerButtonColor(NSColor(FlayerPalette.OnVideo.text), for: .normal)
         view.setRoutePickerButtonColor(NSColor(FlayerPalette.OnVideo.text).withAlphaComponent(FlayerPalette.textOpacity(.secondary)), for: .normalHighlighted)
-        view.setRoutePickerButtonColor(NSColor(FlayerPalette.accent), for: .active)
+        view.setRoutePickerButtonColor(NSColor(FlayerPalette.OnVideo.text), for: .active)
         view.setRoutePickerButtonColor(FlayerPalette.activeRouteNS, for: .activeHighlighted)
         view.delegate = context.coordinator
         return view
@@ -58,7 +58,7 @@ struct FlayerRoutePickerView: NSViewRepresentable {
     }
 }
 
-/// Transport-bar AirPlay control: the route picker when AVPlayer owns the media, a menu
+/// The AirPlay control, in 声音 and, while a receiver plays, in the row of the player: the route picker when AVPlayer owns the media, a menu
 /// that switches to the system engine when mpv plays something AVFoundation can play,
 /// and a disabled icon that explains why otherwise.
 struct AirPlayRouteButton: View {
@@ -106,28 +106,9 @@ struct AirPlayRouteButton: View {
             .contentShape(Rectangle())
     }
 
-    /// Narrow bars show the button only on request or while AirPlay video is active.
+    /// The row shows the button only on request or while AirPlay video is active.
     static func isShown(compact: Bool, session: FlayerSession) -> Bool {
         !compact || session.ui.routePickerRevealed || session.controller.route.externalPlaybackActive
-    }
-}
-
-/// 更多 › AirPlay… for narrow windows.
-struct AirPlayMoreMenuItems: View {
-    let session: FlayerSession
-
-    var body: some View {
-        switch session.controller.route.offer {
-        case .ready?:
-            Button("AirPlay…") { session.revealRoutePicker() }
-        case .switchToSystemEngine?:
-            Button(FL("切换到系统内核以使用 AirPlay")) { session.switchEngineForAirPlay() }
-        case .unavailable(let reason)?:
-            Button("AirPlay…") {}.disabled(true)
-            Text(reason)
-        case nil:
-            Button("AirPlay…") {}.disabled(true)
-        }
     }
 }
 
@@ -152,8 +133,6 @@ struct AirPlayActiveBackdrop: View {
                 }
                 .padding(.horizontal, FlayerSpace.xl)
                 .padding(.vertical, FlayerSpace.lg + FlayerSpace.xxs)
-                .flayerGlass(.chrome, cornerRadius: FlayerRadius.md)
-                .flayerShadow(.hud)
                 .padding(.horizontal, FlayerMetrics.airPlayBackdropGutter)
                 Spacer()
                 // Keeps the card clear of the centred play/pause indicator.
@@ -183,8 +162,4 @@ extension FlayerSession {
         }
     }
 
-    func revealRoutePicker() {
-        ui.routePickerRevealed = true
-        ui.showOSD(FL("点击 AirPlay 按钮选择接收设备"), symbol: "airplayvideo")
-    }
 }

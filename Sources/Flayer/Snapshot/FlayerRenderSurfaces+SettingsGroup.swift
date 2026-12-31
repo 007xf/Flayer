@@ -2,24 +2,15 @@ import AppKit
 import SwiftUI
 
 extension FlayerRenderSurfaces {
-    private static let sidebarSize = CGSize(width: 260, height: 660)
     private static let aboutSize = CGSize(width: FlayerMetrics.aboutWidth, height: 484)
 
-    /// The settings window's own sidebar (search field and rows) on a flat stand-in for the sidebar material, which the offscreen
-    /// capture cannot draw.
+    /// The page with one search typed in: the column lists only the categories that match.
     private static func sidebar(_ name: String, search: String, selection: FlayerSettingsPage, note: String) -> FlayerRenderSurface {
-        .init(name: name, group: "settings", size: sidebarSize) { env in
-            env.fixture.apply(.playing)
-            let state = FlayerSettingsState(session: env.session)
-            state.selection = selection
-            state.search = search
-            let view = FlayerSettingsSidebar(state: state)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .padding(.top, FlayerSpace.xl)
-                .background(FlayerSnapshotContext.standIn(.clear, family: .surface).base)
-            var built = FlayerRenderBuilt(view: env.host(view))
-            built.size = sidebarSize
-            built.notes.append("Stand-in: the real sidebar view (search field and rows) on a flat tint instead of the window's sidebar material; the top margin stands for the title bar.")
+        .init(name: name, group: "settings", size: settingsWindowSize) { env in
+            var built = settingsWindow(env, size: settingsWindowSize) { state in
+                state.selection = selection
+                state.search = search
+            }
             built.notes.append(note)
             return built
         }
@@ -29,9 +20,9 @@ extension FlayerRenderSurfaces {
         .init(name: "about", group: "window", size: aboutSize) { env in
             // The real window takes the content's fitting size (`FlayerAboutWindowController`), so the picture does too (D8): a language
             // whose capsules stand in a column shows the window grown in height.
-            let height = FlayerUtilityWindows.fittingHeight(of: FlayerAboutView().tint(FlayerPalette.accent), width: aboutSize.width) ?? aboutSize.height
+            let height = FlayerUtilityWindows.fittingHeight(of: RoomToolWindow(stage: nil) { FlayerAboutView() }, width: aboutSize.width) ?? aboutSize.height
             let size = CGSize(width: aboutSize.width, height: height)
-            var built = titledWindow(env, title: FL("关于 Flayer"), size: size, hidesTitle: true) { FlayerAboutView().flayerTextScaleRoot() }
+            var built = toolWindow(env, title: FL("关于 Flayer"), size: size) { FlayerAboutView() }
             built.notes.append("The About window's content. The real window has no visible title (the title bar is transparent) and is sized to its content; drawn at that fitting size.")
             return built
         }
@@ -42,9 +33,9 @@ extension FlayerRenderSurfaces {
         .init(name: name, group: "panel", size: size) { env in
             // The same rule the real window opens by: the designed size, taller when this language's content needs it.
             let opening = FlayerUtilityWindows.openingSize(designed: size,
-                                                           contentHeight: FlayerUtilityWindows.fittingHeight(of: content(env.session).tint(FlayerPalette.accent), width: size.width),
+                                                           contentHeight: FlayerUtilityWindows.fittingHeight(of: RoomToolWindow(stage: nil) { content(env.session) }, width: size.width),
                                                            screenHeight: 920)
-            var built = titledWindow(env, title: title, size: opening, hidesTitle: true) { content(env.session).tint(FlayerPalette.accent).flayerTextScaleRoot() }
+            var built = toolWindow(env, title: title, size: opening) { content(env.session) }
             built.notes.append("State injected through the panel's snapshot initialiser; no key, network or keychain was used.")
             if opening.height > size.height {
                 built.notes.append("Drawn at the height the window opens at when this state is its first content; a status that appears later does not resize an open window.")
@@ -72,9 +63,9 @@ extension FlayerRenderSurfaces {
     ]
 
     static let settingsGroup: [FlayerRenderSurface] = [
-        sidebar("settings-sidebar", search: "", selection: .pane(.video), note: "All sixteen rows, one selected (the 8 % fill, a semibold title and an accent icon); the search field is empty."),
+        sidebar("settings-sidebar", search: "", selection: .pane(.video), note: "All seventeen categories, one chosen (the band of light); the search field is empty."),
         sidebar("settings-sidebar-search", search: "opensubtitles", selection: .pane(.subtitles), note: "The search \"opensubtitles\": only the matching pages are listed."),
-        sidebar("settings-sidebar-empty", search: "zzzz", selection: .pane(.general), note: "A search without a match: the composed empty state."),
+        sidebar("settings-sidebar-empty", search: "zzzz", selection: .pane(.general), note: "A search without a match: one sentence in place of the categories; the page stays."),
         about(),
         panelState("panel-online-subtitles-results", title: FL("在线字幕"), size: resultsSize(FlayerMetrics.utilityOnlineSubtitlesSize, height: 660), note: "A key is saved; three hits and a status line. Drawn in a window taller than the real one so that the whole content, notice included, is visible; the real window keeps its size and scrolls.") {
             FlayerOnlineSubtitlePanel(session: $0, snapshot: .init(hasKey: true, hits: subtitleHits, message: FL("已加载 \(subtitleHits[0].fileName)"), downloading: nil))

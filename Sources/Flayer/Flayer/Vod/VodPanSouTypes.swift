@@ -79,13 +79,18 @@ struct VodPanSouFilter: Sendable {
 
 struct VodPanSouHealth: Sendable, Equatable { let authenticationEnabled: Bool? }
 
-/// Not Codable: the optional extraction code is process-local and deliberately absent from logs and mirrors.
-struct VodPanSouShare: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    let url: URL
-    let extractionCode: String?
-    var description: String { "VodPanSouShare(redacted)" }
+/// Holds a link or names from the user's drive, which must not reach a log or a report: printing it gives only the type.
+protocol VodPanSouRedacted: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {}
+extension VodPanSouRedacted {
+    var description: String { "\(Self.self)(redacted)" }
     var debugDescription: String { description }
     var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+/// Not Codable: the optional extraction code is process-local and deliberately absent from logs and mirrors.
+struct VodPanSouShare: Sendable, Equatable, VodPanSouRedacted {
+    let url: URL
+    let extractionCode: String?
 
     init?(_ raw: String, extractionCode: String?) {
         guard raw.utf8.count <= 2048, !raw.contains("\\"),
@@ -100,10 +105,13 @@ struct VodPanSouShare: Sendable, Equatable, CustomStringConvertible, CustomDebug
         // Do not carry tracking fields, fragments or callback URLs into the next request.
         let codes = (c.queryItems ?? []).filter { ["pwd","password"].contains($0.name.lowercased()) }.compactMap(\.value)
         let nonempty = Set((codes + [extractionCode].compactMap { $0 }).filter { !$0.isEmpty })
-        guard nonempty.count <= 1, nonempty.allSatisfy({
-            $0.utf8.count <= 64 && !$0.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains)
-        }) else { return nil }
+        guard nonempty.count <= 1, nonempty.allSatisfy(Self.allowsPasscode) else { return nil }
         self.url = normalized; self.extractionCode = nonempty.first
+    }
+    /// Whether a typed passcode can be one.
+    static func allowsPasscode(_ code: String) -> Bool {
+        !code.isEmpty && code.utf8.count <= 64
+            && !code.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains)
     }
 }
 
@@ -143,7 +151,7 @@ struct VodPanSouCheck: Sendable, Equatable {
     }
 }
 
-struct VodPanSouDestination: Sendable, Equatable {
+struct VodPanSouDestination: Sendable, Equatable, VodPanSouRedacted {
     let accountID: String
     let folderID: String
     /// Absolute path within the chosen Quark account, never a local filesystem or playback URL.
@@ -153,6 +161,8 @@ struct VodPanSouDestination: Sendable, Equatable {
         guard Self.validID(accountID), Self.validID(folderID), Self.validPath(folderPath) else { throw VodPanSouError.invalidDestination }
         self.accountID = accountID; self.folderID = folderID; self.folderPath = folderPath
     }
+    /// What the path of anything in this folder begins with.
+    var pathPrefix: String { folderPath == "/" ? "/" : folderPath + "/" }
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.accountID.utf8.elementsEqual(rhs.accountID.utf8) && lhs.folderID.utf8.elementsEqual(rhs.folderID.utf8) && lhs.folderPath.utf8.elementsEqual(rhs.folderPath.utf8)
     }
@@ -161,31 +171,56 @@ struct VodPanSouDestination: Sendable, Equatable {
             && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     }
     static func validPath(_ value: String) -> Bool {
-        guard value.hasPrefix("/"), value.utf8.count <= 2048, !value.contains("\\"), value.range(of: #"(?i)%(?:2e|2f|5c|25|00)"#, options: .regularExpression) == nil,
+        // By the bytes: a combining mark after a slash forms one `Character` with it.
+        let bytes = value.utf8
+        let escapes = bytes.split(separator: 37).dropFirst().map { String(decoding: $0.prefix(2), as: UTF8.self).lowercased() }
+        guard bytes.first == 47, bytes.count <= 2048, !bytes.contains(92), !escapes.contains(where: ["2e", "2f", "5c", "25", "00"].contains),
               !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
         if value == "/" { return true }
-        let parts = value.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-        return parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+        let parts = bytes.dropFirst().split(separator: 47, omittingEmptySubsequences: false)
+        return parts.allSatisfy { !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8) }
     }
 }
 
-/// A writer must verify the active Quark account, destination folder ID and returned file path.
-/// A typed .network is a definitive pre-dispatch failure; a lost acknowledgement after dispatch is .writeOutcomeUnknown.
-/// There is deliberately no concrete network writer for the read-only QuarkFS bridge.
-protocol VodPanSouAuthorizedWriter: Sendable {
-    func save(_ share: VodPanSouShare, to destination: VodPanSouDestination) async throws -> VodPanSouSavedItem
+/// One confirmed save. `id` is the ticket: a writer must never save twice for the same one.
+struct VodPanSouSaveRequest: Sendable {
+    let id: UUID
+    let share: VodPanSouShare
+    let destination: VodPanSouDestination
+    /// What the user saw before confirming; a share that has another number of top-level items by now is not saved.
+    let expectedTopLevelItems: Int?
 }
-struct VodPanSouSavedItem: Sendable, Equatable {
+/// A writer must verify the active Quark account and the destination folder, and return the path of every file it saved.
+/// A thrown `QuarkFSSaveError` other than `.outcomeUnknown` and `.noAnswer` states that nothing was saved, and so does a `VodPanSouError`
+/// other than `.writeOutcomeUnknown`. After dispatch only an unknown outcome may be thrown.
+protocol VodPanSouAuthorizedWriter: Sendable {
+    func save(_ request: VodPanSouSaveRequest) async throws -> VodPanSouSavedShare
+}
+struct VodPanSouSavedShare: Sendable, Equatable, VodPanSouRedacted {
+    struct Item: Sendable, Equatable, VodPanSouRedacted {
+        /// Absolute path within the chosen Quark account.
+        let path: String
+        let sizeBytes: Int64
+        let isVideo: Bool
+    }
+    /// Whether `items` names every file. Anything but `complete` is still a finished save.
+    enum Listing: String, Sendable, Decodable { case complete, truncated, unavailable }
     let accountID: String
     let destinationFolderID: String
-    let path: String
+    let items: [Item]
+    /// Saved files left out because their path is not certain.
+    let skippedItems: Int
+    let listing: Listing
+    /// Whether the WebDAV server was told to read its folders again.
+    let directoryRefreshed: Bool
 }
 /// The UI may display these fields, then send the exact ticket and reviewed selection on a separate user action.
-struct VodPanSouTransferIntent: Sendable {
+struct VodPanSouTransferIntent: Sendable, VodPanSouRedacted {
     let id: UUID
     let shareURL: URL
     let title: String
     let destination: VodPanSouDestination
+    let expectedTopLevelItems: Int?
     let expiresAt: Date
 }
 
@@ -212,7 +247,7 @@ extension VodPanSouError: LocalizedError {
         case .unsupportedWrite: return FL("当前夸克连接只读，不支持转存")
         case .confirmationRequired: return FL("请重新核对分享、账号和目标文件夹后确认")
         case .invalidDestination: return FL("目标账号或文件夹无效")
-        case .writeOutcomeUnknown: return FL("转存结果未知，请先检查目标文件夹，不要直接重试")
+        case .writeOutcomeUnknown: return FL("无法确认是否已保存，请到网盘查看")
         }
     }
 }

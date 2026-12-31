@@ -67,7 +67,7 @@ LIBRARY_MAJORS = {name: version.split(".")[0] for name, version in LIBRARY_VERSI
 PROGRAMS = ("ffmpeg", "ffprobe")
 LICENCE_FILES = ["COPYING.GPLv2", "COPYING.GPLv3", "COPYING.LGPLv2.1", "COPYING.LGPLv3", "LICENSE.md", "README.md", "Changelog"]
 LIST_OPTIONS = ["filters", "encoders", "decoders", "muxers", "demuxers", "protocols", "bsfs", "hwaccels", "devices", "pix_fmts", "sample_fmts"]
-# The only differences from the bottle of the first trial build (lab/impl/audio-11-trial-build.md section 3): the new filter and
+# The only differences from the baseline Homebrew bottle build: the added sofalizer filter and
 # the filter that needs the Metal compiler of Xcode, which a Command Line Tools machine does not have.
 EXPECTED_LIST_DIFFERENCES = {"filters": {"added": ["sofalizer"], "removed": ["yadif_videotoolbox"]}}
 # Frameworks the bottle's binaries link and ours do not, for the same reason (the Metal framework is used by yadif_videotoolbox only).

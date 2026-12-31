@@ -23,24 +23,13 @@ struct HomeR2LayoutTests {
         }
     }
 
-    @Test func homeFewShowsTheThreeActionCardsInEveryLanguageAt1180() {
+    @Test func aShortWallIsShortInEveryLanguageAt1180() {
         for language in languages {
             FlayerL10n.$override.withValue(language) {
                 let frame = HomeLayout.frame(windowWidth: 1180, sidebarWidth: HomeSidebar.width())
-                #expect(HomeLayout.isFewTitles(wallCount: 3, frame: frame), "\(language): the wall is the few-titles layout")
-                // The cards are beside the wall or, when they do not fit there, in a row below it; never left out.
-                let beside = HomeLayout.cardsBesideWall(innerWidth: frame.innerWidth, wallCount: 3, tileWidth: frame.tileWidth)
-                #expect(beside || HomeLayout.cardsRowBelowWall(innerWidth: frame.innerWidth), "\(language): cards shown")
+                #expect(HomeLayout.isFewTitles(wallCount: 3, frame: frame), "\(language): the opening actions follow the wall")
             }
         }
-        // Chinese keeps the cards beside the wall.
-        let zh = HomeLayout.frame(windowWidth: 1180)
-        #expect(HomeLayout.cardsBesideWall(innerWidth: zh.innerWidth, wallCount: 3, tileWidth: zh.tileWidth))
-    }
-
-    @Test func theCardsStandInARowBelowTheWallOnlyWhenThreeFit() {
-        #expect(HomeLayout.cardsRowBelowWall(innerWidth: 600))
-        #expect(!HomeLayout.cardsRowBelowWall(innerWidth: 599))
     }
 
     // MARK: D8

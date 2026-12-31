@@ -5,7 +5,7 @@ import os
 /// A WebDAV server as a remote drive. Credentials come from a supplier closure that is called for
 /// every request, so the secret is not held here; the Basic header is produced only for URLs of this
 /// server's origin and below its base path.
-public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidecarScheduling, RemoteDriveRetryPolicyProviding {
+public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidecarScheduling, RemoteDriveRetryPolicyProviding, RemoteDriveOpenVersionResolving {
     public struct Credentials: Sendable {
         public let username: String
         public let password: String
@@ -52,13 +52,16 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
     private let explain: @Sendable (FlayerError) -> RemoteDriveIssue?
     private let active: @Sendable () -> Bool
     private let isReadyPassively: @Sendable () -> Bool
-    private let configuration: @Sendable () -> URLSessionConfiguration
+    private let passiveScanReadiness: (@Sendable () -> RemoteDriveScanReason?)?
+    /// Injected per provider; fixtures may replace transport on their private copy before registration.
+    var configuration: @Sendable () -> URLSessionConfiguration
     private let downloadDirectory: @Sendable () -> URL
     private let retryPolicy: WebDAVRetryPolicy
     /// Only installed by the QuarkFS bridge; invalidates cached settings, never supplies credentials.
     var resetForExplicitBrowserRetry: (@Sendable () -> Void)?
     /// Synthetic DAV validators are only valid during the lifetime of the helper that issued them.
     var quarkFSGeneration: (@Sendable () -> String?)?
+    var passiveQuarkSnapshot: (@Sendable () -> (status: QuarkFSBridge.Status, generation: String?))?
     private var helperGeneration: RemoteDriveVersion.HelperGeneration? {
         guard let current = quarkFSGeneration, let id = current() else { return nil }
         return .init(id: id, current: current)
@@ -106,9 +109,11 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
          quarkFSVersion: (@Sendable () -> String?)? = nil,
          firstByteTimeout: TimeInterval = DriveFileBodyFailure.firstByteTimeout,
          clock: (@Sendable () -> TimeInterval)? = nil,
-         isReadyPassively: @escaping @Sendable () -> Bool = { true }) {
+         isReadyPassively: @escaping @Sendable () -> Bool = { true },
+         passiveScanReadiness: (@Sendable () -> RemoteDriveScanReason?)? = nil) {
         self.active = owning
         self.isReadyPassively = isReadyPassively
+        self.passiveScanReadiness = passiveScanReadiness
         self.id = id; self.displayName = displayName; self.base = baseURL; self.credentials = credentials
         self.requestCredentials = requestCredentials
         self.state = availability; self.footnoteText = footnote; self.note = preparingNote; self.prepare = prepare; self.explain = issue
@@ -136,6 +141,7 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
     public var requiresRequestAuthorization: Bool { requestCredentials != nil }
     // A user-configured DAV entry cannot opt into the built-in bridge by name or URL.
     var verifiesQuarkFSReads: Bool { isQuarkFS && requiresRequestAuthorization && quarkFSGeneration != nil }
+    var passiveScanNotReadyReason: RemoteDriveScanReason? { passiveScanReadiness?() }
 
     func bodyCheckRetryPolicy(for url: URL) -> WebDAVRetryPolicy { retryPolicy }
 
@@ -160,6 +166,84 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
     public func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? {
         guard !Task.isCancelled, active(), availability == .ready, isReadyPassively(), owns(folder.url) else { return nil }
         return try? await fetchListing(folder, passive: true)
+    }
+
+    /// Passive listing for scans: never launches helpers or prompts, classifies transport/HTTP/bridge failures,
+    /// and reports refused direct children instead of dropping them.
+    public func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions = .init()) async throws -> RemoteDriveScanListing {
+        try Task.checkCancellation()
+        if let notReady = passiveScanReadiness?() { throw RemoteDriveScanError(reason: notReady) }
+        switch availability {
+        case .ready: break
+        case .needsAttention: throw RemoteDriveScanError(reason: .signInNeeded)
+        case .hidden: throw RemoteDriveScanError(reason: isQuarkFS ? .notRunning : .other)
+        }
+        guard active(), isReadyPassively(), owns(folder.url) else {
+            throw RemoteDriveScanError(reason: passiveScanReadiness?() ?? (isQuarkFS ? .notRunning : .other))
+        }
+        let folderKey = Self.folderKey(folder.url)
+        let request = UUID()
+        listings.withLock { $0.latest[folderKey] = request }
+        defer {
+            listings.withLock { state in
+                if state.latest[folderKey] == request { state.latest[folderKey] = nil }
+            }
+        }
+        let generation = helperGeneration
+        let listedAt = clock()
+        let listing: RemoteDriveScanListing
+        do {
+            listing = try await client.listForScan(folder.url, passiveRetry: isQuarkFS, timeoutOverride: options.timeout)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            if let notReady = passiveScanReadiness?() { throw RemoteDriveScanError(reason: notReady) }
+            if let scanError = error as? RemoteDriveScanError { throw scanError }
+            throw RemoteDriveScanError(reason: .other)
+        }
+        try Task.checkCancellation()
+        if let notReady = passiveScanReadiness?() { throw RemoteDriveScanError(reason: notReady) }
+        guard active(), isReadyPassively(), owns(folder.url) else {
+            throw RemoteDriveScanError(reason: isQuarkFS ? .notRunning : .other)
+        }
+
+        var entries = listing.entries
+        let current = quarkFSGeneration == nil || generation?.isCurrent == true
+        let scope: NetworkShareEntry.HelperFrameScope?
+        if !isQuarkFS {
+            scope = nil
+        } else if current, let generation, !generation.id.isEmpty {
+            scope = .verified(Data(SHA256.hash(data: Data(generation.id.utf8))).base64EncodedString())
+        } else {
+            scope = .listing(UUID())
+        }
+        var files: [Data: ListedFile] = [:]
+        for index in entries.indices where entries[index].kind == .media {
+            if let scope { entries[index].helperFrameScope = scope }
+            guard current, listing.refusedChildren.isEmpty else { continue }
+            let entry = entries[index]
+            var version = RemoteDriveVersion(size: entry.size, etag: entry.etag, modified: entry.modified)
+            version.helperGeneration = generation
+            files[Self.listingKey(entry.url)] = ListedFile(version: RemoteCacheRouting.hasUsableDriveVersion(version) ? version : nil)
+        }
+        try Task.checkCancellation()
+        if current, listing.refusedChildren.isEmpty {
+            let snapshot = FolderSnapshot(listedAt: listedAt, files: files)
+            listings.withLock { state in
+                guard state.latest[folderKey] == request else { return }
+                state.fileCount -= state.folders.removeValue(forKey: folderKey)?.files.count ?? 0
+                guard !snapshot.files.isEmpty else { return }
+                if state.fileCount + snapshot.files.count > WebDAVClient.entryLimit {
+                    state.folders.removeAll()
+                    state.fileCount = 0
+                }
+                state.folders[folderKey] = snapshot
+                state.fileCount += snapshot.files.count
+            }
+        }
+        return RemoteDriveScanListing(entries: entries, refusedChildren: listing.refusedChildren, skippedRows: listing.skippedRows,
+                                      preservedNames: listing.preservedNames, inferredMediaNames: listing.inferredMediaNames)
     }
 
     private func fetchListing(_ folder: RemoteDriveFolder, passive: Bool) async throws -> [NetworkShareEntry] {
@@ -259,7 +343,9 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
 
     func downloadSubtitle(_ entry: NetworkShareEntry, hostScheduler: RemoteCacheHostScheduler?,
                           sidecarScope: RemoteCacheHostScheduler.SidecarScope? = nil) async throws -> URL {
-        try await ready()
+        // Automatic sidecar discovery may still be finishing when the helper exits.
+        if isQuarkFS { guard isReadyPassively() else { throw CancellationError() } }
+        else { try await ready() }
         return try await client.download(entry.url, hostScheduler: hostScheduler, sidecarScope: sidecarScope)
     }
 
@@ -274,19 +360,39 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
             guard age >= 0, age <= Self.listedVersionMaxAge else { return nil }
             return snapshot.files[key]?.version
         }
-        // Never query the file system or libproc under the shared listings lock.
-        guard version?.helperGeneration?.isCurrent != false else { return nil }
+        // Never query the file system or libproc under the shared listings lock. For a local
+        // helper get both liveness and generation in one observation: an engine record alone
+        // cannot attest to a listing while the helper is closed.
+        guard let version else { return nil }
+        if let snapshot = passiveQuarkSnapshot, let generation = version.helperGeneration {
+            guard snapshot().generation == generation.id else { return nil }
+        } else {
+            guard version.helperGeneration?.isCurrent != false else { return nil }
+            if isQuarkFS, !isReadyPassively() { return nil }
+        }
         return version
     }
 
     public func version(of source: MediaSource) async throws -> RemoteDriveVersion? {
-        guard owns(source.url) else { return nil }
-        try await ready()
+        if case .value(let version) = try await versionForOpen(of: source) { return version }
+        return nil
+    }
+
+    func versionForOpen(of source: MediaSource) async throws -> RemoteDriveOpenVersion {
+        guard owns(source.url) else { return .value(nil) }
+        // Optional metadata never starts a helper. Distinguish "not ready yet" from an
+        // answered version request without usable validators for this particular open.
+        if isQuarkFS { guard isReadyPassively() else { return .afterResolution } }
+        else { try await ready() }
+        try Task.checkCancellation()
         let generation = helperGeneration
         var version = try await client.version(of: source.url)
-        if quarkFSGeneration != nil, generation?.isCurrent != true { return nil }
+        if quarkFSGeneration != nil {
+            guard let generation else { return .value(nil) }
+            guard generation.isCurrent else { return .afterResolution }
+        }
         version?.helperGeneration = generation
-        return version
+        return .value(version)
     }
 
     public func siblingSubtitles(of source: MediaSource) async throws -> [NetworkShareEntry] {
@@ -302,7 +408,8 @@ public struct WebDAVDriveProvider: RemoteDriveProvider, RemoteDriveProviderSidec
         guard owns(source.url) else { return RemoteDriveSidecarListing() }
         let parent = source.url.deletingLastPathComponent()
         guard owns(parent) else { return RemoteDriveSidecarListing() }
-        try await ready()
+        if isQuarkFS { guard isReadyPassively() else { return .init() } }
+        else { try await ready() }
         let client = self.client
         let parentPath = WebDAVClient.pathComponents(parent)
         let entries = try await client.list(parent, hostScheduler: hostScheduler, sidecarScope: sidecarScope).filter {

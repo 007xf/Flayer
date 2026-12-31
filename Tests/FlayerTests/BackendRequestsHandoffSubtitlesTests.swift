@@ -486,7 +486,7 @@ struct BackendRequestsHandoffSubtitlesTests {
         let f = try Auth(); defer { f.finish() }
         let c = try f.client()
         try c.saveLoginToken(f.bearer)
-        let cases: [(Int, REST)] = [(401, .invalidCredentials), (403, .unauthorized), (406, .rateLimited),
+        let cases: [(Int, REST)] = [(401, .invalidCredentials), (403, .unauthorized), (406, .http(406)),
                                     (429, .rateLimited), (500, .http(500)), (307, .invalidResponse), (0, .network)]
         var count = 0
         for (status, expected) in cases {

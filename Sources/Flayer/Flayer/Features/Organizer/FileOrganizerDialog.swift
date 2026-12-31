@@ -114,20 +114,23 @@ struct FileOrganizerView: View {
 /// The names of the source in quotes, as the header of a page writes them.
 private func quoted(_ name: String) -> String { "\u{201C}" + name + "\u{201D}" }
 
-/// The layout every page shares: the icon block, the title and message, the page's content, a note, and the row of buttons.
+/// The layout every page shares. Where `FlayerDialog` shows it on the ground of the window (the room) it has the form of
+/// `RoomDialogFrame`: a big title, what it is about, the content, one row of buttons. That frame itself knows two buttons only, and a page
+/// here has up to three. In a panel of its own it keeps the icon block.
 private struct OrganizerFrame<Content: View, Buttons: View>: View {
     let symbol: String
-    let tint: Color
+    let isWarning: Bool
     let title: String
     let message: String?
     let note: String?
     let content: Content
     let buttons: Buttons
+    @Environment(\.flayerFamily) private var family
 
-    init(symbol: String = "folder.badge.gearshape", tint: Color = FlayerPalette.accent, title: String, message: String? = nil, note: String? = nil,
+    init(symbol: String = "folder.badge.gearshape", isWarning: Bool = false, title: String, message: String? = nil, note: String? = nil,
          @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons) {
         self.symbol = symbol
-        self.tint = tint
+        self.isWarning = isWarning
         self.title = title
         self.message = message
         self.note = note
@@ -136,11 +139,47 @@ private struct OrganizerFrame<Content: View, Buttons: View>: View {
     }
 
     var body: some View {
+        if family == .room { room } else { panel }
+    }
+
+    /// The form grows after it has opened (the list, the preview, the result): in a low window the page scrolls and its buttons stay.
+    private var room: some View {
+        RoomDialogKeepingButtons {
+            VStack(alignment: .leading, spacing: FlayerSpace.xl) {
+                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                    Text(title).flayerFont(.roomDialogTitle).foregroundStyle(FlayerPalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    if let message, !message.isEmpty {
+                        Text(message).flayerFont(.roomBody).lineSpacing(RoomMetrics.overviewLineSpacing).foregroundStyle(FlayerPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                content
+                if let note {
+                    Text(note).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding([.horizontal, .top], FlayerSpace.xl)
+        } buttons: {
+            // Three buttons in a long language are wider than the page: then they stand one under the other.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: RoomMetrics.heroActionGap) { buttons }
+                VStack(alignment: .leading, spacing: RoomMetrics.heroActionGap) { buttons }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // The content brings the space of its fade along, which is more than the gap between the two.
+            .padding(.top, FlayerSpace.xl - RoomMetrics.dialogListFade)
+            .padding([.horizontal, .bottom], FlayerSpace.xl)
+        }
+    }
+
+    private var panel: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.lg) {
             HStack(alignment: message == nil ? .center : .top, spacing: FlayerSpace.md) {
                 Image(systemName: symbol)
                     .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(isWarning ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(FlayerPalette.mark))
                     .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
                     .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
                     .accessibilityHidden(true)
@@ -163,22 +202,53 @@ private struct OrganizerFrame<Content: View, Buttons: View>: View {
     }
 }
 
-/// The scrolling box of the files, the preview and the records.
+/// A button of the row under a page: as tall as the buttons of the other dialogs on the ground, the usual size in a panel.
+private struct OrganizerButton: View {
+    let title: String
+    var style: FlayerPillButton.Style = .secondary
+    var isEnabled = true
+    var isDefault = false
+    var isCancel = false
+    let action: () -> Void
+    @Environment(\.flayerFamily) private var family
+
+    var body: some View {
+        FlayerPillButton(title: title, style: style, size: family == .room ? .hero : .regular, isEnabled: isEnabled, isDefault: isDefault,
+                         isCancel: isCancel, action: action)
+    }
+}
+
+/// The scrolling list of the files, the preview and the records. On the ground it is lines between two hairlines; in a panel it is a box.
 private struct OrganizerList<Content: View>: View {
     let content: Content
     let edgeInset: CGFloat
+    @Environment(\.flayerFamily) private var family
+
     init(edgeInset: CGFloat = 0, @ViewBuilder content: () -> Content) {
         self.content = content()
         self.edgeInset = edgeInset
     }
 
     var body: some View {
-        FlayerScrollView { content }
+        let list = FlayerScrollView { content }
             .frame(height: FlayerMetrics.organizerListHeight)
             // Outside the viewport, so a last row at the visible limit keeps its breathing room without scrolling.
             .padding(.vertical, edgeInset)
-            .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill))
-            .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous))
+        if family == .room {
+            list
+                // The names stand on the edge of the title; the rows bring the padding of a box.
+                .padding(.horizontal, -FlayerSpace.md)
+                .overlay(alignment: .top) { edge }
+                .overlay(alignment: .bottom) { edge }
+        } else {
+            list
+                .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill))
+                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous))
+        }
+    }
+
+    private var edge: some View {
+        Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.hairlineWidth).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -225,7 +295,7 @@ private struct OrganizerCheckingPage: View {
             OrganizerList { OrganizerSkeleton(visible: model.skeletonVisible) }
         } buttons: {
             Spacer()
-            FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
         }
     }
 }
@@ -236,17 +306,18 @@ private struct OrganizerBlockedPage: View {
     let message: String?
 
     var body: some View {
-        OrganizerFrame(symbol: "exclamationmark.triangle", tint: FlayerPalette.warning, title: title, message: message) {
+        OrganizerFrame(symbol: "exclamationmark.triangle", isWarning: true, title: title, message: message) {
             EmptyView()
         } buttons: {
             Spacer()
-            FlayerPillButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
         }
     }
 }
 
 private struct OrganizerWorkingPage: View {
     let work: FileOrganizerModel.Work
+    @Environment(\.flayerFamily) private var family
 
     private var title: String {
         switch work {
@@ -260,8 +331,8 @@ private struct OrganizerWorkingPage: View {
         OrganizerFrame(title: title, message: FL("请不要退出 Flayer，也不要拔出磁盘。")) {
             ProgressView().controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // Match the text column of OrganizerFrame, not the left edge of its icon tile.
-                .padding(.leading, FlayerMetrics.actionIconTile + FlayerSpace.md)
+                // Match the text column of OrganizerFrame, not the left edge of the icon tile a panel has.
+                .padding(.leading, family == .room ? 0 : FlayerMetrics.actionIconTile + FlayerSpace.md)
                 .accessibilityLabel(title)
         } buttons: {
             EmptyView()
@@ -298,8 +369,8 @@ private struct OrganizerFilesPage: View {
             .disabled(model.isPreviewing)
         } buttons: {
             Spacer()
-            FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
-            FlayerPillButton(title: primaryTitle, style: .prominent, isEnabled: model.canPreview && !model.isPreviewing, isDefault: true, action: preview)
+            OrganizerButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: primaryTitle, style: .prominent, isEnabled: model.canPreview && !model.isPreviewing, isDefault: true, action: preview)
         }
     }
 
@@ -492,7 +563,7 @@ struct OrganizerPreviewPage: View {
     private var count: Int { preview?.rows.count ?? 0 }
 
     var body: some View {
-        OrganizerFrame(symbol: isQuarantine ? "archivebox" : "folder.badge.gearshape", tint: isQuarantine ? FlayerPalette.warning : FlayerPalette.accent,
+        OrganizerFrame(symbol: isQuarantine ? "archivebox" : "folder.badge.gearshape", isWarning: isQuarantine,
                        title: isQuarantine ? FL("把 \(count) 个文件移到可恢复的隔离区？") : FL("预览更改"),
                        message: isQuarantine ? FL("这些文件会移到这个来源里的隐藏文件夹，影院和播放列表里不再显示。可以在“整理记录”里整批撤回。Flayer 不会永久删除文件。")
                                              : FL("以下 \(count) 个文件会被改名或移动。确认前不会改动任何文件。")) {
@@ -517,8 +588,8 @@ struct OrganizerPreviewPage: View {
             } else {
                 backButton
                 Spacer()
-                FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
-                FlayerPillButton(title: FL("整理 \(count) 个文件"), style: .prominent, isEnabled: !isExpired && !model.isPreviewing, isDefault: true, action: confirm)
+                OrganizerButton(title: FL("取消"), style: .secondary, isCancel: true, action: closeAction(model))
+                OrganizerButton(title: FL("整理 \(count) 个文件"), style: .prominent, isEnabled: !isExpired && !model.isPreviewing, isDefault: true, action: confirm)
             }
         }
         .background {
@@ -529,15 +600,15 @@ struct OrganizerPreviewPage: View {
     }
 
     private var backButton: some View {
-        FlayerPillButton(title: FL("返回修改"), style: .ghost, isEnabled: !model.isPreviewing, action: { Task { await model.backToEdit() } })
+        OrganizerButton(title: FL("返回修改"), style: .ghost, isEnabled: !model.isPreviewing, action: { Task { await model.backToEdit() } })
             .environment(\.flayerGhostPillAlignsEdges, .leading)
     }
 
     // As on the result page, let the ghost button take its own line before any label is cut.
     var quarantineButtons: some View {
         // Return answers with the visible cancel button; Escape is handled by the same action above.
-        let cancel = FlayerPillButton(title: FL("取消"), style: .secondary, isDefault: true, action: closeAction(model))
-        let move = FlayerPillButton(title: FL("移到隔离区"), style: .destructiveConfirm, isEnabled: !isExpired && !model.isPreviewing, action: confirm)
+        let cancel = OrganizerButton(title: FL("取消"), style: .secondary, isDefault: true, action: closeAction(model))
+        let move = OrganizerButton(title: FL("移到隔离区"), style: .destructiveConfirm, isEnabled: !isExpired && !model.isPreviewing, action: confirm)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: FlayerSpace.sm) {
                 backButton.fixedSize()
@@ -619,7 +690,7 @@ private struct OrganizerResultPage: View {
     var body: some View {
         let outcome = model.outcome ?? FileOrganizerModel.Outcome(kind: .failure, title: "")
         OrganizerFrame(symbol: outcome.kind == .success ? "checkmark.circle" : "exclamationmark.triangle",
-                       tint: outcome.kind == .success ? FlayerPalette.success : FlayerPalette.warning,
+                       isWarning: outcome.kind != .success,
                        title: outcome.title, message: outcome.message) {
             EmptyView()
         } buttons: {
@@ -637,24 +708,24 @@ private struct OrganizerResultPage: View {
 
     @ViewBuilder private func ghost(_ outcome: FileOrganizerModel.Outcome) -> some View {
         if outcome.canQuarantine {
-            FlayerPillButton(title: FL("移到可恢复的隔离区…"), style: .ghost, action: { model.enterQuarantineMode() })
+            OrganizerButton(title: FL("移到可恢复的隔离区…"), style: .ghost, action: { model.enterQuarantineMode() })
         }
     }
 
     @ViewBuilder private func mainButtons(_ outcome: FileOrganizerModel.Outcome) -> some View {
         if outcome.recover != nil {
-            FlayerPillButton(title: FL("稍后处理"), style: .secondary, isCancel: true, action: closeAction(model))
-            FlayerPillButton(title: FL("继续处理"), style: .prominent, isDefault: true, action: { Task { await model.recoverResult() } })
+            OrganizerButton(title: FL("稍后处理"), style: .secondary, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("继续处理"), style: .prominent, isDefault: true, action: { Task { await model.recoverResult() } })
         } else if outcome.canEdit {
-            FlayerPillButton(title: FL("返回修改"), style: .secondary, action: { Task { await model.backToEdit() } })
-            FlayerPillButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("返回修改"), style: .secondary, action: { Task { await model.backToEdit() } })
+            OrganizerButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
         } else if outcome.kind == .failure {
-            FlayerPillButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("关闭", context: "close"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
         } else {
             if outcome.undoable != nil {
-                FlayerPillButton(title: FL("撤回"), style: .secondary, action: { Task { await model.undoResult() } })
+                OrganizerButton(title: FL("撤回"), style: .secondary, action: { Task { await model.undoResult() } })
             }
-            FlayerPillButton(title: FL("完成"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
+            OrganizerButton(title: FL("完成"), style: .prominent, isDefault: true, isCancel: true, action: closeAction(model))
         }
     }
 }
@@ -770,7 +841,7 @@ struct OrganizerHistoryPage: View {
             }
         } buttons: {
             Spacer()
-            FlayerPillButton(title: FL("完成"), style: OrganizerHistoryPresentation.doneStyle(model.history),
+            OrganizerButton(title: FL("完成"), style: OrganizerHistoryPresentation.doneStyle(model.history),
                              isDefault: true, isCancel: true, action: closeAction(model))
         }
     }

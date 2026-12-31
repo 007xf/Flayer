@@ -60,8 +60,7 @@ public final class PlaybackBufferState {
     /// The stalled time of the last this many seconds counts towards `offerObservationSeconds`: a link at 0.8x of the bitrate stalls for a second
     /// or so, many times over, and each of those stalls ends by itself before one of them has lasted two seconds.
     static let offerHistorySeconds: TimeInterval = 20
-    /// The upstream speed of the byte-cache progress stream is published only when something changes; one that is older than this is not
-    /// a current reading (the link may have stopped delivering).
+    /// How long unchanged direct mpv telemetry can be considered a current observation.
     static let upstreamFreshSeconds: TimeInterval = 2
     /// An average bitrate below this (file size over duration) is not a media bitrate: a manifest's size says nothing about the stream.
     static let minimumPlausibleBitrate: Double = 64_000
@@ -81,8 +80,16 @@ public final class PlaybackBufferState {
     /// route where Flayer's byte cache does not extend the buffer.
     public private(set) var forwardBudgetBytes: Int64?
     public private(set) var forwardBudgetSeconds: Double?
-    /// Active read rate in bytes per second for display (upstream fetcher when active, else mpv input/cache speed).
+    /// Current bytes per second: the fetcher's four-second window on cached routes, fresh mpv telemetry on direct routes.
+    /// Zero is a measured zero; nil means no current rate is known.
     public private(set) var readBytesPerSecond: Double?
+    /// Stable monotonic instant of the last origin byte (or demand start) once a wait has lasted at least a second.
+    /// Direct mpv can only report when its telemetry last moved, not whether a large packet is still arriving.
+    /// nil while receiving, deliberately paced, complete, local, or when no wait can be established.
+    public private(set) var waitingForDataSince: TimeInterval?
+
+    /// Read the duration at the caller’s clock tick without publishing changes to this model.
+    public func secondsWithoutData() -> TimeInterval? { waitingForDataSince.map { clock() - $0 } }
     /// Time-weighted average of `readBytesPerSecond` over the last 10 seconds, taken only while the player is stalled for the
     /// cache: while mpv's buffer is full or the fetcher is paced, the read rate is the playback rate and says nothing about the link.
     /// The samples start over when a stall begins and when the user seeks.
@@ -120,6 +127,23 @@ public final class PlaybackBufferState {
     private var stallStart: TimeInterval?
     private var completedStalls: [(start: TimeInterval, end: TimeInterval)] = []
     private var upstreamUpdatedAt: TimeInterval?
+    @ObservationIgnored private var seekClockFloor: TimeInterval?
+    @ObservationIgnored private var directMovedAt: TimeInterval?
+    @ObservationIgnored private var quietAccountedFrom: TimeInterval?
+    @ObservationIgnored private var latestMeasurement: RemoteRangeFetcher.ReadMeasurement?
+    @ObservationIgnored private var cacheRateResumeAt: TimeInterval?
+    @ObservationIgnored private var meterEnabled = false
+    @ObservationIgnored private var meterPaused = false
+    // The engine may not send a single snapshot while it is opening its first connection.
+    @ObservationIgnored private var meterOpening = true
+    @ObservationIgnored private var meterURL: URL?
+    @ObservationIgnored private var meterFetcher: RemoteRangeFetcher?
+    @ObservationIgnored private var beat: Task<Void, Never>?
+    @ObservationIgnored private var beatVersion: UInt64 = 0
+    @ObservationIgnored var readBeatSleep: @MainActor @Sendable () async throws -> Void = {
+        try await Task.sleep(for: .seconds(1))
+    }
+    var readBeatIsRunning: Bool { beat != nil }
     /// True when the source is an HLS or DASH manifest: mpv's `file-size` is then the size of the playlist, not of the media.
     private var ignoresReportedFileSize = false
 
@@ -236,8 +260,9 @@ public final class PlaybackBufferState {
     public func estimatedWaitSeconds(forTargetSeconds targetSeconds: Double) -> Double? {
         guard targetSeconds.isFinite, targetSeconds > 0,
               let mediaRate = estimatedBytesPerSecond, mediaRate > 0 else { return nil }
-        let readRate = recentAverageReadBytesPerSecond ?? readBytesPerSecond
-        guard let readRate, readRate.isFinite, readRate > 0 else { return nil }
+        guard let current = readBytesPerSecond, current > 0 else { return nil }
+        let readRate = recentAverageReadBytesPerSecond ?? current
+        guard readRate.isFinite, readRate > 0 else { return nil }
         let targetBytes = mediaRate * targetSeconds
         let currentBytes: Double
         if let total = totalForwardBufferedBytes {
@@ -251,6 +276,18 @@ public final class PlaybackBufferState {
     }
 
     func reset() {
+        stopReadBeat()
+        meterEnabled = false
+        meterPaused = false
+        meterOpening = true
+        meterURL = nil
+        meterFetcher = nil
+        directMovedAt = nil
+        quietAccountedFrom = nil
+        latestMeasurement = nil
+        cacheRateResumeAt = nil
+        waitingForDataSince = nil
+        seekClockFloor = nil
         generation = nil
         forwardBufferedBytes = nil
         byteCacheAheadBytes = nil
@@ -283,9 +320,10 @@ public final class PlaybackBufferState {
     }
 
     func begin(generation: UInt64, fileSizeBytes: Int64?, durationSeconds: Double?,
-               usesRemoteCache: Bool, isPersistentCache: Bool, isManifest: Bool = false) {
+               usesRemoteCache: Bool, isPersistentCache: Bool, isManifest: Bool = false, openingPaused: Bool = false) {
         reset()
         self.generation = generation
+        meterPaused = openingPaused
         ignoresReportedFileSize = isManifest
         self.fileSizeBytes = isManifest ? nil : fileSizeBytes.flatMap { $0 > 0 ? $0 : nil }
         self.durationSeconds = durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -304,15 +342,27 @@ public final class PlaybackBufferState {
                    videoBitrate: Double?,
                    audioBitrate: Double?,
                    isBuffering: Bool,
-                   cacheEOF: Bool) {
+                   cacheEOF: Bool,
+                   playbackPaused: Bool = false, playbackLoading: Bool = false) {
         if self.generation == nil { self.generation = generation }
         guard self.generation == generation else { return }
-        if self.forwardBufferedBytes != forwardBytes { self.forwardBufferedBytes = forwardBytes }
         let cleanCacheSeconds = cacheSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-        if self.cacheSeconds != cleanCacheSeconds { self.cacheSeconds = cleanCacheSeconds }
         let cleanRaw = rawInputBytesPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let cleanCacheSpeed = cacheSpeedBytesPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let hasWitness = forwardBytes != nil || cleanCacheSeconds != nil || cleanRaw != nil || cleanCacheSpeed != nil
+        setMeterPaused(playbackPaused)
+        meterOpening = playbackLoading
+        if !usesRemoteCache, hasWitness,
+           directMovedAt == nil || self.forwardBufferedBytes != forwardBytes || self.cacheSeconds != cleanCacheSeconds
+               || self.rawInputBytesPerSecond != cleanRaw || lastCacheSpeed != cleanCacheSpeed {
+            directMovedAt = clock()
+            quietAccountedFrom = nil
+        }
+        if !hasWitness { directMovedAt = nil }
+        if self.forwardBufferedBytes != forwardBytes { self.forwardBufferedBytes = forwardBytes }
+        if self.cacheSeconds != cleanCacheSeconds { self.cacheSeconds = cleanCacheSeconds }
         if self.rawInputBytesPerSecond != cleanRaw { self.rawInputBytesPerSecond = cleanRaw }
-        self.lastCacheSpeed = cacheSpeedBytesPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        self.lastCacheSpeed = cleanCacheSpeed
         if !ignoresReportedFileSize, let fileSizeBytes, fileSizeBytes > 0, self.fileSizeBytes != fileSizeBytes {
             self.fileSizeBytes = fileSizeBytes
         }
@@ -328,6 +378,7 @@ public final class PlaybackBufferState {
             // and the stalled time of the stalls before this one stay, so short stalls that repeat add up.
             let now = clock()
             if isBuffering {
+                quietAccountedFrom = nil
                 stallStart = now
             } else {
                 endStall(at: now)
@@ -338,13 +389,54 @@ public final class PlaybackBufferState {
         recomputeReadRate(recordSample: isBuffering)
     }
 
+    private func setMeterPaused(_ paused: Bool) {
+        if meterPaused && !paused {
+            // An intentional pause is not a transport wait, even if every native counter stays unchanged.
+            seekClockFloor = clock()
+            if usesRemoteCache { cacheRateResumeAt = seekClockFloor }
+            quietAccountedFrom = nil
+        }
+        meterPaused = paused
+    }
+
+    /// An opening can stop receiving engine snapshots altogether; user intent
+    /// must still retire the read beat while the first picture is pending.
+    func setOpeningReadPaused(generation: UInt64, paused: Bool) {
+        guard self.generation == generation, meterEnabled, meterOpening, meterPaused != paused else { return }
+        setMeterPaused(paused)
+        recomputeReadRate(recordSample: false)
+    }
+
+    /// The actual picture/clock receipt must end opening observation even
+    /// without a subsequent native snapshot. Ordinary cache stalls and a
+    /// positive trailing rate keep their original read-beat policy.
+    func finishOpeningReadMeter(generation: UInt64) {
+        guard self.generation == generation, meterEnabled, meterOpening else { return }
+        meterOpening = false
+        recomputeReadRate(recordSample: false)
+    }
+
     /// Whether the item is a live stream, which never gets the offer (set from every engine snapshot).
     func setLiveStream(_ live: Bool) {
         if isLiveStream != live { isLiveStream = live }
     }
 
+    func updateRemoteCache(generation: UInt64, measurement: RemoteRangeFetcher.ReadMeasurement, leadBytes: Int64? = nil) {
+        guard self.generation == generation, usesRemoteCache else { return }
+        // A progress notification can be overtaken by the beat while an actor hop is suspended.
+        if let leadBytes { updateByteCacheAhead(generation: generation, leadBytes: leadBytes) }
+        if let previous = latestMeasurement, measurement.sequence <= previous.sequence { return }
+        if let resumeAt = cacheRateResumeAt, let sampledAt = measurement.sampledAt, sampledAt < resumeAt {
+            return // this actor result was measured before the user resumed
+        }
+        cacheRateResumeAt = nil
+        latestMeasurement = measurement
+        updateRemoteCache(generation: generation, upstreamBytesPerSecond: measurement.bytesPerSecond)
+    }
+
     func updateRemoteCache(generation: UInt64, upstreamBytesPerSecond: Double, leadBytes: Int64? = nil) {
         guard self.generation == generation else { return }
+        cacheRateResumeAt = nil // scalar-only test/render publisher has no earlier actor hop
         let cleanSpeed = upstreamBytesPerSecond.isFinite && upstreamBytesPerSecond >= 0 ? upstreamBytesPerSecond : 0
         if self.upstreamReadBytesPerSecond != cleanSpeed { self.upstreamReadBytesPerSecond = cleanSpeed }
         upstreamUpdatedAt = clock()
@@ -352,7 +444,7 @@ public final class PlaybackBufferState {
             let clamped = max(0, leadBytes)
             if self.byteCacheAheadBytes != clamped { self.byteCacheAheadBytes = clamped }
         }
-        recomputeReadRate(recordSample: cleanSpeed > 0 && isBuffering)
+        recomputeReadRate(recordSample: isBuffering)
     }
 
     func updateByteCacheAhead(generation: UInt64, leadBytes: Int64?) {
@@ -375,11 +467,15 @@ public final class PlaybackBufferState {
     /// The user moved the playback position: the slow-read card may be offered again, and what was read before the move
     /// says nothing about the stall that may follow it.
     func noteSeek() {
+        seekClockFloor = clock()
         if isSlowOfferDismissed { isSlowOfferDismissed = false }
-        restartStallObservation()
+        restartStallObservation(keepDirectWitness: true)
     }
 
-    private func restartStallObservation() {
+    private func restartStallObservation(keepDirectWitness: Bool = false) {
+        waitingForDataSince = nil
+        if !keepDirectWitness { directMovedAt = nil }
+        quietAccountedFrom = nil
         rateSamples.removeAll()
         completedStalls.removeAll()
         if recentAverageReadBytesPerSecond != nil { recentAverageReadBytesPerSecond = nil }
@@ -425,27 +521,107 @@ public final class PlaybackBufferState {
 
     private func recomputeReadRate(recordSample: Bool) {
         let now = clock()
-        // The upstream speed is published only when something changes: when the link stops delivering nothing arrives, and the last speed
-        // would stay for ever. One that is not fresh is not a reading.
-        let freshUpstream: Double? = upstreamUpdatedAt.flatMap { now - $0 <= Self.upstreamFreshSeconds ? upstreamReadBytesPerSecond : nil }
+        let age = directMovedAt.map { max(0, now - $0) }
+        let directStale = age.map { $0 >= Self.upstreamFreshSeconds } ?? true
         let chosen: Double?
-        if usesRemoteCache, let upstream = freshUpstream, upstream > 0 {
-            chosen = upstream
-        } else if let raw = rawInputBytesPerSecond {
-            chosen = raw
-        } else if let cacheSpeed = lastCacheSpeed {
-            chosen = cacheSpeed
+        let since: TimeInterval?
+        if meterPaused {
+            chosen = nil
+            since = nil
+        } else if usesRemoteCache {
+            // Never substitute mpv's frozen cache-speed for actual origin bytes. A scalar-only progress
+            // publisher has no clock of its own; live routes instead sample the fetcher's full four-second window.
+            let fresh = latestMeasurement != nil || upstreamUpdatedAt.map { now - $0 <= Self.upstreamFreshSeconds } == true
+            if cacheRateResumeAt != nil {
+                chosen = nil // no reading taken after this intentional resume yet
+            } else if meterEnabled && meterFetcher == nil && latestMeasurement == nil && upstreamUpdatedAt == nil {
+                chosen = nil // a missing fetcher is not evidence of zero throughput
+            } else {
+                chosen = fresh ? upstreamReadBytesPerSecond ?? 0 : 0
+            }
+            since = (isBuffering || meterOpening)
+                ? latestMeasurement?.waitingSince.map { start in max(start, seekClockFloor ?? start) } : nil
         } else {
-            chosen = freshUpstream
+            chosen = directStale ? nil : rawInputBytesPerSecond ?? lastCacheSpeed
+            // A seek or resume starts a new wait, not a new positive reading: only actual counter movement
+            // makes the rate fresh. An unchanged old snapshot stays unknown across either boundary.
+            since = meterEnabled && (isBuffering || meterOpening) && !lastCacheEOF
+                ? directMovedAt.map { max($0, seekClockFloor ?? $0) } : nil
         }
+        let stableSince = since.flatMap { now - $0 >= 1 ? $0 : nil }
+        if waitingForDataSince != stableSince { waitingForDataSince = stableSince }
         if readBytesPerSecond != chosen { readBytesPerSecond = chosen }
-        if recordSample, let rate = chosen, rate.isFinite, rate >= 0 {
-            rateSamples.append(RateSample(time: now, bytesPerSecond: rate))
+        if recordSample, isBuffering {
+            // Keep the last burst from earning credit throughout a known quiet interval. Cached routes have
+            // an actual request/last-byte timestamp; direct routes only have absence of telemetry movement.
+            // The latter lowers the offer average, but must never be presented as a measured 0 B/s.
+            let quietStart = usesRemoteCache
+                ? stableSince
+                : (directStale ? directMovedAt : nil)
+            if let quietStart, let stallStart {
+                let from = max(stallStart, quietStart)
+                if quietAccountedFrom != from {
+                    quietAccountedFrom = from
+                    rateSamples.removeAll { $0.time >= from && $0.bytesPerSecond != nil }
+                    rateSamples.append(RateSample(time: from, bytesPerSecond: 0))
+                }
+            }
+            rateSamples.append(RateSample(time: now, bytesPerSecond: quietStart == nil ? (chosen ?? 0) : 0))
         }
         let average = timeWeightedAverage(now: now)
         if recentAverageReadBytesPerSecond != average { recentAverageReadBytesPerSecond = average }
         let observed = isBuffering && stalledSeconds(now: now) >= Self.offerObservationSeconds
         if hasObservedStall != observed { hasObservedStall = observed }
+        reconcileReadBeat()
+    }
+
+    /// A single item-owned observer. It only samples existing counters; it never polls a URL or the player.
+    func configureReadMeter(enabled: Bool, fetcher: RemoteRangeFetcher?, byteCacheRoute: Bool? = nil, localURL: URL? = nil) {
+        let cached = byteCacheRoute ?? usesRemoteCache
+        let newSource = meterFetcher !== fetcher || cached != usesRemoteCache || meterURL != localURL
+        guard meterEnabled != enabled || newSource else { return }
+        stopReadBeat()
+        if newSource {
+            // A rendition can change routes inside one playback generation. Its old read samples must not follow it.
+            usesRemoteCache = cached
+            latestMeasurement = nil
+            cacheRateResumeAt = nil
+            seekClockFloor = nil
+            upstreamUpdatedAt = nil
+            upstreamReadBytesPerSecond = nil
+            restartStallObservation()
+        }
+        meterEnabled = enabled
+        meterFetcher = fetcher
+        meterURL = localURL
+        recomputeReadRate(recordSample: false)
+    }
+
+    private func stopReadBeat() {
+        beatVersion &+= 1
+        beat?.cancel()
+        beat = nil
+    }
+
+    private func reconcileReadBeat() {
+        guard meterEnabled, !meterPaused, let item = generation,
+              ((isBuffering || meterOpening) && (!lastCacheEOF || (usesRemoteCache && latestMeasurement?.waitingSince != nil)))
+                || (usesRemoteCache && cacheRateResumeAt != nil && meterFetcher != nil) || (readBytesPerSecond ?? 0) > 0 else {
+            if beat != nil { stopReadBeat() }
+            return
+        }
+        guard beat == nil else { return }
+        let version = beatVersion, sleep = readBeatSleep, fetcher = meterFetcher, url = meterURL
+        beat = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await sleep() } catch { return }
+                guard !Task.isCancelled, self?.generation == item, self?.beatVersion == version else { return }
+                let measurement = await fetcher?.readMeasurement(for: url)
+                guard !Task.isCancelled, let self, self.generation == item, self.beatVersion == version else { return }
+                if let measurement { self.updateRemoteCache(generation: item, measurement: measurement) }
+                else { self.recomputeReadRate(recordSample: self.isBuffering) }
+            }
+        }
     }
 
     /// Each sample counts for the time until the next one (the newest, which has not lasted yet, only when it stands alone), over the last

@@ -240,14 +240,13 @@ marks the manifest as a development build (it refuses a Developer ID signature a
   release build additionally runs an internal forbidden-name check on the finished public bundle; it is not part of the
   public source, and the build record then says `nameCheck: not available in the public source`.
 
-`--embed-release-metadata-key` (release builds of the project only) adds the TMDB key to the bundle: the script reads it from the
-build machine's login Keychain (service `app.flayer.release.tmdb`, account `flayer`) at the start of the run, checks that it is
-32 hexadecimal digits and writes `Contents/Resources/MetadataKeys.json` (`{"format": 1, "tmdb": "<key>"}`) before signing. The key
-is not printed, logged, passed as an argument or through the environment, or recorded in the manifest (which only says
-`embeddedMetadataKey: true`); a missing or malformed item stops the run with a message that names the service and the account.
-Without the option nothing is read and the bundle has no key. The finished bundle is checked: the resource exists exactly when
-the option was given, and the key is in no other file. The source tree and the public export never contain a key or this file;
-the export refuses a 32-hexadecimal-digit value assigned to a key-like name.
+`--embed-release-metadata-key` embeds both project release keys. Before building, the script reads the build machine's login
+Keychain services `app.flayer.release.tmdb` and `app.flayer.release.opensubtitles` (account `flayer` for both). It trims surrounding
+whitespace, accepts exactly 32 hexadecimal digits for TMDB (stored lowercase) and 20–64 ASCII letters or digits for OpenSubtitles
+(case preserved). It stops if either item is missing or invalid. Before signing, it writes both fields, `tmdb` and `opensubtitles`,
+to the format-1 resource `Contents/Resources/MetadataKeys.json`. The manifest records only `embeddedMetadataKey: true`; neither
+value enters logs, arguments or the environment, and neither may occur elsewhere in the bundle. Without the option nothing is read
+or embedded. The source tree and public export contain neither this file nor either key.
 
 The application gets `LICENSE`, `THIRD_PARTY_NOTICES.md`, `ACKNOWLEDGEMENTS.md`, `SOURCES.md` and
 `01 Dependency manifest.json` in `Contents/Resources`, the surround data file in `Contents/Resources/AudioData`, and one licence folder

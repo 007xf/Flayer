@@ -18,22 +18,26 @@ enum TitleDetailLayout {
     static func posterWidth(compact: Bool) -> CGFloat { compact ? FlayerMetrics.detailPosterCompact : FlayerMetrics.detailPoster }
     static func cardGap(compact: Bool) -> CGFloat { compact ? FlayerMetrics.detailCardPaddingCompact : FlayerMetrics.detailCardGap }
 
-    /// Where the text column ends, measured from the card's leading edge: padding, poster, gap and the text (at most 640 wide).
+    /// Where the text column ends, measured from the card's leading edge: padding, poster, gap and the text (at most 520 wide).
     static func textColumnEnd(compact: Bool, cardWidth: CGFloat) -> CGFloat {
         let padding = cardPadding(compact: compact)
         let lead = padding + posterWidth(compact: compact) + cardGap(compact: compact)
         let room = max(cardWidth - lead - padding, 0)
-        return min(lead + min(FlayerMetrics.detailTextMaxWidth, room), cardWidth)
+        return min(lead + min(FlayerMetrics.detailHeroTextMaxWidth, room), cardWidth)
     }
 
-    /// The detail scrim, left to right, as (location 0...1, black opacity): 78 % at the left edge, 66 % up to the end of the text column,
-    /// 30 % 120 pt further right, 45 % at the right edge.
+    /// Protect the last text pixel even on narrow cards. Beyond it, both fade phases
+    /// grow with the actual room so the coincident stops never jump.
     static func scrimStops(compact: Bool, cardWidth: CGFloat) -> [(location: Double, opacity: Double)] {
-        guard cardWidth > 0 else { return [(0, FlayerMetrics.detailScrimEdgeOpacity), (1, FlayerMetrics.detailScrimTrailingOpacity)] }
-        let textEnd = Double(textColumnEnd(compact: compact, cardWidth: cardWidth) / cardWidth)
-        let far = min(Double((textColumnEnd(compact: compact, cardWidth: cardWidth) + FlayerMetrics.detailArtFadeLength) / cardWidth), 1)
-        return [(0, FlayerMetrics.detailScrimEdgeOpacity), (textEnd, FlayerMetrics.detailScrimTextOpacity),
-                (far, FlayerMetrics.detailScrimFarOpacity), (1, FlayerMetrics.detailScrimTrailingOpacity)]
+        let edge = FlayerMetrics.detailScrimEdgeOpacity, text = FlayerMetrics.detailScrimTextOpacity
+        guard cardWidth > 0 else { return [(0, edge), (1, text), (1, text), (1, text)] }
+        let end = textColumnEnd(compact: compact, cardWidth: cardWidth)
+        let span = FlayerMetrics.detailArtFadeLength
+        let phases = Double(max(cardWidth - end, 0) / span)
+        let far = text - (text - FlayerMetrics.detailScrimFarOpacity) * min(phases, 1)
+        let right = far + max(FlayerMetrics.detailScrimTrailingOpacity - far, 0) * min(max(phases - 1, 0), 1)
+        return [(0, edge), (Double(end / cardWidth), text),
+                (Double(min(end + span, cardWidth) / cardWidth), far), (1, right)]
     }
 
     /// The scrim's black at `x` (0...1 across the card), linear between the stops.
@@ -69,6 +73,24 @@ enum TitleDetailLayout {
     /// the bottom edge of the card's button row measured from the top of the home column (the scroll view starts under the top row, so a
     /// caller measuring from the scroll view's own top adds `homeTopRowHeight`).
     static func showsStickyPlay(buttonsBottom: CGFloat) -> Bool { buttonsBottom < FlayerMetrics.homeTopRowHeight }
+
+    /// Ground the bar on the first scroll; sticky content has its own, later threshold.
+    static func groundsTopBar(scrolled: Bool, sticky: Bool, fixtureScrolled: Bool) -> Bool {
+        scrolled || sticky || fixtureScrolled
+    }
+
+    /// Pinning identifies the playback target even when a lone file needs no visual marker.
+    static func marksOpenedFile(isPinned: Bool, fileCount: Int) -> Bool { isPinned && fileCount > 1 }
+
+    static func castLeadingInset(itemWidth: CGFloat) -> CGFloat {
+        max(0, (itemWidth - FlayerMetrics.detailCastAvatar) / 2)
+    }
+
+    /// Outset applied to both the cast row and its loading placeholder: at most `horizontalMargin - FlayerSpace.sm`
+    /// so the first name keeps at least `FlayerSpace.sm` from the panel edge in overlays without moving the page layout.
+    static func castLeadingOutset(itemWidth: CGFloat, horizontalMargin: CGFloat) -> CGFloat {
+        min(max(0, horizontalMargin - FlayerSpace.sm), castLeadingInset(itemWidth: itemWidth))
+    }
 
     /// Whether the cast row needs its chevron and trailing fade: its items are wider than the room.
     static func castOverflows(count: Int, itemWidth: CGFloat, available: CGFloat) -> Bool {
@@ -518,7 +540,7 @@ enum TitleDetailCard {
                 ?? nonEmpty(filmMatch?.candidate?.title)
                 ?? nonEmpty(film.matchedTitle)
                 ?? nonEmpty(film.unitFolderName)
-                ?? film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+                ?? film.descriptor.fallbackTitle(prefix: TitleDetailText.film)
             let metrics = TitleDetailFilms.multiPartMetrics(for: film, missing: missing)
             let year = TitleDetailFormat.year(of: filmDetails?.releaseDate ?? filmMatch?.candidate?.releaseDate) ?? film.matchedYear
             let runtimeText = filmDetails?.runtimeMinutes.flatMap(TitleDetailFormat.duration(minutes:))
@@ -527,7 +549,7 @@ enum TitleDetailCard {
                 if let year, let runtimeText {
                     return FL("剧场版 · \(verbatim: String(year)) · \(verbatim: runtimeText)")
                 }
-                return [TitleDetailText.films, year.map(String.init), runtimeText].compactMap { $0 }.joined(separator: " · ")
+                return [TitleDetailText.film, year.map(String.init), runtimeText].compactMap { $0 }.joined(separator: " · ")
             }()
             let filmMeta: String = {
                 if let details = filmDetails {
@@ -929,6 +951,12 @@ enum TitleDetailCast {
         var role: String?
         var profile: TMDBDetailImage?
         var initial: String
+        var character: String?
+
+        /// Visual captions can omit the role prefix in a compact card. Speech keeps the relationship explicit.
+        var accessibilityRoleText: String {
+            character.map { FL("饰 \(verbatim: $0)", context: "accessibility") } ?? ""
+        }
     }
 
     static let maximum = 12
@@ -939,7 +967,7 @@ enum TitleDetailCast {
         return tmdb.cast.filter { !$0.name.isEmpty }.prefix(maximum).enumerated().map { index, member in
             let role = member.character?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return Item(id: index, name: member.name, role: role.isEmpty ? nil : FL("饰 \(verbatim: role)"), profile: member.profile,
-                        initial: member.name.first.map { String($0) } ?? "")
+                        initial: member.name.first.map { String($0) } ?? "", character: role.isEmpty ? nil : role)
         }
     }
 
@@ -1229,6 +1257,15 @@ enum TitleDetailEpisodes {
         case watched
         case remaining(String)
         case none
+
+        /// Visual label only. The row's spoken status remains present when the still shows a check.
+        func visualLabel(checkOnStill: Bool) -> String? {
+            switch self {
+            case .watched: return checkOnStill ? nil : FL("已看完")
+            case .remaining(let text): return text
+            case .none: return nil
+            }
+        }
     }
 
     struct Row: Identifiable, Equatable {
@@ -1249,7 +1286,7 @@ enum TitleDetailEpisodes {
         var folder: String?
         var accessibilityLabel: String
         var accessibilityValue: String
-        /// A drive page: the file the page was opened on has the selection outline; the menu has the drive's entries.
+        /// A drive page: the file the page was opened on is identified by its fill and dot when other files are present; the menu has the drive's entries.
         var isPinned = false
         var isDrive = false
         var isWatched = false
@@ -1604,7 +1641,7 @@ enum TitleDetailEpisodes {
             }
             let remaining = TitleDetailFormat.remaining(of: file)
             let status: Status = file.isWatched ? .watched : (remaining.map(Status.remaining) ?? .none)
-            // A drive page marks the clicked file with an outline instead of 接着看.
+            // On multi-file drive pages the clicked file has a fill and dot instead of 接着看.
             let nextUp = !local.isDrive && local.nextUp?.id == file.id
             var value: [String] = []
             if isMissing {
@@ -1913,6 +1950,10 @@ enum TitleDetailFilms {
         var hasManualPlacement: Bool
         var folder: String?
         var parts: [PartItem] = []
+        /// Under a poster of the shelf: what matters most (a file that is gone, what is left, else the year and the length), and on a line
+        /// of its own what must not be lost behind it (missing parts, the drive).
+        var tileCaption = ""
+        var tileNote = ""
         var accessibilityLabel: String
         var accessibilityValue: String
     }
@@ -1954,7 +1995,7 @@ enum TitleDetailFilms {
                 if let t = match?.candidate?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
                 if let t = film.matchedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
                 if let folder = film.unitFolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !folder.isEmpty { return folder }
-                return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+                return film.descriptor.fallbackTitle(prefix: TitleDetailText.film)
             }()
 
             let year = TitleDetailFormat.year(of: details?.releaseDate ?? match?.candidate?.releaseDate) ?? film.matchedYear
@@ -1970,6 +2011,7 @@ enum TitleDetailFilms {
             let driveName = (!file.url.isFileURL) ? drives.displayName(of: file.url).flatMap { $0.isEmpty ? nil : $0 } : nil
             let caption = [year.map(String.init), minutesText, partsText, partialMissingText, driveName]
                 .compactMap { $0 }.joined(separator: " · ")
+            let facts = [year.map(String.init), minutesText, partsText].compactMap { $0 }.joined(separator: " · ")
 
             let overview: String? = {
                 if let text = details?.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
@@ -2050,6 +2092,8 @@ enum TitleDetailFilms {
                 hasManualPlacement: hasManualPlacement,
                 folder: TitleDetailFormat.secondaryLocation(of: file.url, drives: drives),
                 parts: partItems,
+                tileCaption: isMissing ? FL("找不到文件") : status == .watched ? facts : remaining ?? facts,
+                tileNote: [partialMissingText, driveName].compactMap { $0 }.joined(separator: " · "),
                 accessibilityLabel: a11yLabel,
                 accessibilityValue: valueParts.joined(separator: ", ")
             )
@@ -3090,11 +3134,13 @@ enum TitleDetailToolsMenu {
 enum TitleDetailBackLabel {
     static func labels(from page: HomePage) -> (title: String, label: String) {
         switch page {
-        case .home: return (FL("首页"), FL("返回首页"))
+        // A title is never opened from the settings (`HomeNavigation.pageBehindSettings`).
+        case .home, .settings: return (FL("首页"), FL("返回首页"))
         case .recents: return (FL("最近播放"), FL("返回最近播放"))
         case .cinema: return (FL("影院"), FL("返回影院"))
         case .vod: return (FL("影视"), FL("返回影视"))
         case .drives: return (FL("NAS 与媒体库"), FL("返回 NAS 与媒体库"))
+        case .live: return (FL("直播"), FL("返回 \(verbatim: FL("直播"))"))
         }
     }
 }

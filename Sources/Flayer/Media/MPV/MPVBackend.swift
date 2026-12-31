@@ -7,6 +7,30 @@ import UniformTypeIdentifiers
 
 public enum MPVRenderMode: String, Sendable { case software, openGL }
 
+enum MPVPictureResult: Equatable, Sendable { case picture, noVideo, terminated }
+
+/// Only emitted to an installed test observer. No fabricated native event or command result.
+enum MPVPictureNativeTrace: Sendable, Equatable {
+    case seekSubmitted(UInt64)
+    case seekNotSubmitted(UInt64, Int32)
+    case nativeEvent(Int32, UInt64, Int32)
+    case seekCancelled(UInt64)
+}
+
+/// Read-only stages from the real event pump and picture wait; tests observe rather than supply them.
+struct MPVPictureInspection: Sendable {
+    let generation: UInt64
+    let state: MPVPlaybackSnapshot.State
+    let acceptedFileLoaded: Bool
+    let hasSelectedVideo: Bool
+    let restartSeen: Bool
+    let waiterID: UUID?
+    let completedID: UUID?
+    let result: MPVPictureResult?
+    let restartEvent: Bool
+    let nativeTrace: MPVPictureNativeTrace?
+}
+
 public enum PlaybackSeekPrecision: Equatable, Sendable {
     case exact
     case keyframe
@@ -172,6 +196,7 @@ public struct MPVPlaybackSnapshot: Sendable, Equatable {
     public let chapterIndex: Int?
     public let secondarySubtitleID: Int?
     public let displayFPS: Double?
+    public let containerFPS: Double?
     public let droppedFrames: Int
     public let decoderDroppedFrames: Int
     public let avSyncSeconds: Double?
@@ -183,6 +208,14 @@ public struct MPVPlaybackSnapshot: Sendable, Equatable {
     public let cacheEOF: Bool
     /// An absent chapter-list property is not evidence that a file contains zero chapters.
     var didReadChapters = false
+    /// The size the picture is shown at: pixel aspect, aspect override, crop and rotation applied. Nil without a picture.
+    public var displaySize: CGSize? = nil
+    /// Display orientation of the file before Flayer's crop, aspect override and rotation.
+    var sourceIsPortrait: Bool? = nil
+    // Internal discontinuity identity for the coordinator's media-clock measurement,
+    // independent of the picture receipt. It does not decide native picture readiness.
+    var pictureClockRevision: UInt64 = 0
+    var pictureClockCanMeasure = true
 }
 
 public struct MPVSoftwareFrame: Sendable {
@@ -193,13 +226,18 @@ public struct MPVSoftwareFrame: Sendable {
     /// What the pixels encode: PQ/HLG while mpv writes BT.2100 targets (the PNG is tagged so).
     public var encoding: MPVLayerOutput = .sdr
 
+    /// The pixels as a picture in the colour space they were written for.
+    var image: CGImage? {
+        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8,
+                       bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: encoding.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
     public func writePNG(to url: URL) throws {
-        guard url.isFileURL, let provider = CGDataProvider(data: rgba as CFData),
-              let image = CGImage(width: width, height: height, bitsPerComponent: 8,
-                                  bitsPerPixel: 32, bytesPerRow: width * 4,
-                                  space: encoding.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+        guard url.isFileURL, let image,
               let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
         else { throw MPVBackendError.operation(FL("无法创建 PNG 截图")) }
         CGImageDestinationAddImage(destination, image, nil)
@@ -246,10 +284,30 @@ public actor MPVBackend {
     private var lastPublishedSnapshot: MPVPlaybackSnapshot?
     private var lastPositionPublication: TimeInterval?
     private var deferredPublication: Task<Void, Never>?
-    private var pumpStarted = false
+    private(set) var pumpStarted = false
     private var generation: UInt64 = 0
     private var propertyTransactionRevisions: [String: UInt64] = [:]
     private var readyGeneration: UInt64?
+    // The actor/event pump has the only authority over current-load evidence. A returned
+    // registration ID is a receipt, not a frame counter; any later seek retires it.
+    private var pictureLoadedEntry: Int64?
+    private var pictureRestarted = false
+    private var pictureRestartVideoID: Int?
+    private var pictureRestartWithoutVideo = false
+    // Rare actual END_FILE EOF, as distinct from keep-open's eof-reached.
+    // Preserve only affirmative evidence already belonging to this loaded video.
+    private var pictureEndedWithVideo = false
+    // mpv 0.41 queues a seek's reply before executing the queued seek. Multiple
+    // commands can merge into one discontinuity, so never count commands against
+    // SEEK events. Reject a prior restart until the newest reply and its SEEK.
+    private enum PictureSeekFence: Equatable { case open, reply(UInt64), seekEvent }
+    private var pictureSeekFence = PictureSeekFence.open
+    private var pictureClockRevision: UInt64 = 0
+    private var pictureTerminated = false
+    private var pictureEventsDrained = true
+    private var pictureWaiter: (id: UUID, continuation: CheckedContinuation<MPVPictureResult, Never>)?
+    private var pictureReceipt: (id: UUID, result: MPVPictureResult)?
+    private var pictureObserver: (@Sendable (MPVPictureInspection) -> Void)?
     private var commandID: UInt64 = 0
     private struct PendingCommand {
         let continuation: CheckedContinuation<Void, Error>
@@ -267,6 +325,16 @@ public actor MPVBackend {
     private var pendingArtworkFrame: (id: UInt64, continuation: CheckedContinuation<RGBFrame?, Never>)?
     private var state: MPVPlaybackSnapshot.State = .idle
     private var sourceURL: URL?
+    private var awaitingIdleVideo = false
+    private var sawStoppedVideoReconfig = false
+    private struct AudioPreloadRelease {
+        let generation: UInt64
+        var reconfigured = false
+    }
+    private var audioPreloadRelease: AudioPreloadRelease?
+    private var owedAudioReleaseGeneration: UInt64?
+    private var forwardedOpenCount = [UInt64: Int]()
+    private var waitsForClearedSelection = false
     private var networkCacheAtOpen: (policy: MPVNetworkCachePolicy, directory: URL)?
     private var bitrateCacheAtOpen: MPVCacheBudgetRefinement?
     private var usesRemoteFileOptions = false
@@ -331,7 +399,7 @@ public actor MPVBackend {
                 guard status >= 0 else { throw MPVBackendError.operation(FL("初始化选项 \(key): \(String(cString: flayer_mpv_error(opened, status)))")) }
             }
             // Opt-in diagnostics: FLAYER_MPV_LOG_FILE=/path/mpv.log writes mpv's own verbose log.
-            if let log = configuration.logFile ?? ProcessInfo.processInfo.environment["FLAYER_MPV_LOG_FILE"], log.hasPrefix("/"), !log.contains("\0") {
+            if let log = Self.logDestination(configuration) {
                 _ = flayer_mpv_option(opened, "log-file", log)
             }
             let glFlags = (configuration.floatFramebuffer ? FLAYER_MPV_GL_FLOAT : 0) | (configuration.refusesFloatContext ? FLAYER_MPV_GL_REFUSE_FLOAT_CONTEXT : 0)
@@ -342,7 +410,17 @@ public actor MPVBackend {
         self.renderer = MPVRenderer(pointer: opened, mode: configuration.renderMode)
     }
 
-    deinit { deferredPublication?.cancel(); if let handle { flayer_mpv_close(handle) } }
+    /// Where a core of this configuration writes mpv's own log; nil when it writes none.
+    static func logDestination(_ configuration: MPVBackendConfiguration) -> String? {
+        guard let log = configuration.logFile ?? ProcessInfo.processInfo.environment["FLAYER_MPV_LOG_FILE"],
+              log.hasPrefix("/"), !log.contains("\0") else { return nil }
+        return log
+    }
+
+    deinit {
+        deferredPublication?.cancel()
+        if let handle { renderer.stopDisplayUpdates(); flayer_mpv_close(handle) }
+    }
 
     /// `startPosition` opens the file at that time (a per-file option, so the next file starts
     /// from its own beginning): a stream is fetched from there instead of from its start.
@@ -373,6 +451,7 @@ public actor MPVBackend {
             throw MPVBackendError.invalidInput(FL("媒体地址或请求头包含无效字符"))
         }
         try requireOpen()
+        cancelIdleVideoReleaseForNewFile()
         let start = startPosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         if start == nil, url.isFileURL, headers.isEmpty, preloadedAddress == address,
            let token = try await adoptPreloaded(url, address: address, autoplay: autoplay, openingPlaybackIntent: intent) {
@@ -440,10 +519,10 @@ public actor MPVBackend {
         } catch {
             if generation == token {
                 if error is CancellationError {
-                    advanceGeneration(); sourceURL = nil; activeEntry = nil; state = .idle
-                    submitUntracked(["stop"])
+                    armIdleVideoRelease(); advanceGeneration(); sourceURL = nil; activeEntry = nil; state = .idle
+                    submitUntracked(["stop"]); checkIdleVideoRelease()
                 }
-                else { state = .failed; failure = error.localizedDescription }
+                else { state = .failed; failure = error.localizedDescription; terminatePicture() }
             }
             throw error
         }
@@ -484,7 +563,10 @@ public actor MPVBackend {
         preloadedAddress = nil
         guard sourceURL != nil, double("playlist-count") == 2, double("playlist-pos") == 0,
               string("playlist/1/filename") == address else { return nil }
+        let hadVideo = configuration.renderMode == .openGL && string("current-vo") != nil &&
+            nativeValue("track-list").items.contains { $0["type"].text == "video" && $0["selected"].bool == true }
         advanceGeneration(); let token = generation
+        if hadVideo { audioPreloadRelease = .init(generation: token) }
         openingPlaybackIntent = intent
         state = .loading; failure = nil; sourceURL = nil; activeEntry = nil
         startPump()
@@ -509,10 +591,10 @@ public actor MPVBackend {
         } catch {
             if generation == token {
                 if error is CancellationError {
-                    advanceGeneration(); sourceURL = nil; activeEntry = nil; state = .idle
-                    submitUntracked(["stop"])
+                    armIdleVideoRelease(); advanceGeneration(); sourceURL = nil; activeEntry = nil; state = .idle
+                    submitUntracked(["stop"]); checkIdleVideoRelease()
                 }
-                else { state = .failed; failure = error.localizedDescription }
+                else { state = .failed; failure = error.localizedDescription; terminatePicture() }
             }
             throw error
         }
@@ -644,12 +726,91 @@ public actor MPVBackend {
     func finishOpeningPlaybackIntent(_ intent: PlaybackOpenIntent) {
         if openingPlaybackIntent === intent { openingPlaybackIntent = nil }
     }
+    // Only a real stop arms this path; the stop inside replace/adopt never does.
+    private func armIdleVideoRelease() {
+        guard configuration.renderMode == .openGL, state != .idle, state != .closed,
+              sourceURL != nil || state == .loading else { return }
+        if owedAudioReleaseGeneration == generation, awaitingIdleVideo, sawStoppedVideoReconfig,
+           !renderer.idleVideoRelease.opening, string("current-vo") == nil {
+            // Stopping this already pictureless entry cannot owe a new VO
+            // teardown event. Keep its old queued/claimed maintenance turn.
+            return
+        }
+        if awaitingIdleVideo, state == .loading || state == .failed,
+           renderer.idleVideoRelease.opening, string("current-vo") == nil {
+            // The replacement never reached FILE_LOADED and has no VO. Stop any
+            // still-selected failed entry, but do not throw away the preceding
+            // stop's unspent debt or require a second VIDEO_RECONFIG.
+            renderer.idleVideoRelease.resumeOwedIdle()
+            waitsForClearedSelection = renderer.idleVideoRelease.needsEvidence
+            return
+        }
+        waitsForClearedSelection = false
+        renderer.idleVideoRelease.newStop()
+        awaitingIdleVideo = true; sawStoppedVideoReconfig = false
+    }
+    private func cancelIdleVideoReleaseForNewFile() {
+        guard configuration.renderMode == .openGL else { return }
+        // Invalidate queued work now. Keep any preceding stop evidence until a
+        // real replacement loads; cancellation before submission owes it back.
+        waitsForClearedSelection = false
+        renderer.idleVideoRelease.invalidate()
+    }
+    private var noNativeEntryPending: Bool {
+        string("path") == nil &&
+            (nativeValue("playlist-count").double == 0 || (nativeValue("playlist-pos").double.map { $0 < 0 } == true))
+    }
+    private func checkIdleVideoRelease() {
+        let gate = renderer.idleVideoRelease
+        guard awaitingIdleVideo, sawStoppedVideoReconfig, state == .idle, sourceURL == nil,
+              forwardedOpenCount[generation] == nil, gate.needsEvidence,
+              flag("idle-active"), string("current-vo") == nil else { return }
+        if gate.opening || waitsForClearedSelection {
+            // A rejected open or a failed file can still leave a queued entry.
+            // Only a proven empty/unselected native list can restore the old debt.
+            guard noNativeEntryPending else { return }
+            waitsForClearedSelection = false
+            gate.resumeOwedIdle()
+        }
+        // Keep the native stop evidence until a real replacement or next stop.
+        // The renderer deduplicates queued and already-spent turns per stop.
+        renderer.releaseIdleVideo()
+    }
+    /// Unlike a stop, adopting a preloaded soundtrack leaves a live audio
+    /// entry. The native VO must be gone and the replacement positively known
+    /// to contain no video track (including an attached/unselected cover).
+    /// Only then owe the existing renderer one serialized housekeeping turn.
+    private func checkAudioPreloadRelease() {
+        guard let candidate = audioPreloadRelease, generation == candidate.generation else { return }
+        if state == .failed || state == .idle || state == .closed || pictureTerminated {
+            audioPreloadRelease = nil; return
+        }
+        guard pictureEventsDrained, candidate.reconfigured, readyGeneration == generation,
+              let entry = activeEntry, pictureLoadedEntry == entry, matchesCurrentPath(),
+              state == .playing || state == .paused || state == .ended,
+              pictureRestarted, pictureSeekFence == .open else { return }
+        guard case .array(let tracks) = nativeValue("track-list"), !tracks.isEmpty else { return }
+        if tracks.contains(where: { $0["type"].text == "video" }) {
+            audioPreloadRelease = nil; return
+        }
+        guard tracks.allSatisfy({ ["audio", "sub"].contains($0["type"].text ?? "") && $0["id"].double != nil }),
+              tracks.contains(where: { $0["type"].text == "audio" && $0["selected"].bool == true }),
+              string("current-vo") == nil else { return }
+        audioPreloadRelease = nil
+        owedAudioReleaseGeneration = generation
+        // Same gate, queue, CGL claim and native skipped render as stop. A
+        // following accepted entry/open invalidates this queued epoch.
+        renderer.idleVideoRelease.newStop()
+        awaitingIdleVideo = true; sawStoppedVideoReconfig = true; waitsForClearedSelection = false
+        renderer.releaseIdleVideo()
+    }
+
     public func stop() async throws {
-        try requireOpen(); advanceGeneration(); let token = generation
+        try requireOpen(); armIdleVideoRelease(); advanceGeneration(); let token = generation
         sourceURL = nil; activeEntry = nil; preloadedAddress = nil; state = .idle; failure = nil
         // Always enqueue the native stop before any cancellation point. Cleanup
         // commonly runs inside an already-cancelled Swift task.
-        submitUntracked(["stop"])
+        submitUntracked(["stop"]); checkIdleVideoRelease()
         try await command(["stop"])
         guard token == generation else { throw MPVBackendError.superseded }
         try setString("ab-loop-a", "no"); try setString("ab-loop-b", "no")
@@ -659,8 +820,8 @@ public actor MPVBackend {
     @discardableResult
     public func stopIfGeneration(_ expected: UInt64) -> Bool {
         guard handle != nil, generation == expected else { return false }
-        advanceGeneration(); sourceURL = nil; activeEntry = nil; preloadedAddress = nil; state = .idle; failure = nil
-        submitUntracked(["stop"])
+        armIdleVideoRelease(); advanceGeneration(); sourceURL = nil; activeEntry = nil; preloadedAddress = nil; state = .idle; failure = nil
+        submitUntracked(["stop"]); checkIdleVideoRelease()
         return true
     }
     public func seek(to seconds: Double) async throws {
@@ -749,6 +910,12 @@ public actor MPVBackend {
         try setDouble("volume", min(200, max(0, value)))
     }
     public func setMuted(_ muted: Bool) throws { try setFlag("mute", muted) }
+    /// What may have changed between making this core and its first film, written without a suspension in between.
+    func applyFirstOpenSettings(_ settings: MPVEnginePreparation.LiveSettings) throws {
+        try MPVEnginePreparation.signposter.withIntervalSignpost("EngineSettings") {
+            try setVolume(settings.volume); try setMuted(settings.muted); try setString("hwdec", settings.hwdec)
+        }
+    }
     public func setRate(_ rate: Double) throws {
         guard rate.isFinite, (0.0625...16).contains(rate) else { throw MPVBackendError.invalidInput(FL("速度应在 0.0625 到 16 之间")) }
         try setDouble("speed", rate)
@@ -848,7 +1015,7 @@ public actor MPVBackend {
               !flag("seeking"), double("time-pos") >= minimumPosition, pendingArtworkFrame == nil else { return nil }
         startPump(); commandID &+= 1
         let id = commandID
-        return await withTaskCancellationHandler {
+        let picture = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<RGBFrame?, Never>) in
                 guard !Task.isCancelled else { continuation.resume(returning: nil); return }
                 pendingArtworkFrame = (id, continuation)
@@ -866,6 +1033,7 @@ public actor MPVBackend {
         } onCancel: {
             Task { await self.finishArtworkFrame(id: id) }
         }
+        return generation == expectedGeneration ? picture : nil
     }
 
     private func finishArtworkFrame(id: UInt64, reply: UnsafePointer<flayer_mpv_event>? = nil) {
@@ -929,7 +1097,11 @@ public actor MPVBackend {
         eventSignal = nil
         let continuations = pending.values; pending.removeAll()
         for command in continuations { command.finish(.failure(MPVBackendError.closed)) }
-        if let handle { self.handle = nil; flayer_mpv_close(handle) }
+        if let handle {
+            self.handle = nil
+            renderer.stopDisplayUpdates()
+            flayer_mpv_close(handle)
+        }
         stagedSubtitles.removeAll()
         for continuation in snapshotContinuations.values { continuation.yield(buildSnapshot()); continuation.finish() }
         for continuation in eventContinuations.values { continuation.yield(.snapshot(buildSnapshot())); continuation.finish() }
@@ -940,10 +1112,11 @@ public actor MPVBackend {
         "pause", "time-pos", "duration", "seekable", "paused-for-cache", "cache-buffering-state",
         "demuxer-cache-state", "demuxer-cache-duration", "cache-speed", "volume", "mute", "speed",
         "track-list", "chapter-list", "chapter", "video-params", "video-dec-params", "audio-params",
-        "hwdec-current", "ab-loop-a", "ab-loop-b", "sub-delay", "audio-delay", "estimated-vf-fps",
+        "hwdec-current", "ab-loop-a", "ab-loop-b", "sub-delay", "audio-delay", "estimated-vf-fps", "container-fps",
         "frame-drop-count", "decoder-frame-drop-count", "avsync", "video-bitrate", "audio-bitrate",
         "media-title", "width", "height", "vid", "aid", "sid", "secondary-sid", "idle-active", "eof-reached",
-        "video-codec", "audio-codec-name", "path", "current-tracks/video/decoder", "file-size"
+        "video-codec", "audio-codec-name", "path", "current-tracks/video/decoder", "file-size",
+        "video-out-params", "video-crop", "seeking"
     ]
     private func startPump() {
         guard !pumpStarted, let handle else { return }
@@ -965,14 +1138,32 @@ public actor MPVBackend {
         guard handle != nil else { return }; pollEvents()
     }
     private func pollEvents() {
+        pollEvents(next: flayer_mpv_poll, readObserved: nativeValue)
+    }
+    // Both calls normally read libmpv. A trace can instead deliver precise notification/read order
+    // without changing the reducer, its cache, or the point where snapshots are published.
+    func pollEvents(next: (OpaquePointer) -> flayer_mpv_event, readObserved: (String) -> MPVPropertyValue) {
         guard let handle else { return }
-        var changed = Set<String>()
+        var changed = Set<String>(), outputChanged = false, hadCommandReply = false
+        pictureEventsDrained = false
         for _ in 0..<1024 {
-            var event = flayer_mpv_poll(handle)
+            var event = next(handle)
             defer { flayer_mpv_event_release(&event) }
-            if event.event_id == 0 { break }
+            if event.event_id == 0 { pictureEventsDrained = true; break }
             switch event.event_id {
             case 5:
+                hadCommandReply = true
+                if pictureSeekFence == .reply(event.reply_id) {
+                    // This reply still matters when its command continuation was
+                    // cancelled or expired. An older reply is irrelevant.
+                    if event.error < 0 || nativeValue("seekable").bool == false {
+                        pictureSeekFence = .open
+                        recoverSettledPicture()
+                    } else { pictureSeekFence = .seekEvent }
+                }
+                if pictureObserver != nil {
+                    notePictureState(nativeTrace: .nativeEvent(5, event.reply_id, event.error))
+                }
                 if pendingArtworkFrame?.id == event.reply_id {
                     let id = event.reply_id
                     withUnsafePointer(to: &event) { finishArtworkFrame(id: id, reply: $0) }
@@ -988,16 +1179,24 @@ public actor MPVBackend {
                 _ = flayer_mpv_hook_continue(handle, event.hook_id)
             case 6:
                 guard sourceURL != nil else { continue }
-                if activeEntry == nil || activeEntry == event.playlist_entry_id || state == .loading { activeEntry = event.playlist_entry_id }
+                if activeEntry == nil || activeEntry == event.playlist_entry_id || state == .loading {
+                    if let loaded = pictureLoadedEntry, loaded != event.playlist_entry_id { terminatePicture() }
+                    activeEntry = event.playlist_entry_id
+                    pictureLoadedEntry = nil; discardPictureEvidence()
+                }
                 else {
                     // An entry nobody asked for: mpv advanced by itself (after an error, or while a
                     // playlist edit was still queued). Stop it rather than let it play untracked.
+                    audioPreloadRelease = nil
+                    terminatePicture()
                     preloadedAddress = nil; submitUntracked(["stop"])
                 }
             case 8:
                 if matchesCurrentPath() {
+                    awaitingIdleVideo = false; sawStoppedVideoReconfig = false; waitsForClearedSelection = false
                     if let openingPlaybackIntent { try? applyOpeningPlaybackIntent(openingPlaybackIntent) }
                     readyGeneration = generation
+                    pictureLoadedEntry = activeEntry
                     state = desiredAutoplay ? .playing : .paused
                     failure = nil
                     Self.observedProperties.forEach(refreshProperty)
@@ -1020,22 +1219,86 @@ public actor MPVBackend {
                     readyGeneration = generation
                     state = .ended
                 }
+                if event.end_reason == 5 {
+                    // Redirected entries are still subject to the existing requested-entry/path
+                    // check. The ended entry can no longer supply restart evidence.
+                    pictureLoadedEntry = nil; discardPictureEvidence()
+                } else if event.end_reason == 0 {
+                    // The ordinary keep-open end does not issue END_FILE. If mpv
+                    // actually unloaded at EOF, its properties may already be
+                    // unavailable: preserve only the accepted video's prior proof.
+                    if !pictureTerminated, pictureLoadedEntry == activeEntry, pictureRestarted,
+                       pictureSeekFence == .open, !pictureRestartWithoutVideo,
+                       pictureRestartVideoID != nil || observedTracks.contains(where: { $0.kind == "video" && $0.selected }) {
+                        pictureEndedWithVideo = true
+                    } else { terminatePicture() }
+                } else { terminatePicture() }
             case 22:
                 if let name = event.property_name {
                     let key = String(cString: name)
-                    refreshProperty(key); changed.insert(key)
+                    refreshProperty(key, value: readObserved(key)); changed.insert(key)
+                    // The crop belongs to the output: changing it does not announce new parameters.
+                    if key == "video-crop" { outputChanged = true }
                     if key == "eof-reached", properties[key]?.bool == false, state == .ended, sourceURL != nil {
                         state = properties["pause"]?.bool == true ? .paused : .playing
                     }
                     if key == "pause", sourceURL != nil, state != .loading, state != .failed, state != .ended {
+                        // A short file can reach EOF while still paused without an EOF notification.
+                        refreshProperty("eof-reached", value: readObserved("eof-reached"))
                         state = properties[key]?.bool == true ? .paused : .playing
                     }
                 }
-            case 1: state = .closed; stagedSubtitles.removeAll()
+            case 20:
+                pictureClockRevision &+= 1
+                refreshProperty("seeking"); refreshProperty("time-pos")
+                discardPictureEvidence()
+                if pictureSeekFence == .seekEvent { pictureSeekFence = .open }
+                if pictureObserver != nil {
+                    notePictureState(nativeTrace: .nativeEvent(20, event.reply_id, event.error))
+                }
+            case 21:
+                let acceptedRestart = pictureSeekFence == .open && !pictureTerminated &&
+                    activeEntry != nil && pictureLoadedEntry == activeEntry
+                if acceptedRestart { rememberPictureRestart() }
+                if pictureObserver != nil {
+                    notePictureState(restartEvent: acceptedRestart, nativeTrace: .nativeEvent(21, event.reply_id, event.error))
+                }
+            case 17:
+                if awaitingIdleVideo { sawStoppedVideoReconfig = true }
+                if audioPreloadRelease?.generation == generation { audioPreloadRelease?.reconfigured = true }
+                outputChanged = true
+                if pictureWaiter != nil || pictureReceipt != nil {
+                    refreshProperty("vid"); refreshProperty("track-list")
+                }
+            case 1:
+                state = .closed; terminatePicture(); stagedSubtitles.removeAll()
+            case 24:
+                // Overflow loses notifications permanently, among them perhaps the
+                // SEEK the fence waits for (a reply has a reserved place and still
+                // comes). With the accepted identity still verifiable, mpv's current
+                // restart_complete (seeking explicitly false) is the evidence.
+                pictureClockRevision &+= 1
+                if pictureSeekFence == .seekEvent { pictureSeekFence = .open }
+                discardPictureEvidence()
+                Self.observedProperties.forEach(refreshProperty)
+                if let entry = pictureLoadedEntry {
+                    let index = Int(double("playlist-pos"))
+                    if !matchesCurrentPath() || nativeValue("playlist/" + String(index) + "/id").double != Double(entry) {
+                        terminatePicture(); pictureLoadedEntry = nil
+                    } else { recoverSettledPicture() }
+                }
             default: break
             }
         }
-        if sourceURL != nil, (state == .playing || state == .paused), properties["eof-reached"]?.bool == true { state = .ended }
+        // Event 17 can be delivered in the same batch as idle-active. Confirm both
+        // from the client side; do not call the client API under the GL context lock.
+        if awaitingIdleVideo && (outputChanged || changed.contains("idle-active") ||
+            (waitsForClearedSelection && (hadCommandReply || changed.contains("path")))) { checkIdleVideoRelease() }
+        if outputChanged { refreshProperty("video-out-params") }
+        if sourceURL != nil, (state == .playing || state == .paused), properties["eof-reached"]?.bool == true {
+            // keep-open=always leaves the accepted last frame held at natural EOF.
+            state = .ended
+        }
         // Property notifications are coalesced by mpv. Read the cached values once per batch, not once
         // per property or snapshot, and never reuse metadata from the generation we just stopped.
         if readyGeneration == generation, state == .paused || state == .playing,
@@ -1043,6 +1306,9 @@ public actor MPVBackend {
            !changed.isDisjoint(with: Self.bitrateMetadataProperties) {
             refineNetworkCachePolicyIfUseful()
         }
+        if pictureEventsDrained { checkAudioPreloadRelease(); resolvePictureWaiter() }
+        else { eventSignal?.fire() } // several native events may share a single wakeup
+        notePictureState()
         publishSnapshot(changed: changed)
     }
     private static let bitrateMetadataProperties: Set<String> = ["file-size", "duration", "audio-bitrate", "video-bitrate"]
@@ -1082,7 +1348,10 @@ public actor MPVBackend {
         commandObserver = observer
     }
     private func command(_ arguments: [String]) async throws {
-        try requireOpen(); startPump(); commandID &+= 1
+        try requireOpen(); startPump()
+        let seeks = arguments.first == "seek"
+        if seeks { try Task.checkCancellation(); consumeEvents() }
+        commandID &+= 1
         let id = commandID
         commandObserver?(arguments)
         try await withTaskCancellationHandler(operation: {
@@ -1093,6 +1362,13 @@ public actor MPVBackend {
             let list = pointers.map { UnsafePointer<CChar>($0) } + [nil]
             let result = list.withUnsafeBufferPointer { flayer_mpv_command(handle, id, $0.baseAddress) }
             if result < 0 {
+                // No native command was submitted; leave the previous fence,
+                // evidence and receipt alone (including an older outstanding seek).
+                if seeks {
+                    recoverSettledPicture()
+                    if pictureEventsDrained { resolvePictureWaiter() }
+                    if pictureObserver != nil { notePictureState(nativeTrace: .seekNotSubmitted(id, result)) }
+                }
                 continuation.resume(throwing: MPVBackendError.operation(String(cString: flayer_mpv_error(handle, result))))
             } else {
                 let sleep = commandDeadlineSleep
@@ -1102,17 +1378,34 @@ public actor MPVBackend {
                     await self?.expireCommand(id)
                 }
                 pending[id] = PendingCommand(continuation: continuation, timeout: timeout)
+                if seeks {
+                    // The native call and this fence update are on the same actor
+                    // turn. The receipt is invalid before any event or caller can
+                    // observe submission, but a refusal can reuse the old restart.
+                    pictureSeekFence = .reply(id)
+                    pictureReceipt = nil
+                    pictureClockRevision &+= 1
+                    if pictureObserver != nil { notePictureState(nativeTrace: .seekSubmitted(id)) }
+                    // Cancellation can arrive during submission itself. Retire
+                    // that command continuation now rather than racing its reply.
+                    if Task.isCancelled { cancelCommand(id) }
+                }
             }
           }
         }, onCancel: { [weak self] in Task { await self?.cancelCommand(id) } })
     }
     private func expireCommand(_ id: UInt64) {
         guard let continuation = pending.removeValue(forKey: id) else { return }
+        // Losing the command continuation is not the end of the film; the
+        // native reply still releases or advances its picture fence.
         if let handle { flayer_mpv_abort_command(handle, id) }
         continuation.finish(.failure(MPVBackendError.timedOut))
     }
     private func cancelCommand(_ id: UInt64) {
         guard let continuation = pending.removeValue(forKey: id) else { return }
+        if pictureSeekFence == .reply(id), pictureObserver != nil {
+            notePictureState(nativeTrace: .seekCancelled(id))
+        }
         if let handle { flayer_mpv_abort_command(handle, id) }
         continuation.finish(.failure(CancellationError()))
     }
@@ -1123,6 +1416,11 @@ public actor MPVBackend {
             refreshProperty("speed")
         }
         playbackHold = nil
+        audioPreloadRelease = nil; owedAudioReleaseGeneration = nil
+        terminatePicture()
+        pictureLoadedEntry = nil
+        pictureClockRevision &+= 1
+        pictureTerminated = false
         deferredPublication?.cancel(); deferredPublication = nil; lastPositionPublication = nil
         generation &+= 1; readyGeneration = nil; openingPlaybackIntent = nil; networkCacheAtOpen = nil; bitrateCacheAtOpen = nil; usesRemoteFileOptions = false
         if let request = pendingArtworkFrame { finishArtworkFrame(id: request.id) }
@@ -1192,6 +1490,146 @@ public actor MPVBackend {
     /// The current track list, read from mpv rather than the observed copy.
     public func currentTrackList() throws -> [MPVTrack] { try requireOpen(); return currentTracks() }
     public func frameRevision() -> Int64 { renderer.frameRevision() }
+    func setPictureStateObserver(_ observer: (@Sendable (MPVPictureInspection) -> Void)?) {
+        pictureObserver = observer
+        notePictureState()
+    }
+
+    private func notePictureState(completed: UUID? = nil, result: MPVPictureResult? = nil, restartEvent: Bool = false,
+                                  nativeTrace: MPVPictureNativeTrace? = nil) {
+        guard let pictureObserver else { return }
+        pictureObserver(.init(generation: generation, state: state,
+                              acceptedFileLoaded: pictureLoadedEntry != nil && pictureLoadedEntry == activeEntry,
+                              hasSelectedVideo: observedTracks.contains { $0.kind == "video" && $0.selected },
+                              restartSeen: pictureRestarted, waiterID: pictureWaiter?.id,
+                              completedID: completed, result: result, restartEvent: restartEvent, nativeTrace: nativeTrace))
+    }
+
+    private func rememberPictureRestart() {
+        pictureRestarted = true
+        for key in ["seeking", "time-pos", "duration", "vid", "track-list", "eof-reached"] { refreshProperty(key) }
+        pictureRestartVideoID = observedTracks.first { $0.kind == "video" && $0.selected }?.id
+        pictureRestartWithoutVideo = pictureRestartVideoID == nil && confirmedNoPicture(observedTracks)
+    }
+
+    /// A refused/unexecuted seek (or an overflow) may leave mpv already settled
+    /// without another restart event. Its explicit seeking=false, for the
+    /// currently accepted loaded entry and open fence, is affirmative evidence.
+    private func recoverSettledPicture() {
+        guard !pictureCannotArrive, !pictureRestarted, pictureSeekFence == .open,
+              readyGeneration == generation, let entry = activeEntry, pictureLoadedEntry == entry,
+              matchesCurrentPath(), nativeValue("seeking").bool == false else { return }
+        rememberPictureRestart()
+    }
+
+    private func discardPictureEvidence() {
+        pictureRestarted = false; pictureRestartVideoID = nil; pictureRestartWithoutVideo = false
+        pictureEndedWithVideo = false; pictureReceipt = nil
+    }
+
+    private func finishPictureWaiter(_ result: MPVPictureResult) {
+        guard let waiter = pictureWaiter else { return }
+        pictureWaiter = nil
+        if result != .terminated { pictureReceipt = (waiter.id, result) }
+        notePictureState(completed: waiter.id, result: result)
+        waiter.continuation.resume(returning: result)
+    }
+
+    private func terminatePicture() {
+        pictureTerminated = true
+        pictureSeekFence = .open
+        discardPictureEvidence()
+        finishPictureWaiter(.terminated)
+    }
+
+    private var pictureCannotArrive: Bool {
+        handle == nil || sourceURL == nil || pictureTerminated ||
+            state == .idle || state == .failed || state == .closed
+    }
+
+    private func pictureReadyResult() -> MPVPictureResult? {
+        guard !pictureCannotArrive, pictureEventsDrained, readyGeneration == generation,
+              let entry = activeEntry, pictureLoadedEntry == entry, pictureRestarted,
+              pictureSeekFence == .open else { return nil }
+        if pictureEndedWithVideo, state == .ended { return .picture }
+        // An accepted naturally ended keep-open item holds the last frame. It
+        // still needs the restart and selection proof, but EOF itself is not a
+        // reason to reject the picture (seeking may no longer be available).
+        guard matchesCurrentPath(),
+              (state == .ended && nativeValue("eof-reached").bool == true) ||
+              nativeValue("seeking").bool == false else { return nil }
+        // An unavailable list is not music. Explicit video disable or an affirmative
+        // audio track with no video selection is; a selected video must take priority.
+        let tracks = currentTracks()
+        if let selected = tracks.first(where: { $0.kind == "video" && $0.selected }) {
+            // A restart without a selected video cannot license a subsequently
+            // enabled video track before its own restart.
+            guard !pictureRestartWithoutVideo,
+                  pictureRestartVideoID == nil || selected.id == pictureRestartVideoID else { return nil }
+            // A not-yet-populated track list at restart is not affirmative audio.
+            // Bind to the selected track once metadata becomes available.
+            pictureRestartVideoID = selected.id
+            return .picture
+        }
+        if confirmedNoPicture(tracks) {
+            pictureRestartWithoutVideo = true; pictureRestartVideoID = nil
+            return .noVideo
+        }
+        return nil
+    }
+
+    private func confirmedNoPicture(_ tracks: [MPVTrack]) -> Bool {
+        let noSelectedVideo = string("vid") == "no"
+        let confirmedAudio = tracks.contains { $0.kind == "audio" && $0.selected }
+        return (noSelectedVideo && string("options/vid") == "no") ||
+            (confirmedAudio && (noSelectedVideo || !tracks.contains { $0.kind == "video" }))
+    }
+
+    private func resolvePictureWaiter() {
+        guard pictureWaiter != nil else { return }
+        if pictureCannotArrive { terminatePicture() }
+        else if let result = pictureReadyResult() { finishPictureWaiter(result) }
+    }
+
+    private func cancelPictureWaiter(id: UUID) {
+        if pictureWaiter?.id == id { finishPictureWaiter(.terminated) }
+        if pictureReceipt?.id == id { pictureReceipt = nil }
+    }
+
+    /// Register once and complete only from accepted native evidence or a terminal
+    /// boundary. No elapsed-time budget can turn a missing frame into a picture.
+    func waitForPicture(generation expected: UInt64, observationID: UUID = UUID()) async -> MPVPictureResult {
+        let result: MPVPictureResult = await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                if generation == expected, !Task.isCancelled { consumeEvents() }
+                guard generation == expected, !Task.isCancelled, !pictureCannotArrive else {
+                    notePictureState(completed: observationID, result: .terminated)
+                    continuation.resume(returning: .terminated)
+                    return
+                }
+                finishPictureWaiter(.terminated)
+                pictureReceipt = nil
+                pictureWaiter = (observationID, continuation)
+                notePictureState()
+                resolvePictureWaiter()
+            }
+        }, onCancel: { [weak self] in Task { await self?.cancelPictureWaiter(id: observationID) } })
+        // Cancellation may race the actor hop that delivers a successful result.
+        // Do not expose its receipt from an already-cancelled waiting task.
+        if Task.isCancelled {
+            cancelPictureWaiter(id: observationID)
+            return .terminated
+        }
+        return result
+    }
+
+    func isCurrentPicture(generation expected: UInt64, observationID: UUID) -> Bool {
+        guard generation == expected, pictureReceipt?.id == observationID else { return false }
+        consumeEvents()
+        guard generation == expected, let receipt = pictureReceipt, receipt.id == observationID else { return false }
+        return pictureReadyResult() == receipt.result
+    }
+
     public func waitForFrame(after revision: Int64, timeout: TimeInterval = 3) async throws -> Int64 {
         let token = generation
         let start = configuration.monotonicNow()
@@ -1242,6 +1680,21 @@ public actor MPVBackend {
             if let text = string(name) { strings[name] = text }
         }
         return .init(generation: generation, values: values, strings: strings)
+    }
+
+    /// Compare against the installed chain inside the same native actor turn that installs both properties.
+    /// An invalid filter rolls both back, an empty replay does not touch hwdec, and readers cannot see a half transition.
+    func applyVideoFilterTransaction(_ mutations: [MPVPropertyMutation], filters: String, desiredDecoder: String?,
+                                     expectedGeneration: UInt64?, namespace: String, domain: String, revision: UInt64,
+                                     fence: MPVPropertyTransactionFence) throws -> MPVNativePropertySnapshot {
+        let native = try propertySnapshot(desiredDecoder == nil ? [] : ["vf", "hwdec"], expectedGeneration: expectedGeneration)
+        var changes = mutations
+        if let desiredDecoder, let existing = native.values["vf"], existing.items.isEmpty != filters.isEmpty,
+           native.strings["hwdec"] != desiredDecoder {
+            changes.insert(.string("hwdec", desiredDecoder), at: 0)
+        }
+        return try applyPropertyTransaction(changes, expectedGeneration: native.generation,
+            namespace: namespace, domain: domain, revision: revision, fence: fence)
     }
 
     public func applyPropertyTransaction(_ mutations: [MPVPropertyMutation], expectedGeneration: UInt64,
@@ -1351,7 +1804,7 @@ public actor MPVBackend {
         }
         return filters.joined(separator: ",")
     }
-    private func verifies(_ mutation: MPVPropertyMutation, snapshot: MPVNativePropertySnapshot) -> Bool {
+    func verifies(_ mutation: MPVPropertyMutation, snapshot: MPVNativePropertySnapshot) -> Bool {
         let actual = snapshot.values[mutation.name] ?? .null
         let text = snapshot.strings[mutation.name]
         switch mutation {
@@ -1362,7 +1815,8 @@ public actor MPVBackend {
             return actual.bool == flag || text == (flag ? "yes" : "no")
         case .strings(_, let strings): return actual.items.compactMap(\.text) == strings
         case .string(let name, let wanted):
-            if text == wanted || actual.text == wanted { return true }
+            if name == "vf" ? (text?.utf8.elementsEqual(wanted.utf8) == true || actual.text?.utf8.elementsEqual(wanted.utf8) == true)
+                : (text == wanted || actual.text == wanted) { return true }
             if let observed = actual.double ?? text.flatMap(Double.init), let number = Double(wanted) {
                 return abs(observed - number) <= max(1, abs(number)) * 0.00001
             }
@@ -1371,7 +1825,7 @@ public actor MPVBackend {
             if name == "af" || name == "vf" {
                 if wanted.isEmpty { return actual.items.isEmpty }
                 // One or several entries, labelled (`@eq:`) or disabled (`!`), values in `[...]` or `%N%` quoting.
-                return MPVFilterList.matches(wanted: wanted, actual: actual.items)
+                return MPVFilterList.matches(wanted: wanted, actual: actual.items, nativeParameters: name == "vf")
             }
             return false
         }
@@ -1382,15 +1836,33 @@ public actor MPVBackend {
     public func performCommand(_ arguments: [String]) async throws {
         guard !arguments.isEmpty, arguments.allSatisfy({ !$0.contains("\0") }) else { throw MPVBackendError.invalidInput(FL("命令参数无效")) }
         if arguments.contains(where: isShaderProperty) { throw MPVBackendError.invalidInput(FL("着色器请使用受校验的setStringListProperty接口")) }
+        let prefixes: Set<String> = ["no-osd", "osd-auto", "osd-bar", "osd-msg", "osd-msg-bar", "raw", "expand-properties", "repeatable", "async", "sync", "nonscalable"]
+        let commandArguments = Array(arguments.drop(while: { prefixes.contains($0) }))
         if configuration.renderMode == .software {
-            let prefixes: Set<String> = ["no-osd", "osd-auto", "osd-bar", "osd-msg", "osd-msg-bar", "raw", "expand-properties", "repeatable", "async", "sync", "nonscalable"]
-            let commandArguments = Array(arguments.drop(while: { prefixes.contains($0) }))
             if commandArguments.count >= 2 {
                 // add/cycle/change-list cannot be evaluated safely without native
                 // mutation. Only an explicit reset to a known default is allowed.
                 let value = commandArguments[0] == "set" && commandArguments.count == 3 ? commandArguments[2] : nil
                 try guardSoftwareGeometry(commandArguments[1], value: value)
             }
+        }
+        let verb = commandArguments.first ?? ""
+        let opens = ["loadfile", "loadlist", "playlist-next", "playlist-prev", "playlist-play-index"].contains(verb)
+        let changesEntry = commandArguments.count >= 2 && ["set", "add", "cycle", "cycle-values"].contains(verb)
+            && ["playlist-pos", "playlist-pos-1"].contains(commandArguments[1])
+        // Raw entry changes do not advance Swift's generation. An unarmed
+        // soundtrack candidate must not be licensed by stale audio evidence.
+        if opens || changesEntry { audioPreloadRelease = nil; owedAudioReleaseGeneration = nil }
+        guard awaitingIdleVideo && (opens || changesEntry) else { try await command(arguments); return }
+        // Invalidate BEFORE submitting, but the command might be rejected or be a
+        // no-op. Reconcile against the actual native idle state after all contenders.
+        let owner = generation
+        forwardedOpenCount[owner, default: 0] += 1
+        renderer.idleVideoRelease.invalidate()
+        defer {
+            if let n = forwardedOpenCount[owner], n > 1 { forwardedOpenCount[owner] = n - 1 }
+            else { forwardedOpenCount.removeValue(forKey: owner) }
+            if generation == owner, handle != nil { checkIdleVideoRelease() }
         }
         try await command(arguments)
     }
@@ -1487,7 +1959,9 @@ public actor MPVBackend {
         return MPVPropertyValue(value)
     }
     private func refreshProperty(_ key: String) {
-        let value = nativeValue(key)
+        refreshProperty(key, value: nativeValue(key))
+    }
+    private func refreshProperty(_ key: String, value: MPVPropertyValue) {
         let didChange = properties.updateValue(value, forKey: key) != value
         if didChange {
             if key == "track-list" { observedTracks = Self.decodeTracks(value) }
@@ -1545,11 +2019,44 @@ public actor MPVBackend {
             subtitleDelay: number("sub-delay"), audioDelay: number("audio-delay"),
             abLoopStart: optional("ab-loop-a"), abLoopEnd: optional("ab-loop-b"), chapterIndex: optional("chapter").map(Int.init),
             secondarySubtitleID: optional("secondary-sid").map(Int.init), displayFPS: optional("estimated-vf-fps"),
+            containerFPS: readyGeneration == generation ? optional("container-fps") : nil,
             droppedFrames: Int(number("frame-drop-count")), decoderDroppedFrames: Int(number("decoder-frame-drop-count")),
             avSyncSeconds: optional("avsync"), videoBitrate: optional("video-bitrate"), audioBitrate: optional("audio-bitrate"),
             forwardCacheBytes: forwardCacheBytes, rawInputBytesPerSecond: rawInputRate,
             fileSizeBytes: fileSizeBytes, cacheEOF: cacheEOF,
-            didReadChapters: didReadChapters)
+            didReadChapters: didReadChapters, displaySize: displaySize, sourceIsPortrait: sourceIsPortrait,
+            pictureClockRevision: pictureClockRevision,
+            pictureClockCanMeasure: pictureEventsDrained && properties["seeking"]?.bool != true)
+    }
+    /// Reproduce mpv's file geometry before user overrides or filters: decoder dimensions, then
+    /// container pixel aspect (Flayer never sets video-aspect-mode), and frame rotation if nonzero,
+    /// otherwise the selected track's container rotation. The decoder alone can omit either mark.
+    private var sourceIsPortrait: Bool? {
+        // The accepted FILE_LOADED refreshes both observed properties. An early EOF can mark the
+        // generation ready without that refresh, so don't trust those cached values in that case.
+        guard readyGeneration == generation, let loaded = pictureLoadedEntry, loaded == activeEntry,
+              let decoded = properties["video-dec-params"],
+              let width = decoded["w"].double, let height = decoded["h"].double,
+              width.isFinite, height.isFinite, width > 0, height > 0,
+              let track = properties["track-list"]?.items.first(where: {
+                  $0["type"].text == "video" && $0["selected"].bool == true
+              }) else { return nil }
+        func positive(_ value: Double?) -> Double? { value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+        let par = positive(track["demux-par"].double) ?? positive(decoded["par"].double) ?? 1
+        let displayWidth = width * par
+        let frameRotation = decoded["rotate"].double ?? 0
+        let rotation = frameRotation != 0 ? frameRotation : (track["demux-rotation"].double ?? 0)
+        guard displayWidth.isFinite, rotation.isFinite else { return nil }
+        let turnsAxes = abs(rotation.truncatingRemainder(dividingBy: 180)) == 90
+        return turnsAxes ? displayWidth > height : height > displayWidth
+    }
+    /// `dw` and `dh` of the output hold crop, pixel aspect and aspect override, but not the rotation.
+    /// Nothing is known before the loaded file is this generation's: until then they are those of the file before.
+    private var displaySize: CGSize? {
+        guard readyGeneration == generation, let output = properties["video-out-params"],
+              let width = output["dw"].double, let height = output["dh"].double, width > 0, height > 0 else { return nil }
+        let turned = abs(Int(output["rotate"].double ?? 0) % 180) == 90
+        return turned ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
     }
     private func bitDepth(video: MPVPropertyValue, decoded: MPVPropertyValue) -> Int? {
         for parameters in [video, decoded] {
@@ -1571,6 +2078,7 @@ public actor MPVBackend {
         let rawPosition = properties["time-pos"]?.double ?? 0
         var positionOverride: Double?
         if state == .playing, let previous = lastPublishedSnapshot, previous.state == .playing,
+           previous.pictureClockRevision == pictureClockRevision,
            rawPosition != previous.position, let delay = Self.positionDelay(last: lastPositionPublication, now: now) {
             // Other property changes may publish immediately, but they must not
             // smuggle an unthrottled position update into the frontend model.

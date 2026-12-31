@@ -82,6 +82,56 @@ struct VodSourceSubpageSheet: View {
     var body: some View {
         VodSourceSubpageView(session: session, page: page, fixture: fixture, host: host)
             .frame(width: FlayerMetrics.vodSourceSheetWidth, height: VodSourceManagerRules.subpageHeight(page))
+            .modifier(VodSourceSheetGround())
+    }
+}
+
+/// The ground of a panel that is a sheet: the current film out of focus, dark whatever the system's appearance is.
+struct VodSourceSheetGround: ViewModifier {
+    func body(content: Content) -> some View {
+        content.modifier(FlayerDialogGround(surroundings: .any)).preferredColorScheme(.dark)
+    }
+}
+
+/// 只给影视源面板加分隔线；其他工具面板保留自己的底栏。
+struct VodSourcePanelPage<Content: View, Footer: View>: View {
+    let title: String
+    let isBusy: Bool
+    let status: String?
+    @ViewBuilder let form: () -> Content
+    @ViewBuilder let footer: () -> Footer
+    @StateObject private var moreBelow = FlayerLocal(false)
+    @Environment(\.flayerReduceMotion) private var reduceMotion
+
+    init(title: String, isBusy: Bool = false, status: String? = nil,
+         @ViewBuilder form: @escaping () -> Content, @ViewBuilder footer: @escaping () -> Footer) {
+        self.title = title
+        self.isBusy = isBusy
+        self.status = status
+        self.form = form
+        self.footer = footer
+    }
+
+    var body: some View {
+        UtilityPanelPage(title: title, isBusy: isBusy, status: status, inRoom: true, form: form) {
+            footer()
+                .overlay(alignment: .top) {
+                    ZStack(alignment: .top) {
+                        if moreBelow.value {
+                            Rectangle().fill(FlayerPalette.hairline).transition(.opacity)
+                        }
+                    }
+                    .frame(height: moreBelow.value ? FlayerMetrics.hairlineWidth : 0)
+                    .flayerLayoutProbe("vod.source.footer.hairline")
+                    .accessibilityHidden(true).allowsHitTesting(false)
+                }
+                .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: moreBelow.value)
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.containerSize.height < geometry.contentSize.height + geometry.contentInsets.bottom - FlayerMetrics.hairlineWidth
+        } action: { _, more in
+            moreBelow.value = more
+        }
     }
 }
 
@@ -94,8 +144,9 @@ struct VodSourceSubpageFooter<Buttons: View>: View {
             Spacer(minLength: 0)
             buttons()
         }
-        .padding(.horizontal, FlayerMetrics.vodSourceSheetFooterInset)
-        .padding(.vertical, FlayerSpace.md)
+        .flayerLayoutProbe("vod.source.footer.buttons")
+        .padding(.horizontal, RoomMetrics.toolInset)
+        .padding(.top, FlayerSpace.md).padding(.bottom, RoomMetrics.toolFooterBottom)
     }
 }
 
@@ -138,7 +189,7 @@ struct VodSourceImportForm: View {
     private var field: Field { draft.mode == .address ? .address : .json }
 
     var body: some View {
-        UtilityPanelPage(title: VodSourceManagerRules.importPageTitle, isBusy: draft.isBusy,
+        VodSourcePanelPage(title: VodSourceManagerRules.importPageTitle, isBusy: draft.isBusy,
                          status: draft.isBusy ? VodSourceManagerRules.importBusyStatus : nil) {
             Section {
                 SettingsChoiceRow(label: FL("导入方式"), selection: $draft.mode, items: [(.address, FL("配置地址")), (.json, FL("粘贴 JSON"))]) {
@@ -155,18 +206,23 @@ struct VodSourceImportForm: View {
                             .flayerFullText(draft.address)
                     }
                 } else if draft.mode == .address {
-                    SettingsFieldRow(label: FL("配置地址"), text: $draft.address, prompt: Self.addressPrompt, outlined: true,
-                                     isInvalid: VodSourceManagerRules.importAddressIsInvalid(draft))
-                        .focused($focus, equals: .address)
-                        // A Return that confirms an input-method candidate must not also start the import.
-                        .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.importNow() } }
-                        .disabled(draft.isBusy)
+                    let label = FL("配置地址")
+                    let invalid = VodSourceManagerRules.importAddressIsInvalid(draft)
+                    VodSourceNetworkFieldLayout(column: [(label, Self.addressPrompt)])
+                        .row(label, invalid: invalid, warning: invalid ? VodSourceManagerRules.importAddressNote(draft, feedsOffered: feedsOffered) : nil) {
+                            TextField(label, text: $draft.address, prompt: Text(verbatim: Self.addressPrompt))
+                                .focused($focus, equals: .address)
+                                .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.importNow() } }
+                                .disabled(draft.isBusy)
+                        }
                 } else {
                     SettingsFieldRow(label: FL("JSON"), text: $draft.json, prompt: FL("把配置文件的内容粘贴到这里"), lines: 6...12, outlined: true)
                         .focused($focus, equals: .json)
                         .disabled(draft.isBusy)
                 }
-                if draft.mode == .address { SettingsNote(text: VodSourceManagerRules.importAddressNote(draft, feedsOffered: feedsOffered)) }
+                if draft.mode == .address, !VodSourceManagerRules.importAddressIsInvalid(draft) {
+                    SettingsNote(text: VodSourceManagerRules.importAddressNote(draft, feedsOffered: feedsOffered))
+                }
             }
 
             Section {
@@ -352,7 +408,7 @@ struct VodSourceImportResult: View {
     let done: () -> Void
 
     var body: some View {
-        UtilityPanelPage(title: VodSourceManagerRules.importResultTitle) {
+        VodSourcePanelPage(title: VodSourceManagerRules.importResultTitle) {
             Section {
                 notice
                 ForEach(Array(VodSourceManagerRules.importSummaryNotes(summary).enumerated()), id: \.offset) { _, note in SettingsNote(text: note) }

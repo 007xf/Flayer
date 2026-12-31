@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.7.2. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
+Flayer is a video player for macOS on Apple Silicon, written in Swift with SwiftUI and AppKit. It plays local files, web addresses, live rooms and files on network drives, using libmpv or the system's AVFoundation engine. This is version 0.8.0. Flayer is an independent, non-commercial, free software project under the GNU General Public License, version 3 or (at your option) any later version.
 
 <img src="docs/images/en/player.png" width="820" alt="The Flayer playback window in the dark appearance">
 

@@ -58,7 +58,8 @@ struct VodPageModeSkeletonTests {
 
     @Test func theSegmentsHaveTheirOwnTitlesAndTheStoredModeStartsOnSearch() {
         FlayerL10n.$override.withValue(.zhHans) {
-            #expect(VodPageMode.allCases.map(VodPageModePicker.title) == ["搜索", "分类", "追更", "关注"])  // l10n-ignore
+            #expect(VodPageMode.allCases.map { VodModeWords.title($0, charts: true) } == ["热门", "分类", "追更", "创作者"])  // l10n-ignore
+            #expect(VodModeWords.title(.search, charts: false) == "搜索")  // l10n-ignore
         }
         #expect(FlayerUIState().vodPageMode == .search)
         VodPageActions().selectMode(.follow)   // the default does nothing

@@ -265,7 +265,7 @@ extension FlayerRenderSurfaces {
             availability.importSources = name == "vod-empty-first"
             availability.presetPrompt = name == "vod-empty-first"
             return vodFixture(VodPageData(availability: availability, configuredSourceCount: name == "vod-empty-no-usable-sources" ? 2 : 0))
-        case "vod-charts", "vod-charts-posters", "vod-charts-loading", "vod-charts-failed", "vod-charts-stale", "vod-charts-narrow-640":
+        case "vod-charts", "vod-charts-posters", "vod-charts-loading", "vod-charts-failed", "vod-charts-stale", "vod-charts-narrow-640", "vod-charts-tmdb-consent":
             availability.charts = true
             var fixture = vodFixture(VodPageData(enabledSourceCount: 3, availability: availability))
             fixture.charts = chartFixture(named: name)
@@ -279,7 +279,7 @@ extension FlayerRenderSurfaces {
 
     private static func chartFixture(named name: String) -> VodChartsFixture {
         let now = Date(timeIntervalSince1970: 1_797_206_400)
-        var fixture = VodChartsFixture(data: VodChartsData(weekday: 3, today: 3, phase: .ready, enabledSources: 3), now: now)
+        var fixture = VodChartsFixture(data: VodChartsData(weekday: 3, today: 3, phase: .ready), now: now)
         if name == "vod-charts-loading" {
             fixture.data.phase = .skeleton
         } else if name == "vod-charts-failed" {
@@ -305,6 +305,7 @@ extension FlayerRenderSurfaces {
             fixture.data.calendar = calendar
             fixture.data.popular = popular
             if name == "vod-charts-stale" { fixture.data.failure = .staleCache(fetchedAt: now.addingTimeInterval(-7_200)) }
+            if name == "vod-charts-tmdb-consent" { fixture.data.tmdbConsent = .awaitsHomeNotice }
             fixture.data.narrow = name.hasSuffix("-narrow-640")
         }
         return fixture
@@ -365,7 +366,67 @@ extension FlayerRenderSurfaces {
         }
     }
 
-    static let vod: [FlayerRenderSurface] = vodPageSurfaces + [
+    // MARK: The page in the room, at the three widths of the design
+
+    enum VodRoomSample: String, CaseIterable {
+        case charts, loading, wall, browse, follow, results, sources, error
+        var widths: [CGFloat] {
+            switch self {
+            case .charts, .browse, .follow, .results: [700, 1180, 1600]
+            default: [1180]
+            }
+        }
+    }
+
+    static func vodRoomFixture(_ sample: VodRoomSample) -> VodPageFixture {
+        var availability = VodPageAvailability()
+        availability.charts = true
+        availability.browse = true
+        availability.follow = true
+        availability.upcoming = true
+        availability.creators = true
+        availability.importSources = true
+        switch sample {
+        case .charts, .loading, .wall:
+            var fixture = vodFixture(VodPageData(enabledSourceCount: 3, availability: availability))
+            fixture.charts = chartFixture(named: sample == .loading ? "vod-charts-loading" : "vod-charts-posters")
+            fixture.charts?.data.allowsUpcoming = true
+            if sample == .wall { fixture.charts?.wall = .popular }
+            return fixture
+        case .browse: return browseFixture(named: "vod-browse-grid", availability: availability)
+        case .error: return browseFixture(named: "vod-browse-error", availability: availability)
+        case .follow:
+            let list = VodFollowSamples.list
+            let updated = list.rows.filter { $0.group == .updated }.count
+            var fixture = vodFixture(VodPageData(enabledSourceCount: 3, availability: availability, mode: .follow,
+                                                 modeCounts: .follow(series: list.rows.count, updated: updated)))
+            fixture.follow = list
+            for (index, row) in list.rows.enumerated() { fixture.posters[row.title] = vodPoster(index + 3) }
+            return fixture
+        case .results:
+            let data = VodPageData(enabledSourceCount: 3, query: "时", phase: .loaded, results: vodTitles(), // l10n-ignore
+                                   queriedSourceCount: 3, availability: availability)
+            return vodFixture(data, draft: data.query, watched: true)
+        case .sources: return vodFixture(VodPageData(enabledSourceCount: 0, availability: availability))
+        }
+    }
+
+    static let vodRoom: [FlayerRenderSurface] = VodRoomSample.allCases.flatMap { sample in
+        sample.widths.map { width in
+            FlayerRenderSurface(name: "vod-room-\(sample)-\(Int(width))", group: "vod",
+                                size: CGSize(width: width, height: width == 1600 ? 1000 : width == 700 ? 600 : 760)) { env in
+                vodStage(env, vodRoomFixture(sample))
+            }
+        }
+    }
+
+    static let vod: [FlayerRenderSurface] = vodPageSurfaces + vodRoom + [
+        .init(name: "vod-charts-tmdb-consent", group: "vod", size: CGSize(width: 1100, height: 720)) { env in
+            guard let fixture = vodPageFixture(named: "vod-charts-tmdb-consent") else { throw CocoaError(.fileReadCorruptFile) }
+            var built = vodStage(env, fixture)
+            built.notes.append("The renderer does not draw AppKit field contents or opened system menus. The mode, result and filter states come from the fixture.")
+            return built
+        },
         .init(name: "vod-results-grid", group: "vod", usesWindowSize: true) { env in
             let results = vodTitles()
             let data = VodPageData(enabledSourceCount: 3, query: "时", phase: .loaded, results: results, queriedSourceCount: 3)  // l10n-ignore
@@ -400,6 +461,7 @@ extension FlayerRenderSurfaces {
             return vodStage(env, vodFixture(data, draft: "时"))  // l10n-ignore
         },
         .init(name: "vod-detail-series", group: "vod", size: vodDetailTall) { env in vodDetailStage(env, vodSeries()) },
+        .init(name: "vod-detail-series-700", group: "vod", size: CGSize(width: 700, height: 600)) { env in vodDetailStage(env, vodSeries()) },
         .init(name: "vod-detail-series-120", group: "vod", size: vodDetailTall) { env in vodDetailStage(env, vodSeries120()) },
         .init(name: "vod-detail-film", group: "vod", usesWindowSize: true) { env in vodDetailStage(env, vodFilm()) },
         .init(name: "vod-detail-probing", group: "vod", size: vodDetailTall) { env in vodDetailStage(env, vodProbing()) },

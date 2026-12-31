@@ -447,20 +447,8 @@ struct CreatorReviewForm: View {
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            HStack(alignment: .top, spacing: FlayerSpace.md) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold)).foregroundStyle(FlayerPalette.warning)
-                    .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile).fill(FlayerPalette.selectedFill))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    FlayerShortText(text: FL("这个地址可能不是原来的栏目"), style: .sectionTitle)
-                        .foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                    FlayerDialogMessage(text: FL("“\(verbatim: name)”原来的地址已无法使用。Flayer 找到了一个可能的新地址，请确认是不是同一个栏目再采用。"))
-                }
-            }
+        RoomDialogColumn(title: FL("这个地址可能不是原来的栏目"),
+                         message: FL("“\(verbatim: name)”原来的地址已无法使用。Flayer 找到了一个可能的新地址，请确认是不是同一个栏目再采用。")) {
             FlayerForm(minimumColumn: FlayerMetrics.formLabelColumn * max(textScale, 1)) {
                 FlayerFormLabelRow(label: FL("新地址"), labelAtTop: true) {
                     Text(verbatim: preview.address.absoluteString).flayerFont(.body)
@@ -479,15 +467,12 @@ struct CreatorReviewForm: View {
                     FlayerFormMessage(text: error).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                 }
             }
-            HStack(spacing: FlayerSpace.sm) {
-                Spacer()
-                FlayerPillButton(title: FL("不采用"), style: .secondary, isEnabled: !saving.value, isCancel: true) { decide(false) }
-                    .accessibilityLabel(FL("不采用"))
-                FlayerPillButton(title: saving.value ? FL("正在保存…") : FL("采用"), style: .prominent, isEnabled: !saving.value,
-                                 isDefault: true) { decide(true) }.accessibilityLabel(FL("采用"))
-            }
+        } buttons: {
+            FlayerPillButton(title: FL("不采用"), style: .secondary, size: .hero, isEnabled: !saving.value, isCancel: true) { decide(false) }
+                .accessibilityLabel(FL("不采用"))
+            FlayerPillButton(title: saving.value ? FL("正在保存…") : FL("采用"), style: .prominent, size: .hero, isEnabled: !saving.value,
+                             isDefault: true) { decide(true) }.accessibilityLabel(FL("采用"))
         }
-        .padding(FlayerSpace.xl)
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: errorText.value)
         .onChange(of: isCurrent()) { _, current in if !current { finish(nil) } }
     }

@@ -274,6 +274,9 @@ struct VodBrowseBody: View {
 
     @FocusState private var focusedPoster: String?
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.vodEmptyAreaHeight) private var emptyAreaHeight
+    @Environment(\.roomFrame) private var frame
+    @StateObject private var filterHeight = FlayerLocal(FlayerMetrics.chipHeight)
 
     var body: some View {
         let content = VodBrowseRules.content(data)
@@ -282,6 +285,9 @@ struct VodBrowseBody: View {
                 FlayerInlineNotice(text: FL("之前选的源已不可用，已换成“\(verbatim: name)”。"))
             }
             filters
+                .flayerLayoutProbe("vod.browse.filters")
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { filterHeight.value = $0 })
+                .padding(.bottom, FlayerSpace.xs)
             if case .failed(let message) = data.categories {
                 FlayerInlineNotice(text: FL("无法载入分类列表：\(verbatim: message)"),
                                    actions: [FlayerNoticeAction(title: FL("重试"), action: actions.retryCategories)])
@@ -298,20 +304,23 @@ struct VodBrowseBody: View {
         let titles = VodBrowseRules.buttonTitles(data)
         let selection = data.selection
         let filtered = VodBrowseRules.isFiltered(selection)
-        return FlayerFlowLayout(spacing: FlayerSpace.sm, lineSpacing: FlayerSpace.sm) {
-            VodBrowseMenu(title: titles.source, symbol: "server.rack", label: FL("源：\(verbatim: titles.source)"),
+        return FlayerFlowLayout(spacing: FlayerSpace.xl, lineSpacing: FlayerSpace.xs) {
+            VodBrowseMenu(title: titles.source, label: FL("源：\(verbatim: titles.source)"),
                           options: [data.sources.map { VodBrowseOption(title: $0.name, value: .source($0.id), checked: $0.id == selection.sourceID) }],
                           select: actions.select)
-            VodBrowseMenu(title: titles.category, symbol: "square.grid.2x2", label: FL("分类：\(verbatim: titles.category)"),
+            VodBrowseMenu(title: titles.category, label: FL("分类：\(verbatim: titles.category)"),
+                          chosen: selection.categoryID != nil,
                           options: VodBrowseRules.categoryMenu(data.categories.rows, selected: selection.categoryID),
                           enabled: data.categories != .loading, select: actions.select)
-            VodBrowseMenu(title: titles.year, symbol: "calendar", label: FL("年份：\(verbatim: titles.year)"),
+            VodBrowseMenu(title: titles.year, label: FL("年份：\(verbatim: titles.year)"),
+                          chosen: selection.year != nil,
                           options: VodBrowseRules.yearMenu(current: currentYear, selected: selection.year), select: actions.select)
-            VodBrowseMenu(title: titles.genre, symbol: "tag", label: FL("类型：\(verbatim: titles.genre)"),
+            VodBrowseMenu(title: titles.genre, label: FL("类型：\(verbatim: titles.genre)"),
+                          chosen: selection.genre != nil,
                           options: VodBrowseRules.genreMenu(data.genres, selected: selection.genre), select: actions.select)
                 .help(FL("类型", context: "genre"))
             if filtered {
-                FlayerPillButton(title: FL("清除筛选"), style: .ghost, size: .compact, action: actions.clearFilters)
+                VodFilterWord(title: FL("清除筛选"), trailingSymbol: "xmark", isChosen: false, action: actions.clearFilters)
                     .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
         }
@@ -319,7 +328,7 @@ struct VodBrowseBody: View {
     }
 
     @ViewBuilder private func results(_ content: VodBrowseContent) -> some View {
-        let height = FlayerMetrics.vodEmptyAreaMinHeight
+        let height = max(FlayerMetrics.vodEmptyAreaMinHeight, emptyAreaHeight - filterHeight.value - FlayerSpace.lg)
         switch content {
         case .blank:
             Color.clear.frame(height: FlayerMetrics.vodBlankAreaHeight)
@@ -361,6 +370,7 @@ struct VodBrowseBody: View {
             VodPosterGrid(titles: data.titles) { title, reserve in
                 VodPosterCard(title: title, card: VodPageRules.card(for: title, watch: data.watch[title.titleKey] ?? .empty),
                               picture: posters?(title), loadsPicture: posters == nil, reserveTitleLines: reserve) { actions.open(title) }
+                    .flayerLayoutProbe("vod.browse.poster.\(title.id)")
                     .focused($focusedPoster, equals: title.id)
                     .vodPageMenu(title: title, cinemaTitleKeys: VodBrowseRules.cinemaMenuKeys(data), actions: cardActions)
             }
@@ -377,22 +387,56 @@ struct VodBrowseBody: View {
                 }
             }
         }
+        .padding(.bottom, frame == nil ? 0 : FlayerMetrics.homeBottomInset)
+    }
+}
+
+/// One word of the line of filters: bright once something is chosen. A long name yields before the small mark after it.
+struct VodFilterWord: View {
+    let title: String
+    let trailingSymbol: String
+    let isChosen: Bool
+    var enabled = true
+    let action: () -> Void
+    @StateObject private var hovering = FlayerLocal(false)
+    @Environment(\.flayerHoverOverride) private var hoverOverride
+    @Environment(\.flayerIncreaseContrast) private var increaseContrast
+
+    var body: some View {
+        let hover = (hoverOverride ?? hovering.value) && enabled
+        Button(action: action) {
+            HStack(spacing: FlayerSpace.gap) {
+                Text(FlayerDisplayText.sanitized(title)).flayerFont(.roomButton).lineLimit(1).truncationMode(.middle)
+                    .flayerLayoutProbe("vod.browse.word.\(title)")
+                Image(systemName: trailingSymbol).font(.flayerGlyph(FlayerGlyph.sm, weight: .bold)).accessibilityHidden(true)
+            }
+            .foregroundStyle(enabled ? AnyShapeStyle(Color.white.opacity(RoomPalette.wordOpacity(selected: isChosen, hovering: hover, increasedContrast: increaseContrast)))
+                             : AnyShapeStyle(FlayerPalette.textDisabled))
+            .padding(.vertical, FlayerSpace.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.fieldRadius))).focusEffectDisabled()
+        .disabled(!enabled)
+        .onHover { hovering.value = $0 }
+        .help(title)
     }
 }
 
 private struct VodBrowseMenu: View {
     let title: String
-    let symbol: String
     let label: String
+    /// The source is always a choice of its own.
+    var chosen = true
     let options: [[VodBrowseOption]]
     var enabled = true
     let select: (VodBrowseChoice) -> Void
     @StateObject private var anchor = HomeMenuAnchor()
 
     var body: some View {
-        FlayerPillButton(title: title, symbol: symbol, style: .secondary, size: .compact, isEnabled: enabled) {
+        VodFilterWord(title: title, trailingSymbol: "chevron.down", isChosen: chosen, enabled: enabled) {
             anchor.popUp(sections: options.map { group in group.map(item) })
         }
+        .flayerLayoutProbe("vod.browse.filter.\(label)")
         .accessibilityLabel(label)
         .accessibilityHint(FL("打开菜单以选择"))
         .background(HomeMenuAnchorView(anchor: anchor))

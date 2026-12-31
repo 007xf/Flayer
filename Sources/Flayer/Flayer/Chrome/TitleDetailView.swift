@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// The detail page of one title, shown in the home column in place of the home page (the sidebar and the top row stay). One scroll
-/// view holds the whole page: the dark header card (the home banner grown into a page header), then cast, episodes or files, and
-/// the details. Local content is in the first frame; TMDB data arrives into it without moving the buttons.
+/// The detail page of one title, shown in the home column in place of the home page (the sidebar and the top row stay). The title's
+/// picture is the window's ground; over it stand the title, the facts, the plot and the buttons, and below them where to play it from,
+/// the episodes, the related films, the cast and the details. Local content is in the first frame; TMDB data arrives into it without
+/// moving the buttons, whose lower edge is fixed.
 struct TitleDetailScreen: View {
     let session: FlayerSession
     let title: HomeTitle
@@ -13,13 +14,17 @@ struct TitleDetailScreen: View {
 
     @StateObject private var model: TitleDetailModel
     @StateObject private var sticky = FlayerLocal(false)
+    @StateObject private var scrolled = FlayerLocal(false)
+    @StateObject private var soft = FlayerLocal(false)
+    @StateObject private var scrollPosition = FlayerLocal(ScrollPosition())
+    @StateObject private var secondClick = TitleDetailSecondClick()
+    @StateObject private var choice = TitleDetailChoice()
+    @StateObject private var matched = TitleDetailMatchedPicture()
     @StateObject private var expanded: FlayerLocal<Bool>
     /// Observed only for `decisions`: a poster or match chosen for this title restarts the loading.
     @ObservedObject private var posters: FlayerPosterStore
     @Environment(\.flayerReduceMotion) private var reduceMotion
-    @Environment(\.flayerReduceTransparency) private var reduceTransparency
     @Environment(\.flayerSnapshot) private var snapshot
-    @Environment(\.flayerTextScale) private var textScale
     @Environment(\.titleDetailFixture) private var fixture
 
     private static let scrollSpace = "titleDetailScroll"
@@ -38,7 +43,7 @@ struct TitleDetailScreen: View {
 
     private var home: FlayerHomeService { session.home }
     private var compact: Bool { TitleDetailLayout.isCompact(innerWidth: layout.innerWidth) }
-    private var from: HomePage { session.ui.navigation.route.page }
+    private var from: HomePage { session.ui.navigation.pageBehindSettings }
 
     /// What restarts the loading: the title, the language, the two preferences that decide whether TMDB is asked at all, and a
     /// poster or match chosen by hand for this title (the TMDB match may have changed with it).
@@ -47,13 +52,15 @@ struct TitleDetailScreen: View {
         var language: String
         var matching: Bool
         var awaitingAnswer: Bool
+        var ownerAllowsLookup = true
         var history: Bool
         var decision: Int
     }
 
-    static func loadKey(for title: HomeTitle, posters: FlayerPosterStore, preferences: FlayerPreferences) -> LoadKey {
+    static func loadKey(for title: HomeTitle, posters: FlayerPosterStore, preferences: FlayerPreferences, ownerAllowsLookup: Bool = true) -> LoadKey {
         LoadKey(key: title.key, language: FlayerL10n.current.rawValue, matching: preferences.allowsOnlinePosterMatching,
-                awaitingAnswer: preferences.awaitsOnlinePosterAnswer, history: preferences.persistHistory, decision: posters.decisions[title.key] ?? 0)
+                awaitingAnswer: preferences.awaitsOnlinePosterAnswer, ownerAllowsLookup: ownerAllowsLookup,
+                history: preferences.persistHistory, decision: posters.decisions[title.key] ?? 0)
     }
 
     /// The same keyed load for the open library and Cinema file pages.
@@ -64,11 +71,13 @@ struct TitleDetailScreen: View {
         let preferences: FlayerPreferences
 
         func body(content: Content) -> some View {
-            content.task(id: TitleDetailScreen.loadKey(for: title, posters: posters, preferences: preferences)) { await model.run() }
+            content.task(id: TitleDetailScreen.loadKey(for: title, posters: posters, preferences: preferences, ownerAllowsLookup: model.ownerAllowsLookup())) { await model.run() }
         }
     }
 
-    private var cardPresentation: TitleDetailCard.GroupPresentation? {
+    private var cardPresentation: TitleDetailCard.GroupPresentation? { Self.cardPresentation(of: model) }
+
+    private static func cardPresentation(of model: TitleDetailModel) -> TitleDetailCard.GroupPresentation? {
         guard model.drive == nil else { return nil }
         return TitleDetailCard.presentation(
             local: model.local,
@@ -101,11 +110,17 @@ struct TitleDetailScreen: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            wash.animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: sticky.value)
-            scroller
-            topRow
+        // The page owns both objects: a closure that calls a method of the page would keep it, its model and all its pictures after it is closed.
+        secondClick.play = { [model, session] in Self.playShown(model: model, session: session) }
+        choice.made = { [secondClick, scrollPosition, reduceMotion] in
+            // Another film was chosen among the related ones: its words and its picture are at the head of the page. A mouse click may be the
+            // first half of a double-click, whose second half plays the film although its poster is no longer under the pointer.
+            secondClick.arm(by: NSApp.currentEvent)
+            withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { scrollPosition.value.scrollTo(edge: .top) }
         }
+        return scroller
+        .overlay { TitleDetailSecondClickCatcher(click: secondClick).accessibilityHidden(true) }
+        .roomBar(RoomBarItems(page: from, detail: barDetail, scrolled: isScrolled, titleKey: title.key)) { standaloneRow }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(LoadTask(model: model, title: title, posters: posters, preferences: home.preferences.value))
         .onReceive(model.$local) { page in
@@ -123,33 +138,42 @@ struct TitleDetailScreen: View {
 
     // MARK: Pieces
 
-    /// The same wash as the home page: the backdrop's graded blurred copy at 16 %, fading out downwards. Off under Reduce Transparency, when
-    /// there is no picture at all, and once the card has scrolled away (the pinned episode header is opaque and must not stand on a wash).
-    @ViewBuilder private var wash: some View {
-        if !reduceTransparency, !sticky.value, let graded = model.graded {
-            let fade = LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-            Image(nsImage: graded.image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
-                .frame(maxWidth: .infinity).frame(height: FlayerMetrics.homeWashHeight).clipped()
-                .opacity(FlayerMetrics.homeWashOpacity).mask(fade)
-                .ignoresSafeArea(.container, edges: .top)
-                .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
-                .allowsHitTesting(false).accessibilityHidden(true)
+    /// What the ground shows: the picture of the film, the related series or the part that is chosen, else that of the title. The ground
+    /// stays as it is (nil) until the chosen one's own picture is there; one that has none shows the title it belongs to, under the
+    /// title's name. Until the page has a picture of the title, and while it still has the one of another match, the one the wall has.
+    private var roomSubject: RoomSubject? {
+        let own = model.groundPictures, wall = RoomSubject(id: title.key, source: .title(title), withoutOnline: model.isOffline)
+        let large = own.chosen == nil ? own.still : model.tmdbBackdrop ?? model.backdrop
+        let isOld = matched.isOld(large, version: session.ui.stage.provider?.stillVersion(of: wall))
+        guard own.isEmpty else {
+            if own.chosen == nil, isOld { return wall }
+            return RoomSubject(id: own.chosen.map { title.key + "|" + $0 } ?? title.key, source: .pictures(still: own.still, poster: own.poster),
+                               holdsFrame: model.isFrame(own.still), withoutOnline: model.isOffline)
         }
+        if own.chosen != nil, own.mayCome { return nil }
+        guard own.chosen != nil, !isOld, let still = large ?? model.poster else { return wall }
+        return RoomSubject(id: title.key, source: .pictures(still: still, poster: model.poster), holdsFrame: large == nil || model.isFrame(still),
+                           withoutOnline: model.isOffline)
+    }
+
+    /// The ground is out of focus while the page is read further down, and clear again at its head.
+    private var focus: RoomFocus { soft.value || fixture?.scrolled == true ? .soft : .clear }
+
+    private var isScrolled: Bool {
+        TitleDetailLayout.groundsTopBar(scrolled: scrolled.value, sticky: sticky.value, fixtureScrolled: snapshot?.homeScrolled == true)
     }
 
     private var scroller: some View {
         ScrollViewReader { proxy in
-            FlayerScrollView(.vertical, showsIndicators: true) {
-                pageContent
-                    .padding(.horizontal, FlayerMetrics.homeMargin)
-                    .padding(.top, FlayerSpace.xs)
-                    .padding(.bottom, FlayerMetrics.homeBottomInset)
-                    .frame(maxWidth: .infinity, minHeight: max(height - FlayerMetrics.homeTopRowHeight, 0), alignment: .topLeading)
+            RoomPage(page: title.key, focus: focus, subject: roomSubject, scroll: RoomPageScroll(
+                position: Binding(get: { scrollPosition.value }, set: { scrollPosition.value = $0 }), moved: { offset in
+                    let moved = HomeLayout.isScrolled(contentOffsetY: offset), out = HomeLayout.isSoft(offset: offset)
+                    if scrolled.value != moved { scrolled.value = moved }
+                    if soft.value != out { soft.value = out }
+                })) { frame in
+                pageContent(frame).padding(.bottom, FlayerMetrics.homeBottomInset)
             }
-            // The scroll view starts under the top row, so nothing that has scrolled above the pinned header shows through the row's scrim.
             .coordinateSpace(.named(Self.scrollSpace))
-            .padding(.top, FlayerMetrics.homeTopRowHeight)
-            .clipped()
             .task(id: fixture?.scrolled) {
                 guard fixture?.scrolled == true else { return }
                 try? await Task.sleep(for: .milliseconds(500))
@@ -159,66 +183,73 @@ struct TitleDetailScreen: View {
         }
     }
 
-    @ViewBuilder private var pageContent: some View {
-        let inner = layout.innerWidth
+    @ViewBuilder private func pageContent(_ frame: RoomLayout.Frame) -> some View {
         let pres = cardPresentation
         let standaloneFilmMenu = !model.isFixture && model.drive == nil && title.kind == .film
         let isLocked = tileLocked
-        // The card is not lazy: its button row reports where it is, which decides the sticky title and button of the top row.
-        VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
-            if let failure = session.openFailure { ErrorCard(error: failure, session: session) }
-            TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
-                                toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
-                                primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
-                                play: { TitleDetailOfflinePlay.play($0, model: model, session: session) },
-                                matchPoster: { HomeTitleActions(session: session).perform(.matchPoster, on: title) },
-                                presentation: pres,
-                                matchFilm: {
-                                    if let film = model.selectedFilm {
-                                        TitleDetailFilmActions.presentMatch(for: film, model: model, session: session)
-                                    }
-                                },
-                                matchRelated: { unitKey in
-                                    presentRelatedSeriesMatch(for: unitKey)
-                                },
-                                openRelatedStandalone: { unitKey in
-                                    openRelatedStandalonePage(for: unitKey)
-                                },
-                                addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil,
-                                tileLocked: tileLocked,
-                                posterAction: { performPosterAction($0) }, toolsSession: session)
-                .contextMenu {
-                    if standaloneFilmMenu {
-                        HomeTitleMenu(groups: HomeTitleAction.groups(for: title, isLocked: isLocked, canAddToSeries: canAddToSeries)) {
-                            HomeTitleActions(session: session).perform($0, on: title)
-                        }
-                    }
-                }
-            LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap, pinnedViews: [.sectionHeaders]) {
-                TitleDetailSections(model: model, session: session, innerWidth: inner, compact: compact)
+        // The head is not lazy: its button row reports where it is, which decides the sticky title and button of the top row.
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
+                RoomOpenFailure(session: session)
+                TitleDetailCardView(model: model, compact: compact, expanded: expanded.value,
+                                    toggleExpanded: { withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion)) { expanded.value.toggle() } },
+                                    primary: primary, scrollSpace: Self.scrollSpace, sticky: sticky,
+                                    play: { TitleDetailOfflinePlay.play($0, model: model, session: session) },
+                                    matchPoster: { HomeTitleActions(session: session).perform(.matchPoster, on: title) },
+                                    presentation: pres,
+                                    matchFilm: {
+                                        if let film = model.selectedFilm {
+                                            TitleDetailFilmActions.presentMatch(for: film, model: model, session: session)
+                                        }
+                                    },
+                                    matchRelated: { unitKey in
+                                        presentRelatedSeriesMatch(for: unitKey)
+                                    },
+                                    openRelatedStandalone: { unitKey in
+                                        openRelatedStandalonePage(for: unitKey)
+                                    },
+                                    addToSeries: canAddToSeries ? { HomeTitleActions(session: session).perform(.addToSeries, on: title) } : nil,
+                                    tileLocked: tileLocked,
+                                    posterAction: { performPosterAction($0) }, toolsSession: session, style: .room,
+                                    titleMenu: standaloneFilmMenu ? HomeTitleAction.groups(for: title, isLocked: isLocked, canAddToSeries: canAddToSeries) : nil,
+                                    titleAction: { HomeTitleActions(session: session).perform($0, on: title) })
             }
+            .frame(minHeight: max(frame.heroBottom + RoomMetrics.titlePageDrop - RoomMetrics.pageTop, 0), alignment: .bottomLeading)
+            LazyVStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
+                TitleDetailSections(model: model, session: session, innerWidth: frame.innerWidth, compact: compact, page: .room(choice))
+            }
+            .padding(.top, RoomMetrics.heroShelfGap)
         }
     }
 
-    private var topRow: some View {
-        let page = from
+    /// Plays what the page is about now, as its first button does.
+    private static func playShown(model: TitleDetailModel, session: FlayerSession) {
+        // Read when it is pressed: the caller keeps this closure while the page goes on loading.
+        let shown = cardPresentation(of: model), primary = shown?.primary ?? TitleDetailCard.primary(local: model.local, missing: model.missing)
+        guard primary.isEnabled, let request = shown?.continueRequest ?? model.local.continueRequest else { return }
+        TitleDetailOfflinePlay.play(request, model: model, session: session)
+    }
+
+    /// The back button, and once the buttons of the page have scrolled away its title and a play button.
+    private var barDetail: HomeTopRow.DetailBar {
         let showsSticky = sticky.value
         let pres = cardPresentation
         let primary = pres?.primary ?? self.primary
-        let stickyTitle = TitleDetailCard.stickyTitle(presentation: pres, local: model.local)
-        let continueReq = pres?.continueRequest ?? model.local.continueRequest
-        let backLabels = TitleDetailBackLabel.labels(from: page)
-        let bar = HomeTopRow.DetailBar(
+        let backLabels = TitleDetailBackLabel.labels(from: from)
+        return HomeTopRow.DetailBar(
             backTitle: backLabels.title,
             backLabel: backLabels.label,
-            back: { withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() } },
-            stickyTitle: showsSticky ? stickyTitle : nil,
-            play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) {
-                if let request = continueReq { TitleDetailOfflinePlay.play(request, model: model, session: session) }
-            } : nil)
-        return HomeTopRow(compact: layout.compactTopRow, scrolled: showsSticky || snapshot?.homeScrolled == true, page: page, selectPage: selectPage,
-                          openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette }, openAction: { $0.run(session: session) }, detail: bar)
-            .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsSticky)
+            back: { withAnimation(FlayerMotion.adaptive(FlayerMotion.page, reduceMotion: reduceMotion)) { _ = session.ui.navigation.back() } },
+            stickyTitle: showsSticky ? TitleDetailCard.stickyTitle(presentation: pres, local: model.local) : nil,
+            play: showsSticky ? HomeTopRow.DetailBar.Play(title: primary.title, isEnabled: primary.isEnabled) { Self.playShown(model: model, session: session) } : nil)
+    }
+
+    /// The page without a window around it.
+    private var standaloneRow: some View {
+        HomeTopRow(compact: layout.compactTopRow, scrolled: isScrolled, page: from, selectPage: selectPage,
+                   openSearch: { session.ui.overlay = .mediaSearch }, openPalette: { session.ui.overlay = .palette },
+                   openAction: { $0.run(session: session) }, detail: barDetail)
+            .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: sticky.value)
     }
 
     // MARK: Poster menu
@@ -229,9 +260,9 @@ struct TitleDetailScreen: View {
         case .play, .playFromStart:
             break   // the card plays these itself
         case .matchPoster:
-            if onUnitPage { presentUnitMatch() } else { HomeTitleActions(session: session).perform(.matchPoster, on: title) }
+            if onUnitPage { presentUnitMatch(for: model) } else { HomeTitleActions(session: session).perform(.matchPoster, on: title) }
         case .matchSeason:
-            presentUnitMatch()
+            presentUnitMatch(for: model)
         case .matchRelated:
             if let key = cardPresentation?.relatedUnitKey { presentRelatedSeriesMatch(for: key) }
         case .matchFilm:
@@ -248,13 +279,16 @@ struct TitleDetailScreen: View {
     }
 
     /// `匹配本季…` (a folder season N, a split unit's related group) and `匹配海报…` on a split unit's own page: the season-scoped dialog.
-    private func presentUnitMatch() {
-        guard !model.isFixture, let context = model.unitMatchContext() else { return }
+    @discardableResult
+    func presentUnitMatch(for model: TitleDetailModel) -> Task<Void, Never>? {
+        guard !model.isFixture, let context = model.unitMatchContext() else { return nil }
         let isUnitPage = model.local.splitUnitScope != nil
         let unitKey = title.key
-        Task { @MainActor in
+        return Task { @MainActor in
             await HomeMatchDialog.presentForUnit(home: session.home, context: context, isUnitPage: isUnitPage,
-                                                 window: NSApp.keyWindow ?? NSApp.mainWindow) { candidate, isAnchor in
+                                                 window: NSApp.keyWindow ?? NSApp.mainWindow,
+                                                 chooseImage: isUnitPage ? { performPosterAction(.chooseImage) } : nil,
+                                                 openSettings: { session.onShowSettings?(.general) }) { candidate, isAnchor in
                 guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
                 // The unit's page may vanish from the library while the choice is written: the home page must not take that for a stale page.
                 if isUnitPage { session.ui.navigation.beginReplacingTitle() }
@@ -300,7 +334,7 @@ struct TitleDetailScreen: View {
                 session.ui.navigation.replaceTitle(ifShowing: unitKey, with: anchorKey, selectingSeason: season)
             } else {
                 // The anchor is not there to open: back to where the unit's page was opened from, if that page is still the one shown.
-                let showsUnit = session.ui.navigation.route.titleKey == unitKey
+                let showsUnit = session.ui.navigation.routeBehindSettings.titleKey == unitKey
                 session.ui.navigation.endReplacingTitle()
                 if showsUnit { _ = session.ui.navigation.back() }
             }
@@ -327,7 +361,8 @@ struct TitleDetailScreen: View {
                 initialTitle: group.folderName,
                 year: nil,
                 suggestedCandidates: group.suggestedCandidates,
-                window: NSApp.keyWindow ?? NSApp.mainWindow
+                window: NSApp.keyWindow ?? NSApp.mainWindow,
+                openSettings: { session.onShowSettings?(.general) }
             ) { candidate in
                 guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
                 let ok = await model.chooseRelatedSeriesMatch(candidate, forUnitKey: unitKey)
@@ -430,7 +465,8 @@ enum TitleDetailFilmActions {
                 initialTitle: initialTitle,
                 year: year,
                 suggestedCandidates: film.suggestedCandidates,
-                window: NSApp.keyWindow ?? NSApp.mainWindow
+                window: NSApp.keyWindow ?? NSApp.mainWindow,
+                openSettings: { session.onShowSettings?(.general) }
             ) { candidate in
                 guard session.home.preferences.value.persistHistory else { return .failure(.historyOff) }
                 let ok = await model.chooseFilmMatch(candidate, for: film)
@@ -446,8 +482,23 @@ private extension String {
 
 // MARK: - Header card
 
-/// The dark-locked header card: the picture of the title on the right, its poster, text and buttons on the left.
+private struct TitleDetailMenuReceiptKey: EnvironmentKey {
+    static let defaultValue: (@MainActor ([[HomeMenuAnchor.MenuItem]]) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Takes the menu the menu key would open in place of AppKit, whose open menu runs a loop of its own that no test can leave.
+    var titleDetailMenuReceipt: (@MainActor ([[HomeMenuAnchor.MenuItem]]) -> Void)? {
+        get { self[TitleDetailMenuReceiptKey.self] }
+        set { self[TitleDetailMenuReceiptKey.self] = newValue }
+    }
+}
+
+/// The words and the buttons of a title: on the title page straight on the window's ground (`.room`), in the drive browser still as the
+/// dark-locked card with the picture on the right and the poster on the left.
 struct TitleDetailCardView: View {
+    enum Style { case card, room }
+
     @ObservedObject var model: TitleDetailModel
     let compact: Bool
     let expanded: Bool
@@ -468,12 +519,18 @@ struct TitleDetailCardView: View {
     var posterAction: ((TitleDetailPosterMenu.Action) -> Void)? = nil
     /// The session the "…" menu works on (the offline prefetch popover and the episode patterns window). Nil: the card has no such menu.
     var toolsSession: FlayerSession? = nil
+    var style: Style = .card
+    /// The right-click menu of a standalone film (`.room`): what its tile on the wall offers. Nil: the poster menu of the page.
+    var titleMenu: [[HomeTitleAction]]? = nil
+    var titleAction: (HomeTitleAction) -> Void = { _ in }
 
     @FocusState private var focus: Focus?
     @Bindable private var preferences = FlayerPreferencesStore.shared
+    @Environment(\.titleDetailMenuReceipt) private var menuReceipt
     @Environment(\.flayerTextScale) private var textScale
     @Environment(\.flayerReduceMotion) private var reduceMotion
     private enum Focus { case primary }
+    @StateObject private var anchor = HomeMenuAnchor()
 
     private var local: TitleDetailLocal { model.local }
     private var tmdb: TMDBTitleDetails? { model.tmdb }
@@ -510,31 +567,178 @@ struct TitleDetailCardView: View {
         if let request = resumeTarget.request(kind) { play(request) }
     }
 
-    /// The poster is a button with a menu (UI spec 3).
-    private func poster(name: String) -> some View {
+    private var posterMenu: [[TitleDetailPosterMenu.Item]] {
         // Observe preferences so toggling persistHistory redraws the menu's artwork items at once.
         let _ = preferences.value.persistHistory
-        let facts = TitleDetailPosterMenu.facts(model: model, presentation: presentation, primary: primary, tileLocked: tileLocked,
-                                                canAddToSeries: addToSeries != nil)
-        return TitleDetailPosterView(image: posterImage, width: TitleDetailLayout.posterWidth(compact: compact), target: resumeTarget,
-                                     pageTitle: name, groups: TitleDetailPosterMenu.groups(facts), play: { playTarget($0) }) { action in
-            switch action {
-            case .play: playTarget(.resume)
-            case .playFromStart: playTarget(.fromStart)
-            default: posterAction?(action)
-            }
+        return TitleDetailPosterMenu.groups(TitleDetailPosterMenu.facts(model: model, presentation: presentation, primary: primary, tileLocked: tileLocked,
+                                                                        canAddToSeries: addToSeries != nil))
+    }
+
+    private func runPosterMenu(_ action: TitleDetailPosterMenu.Action) {
+        switch action {
+        case .play: playTarget(.resume)
+        case .playFromStart: playTarget(.fromStart)
+        default: posterAction?(action)
         }
     }
 
-    var body: some View {
-        let pad = TitleDetailLayout.cardPadding(compact: compact)
-        let eyebrow = presentation?.eyebrow
+    /// The poster is a button with a menu (UI spec 3).
+    private func poster(name: String) -> some View {
+        TitleDetailPosterView(image: posterImage, width: TitleDetailLayout.posterWidth(compact: compact), target: resumeTarget,
+                              pageTitle: name, groups: posterMenu, play: { playTarget($0) }) { runPosterMenu($0) }
+    }
+
+    private var eyebrow: String {
+        presentation?.eyebrow
             ?? model.drive.map { TitleDetailCard.driveEyebrow(driveName: $0.driveName, local: local, tmdb: tmdb) }
             ?? TitleDetailCard.eyebrow(local: local, tmdb: tmdb)
-        let name = presentation?.fullTitle ?? (tmdb?.title?.isEmpty == false ? tmdb?.title ?? local.displayTitle : local.displayTitle)
+    }
+
+    private var name: String {
+        presentation?.fullTitle ?? (tmdb?.title?.isEmpty == false ? tmdb?.title ?? local.displayTitle : local.displayTitle)
+    }
+
+    private var metaLine: String {
+        presentation?.metaLine ?? model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb, drives: model.drives)
+    }
+
+    private var overviewArea: TitleDetailCard.OverviewArea {
+        presentation?.overviewArea ?? (model.enrichment.map(TitleDetailCard.overviewArea) ?? .none)
+    }
+
+    private var resume: TitleDetailCard.Resume? { presentation != nil ? presentation?.resume : TitleDetailCard.resume(local: local) }
+
+    var body: some View {
+        if style == .room { room } else { card }
+    }
+
+    // MARK: On the ground
+
+    private var room: some View {
+        let label = presentation?.accessibilityLabel ?? (eyebrow.isEmpty ? name : name + ", " + eyebrow)
+        return RoomHero(title: name, meta: [eyebrow, metaLine].filter { !$0.isEmpty }.joined(separator: " · "), progress: resume?.fraction,
+                        remaining: resume?.caption, isLarge: true, detail: AnyView(roomDetail)) { roomButtons }
+            .contentShape(Rectangle())
+            .background(HomeMenuAnchorView(anchor: anchor))
+            // Whichever button of the group has the keyboard: ⌘Return starts again, the menu key opens what a right click opens.
+            .onKeyPress(keys: [.return], phases: .down) { press in
+                guard press.modifiers.contains(.command), resumeTarget.isEnabled else { return .ignored }
+                playTarget(resumeTarget.commandReturn)
+                return .handled
+            }
+            .onKeyPress(keys: [KeyEquivalent(Character(UnicodeScalar(NSMenuFunctionKey)!))]) { _ in
+                popUpMenu(menuSections)
+                return .handled
+            }
+            .contextMenu {
+                if let titleMenu {
+                    HomeTitleMenu(groups: titleMenu, perform: titleAction)
+                } else {
+                    ForEach(Array(posterMenu.enumerated()), id: \.offset) { index, group in
+                        if index > 0 { Divider() }
+                        ForEach(group, id: \.action) { item in Button(item.title) { runPosterMenu(item.action) }.disabled(!item.isEnabled) }
+                    }
+                }
+            }
+            .accessibilityLabel(label)
+            .modifier(MatchRelatedAction(presentation: presentation, match: matchRelated))
+            .task { if primary.isEnabled { focus = .primary } }
+    }
+
+    /// The menu key's copy of the right-click menu.
+    private var menuSections: [[HomeMenuAnchor.MenuItem]] {
+        if let titleMenu { return titleMenu.map { group in group.map { action in HomeMenuAnchor.MenuItem(title: action.title, run: { titleAction(action) }) } } }
+        return posterMenu.map { group in group.map { item in HomeMenuAnchor.MenuItem(title: item.title, isEnabled: item.isEnabled, run: { runPosterMenu(item.action) }) } }
+    }
+
+    private func popUpMenu(_ sections: [[HomeMenuAnchor.MenuItem]]) {
+        if let menuReceipt { menuReceipt(sections) } else { anchor.popUp(sections: sections) }
+    }
+
+    /// Between the facts and the progress line: the link to a related series' own page, a file that is gone, the plot or what stands in
+    /// its place, and where the shown facts come from.
+    private var roomDetail: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+            if presentation?.openStandaloneTitle != nil { standaloneLink }
+            if let sidecars = model.drive?.sidecarLine {
+                Text(sidecars).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.middle)
+            }
+            if primary.fileIsMissing { TitleDetailMissingNote() }
+            overviewArea(overviewArea)
+            ForEach([presentation?.fallbackChip, model.enrichment.flatMap(TitleDetailCard.freshnessChip)].compactMap { $0 }, id: \.self) { line in
+                Label { Text(line).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "info.circle").accessibilityHidden(true) }
+                    .flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+            }
+        }
+        // With nothing to say it takes no room; the gap above it is then the progress line's own.
+        .padding(.top, hasRoomDetail ? RoomMetrics.heroOverviewTop : 0)
+    }
+
+    private var hasRoomDetail: Bool {
+        presentation?.openStandaloneTitle != nil || model.drive?.sidecarLine != nil || primary.fileIsMissing || overviewArea != .none
+            || presentation?.fallbackChip != nil || model.enrichment.flatMap(TitleDetailCard.freshnessChip) != nil
+    }
+
+    /// 继续播放, 从头播放, and 更多 with everything a right click on the title offers besides playing, and the tools of the title.
+    @ViewBuilder private var roomButtons: some View {
+        let target = resumeTarget
+        FlayerPillButton(title: primary.title, symbol: primary.symbol, style: .prominent, size: .hero, isEnabled: primary.isEnabled) { playTarget(.resume) }
+            .roomKeyStop(isEnabled: primary.isEnabled) { playTarget(.resume) }
+            .focused($focus, equals: .primary)
+            .accessibilityLabel(target.primaryLabel)
+            .flayerLayoutProbe("detail.hero.play")
+            .onGeometryChange(for: Bool.self, of: { TitleDetailLayout.showsStickyPlay(buttonsBottom: $0.frame(in: .named(scrollSpace)).maxY) },
+                              action: { if sticky.value != $0 { sticky.value = $0 } })
+        if primary.showsFromStart {
+            FlayerPillButton(title: TitleDetailText.playFromStart, size: .hero, isEnabled: primary.isEnabled) { playTarget(.fromStart) }
+                .roomKeyStop(isEnabled: primary.isEnabled) { playTarget(.fromStart) }
+                .accessibilityLabel(target.fromStartLabel)
+                .flayerLayoutProbe("detail.hero.fromStart")
+        }
+        if let drive = model.drive { driveMark(drive, file: target.targetFile) }
+        let artwork = posterMenu.dropFirst().map { group in
+            group.map { item in HomeMenuAnchor.MenuItem(title: item.title, isEnabled: item.isEnabled, run: { runPosterMenu(item.action) }) }
+        }
+        if let toolsSession, !artwork.isEmpty || !toolItems.isEmpty {
+            TitleDetailMoreButton(session: toolsSession, items: toolItems, local: local, target: target.targetFile, group: model.selectedSeason,
+                                  sections: Array(artwork), size: RoomMetrics.heroButton)
+                .flayerLayoutProbe("detail.hero.more")
+        }
+    }
+
+    /// 标记为已看 or 标记为未看 for the file the page is at: a drive item has no other place for it when it is a single film.
+    private func driveMark(_ drive: DriveDetailBinding, file: TitleDetailFile?) -> some View {
+        // Observe preferences so toggling persistHistory redraws the button at once.
+        let _ = preferences.value.persistHistory
+        let watched = TitleDetailCard.isHeaderWatched(file: file), mark = DriveDetailText.markButton(watched: watched), historyOn = drive.historyOn()
+        return FlayerPillButton(title: mark.title, symbol: mark.symbol, size: .hero, isEnabled: historyOn && file != nil) {
+            if let file { drive.setWatched(file, !watched) }
+        }
+        .help(historyOn ? "" : DriveDetailText.historyOffHelp)
+        .flayerLayoutProbe("detail.hero.mark")
+    }
+
+    @ViewBuilder private var standaloneLink: some View {
+        if let openTitle = presentation?.openStandaloneTitle, let unitKey = presentation?.relatedUnitKey, openRelatedStandalone != nil {
+            Button(action: { openRelatedStandalone?(unitKey) }) {
+                HStack(spacing: FlayerSpace.xxs) {
+                    Text(openTitle).flayerFont(.body, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).underline()
+                    Image(systemName: "arrow.up.forward.square").font(.flayerGlyph(12)).foregroundStyle(FlayerPalette.textPrimary).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.xxs))).focusEffectDisabled()
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(presentation?.openStandaloneAccessibilityLabel ?? openTitle)
+        }
+    }
+
+    // MARK: As a card
+
+    private var card: some View {
+        let pad = TitleDetailLayout.cardPadding(compact: compact)
         let transitionKey = presentation?.transitionKey ?? "default"
         let cardA11y = presentation?.accessibilityLabel ?? (eyebrow.isEmpty ? name : name + ", " + eyebrow)
-        ZStack(alignment: .leading) {
+        return ZStack(alignment: .leading) {
             HStack(alignment: compact ? .top : .center, spacing: TitleDetailLayout.cardGap(compact: compact)) {
                 poster(name: name)
                 texts(name: name, eyebrow: eyebrow)
@@ -550,19 +754,12 @@ struct TitleDetailCardView: View {
         .flayerFamilyRoot(.onVideo)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(cardA11y)
-        .modifier(OptionalAccessibilityAction(
-            enabled: presentation?.isUnmatchedRelated == true && presentation?.relatedUnitKey != nil && matchRelated != nil,
-            title: FL("匹配…")
-        ) {
-            if let key = presentation?.relatedUnitKey { matchRelated?(key) }
-        })
+        .modifier(MatchRelatedAction(presentation: presentation, match: matchRelated))
         .task { if primary.isEnabled { focus = .primary } }
     }
 
     private func texts(name: String, eyebrow: String) -> some View {
-        let meta = presentation?.metaLine ?? model.drive?.metaLine ?? TitleDetailCard.metaLine(local: local, tmdb: tmdb, drives: model.drives)
-        let area = presentation?.overviewArea ?? (model.enrichment.map(TitleDetailCard.overviewArea) ?? .none)
-        let resume = presentation != nil ? presentation?.resume : TitleDetailCard.resume(local: local)
+        let meta = metaLine, resume = resume
         return VStack(alignment: .leading, spacing: 0) {
             if !eyebrow.isEmpty { Text(eyebrow).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1) }
             titleText(fallbackName: name)
@@ -574,17 +771,7 @@ struct TitleDetailCardView: View {
                     if !meta.isEmpty {
                         Text(meta).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1).truncationMode(.tail)
                     }
-                    if let openTitle = presentation?.openStandaloneTitle, let unitKey = presentation?.relatedUnitKey, openRelatedStandalone != nil {
-                        Button(action: { openRelatedStandalone?(unitKey) }) {
-                            HStack(spacing: FlayerSpace.xxs) {
-                                Text(openTitle).flayerFont(.body, emphasized: true).foregroundStyle(FlayerPalette.textPrimary).underline()
-                                Image(systemName: "arrow.up.forward.square").font(.flayerGlyph(12)).foregroundStyle(FlayerPalette.textPrimary).accessibilityHidden(true)
-                            }
-                        }
-                        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.xxs))).focusEffectDisabled()
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityLabel(presentation?.openStandaloneAccessibilityLabel ?? openTitle)
-                    }
+                    standaloneLink
                 }
                 .padding(.top, FlayerSpace.gap)
             }
@@ -595,7 +782,7 @@ struct TitleDetailCardView: View {
             if primary.fileIsMissing {
                 TitleDetailMissingNote().padding(.top, FlayerSpace.gap)
             }
-            overviewArea(area).padding(.top, FlayerSpace.md)
+            overviewArea(overviewArea).padding(.top, FlayerSpace.md)
             if let fallbackChip = presentation?.fallbackChip {
                 let chipShape = RoundedRectangle(cornerRadius: FlayerMetrics.detailChipHeight / 2, style: .continuous)
                 HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
@@ -630,7 +817,7 @@ struct TitleDetailCardView: View {
             }
             buttons.padding(.top, FlayerSpace.pill)
         }
-        .frame(maxWidth: FlayerMetrics.detailTextMaxWidth, alignment: .leading)
+        .frame(maxWidth: FlayerMetrics.detailHeroTextMaxWidth, alignment: .leading)
     }
 
     private func titleText(fallbackName: String) -> Text {
@@ -793,6 +980,21 @@ struct TitleDetailCardView: View {
     }
 }
 
+/// `匹配…` as a VoiceOver action of the head of a related group that nothing was matched to.
+private struct MatchRelatedAction: ViewModifier {
+    let presentation: TitleDetailCard.GroupPresentation?
+    let match: ((String) -> Void)?
+
+    func body(content: Content) -> some View {
+        content.modifier(OptionalAccessibilityAction(
+            enabled: presentation?.isUnmatchedRelated == true && presentation?.relatedUnitKey != nil && match != nil,
+            title: FL("匹配…")
+        ) {
+            if let key = presentation?.relatedUnitKey { match?(key) }
+        })
+    }
+}
+
 /// The "…" button at the end of the card's button row (library-tools 7.1): a round menu button of the on-image secondary look with the
 /// items of `TitleDetailToolsMenu`. 离线预取… opens the prefetch popover on the button; 检测片头片尾… opens the window of the patterns tool.
 struct TitleDetailMoreButton: View {
@@ -802,6 +1004,9 @@ struct TitleDetailMoreButton: View {
     /// The episode the card plays next: the one the prefetch popover is about.
     let target: TitleDetailFile?
     let group: TitleDetailSeason.ID?
+    /// More groups of the menu, before the tools.
+    var sections: [[HomeMenuAnchor.MenuItem]] = []
+    var size: CGFloat = FlayerMetrics.capsuleHeight
 
     @StateObject private var popover = FlayerLocal(false)
     @StateObject private var hovering = FlayerLocal(false)
@@ -809,6 +1014,7 @@ struct TitleDetailMoreButton: View {
     @FocusState private var focused: Bool
     @Environment(\.flayerHoverOverride) private var hoverOverride
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerFamily) private var family
 
     private var isHovering: Bool { hoverOverride ?? hovering.value }
 
@@ -816,14 +1022,13 @@ struct TitleDetailMoreButton: View {
         // A SwiftUI Menu flattens its label to the glyph and cannot carry the circle, so the button pops an AppKit menu up at itself
         // (as the "…" button of the episode rows does).
         Button {
-            anchor.popUp(sections: [items.map { item in HomeMenuAnchor.MenuItem(title: item.title, run: { run(item) }) }],
+            anchor.popUp(sections: sections + [items.map { item in HomeMenuAnchor.MenuItem(title: item.title, run: { run(item) }) }],
                          onCancel: { focused = true })
         } label: {
             Image(systemName: "ellipsis").font(.flayerGlyph(FlayerGlyph.md, weight: .semibold))
                 .foregroundStyle(FlayerPalette.OnImage.text)
-                .frame(width: FlayerMetrics.capsuleHeight, height: FlayerMetrics.capsuleHeight)
-                .background(Circle().fill(isHovering ? FlayerPalette.OnImage.secondaryFillHover : FlayerPalette.OnImage.secondaryFill))
-                .overlay(Circle().strokeBorder(FlayerPalette.OnImage.secondaryStroke, lineWidth: FlayerMetrics.outlineWidth))
+                .frame(width: size, height: size)
+                .modifier(TitleDetailMorePlate(isHovering: isHovering))
                 .contentShape(Circle())
         }
         .buttonStyle(FlayerPressStyle(focusShape: .circle)).focusEffectDisabled()
@@ -833,13 +1038,14 @@ struct TitleDetailMoreButton: View {
         .animation(FlayerMotion.adaptive(FlayerMotion.quick, reduceMotion: reduceMotion), value: isHovering)
         .help(FL("更多"))
         .accessibilityLabel(FL("更多"))
+        .roomPopover(isPresented: $popover.value)
         .popover(isPresented: anchor.popoverPresentation(
             isPresented: $popover.value,
             restoreFocus: { focused = true }
         ), arrowEdge: .bottom) {
             if let target {
                 OfflinePrefetchPopoverLive(session: session, title: local, target: target, close: { popover.value = false })
-                    .flayerFamilyRoot(.surface)
+                    .flayerFamilyRoot(family == .room ? .room : .surface)
             }
         }
         .onChange(of: (session.attachedPreferences ?? .shared).value.allowsLocal(.offlinePrefetch)) { _, allowed in
@@ -851,6 +1057,22 @@ struct TitleDetailMoreButton: View {
         switch item {
         case .offlinePrefetch: if target != nil { popover.value = true }
         case .episodePatterns: EpisodePatternsPanel.present(session: session, title: local, group: group)
+        }
+    }
+}
+
+/// Glass on the window's ground, the on-image plate on a card.
+private struct TitleDetailMorePlate: ViewModifier {
+    let isHovering: Bool
+    @Environment(\.flayerFamily) private var family
+
+    func body(content: Content) -> some View {
+        if family == .room {
+            content.roomGlass(in: Circle())
+        } else {
+            content
+                .background(Circle().fill(isHovering ? FlayerPalette.OnImage.secondaryFillHover : FlayerPalette.OnImage.secondaryFill))
+                .overlay(Circle().strokeBorder(FlayerPalette.OnImage.secondaryStroke, lineWidth: FlayerMetrics.outlineWidth))
         }
     }
 }
@@ -935,6 +1157,10 @@ struct TitleDetailOverview: View {
     let toggle: () -> Void
 
     @StateObject private var heights = FlayerLocal(Heights())
+    @Environment(\.flayerFamily) private var family
+    @Environment(\.roomFrame) private var frame
+
+    private var isRoom: Bool { family == .room }
 
     struct Heights: Equatable {
         var full: CGFloat = 0
@@ -951,15 +1177,16 @@ struct TitleDetailOverview: View {
     }
 
     private func copy(lines: Int?) -> some View {
-        Text(text).flayerFont(.surfaceBody).lineSpacing(FlayerMetrics.detailOverviewLineSpacing).lineLimit(lines)
-            .frame(maxWidth: FlayerMetrics.detailOverviewMaxWidth, alignment: .topLeading).fixedSize(horizontal: false, vertical: true)
+        Text(text).flayerFont(isRoom ? .roomBody : .surfaceBody)
+            .lineSpacing(isRoom ? RoomMetrics.overviewLineSpacing : FlayerMetrics.detailOverviewLineSpacing).lineLimit(lines)
+            .frame(maxWidth: isRoom ? frame?.overviewWidth ?? RoomMetrics.overviewWidth : FlayerMetrics.detailOverviewMaxWidth, alignment: .topLeading).fixedSize(horizontal: false, vertical: true)
     }
 
     private var truncates: Bool { heights.value.full > heights.value.limited + 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-            copy(lines: expanded ? nil : FlayerMetrics.detailOverviewLines).foregroundStyle(FlayerPalette.textPrimary)
+            copy(lines: expanded ? nil : FlayerMetrics.detailOverviewLines).foregroundStyle(isRoom ? FlayerPalette.textSecondary : FlayerPalette.textPrimary)
                 .background(alignment: .topLeading) {
                     ZStack {
                         copy(lines: nil).background(GeometryReader { Color.clear.preference(key: HeightKey.self, value: Heights(full: $0.size.height, limited: 0)) })
@@ -984,7 +1211,7 @@ struct TitleDetailSkeletonBars: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(FlayerMetrics.detailSkeletonShares.enumerated()), id: \.offset) { _, share in
-                RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.OnVideo.fillHover)
+                RoundedRectangle(cornerRadius: FlayerMetrics.detailSkeletonRadius, style: .continuous).fill(FlayerPalette.fillHover)
                     .frame(height: FlayerMetrics.detailSkeletonBar)
                     .frame(maxWidth: FlayerMetrics.detailOverviewMaxWidth * share, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1001,6 +1228,7 @@ struct TitleDetailSkeletonBars: View {
 
 /// The card's ground, back to front: black; the graded blurred copy of the picture (as the home banner); the sharp backdrop, masked so
 /// that it only shows right of the middle of the card (the scrim keeps the text readable where it overlaps); and the detail scrim, which keeps the text at 4.5:1 over any picture.
+/// The pictures take no clicks, as in `HomeHeroGround`.
 struct TitleDetailGround: View {
     @ObservedObject var model: TitleDetailModel
     let compact: Bool
@@ -1013,7 +1241,7 @@ struct TitleDetailGround: View {
             ZStack(alignment: .topLeading) {
                 FlayerPalette.OnImage.heroBase
                 if let graded = model.graded {
-                    Image(nsImage: graded.image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                    Image(nsImage: graded.image).resizable().interpolation(.high).aspectRatio(contentMode: .fill).allowsHitTesting(false)
                         .frame(width: width, height: proxy.size.height).clipped()
                         .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
                 } else if model.poster == nil && sharp == nil {
@@ -1022,7 +1250,7 @@ struct TitleDetailGround: View {
                 }
                 if let sharp, TitleDetailLayout.showsSharpArt(compact: compact, cardWidth: width) {
                     let mask = TitleDetailLayout.artMaskStops(compact: compact, cardWidth: width)
-                    Image(nsImage: sharp).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                    Image(nsImage: sharp).resizable().interpolation(.high).aspectRatio(contentMode: .fill).allowsHitTesting(false)
                         .frame(width: width, height: proxy.size.height).clipped()
                         .colorMultiply(Color(white: HomeBackdrop.artExposure(forGain: model.graded?.gain ?? 1)))
                         .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .clear, location: mask.clearUntil),
@@ -1036,5 +1264,22 @@ struct TitleDetailGround: View {
             .frame(width: width, height: proxy.size.height)
         }
         .clipped()
+    }
+}
+
+/// Under which match the page got its large picture. After a correction the page keeps the old one until the new one is loaded; meanwhile
+/// it is another film's.
+@MainActor
+final class TitleDetailMatchedPicture: ObservableObject {
+    private weak var picture: NSImage?
+    private var version: UInt64?
+
+    func isOld(_ picture: NSImage?, version: UInt64?) -> Bool {
+        guard let picture else { return false }
+        if self.picture !== picture {
+            self.picture = picture
+            self.version = version
+        }
+        return self.version != version
     }
 }

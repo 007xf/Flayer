@@ -207,7 +207,7 @@ struct AudioRememberedDeviceRow: View {
                 .accessibilityHidden(true)
             // The label column takes the room the button leaves and wraps at word boundaries: a device name is user text and is never cut.
             VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                Text(verbatim: device.name)
+                Text(verbatim: device.name).roomFormTitle()
                 Text(device.caption).settingsCaption()
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -225,7 +225,7 @@ struct AudioSurroundDataRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: FlayerSpace.md) {
             VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                Text(FL("环绕数据"))
+                Text(FL("环绕数据")).roomFormTitle()
                 if let caption = status.caption { Text(caption).settingsCaption() }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -242,7 +242,7 @@ struct AudioEffectsSettingsSection: View {
     @Bindable var store: FlayerPreferencesStore
 
     var body: some View {
-        Section(FL("音效")) {
+        Section {
             FlayerArrangementGroup {
                 SettingsPickerRow(title: FL("默认模式"), selection: $store.value.audioEffects.mode, items: AudioEffectMode.allCases.map { ($0, $0.title) })
                 SettingsPickerRow(title: FL("音量标准化"), selection: $store.value.audioEffects.loudness, items: AudioLoudnessChoice.allCases.map { ($0, $0.title) })
@@ -250,16 +250,19 @@ struct AudioEffectsSettingsSection: View {
             Toggle(FL("变速时保持音高"), isOn: $store.value.audio.preservePitch)
             Toggle(FL("均衡器"), isOn: $store.value.audio.equalizerEnabled)
             if store.value.audio.equalizerEnabled {
-                LabeledContent {
-                    HStack {
-                        Text(store.value.audio.equalizerGains.map { FlayerL10n.decimal("%+.0f", $0) }.joined(separator: " ")).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
-                        SettingsButton(FL("归零")) { store.value.audio.equalizerGains = Array(repeating: 0, count: store.value.audio.equalizerGains.count) }
-                    }
-                } label: {
-                    SettingsHelpLabel(FL("均衡器频段"), help: SettingsHelpText.equalizerBands)
+                FlayerSettingsActionRow(title: FL("均衡器频段"),
+                                        value: store.value.audio.equalizerGains.map { FlayerL10n.decimal("%+.0f", $0) }.joined(separator: " "),
+                                        customLabel: AnyView(SettingsHelpLabel(FL("均衡器频段"), help: SettingsHelpText.equalizerBands, hidesSpokenTitle: true))) {
+                    SettingsButton(FL("归零")) { store.value.audio.equalizerGains = Array(repeating: 0, count: store.value.audio.equalizerGains.count) }
                 }
+                .monospacedDigit()
             }
-            SettingsNote(text: FL("智能：按输出设备（扬声器、耳机、蓝牙）和片源（声道、类型、实时响度）自动调整。音量标准化选“自动”时，音乐不做标准化，直播用快速平衡。手动改任何一项会切换到自定义。"))
+        } header: {
+            Text(FL("音效"))
+        } footer: {
+            SettingsSectionFooter(id: "audio.effects") {
+                SettingsNote(text: FL("智能：按输出设备（扬声器、耳机、蓝牙）和片源（声道、类型、实时响度）自动调整。音量标准化选“自动”时，音乐不做标准化，直播用快速平衡。手动改任何一项会切换到自定义。"))
+            }
         }
     }
 }
@@ -272,11 +275,13 @@ struct AudioSurroundSettingsSection: View {
     var body: some View {
         Section(FL("耳机环绕")) {
             // Disabled it also looks off (audio-ui-design 2.3.1); the stored choice is not touched and shows again when a provider exists.
-            Toggle(FL("多声道片源在耳机上用环绕声"), isOn: Binding(get: { status.canSurround && store.value.audioEffects.surround },
-                                                          set: { store.value.audioEffects.surround = $0 }))
-                .disabled(!status.canSurround)
+            Toggle(isOn: Binding(get: { status.canSurround && store.value.audioEffects.surround },
+                                 set: { store.value.audioEffects.surround = $0 })) {
+                Text(FL("多声道片源在耳机上用环绕声")).flayerLayoutProbe("settings.title.audio.surround")
+                Text(status.note).settingsExplanation("audio.surround")
+            }
+            .disabled(!status.canSurround)
             if status.showsDataRow { AudioSurroundDataRow(status: status) }
-            SettingsNote(text: status.note)
         }
     }
 }
@@ -289,8 +294,8 @@ struct AudioSystemSpatialSettingsSection: View {
         Section(FL("AirPods 空间音频")) {
             Toggle(isOn: $store.value.audioEffects.allowSystemSpatial) {
                 SettingsHelpLabel(FL("允许系统空间音频"), help: SettingsHelpText.systemSpatialControlCenter, SettingsHelpText.systemSpatialEngine)
+                Text(FL("打开后，多声道声音交给 macOS，由系统决定是否做空间音频；Flayer 自己的耳机环绕随之关闭。")).settingsExplanation("audio.spatial")
             }
-            SettingsNote(text: FL("打开后，多声道声音交给 macOS，由系统决定是否做空间音频；Flayer 自己的耳机环绕随之关闭。"))
         }
     }
 }
@@ -307,7 +312,7 @@ struct AudioRememberedDevicesSection: View {
     }
 
     var body: some View {
-        Section(FL("已记住的设备")) {
+        Section {
             ForEach(rows.value) { device in
                 AudioRememberedDeviceRow(device: device) {
                     environment.forget(device.id)
@@ -323,9 +328,14 @@ struct AudioRememberedDevicesSection: View {
                         refresh()
                     }
                 }
-                SettingsNote(text: FL("只记你改过的东西：设备类型和设备延迟。删除后这台设备回到自动识别。"))
             } else {
                 SettingsNote(text: FL("还没有。在检查器里调整过某台设备的类型或延迟后，会出现在这里。"))
+            }
+        } header: {
+            Text(FL("已记住的设备"))
+        } footer: {
+            if !rows.value.isEmpty {
+                SettingsSectionFooter(id: "audio.devices") { SettingsNote(text: FL("只记你改过的东西：设备类型和设备延迟。删除后这台设备回到自动识别。")) }
             }
         }
         .onAppear { refresh() }

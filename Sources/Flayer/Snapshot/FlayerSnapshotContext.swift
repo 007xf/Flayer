@@ -39,11 +39,13 @@ struct FlayerSnapshotContext: Equatable {
     static let topBarTint = FlayerPalette.Surface.panel.opacity(0.90)
 
     static func standIn(_ level: FlayerGlassLevel, family: FlayerFamily, reading: Bool = false) -> Tone {
-        FlayerSnapshotRecorder.noteStandIn("glass." + (family == .onVideo ? "onVideo." : "surface.") + String(describing: level))
+        FlayerSnapshotRecorder.noteStandIn("glass." + (family == .onVideo ? "onVideo." : family == .room ? "room." : "surface.") + String(describing: level))
         switch (level, family) {
         case (.prominent, _): return Tone(base: FlayerPalette.accent.opacity(0.92), lift: .clear)
         case (.live, _): return Tone(base: FlayerPalette.live.opacity(0.92), lift: .clear)
         case (.chrome, .onVideo), (.clear, .onVideo): return Tone(base: reading ? FlayerPalette.OnVideo.panelFill : FlayerPalette.OnVideo.hudFill, lift: Color.white.opacity(0.06))
+        // Glass in the room takes the film's colour; the stand-in is the ink's own darkness.
+        case (.chrome, .room), (.clear, .room): return Tone(base: Color.black.opacity(0.34), lift: Color.white.opacity(0.10))
         // A floating panel over the home surface is the window background at 96 % (a material cannot be captured offscreen).
         case (.chrome, .surface), (.clear, .surface): return Tone(base: FlayerPalette.Surface.background.opacity(FlayerMetrics.panelSurfaceOpacity), lift: .clear)
         }

@@ -49,6 +49,7 @@ struct HomeActionCard: View {
     var layout: FlayerActionCard.Layout = .horizontal
     var fillsHeight = false
     var group: HomeTitleHeights? = nil
+    var verticalPadding: CGFloat = FlayerMetrics.actionCardPaddingVertical
     let action: () -> Void
 
     @StateObject private var hovering = FlayerLocal(false)
@@ -67,7 +68,7 @@ struct HomeActionCard: View {
                 .accessibilityLabel(title)
                 .accessibilityHint(caption)
         } else {
-            FlayerActionCard(symbol: symbol, title: title, caption: caption, layout: layout, fillsHeight: fillsHeight, action: action)
+            FlayerActionCard(symbol: symbol, title: title, caption: caption, layout: layout, fillsHeight: fillsHeight, verticalPadding: verticalPadding, action: action)
         }
     }
 
@@ -86,7 +87,7 @@ struct HomeActionCard: View {
                 texts(group: group)
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, FlayerMetrics.actionCardPaddingVertical)
+            .padding(.vertical, verticalPadding)
             .padding(.horizontal, FlayerMetrics.actionCardPaddingHorizontal)
         case .vertical:
             VStack(alignment: .leading, spacing: FlayerMetrics.actionCardGap) {

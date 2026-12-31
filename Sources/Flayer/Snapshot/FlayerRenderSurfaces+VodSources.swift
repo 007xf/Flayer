@@ -295,13 +295,9 @@ extension FlayerRenderSurfaces {
 
     private static func vodSettingsSurface(_ name: String, size: CGSize, fixture: VodSourceManagerFixture, note: String) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: size) { env in
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: size) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .vod
-                    state.vodFixture = fixture
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: size) { state in
+                state.selection = .vod
+                state.vodFixture = fixture
             }
             built.notes.append(note)
             built.notes.append("No store or preference was read for the list.")

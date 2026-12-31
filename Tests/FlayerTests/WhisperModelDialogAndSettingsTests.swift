@@ -264,6 +264,22 @@ struct WhisperModelDialogAndSettingsTests {
         }
     }
 
+    /// Between a page's last line and the buttons there is the same room on every page, and no margin twice.
+    @MainActor @Test func theButtonsStandAsFarBelowTheProgressAsBelowTheList() async throws {
+        func gap(_ phase: WhisperModelDownloadModel.Phase) async throws -> CGFloat {
+            let model = Self.model(Self.needsModel(), Scripted(folder: Self.folder), Outcomes())
+            model.showForSnapshot(phase: phase, progress: WhisperDownloadProgress(receivedBytes: 1, expectedBytes: 2, bytesPerSecond: 1), current: WhisperModelCatalog.recommended)
+            let stage = await RoomPageStage(WhisperModelDownloadView(model: model).frame(width: FlayerMetrics.dialogWidth), size: CGSize(width: 800, height: 1000))
+            defer { stage.close() }
+            let buttons = try #require(stage.frames["dialog.buttons"]), page = try #require(stage.frames["whisper.page"])
+            return buttons.minY - page.maxY
+        }
+        let consent = try await gap(.consent)
+        #expect(consent > 0)
+        #expect(try await gap(.downloading) == consent)
+        #expect(try await gap(.failed(.checksumMismatch)) == consent)
+    }
+
     /// The list opens with the selected row in view: the scroll target is the selected id, for the first, a middle and the last row.
     @MainActor @Test func theListOpensScrolledToTheSelectedRow() {
         let model = Self.model(Self.needsModel(), Scripted(folder: Self.folder), Outcomes())
@@ -386,7 +402,7 @@ struct WhisperModelDialogAndSettingsTests {
         #expect(why(1, "ggml_metal_init: out of memory") == nil)
         #expect(why(0, "") == nil)
         FlayerL10n.$override.withValue(.en) {
-            #expect(FL("这台 Mac 上的 whisper-cli 不支持语音检测，这次转写没有使用语音检测。") != FL("语音检测模型无法使用，这次转写没有使用语音检测。请在设置 › 扩展中删除它，下次转写时会再次询问是否下载。"))
+            #expect(FL("这台 Mac 上的 whisper-cli 不支持语音检测，这次转写没有使用语音检测。") != FL("语音检测模型无法使用，这次转写没有使用语音检测。请在“设置 › 扩展”中删除它，下次转写时会再次询问是否下载。"))
         }
     }
 

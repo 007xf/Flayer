@@ -161,9 +161,9 @@ struct FlayerUIPolishT20aTests {
         }
     }
 
-    // MARK: Item 6 — Subtitles pane preferred-language rows align trailing in English
+    // MARK: Item 6 — Subtitles pane preferred-language rows align leading in English
 
-    @Test func subtitlePreferredLanguageRowsAreRightAlignedInEnglishAndChinese() async throws {
+    @Test func subtitlePreferredLanguageRowsAreLeftAlignedInEnglishAndChinese() async throws {
         let (session, coordinator, tempDir) = try makeIsolatedSession()
         defer {
             coordinator.library.close()
@@ -171,11 +171,11 @@ struct FlayerUIPolishT20aTests {
         }
         for language in [FlayerL10n.Language.zhHans, .en] {
             inLanguage(language) {
-                let host = settle(SubtitleSettingsPane(session: session).formStyle(.grouped), width: 620, height: 700)
+                let host = settle(SubtitleSettingsPane(session: session).settingsPageForm(width: 600), width: 600, height: 700)
                 let fields = collectSubviews(of: NSTextField.self, in: host).filter { $0.isEditable }
                 #expect(fields.count >= 2, "\(language.rawValue): expected two editable language fields, got \(fields.count)")
                 for field in fields.prefix(2) {
-                    #expect(field.alignment == .right, "\(language.rawValue): preferred-language field should be right-aligned, got \(field.alignment.rawValue)")
+                    #expect(field.alignment == .natural, "\(language.rawValue): preferred-language field should be left-aligned, got \(field.alignment.rawValue)")
                 }
             }
         }

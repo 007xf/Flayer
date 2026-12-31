@@ -95,6 +95,23 @@ struct VodPanSouConnectionTests {
         #expect(fourth !== third)
     }
 
+    private struct NoWriter: VodPanSouAuthorizedWriter {
+        func save(_ request: VodPanSouSaveRequest) async throws -> VodPanSouSavedShare { throw VodPanSouError.unsupportedWrite }
+    }
+
+    /// The writer belongs to the connection, so every client it opens can save, also after the address changed.
+    @Test func everyClientGetsTheWriter() async throws {
+        let d = try folder()
+        defer { try? FileManager.default.removeItem(at: d) }
+        let p = try store(d)
+        let connection = VodPanSouConnection(preferences: { p }, vault: ConnectionVault(), transport: RecordingPan(), writer: NoWriter())
+        #expect(try await connection.client().transferCapability() == .explicitConfirmation)
+        try p.setVodPanSouEndpoint("https://pan-b.invalid/")
+        #expect(try await connection.client().transferCapability() == .explicitConfirmation)
+        let without = VodPanSouConnection(preferences: { p }, vault: ConnectionVault(), transport: RecordingPan())
+        #expect(try await without.client().transferCapability() == .readOnly)
+    }
+
     @Test func aMissingAddressAndAClosedSwitchAreRefused() throws {
         let d = try folder()
         defer { try? FileManager.default.removeItem(at: d) }
@@ -163,6 +180,20 @@ struct VodPanSouConnectionTests {
         session.attachedPreferences = p
         #expect(session.vodPanSou === session.vodPanSou)
         #expect(!session.hasVodLoaded)
+    }
+
+    /// Asking for the client looks for no QuarkFS: only a call of the writer does.
+    @Test func aSessionGivesItsClientTheWriter() async throws {
+        let d = try folder()
+        defer { try? FileManager.default.removeItem(at: d) }
+        let p = try store(d)
+        let lib = MediaLibrary(databaseURL: d.appendingPathComponent("library.sqlite"), drives: RemoteDriveRegistry())
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: false),
+                                    playlist: PlaylistStore(fileURL: d.appendingPathComponent("list.json")), library: lib)
+        let session = FlayerSession(controller: c)
+        session.attachedPreferences = p
+        #expect(try await session.vodPanSou.client().transferCapability() == .explicitConfirmation)
+        withExtendedLifetime(p) {}
     }
 
     // MARK: the sign-in state after a failure (vod-settings 8.4: the page shows what the client says, and says why it cannot)

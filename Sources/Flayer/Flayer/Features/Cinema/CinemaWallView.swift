@@ -52,6 +52,9 @@ struct CinemaTile: View {
     var isFocused = false
     let artwork: CinemaArtwork
     let actions: CinemaPageActions
+    /// The page's keyboard focus and what this poster is called in it.
+    var focus: FocusState<CinemaFocusID?>.Binding?
+    var focusID: CinemaFocusID?
 
     @StateObject private var art: FlayerLocal<HomeArt>
     @StateObject private var hovering = FlayerLocal(false)
@@ -61,7 +64,7 @@ struct CinemaTile: View {
     @Environment(\.flayerSnapshot) private var snapshot
 
     init(title: CinemaTitle, surface: CinemaPosterRule.Surface, isOpening: Bool = false, historyOn: Bool = true, isFocused: Bool = false,
-         artwork: CinemaArtwork, actions: CinemaPageActions) {
+         artwork: CinemaArtwork, actions: CinemaPageActions, focus: FocusState<CinemaFocusID?>.Binding? = nil, focusID: CinemaFocusID? = nil) {
         self.title = title
         self.surface = surface
         self.isOpening = isOpening
@@ -69,6 +72,8 @@ struct CinemaTile: View {
         self.isFocused = isFocused
         self.artwork = artwork
         self.actions = actions
+        self.focus = focus
+        self.focusID = focusID
         _art = StateObject(wrappedValue: FlayerLocal(artwork.start(title).art))
     }
 
@@ -81,8 +86,9 @@ struct CinemaTile: View {
     }
 
     var body: some View {
-        clicks.openDetail = { actions.openDetail(title, $0) }
-        clicks.play = { actions.play(title, false) }
+        // The tile owns `clicks`, so the closures take what they need and not the tile: it would keep itself and its picture.
+        clicks.openDetail = { [title, actions] in actions.openDetail(title, $0) }
+        clicks.play = { [title, actions] in actions.play(title, false) }
         return FlayerPosterTile(
             title: title.title, caption: CinemaPageRules.caption(title), image: art.value.image,
             progress: CinemaPageRules.hasProgress(title) ? title.watchProgress : nil, isFinished: CinemaPageRules.isFinished(title),
@@ -100,12 +106,16 @@ struct CinemaTile: View {
             .disabled(isOpening)
             .overlay(alignment: .top) { openingMark }
             .onHover { hovering.value = $0 }
+            // The menu and the keys go around the stop: a view hears only the keys of a focus that is its own or inside it.
+            .cinemaStop(focus, focusID)
             .contextMenu { menu }
             .onKeyPress(keys: [.return], phases: .down) { press in
+                guard !isOpening else { return .handled }
                 perform(CinemaPosterRule.pressReturn(command: press.modifiers.contains(.command), on: surface))
                 return .handled
             }
             .onKeyPress(keys: [.space], phases: .down) { _ in
+                guard !isOpening else { return .handled }
                 perform(CinemaPosterRule.outcome(.space, on: surface))
                 return .handled
             }
@@ -134,25 +144,38 @@ struct CinemaTile: View {
         switch CinemaPageRules.availability(title) {
         case .available: return nil
         case .offlineVolume:
-            return { _ in AnyView(FlayerBadge(text: FL("离线磁盘"), tone: .neutral, symbol: "externaldrive.badge.xmark")
-                .background(Capsule().fill(FlayerPalette.OnVideo.solidPanel)).flayerFamilyRoot(.onVideo)) }
+            return posterChip(text: FL("离线磁盘", context: "poster"), tone: .neutral, symbol: "externaldrive.badge.xmark")
         case .unavailable:
-            return { _ in AnyView(FlayerBadge(text: FL("暂时不可用"), tone: .warning)
-                .background(Capsule().fill(FlayerPalette.OnVideo.solidPanel)).flayerFamilyRoot(.onVideo)) }
+            return posterChip(text: FL("暂时不可用", context: "poster"), tone: .warning)
         }
     }
 
+    /// The chip over the poster: the badge with its text, or its symbol alone when the text is wider than the picture less the
+    /// inset on both sides. A badge without a symbol of its own uses a warning triangle for the short form.
+    private func posterChip(text: String, tone: FlayerBadge.Tone, symbol: String? = nil) -> (Bool) -> AnyView {
+        { _ in AnyView(ViewThatFits(in: .horizontal) {
+            FlayerBadge(text: text, tone: tone, symbol: symbol)
+            CinemaChipSymbol(symbol: symbol ?? "exclamationmark.triangle.fill", isWarning: tone == .warning)
+        }
+        .background(Capsule().fill(FlayerPalette.OnVideo.solidPanel)).flayerFamilyRoot(.onVideo)
+        .flayerLayoutProbe("cinema.tile.availability").flayerPosterCornerPadding(FlayerMetrics.posterBadgeInset)) }
+    }
+
+    /// Made when it fades in and gone once it has faded out: a hidden one on every poster was a quarter of the work of a new row of the wall.
     @ViewBuilder private var infoButton: some View {
         if CinemaPosterRule.hasInfoButton(on: surface) {
-            FlayerIconButton(symbol: "info.circle", label: FL("查看详情"), size: FlayerMetrics.rowButton,
-                             tint: FlayerPalette.OnImage.text) { actions.openDetail(title, false) }
-                .background(Circle().fill(FlayerPalette.OnVideo.solidPanel))
-                .flayerFamilyRoot(.onVideo)
-                .padding(FlayerMetrics.posterBadgeInset)
-                .opacity(showsInfoButton ? 1 : 0)
-                .allowsHitTesting(showsInfoButton)
-                .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsInfoButton)
-                .accessibilityHidden(true)
+            ZStack {
+                if showsInfoButton {
+                    FlayerIconButton(symbol: "info.circle", label: FL("查看详情"), size: FlayerMetrics.rowButton,
+                                     tint: FlayerPalette.OnImage.text) { actions.openDetail(title, false) }
+                        .background(Circle().fill(FlayerPalette.OnVideo.solidPanel))
+                        .flayerFamilyRoot(.onVideo)
+                        .padding(FlayerMetrics.posterBadgeInset)
+                        .transition(.opacity)
+                }
+            }
+            .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: showsInfoButton)
+            .accessibilityHidden(true)
         }
     }
 
@@ -184,6 +207,23 @@ struct CinemaTile: View {
                     .help(item.help ?? "")
             }
         }
+    }
+}
+
+/// The symbol of a poster chip alone, in the capsule of a neutral or warning `FlayerBadge`.
+private struct CinemaChipSymbol: View {
+    let symbol: String
+    let isWarning: Bool
+
+    var body: some View {
+        Image(systemName: symbol).flayerFont(size: FlayerMetrics.badgeGlyph, weight: .bold)
+            .padding(.horizontal, FlayerSpace.gap).padding(.vertical, FlayerSpace.xxs)
+            .frame(minHeight: FlayerMetrics.badgeHeight)
+            .foregroundStyle(isWarning ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.textSecondary))
+            .background(Capsule().fill(isWarning ? AnyShapeStyle(FlayerPalette.warning.opacity(FlayerBadge.tintFillOpacity))
+                                                 : AnyShapeStyle(FlayerPalette.fillSubtle)))
+            .overlay(Capsule().strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.hairlineWidth))
+            .fixedSize()
     }
 }
 
@@ -231,29 +271,54 @@ struct CinemaWallGrid: View {
     var forcedHoverTitleID: String?
     /// A tile has been built (the page gives it the focus it asked for).
     var tileAppeared: (CinemaFocusID) -> Void = { _ in }
+    /// It has been taken away again (it scrolled far out of sight).
+    var tileGone: (CinemaFocusID) -> Void = { _ in }
 
     static func columns(_ layout: HomeLayout.Frame) -> [GridItem] {
         Array(repeating: GridItem(.fixed(layout.tileWidth), spacing: FlayerMetrics.homeTileGap, alignment: .top), count: max(layout.columns, 1))
     }
 
+    @Environment(\.roomFrame) private var frame
+
+    /// The posters of the window's layout; without one (a panel, a test) those of the column.
+    private var items: [GridItem] {
+        guard let frame else { return Self.columns(layout) }
+        return Array(repeating: GridItem(.fixed(frame.wall.posterWidth), spacing: frame.pictureGap, alignment: .top), count: frame.wall.columns)
+    }
+
     var body: some View {
-        LazyVGrid(columns: Self.columns(layout), alignment: .leading, spacing: FlayerSpace.xl) {
+        LazyVGrid(columns: items, alignment: .leading, spacing: frame?.pictureGap ?? FlayerSpace.xl) {
             ForEach(titles) { title in
                 CinemaTile(title: title, surface: surface, isOpening: openingTitleID == title.id, historyOn: historyOn,
-                           isFocused: focused == .tile(title.id), artwork: artwork, actions: actions)
+                           isFocused: focused == .tile(title.id), artwork: artwork, actions: actions, focus: focus, focusID: .tile(title.id))
                     .cinemaForcedHover(forcedHoverTitleID == title.id)
-                    .id(CinemaWallGrid.scrollID(title.id))
-                    .focused(focus, equals: .tile(title.id))
                     .onAppear { tileAppeared(.tile(title.id)) }
+                    .onDisappear { tileGone(.tile(title.id)) }
             }
         }
         .focusSection()
     }
-
-    static func scrollID(_ titleID: String) -> String { "cinema-wall-\(titleID)" }
 }
 
 extension View {
+    /// A poster is a stop of the arrow keys whether or not the system's keyboard navigation reaches buttons, like every picture of the
+    /// room. The ring is drawn here, because the button inside no longer has the focus itself. What answers a key goes after this.
+    @ViewBuilder fileprivate func cinemaStop(_ focus: FocusState<CinemaFocusID?>.Binding?, _ id: CinemaFocusID?) -> some View {
+        if let focus, let id {
+            focusable(false)
+                .focusable()
+                .focused(focus, equals: id)
+                .focusEffectDisabled()
+                .overlay(alignment: .top) {
+                    Color.clear.aspectRatio(FlayerMetrics.posterAspect, contentMode: .fit)
+                        .overlay { FlayerFocusRing(shape: .rounded(RoomMetrics.posterRadius), isFocused: focus.wrappedValue == id) }
+                        .allowsHitTesting(false)
+                }
+        } else {
+            self
+        }
+    }
+
     /// Draws the hover-only controls as if the pointer were over this view (the render fixtures); no change when `on` is false.
     @ViewBuilder func cinemaForcedHover(_ on: Bool) -> some View {
         if on { environment(\.flayerHoverOverride, true) } else { self }

@@ -129,7 +129,7 @@ struct ScrubberPreviewLayoutTests {
         session.model.duration = 3600
         let box = Box()
         let view = ScrubberView(session: session)
-            .frame(width: 600, height: FlayerMetrics.transportScrubberHeight)
+            .frame(width: 600, height: RoomMetrics.playerLineHeight)
             .frame(width: 600, height: 240, alignment: .bottom)
             .environment(\.flayerScrubberPreview, preview)
             .onPreferenceChange(FlayerScrubberTrackFrameKey.self) { box.frame = $0 }
@@ -154,8 +154,8 @@ struct ScrubberPreviewLayoutTests {
         let none = try trackFrame(preview: nil)
         let timeOnly = try trackFrame(preview: FlayerScrubberPreviewOverride(fraction: 0.35, image: nil))
         let picture = try trackFrame(preview: FlayerScrubberPreviewOverride(fraction: 0.35, image: makeImage()))
-        // The 600x240 host bottom-aligns the 22 pt scrubber, so its top is at 240 - 22 in the host's space.
-        #expect(none == CGRect(x: 0, y: 218, width: 600, height: FlayerMetrics.transportScrubberHeight))
+        // The 600x240 host bottom-aligns the 26 pt line, so its top is at 240 - 26 in the host's space.
+        #expect(none == CGRect(x: 0, y: 214, width: 600, height: RoomMetrics.playerLineHeight))
         #expect(timeOnly == none, "time only: \(timeOnly)")
         #expect(picture == none, "picture: \(picture)")
     }

@@ -216,8 +216,10 @@ import Testing
                 let step = AudioEffectInspectorSection.customChoiceStep(textScale: 1)
                 let widths = AudioEffectInspectorSection.customPopupWidths(textScale: 1)
                 #expect(widths.taste >= minimum && widths.levels >= minimum, "\(language): \(widths) < \(minimum)")
-                if [.zhHans, .zhHant, .ja, .ko].contains(language) {
+                if [.zhHans, .zhHant, .ko].contains(language) {
                     #expect(step == .segmented, "\(language) keeps segmented controls")
+                } else if language == .ru {
+                    #expect(step == .stacked, "the longest label of all leaves no room for its pop-up beside it")
                 } else {
                     #expect(step == .popupOnRow, "\(language) fits trailing pop-ups, each at its own row's width, on the row")
                 }
@@ -468,7 +470,7 @@ import Testing
         #expect(!FlayerFit.japaneseBreaksInsideRun(["ご案内は", "次回接続時に"]))
     }
 
-    @Test func simplifiedChineseKeepsItsSharedFittingResultsOfCommit71bfd96() {
+    @Test func simplifiedChineseKeepsItsBaselineSharedFittingResults() {
         let font = FlayerFit.nsFont(.caption)
         // The widened CJK ranges (jamo, radicals, 々 〇 〻, supplementary-plane Han) apply outside Simplified Chinese only.
         for scalar in ["々", "〇", "〻", "𠮷", "⺀"] {

@@ -57,7 +57,7 @@ import Testing
         #expect(HomeOpenAction.vod.title == "影视" && !HomeOpenAction.vod.title.hasSuffix("…"))
         #expect(HomeOpenAction.vod.symbol == "film.stack")
         #expect(HomeOpenAction.vod.card == nil)
-        #expect(HomeOpenAction.vod.page == .vod && HomeOpenAction.nas.page == .drives && HomeOpenAction.live.page == nil)
+        #expect(HomeOpenAction.vod.page == .vod && HomeOpenAction.nas.page == .drives && HomeOpenAction.live.page == .live)
         #expect(HomeOpenAction.cards == [.open, .url, .live])
     }
 

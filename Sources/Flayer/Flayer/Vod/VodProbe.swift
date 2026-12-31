@@ -119,7 +119,9 @@ public enum VodHLSParser {
         parseForProbe(text, baseURL: baseURL, configuredOrigin: baseURL).playlist
     }
 
-    fileprivate static func parseForProbe(_ text: String, baseURL: URL, configuredOrigin: URL, requireTargetDuration: Bool = false)
+    fileprivate static func parseForProbe(_ text: String, baseURL: URL, configuredOrigin: URL,
+                                          originIsConfiguredSource: Bool = false,
+                                          requireTargetDuration: Bool = false)
         -> (playlist: ParsedPlaylist, key: SegmentKey) {
         var stripped = text
         if stripped.hasPrefix("\u{FEFF}") {
@@ -152,7 +154,8 @@ public enum VodHLSParser {
                 continue
             }
             if line.hasPrefix("#EXT-X-KEY:") {
-                effectiveKey = segmentKey(String(line.dropFirst("#EXT-X-KEY:".count)), baseURL: baseURL, origin: configuredOrigin)
+                effectiveKey = segmentKey(String(line.dropFirst("#EXT-X-KEY:".count)), baseURL: baseURL,
+                                          origin: configuredOrigin, originIsConfiguredSource: originIsConfiguredSource)
                 continue
             }
             if line.hasPrefix("#EXTINF:") {
@@ -172,7 +175,8 @@ public enum VodHLSParser {
             }
             defer { pendingDuration = false }
             guard let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL,
-                  VodProbe.isAllowedFetchURL(resolved, initialURL: configuredOrigin, previousURL: baseURL) else {
+                  VodProbe.isAllowedFetchURL(resolved, initialURL: configuredOrigin, previousURL: baseURL,
+                                             initialIsConfiguredSource: originIsConfiguredSource) else {
                 pendingStreamInf = nil
                 continue
             }
@@ -201,7 +205,7 @@ public enum VodHLSParser {
 
     // Recognize only the standard identity key declaration. Inspect metadata only:
     // no key requests, no decryption, and no token or credential handling.
-    private static func segmentKey(_ raw: String, baseURL: URL, origin: URL) -> SegmentKey {
+    private static func segmentKey(_ raw: String, baseURL: URL, origin: URL, originIsConfiguredSource: Bool) -> SegmentKey {
         if raw == "METHOD=NONE" { return .clear }
         guard !raw.isEmpty, raw.utf8.count <= 16_384, !raw.hasSuffix(",") else { return .unsupported }
         var attrs: [String: String] = [:]
@@ -217,7 +221,8 @@ public enum VodHLSParser {
         let ref = String(uri.dropFirst().dropLast())
         guard !ref.contains("\""), !ref.contains("\\"), !ref.contains(where: { $0.isWhitespace }),
               let keyURL = URL(string: ref, relativeTo: baseURL)?.absoluteURL,
-              VodProbe.isAllowedFetchURL(keyURL, initialURL: origin, previousURL: baseURL) else { return .unsupported }
+              VodProbe.isAllowedFetchURL(keyURL, initialURL: origin, previousURL: baseURL,
+                                         initialIsConfiguredSource: originIsConfiguredSource) else { return .unsupported }
         if let iv = attrs["IV"] {
             guard iv.hasPrefix("0x") || iv.hasPrefix("0X"), (1...32).contains(iv.utf8.count - 2),
                   iv.dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
@@ -346,10 +351,12 @@ public actor VodProbe {
     /// 2. A hand-picked playable line wins over every other playable line.
     /// 3. Completeness of the episode list (more episodes first).
     /// 4. Resolution tier (4K > 1080p > 720p > 480p > unknown/SD).
-    /// 5. Measured speed against bitrate (fluency band: `smooth` > `mayBuffer` > unknown-with-speed > `willStall` > unknown-no-speed;
+    /// 5. Source without playback failure before source with one (presence only, not count).
+    /// 6. Source health.
+    /// 7. Measured speed against bitrate (fluency band: `smooth` > `mayBuffer` > unknown-with-speed > `willStall` > unknown-no-speed;
     ///    then quantized speed/bitrate ratio; then measured finite speed).
-    /// 6. Exact resolution height (breaks ties within the same resolution tier after speed).
-    /// 7. Original input order as deterministic tie-breaker.
+    /// 8. Exact resolution height (breaks ties within the same resolution tier after speed).
+    /// 9. Original input order as deterministic tie-breaker.
     public nonisolated static func rank(
         _ results: [VodLineProbeResult],
         manualChoice: VodLineSelection? = nil, sourceHealth: [UUID:Int] = [:]
@@ -380,12 +387,12 @@ public actor VodProbe {
         let isManual: Int
         let episodeCount: Int
         let resolutionTier: Int
+        let noPlaybackFault: Int
         let health: Int
         let fluencyRank: Int
         let quantizedRatio: Int
         let finiteSpeed: Int64
         let exactHeight: Int
-        let playbackFaults: Int
         let reverseIndex: Int
 
         static func < (lhs: Self, rhs: Self) -> Bool {
@@ -393,12 +400,12 @@ public actor VodProbe {
             if lhs.isManual != rhs.isManual { return lhs.isManual < rhs.isManual }
             if lhs.episodeCount != rhs.episodeCount { return lhs.episodeCount < rhs.episodeCount }
             if lhs.resolutionTier != rhs.resolutionTier { return lhs.resolutionTier < rhs.resolutionTier }
+            if lhs.noPlaybackFault != rhs.noPlaybackFault { return lhs.noPlaybackFault < rhs.noPlaybackFault }
             if lhs.health != rhs.health { return lhs.health < rhs.health }
             if lhs.fluencyRank != rhs.fluencyRank { return lhs.fluencyRank < rhs.fluencyRank }
             if lhs.quantizedRatio != rhs.quantizedRatio { return lhs.quantizedRatio < rhs.quantizedRatio }
             if lhs.finiteSpeed != rhs.finiteSpeed { return lhs.finiteSpeed < rhs.finiteSpeed }
             if lhs.exactHeight != rhs.exactHeight { return lhs.exactHeight < rhs.exactHeight }
-            if lhs.playbackFaults != rhs.playbackFaults { return lhs.playbackFaults > rhs.playbackFaults }
             return lhs.reverseIndex < rhs.reverseIndex
         }
     }
@@ -429,12 +436,12 @@ public actor VodProbe {
             isManual: (item.canAttemptPlayback && manualChoice == item.selection) ? 1 : 0,
             episodeCount: item.episodeCount,
             resolutionTier: item.resolutionTier,
+            noPlaybackFault: playbackFaults > 0 ? 0 : 1,
             health: health,
             fluencyRank: fluencyRank,
             quantizedRatio: quantizedRatio,
             finiteSpeed: finiteSpeed,
             exactHeight: item.resolutionHeight ?? 0,
-            playbackFaults: playbackFaults,
             reverseIndex: -index
         )
     }
@@ -442,11 +449,13 @@ public actor VodProbe {
     /// Validates a probe URL or redirect target:
     /// - http/https only, non-empty host, valid port, no userinfo;
     /// - never downgrades the configured source or the previous HTTPS hop;
-    /// - only a configured, explicit local address can authorize non-public literals.
+    /// - only a configured local address (explicit local literal, `.local` name or bare single-label name
+    ///   when `initialIsConfiguredSource` is true) can authorize non-public literals.
     public nonisolated static func isAllowedFetchURL(
         _ candidate: URL,
         initialURL: URL,
-        previousURL: URL? = nil
+        previousURL: URL? = nil,
+        initialIsConfiguredSource: Bool = false
     ) -> Bool {
         guard let parts = URLComponents(url: candidate, resolvingAgainstBaseURL: false),
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -463,8 +472,39 @@ public actor VodProbe {
         if kind == .global && (previousKind == nil || previousKind == .global) { return true }
         switch LiteralAddressPolicy.kind(initialURL.host) {
         case .local, .reserved, .nonUnicast: return true
-        case .global, .ambiguous: return false
+        case .global:
+            return initialIsConfiguredSource && isLocalConfiguredSourceHost(initialURL.host)
+        case .ambiguous: return false
         }
+    }
+
+    /// Recognizes only a configured source host whose name ends in `.local` (with optional single trailing dot)
+    /// or is a bare single label without a trailing dot (excluding IPv6 and numeric notations). Never resolves DNS.
+    private nonisolated static func isLocalConfiguredSourceHost(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty else { return false }
+        let lower = raw.lowercased()
+        guard !lower.contains(":"), !lower.contains("["), !lower.contains("]"), !lower.contains("%"),
+              !lower.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
+            return false
+        }
+        let hasTrailingDot = lower.hasSuffix(".")
+        let normalized = hasTrailingDot ? String(lower.dropLast()) : lower
+        guard !normalized.isEmpty, !normalized.hasPrefix("."), !normalized.hasSuffix("."), !normalized.contains("..") else {
+            return false
+        }
+        let labels = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        if labels.count >= 2 {
+            return labels.last == "local"
+        }
+        guard !hasTrailingDot else { return false }
+        if normalized.utf8.allSatisfy({ (48...57).contains($0) }) { return false }
+        if normalized.hasPrefix("0x"), normalized.count > 2,
+           normalized.dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+            return false
+        }
+        var addr = in_addr()
+        if inet_aton(normalized, &addr) == 1 { return false }
+        return true
     }
 
     /// Returns a fresh cached result if present and within the 30-minute TTL.
@@ -550,7 +590,7 @@ public actor VodProbe {
         var byOrder: [Int: VodLineProbeResult] = [:]
         var toProbe: [Target] = []
         for target in targets {
-            guard Self.isAllowedFetchURL(target.probeURL, initialURL: target.configuredOrigin) else {
+            guard Self.isAllowedFetchURL(target.probeURL, initialURL: target.configuredOrigin, initialIsConfiguredSource: true) else {
                 let refused = Self.failed(target.selection, episodeCount: target.episodeCount, reason: .unreachable, at: now())
                 byOrder[target.order] = refused
                 await onLineFinished?(refused)
@@ -685,6 +725,7 @@ public actor VodProbe {
                 guard seconds > 0 else { throw ProbeIssue.timeout }
                 guard let outcome = await fetchCapped(
                     url: url, initialURL: configuredOrigin, previousURL: parent,
+                    initialIsConfiguredSource: true,
                     maxBytes: playlist ? maxPlaylistBytes : maxSampleBytes, timeout: seconds,
                     sendRangeHeader: range, stopAtCap: !playlist, retainFullData: playlist,
                     ambiguousSampleCap: ambiguous ? maxSampleBytes : nil,
@@ -717,7 +758,7 @@ public actor VodProbe {
 
         func episodeResult(_ episode: VodEpisode) async throws -> VodLineProbeResult {
             let url = episode.streamURL
-            guard isAllowedFetchURL(url, initialURL: configuredOrigin) else { throw ProbeIssue.unreachable }
+            guard isAllowedFetchURL(url, initialURL: configuredOrigin, initialIsConfiguredSource: true) else { throw ProbeIssue.unreachable }
             let ext = url.pathExtension.lowercased()
             let explicit = ext == "m3u" || ext == "m3u8"
             let playlist = explicit || (ext.isEmpty && VodPlaylistParser.isDirectlyPlayable(url, lineName: selection.lineName))
@@ -730,7 +771,8 @@ public actor VodProbe {
             if isDocumentMIME(first.contentType) { throw ProbeIssue.nonMedia(status: first.status, placeholder: false, confirmed: false) }
             let base = first.finalURL ?? url
             guard let text = String(data: first.data, encoding: .utf8) else { throw ProbeIssue.inconclusive }
-            let manifest = VodHLSParser.parseForProbe(text, baseURL: base, configuredOrigin: configuredOrigin, requireTargetDuration: requireTargetDuration)
+            let manifest = VodHLSParser.parseForProbe(text, baseURL: base, configuredOrigin: configuredOrigin,
+                                                      originIsConfiguredSource: true, requireTargetDuration: requireTargetDuration)
             switch manifest.playlist {
             case .invalid: throw ProbeIssue.inconclusive
             case .media(let segment):
@@ -747,7 +789,8 @@ public actor VodProbe {
                         guard !isDocumentMIME(media.contentType), let text = String(data: media.data, encoding: .utf8)
                         else { throw nonMediaIssue(media) ?? ProbeIssue.inconclusive }
                         let mediaBase = media.finalURL ?? variant.url
-                        let manifest = VodHLSParser.parseForProbe(text, baseURL: mediaBase, configuredOrigin: configuredOrigin, requireTargetDuration: requireTargetDuration)
+                        let manifest = VodHLSParser.parseForProbe(text, baseURL: mediaBase, configuredOrigin: configuredOrigin,
+                                                                  originIsConfiguredSource: true, requireTargetDuration: requireTargetDuration)
                         guard case .media(let segment) = manifest.playlist, manifest.key != .unsupported else { throw ProbeIssue.inconclusive }
                         let bytes = try await fetch(segment, parent: mediaBase, playlist: false)
                         return try sample(bytes, episode: episode, variant: variant, key: manifest.key)
@@ -913,6 +956,7 @@ public actor VodProbe {
         url: URL,
         initialURL: URL,
         previousURL: URL?,
+        initialIsConfiguredSource: Bool = false,
         maxBytes: Int,
         timeout: TimeInterval,
         sendRangeHeader: Bool,
@@ -922,7 +966,8 @@ public actor VodProbe {
         userAgent: String,
         configurationFactory: @Sendable (TimeInterval) -> URLSessionConfiguration
     ) async -> Result<SampleFetch, ProbeIssue>? {
-        guard isAllowedFetchURL(url, initialURL: initialURL, previousURL: previousURL) else {
+        guard isAllowedFetchURL(url, initialURL: initialURL, previousURL: previousURL,
+                                initialIsConfiguredSource: initialIsConfiguredSource) else {
             return .failure(.unreachable)
         }
         let clamped = timeout.isFinite ? min(600, max(0.1, timeout)) : defaultPerLineTimeout
@@ -943,6 +988,7 @@ public actor VodProbe {
         let sampler = CappedSpeedSampler(
             configuration: config,
             initialURL: initialURL,
+            initialIsConfiguredSource: initialIsConfiguredSource,
             currentURL: url,
             maxBytes: maxBytes,
             stopAtCap: stopAtCap,
@@ -961,6 +1007,7 @@ public actor VodProbe {
     private final class CappedSpeedSampler: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let configuration: URLSessionConfiguration
         private let initialURL: URL
+        private let initialIsConfiguredSource: Bool
         private let maxBytes: Int
         private let stopAtCap: Bool
         private let retainFullData: Bool
@@ -980,6 +1027,7 @@ public actor VodProbe {
 
         init(configuration: URLSessionConfiguration,
              initialURL: URL,
+             initialIsConfiguredSource: Bool,
              currentURL: URL,
              maxBytes: Int,
              stopAtCap: Bool,
@@ -989,6 +1037,7 @@ public actor VodProbe {
              rangeHeader: String?) {
             self.configuration = configuration
             self.initialURL = initialURL
+            self.initialIsConfiguredSource = initialIsConfiguredSource
             self.currentURL = currentURL
             self.maxBytes = maxBytes
             self.stopAtCap = stopAtCap
@@ -1047,7 +1096,8 @@ public actor VodProbe {
             lock.unlock()
             guard count < 5,
                   let nextURL = request.url,
-                  VodProbe.isAllowedFetchURL(nextURL, initialURL: initialURL, previousURL: prev) else {
+                  VodProbe.isAllowedFetchURL(nextURL, initialURL: initialURL, previousURL: prev,
+                                             initialIsConfiguredSource: initialIsConfiguredSource) else {
                 completionHandler(nil)
                 finish(.failure(.unreachable))
                 return

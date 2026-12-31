@@ -46,12 +46,16 @@ struct FlayerTextDialog: View {
     var placeholder = ""
     let initial: String
     var validate: (String) -> String? = { _ in nil }     // returns an error message
+    /// What was wrong with the last answer, shown while the field is empty.
+    var problem: String?
     let finish: (String?) -> Void
     @StateObject private var text = FlayerLocal("")
 
+    func error(for trimmed: String) -> String? { trimmed.isEmpty ? problem : validate(trimmed) }
+
     var body: some View {
         let trimmed = text.value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let error = trimmed.isEmpty ? nil : validate(trimmed)
+        let error = error(for: trimmed)
         FlayerDialogFrame(title: title, symbol: symbol, message: message, canConfirm: !trimmed.isEmpty && error == nil,
                           onCancel: { finish(nil) }, onConfirm: { finish(trimmed) }) {
             FlayerField(placeholder: placeholder, text: $text.value, autofocus: true, isInvalid: error != nil) {

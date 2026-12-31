@@ -36,13 +36,9 @@ extension FlayerRenderSurfaces {
 
     private static func audioSettings(_ name: String, surround: AudioSurroundSettingsStatus, devices: Bool, note: String) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: audioSettingsSize) { env in
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: audioSettingsSize) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .pane(.audio)
-                    state.audioFixture = .standIn(surround: surround, memory: devices ? AudioSettingsEnvironment.fixtureMemory() : AudioDeviceMemory())
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: audioSettingsSize) { state in
+                state.selection = .pane(.audio)
+                state.audioFixture = .standIn(surround: surround, memory: devices ? AudioSettingsEnvironment.fixtureMemory() : AudioDeviceMemory())
             }
             built.notes.append("The whole audio pane, drawn taller than the real window (which scrolls) so that every section is visible.")
             built.notes.append("Fake surround state and fake remembered devices only (neutral names); no output device, stored memory or surround data was read.")

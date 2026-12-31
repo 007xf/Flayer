@@ -16,10 +16,26 @@ extension FlayerRenderSurfaces {
             return built
         },
         .init(name: "cinema-shelves", group: "cinema", size: CGSize(width: 1180, height: 3080)) { env in cinemaStage(env, cinemaInput(withCreator: true)) },
+        .init(name: "cinema-more-menu", group: "cinema", size: CGSize(width: 760, height: 320)) { env in
+            var narrow = cinemaInput()
+            narrow.scanningCount = 1
+            let cases: [(name: String, data: CinemaPageData, stopsScan: Bool)] = [
+                ("Shelves", CinemaPageData.make(cinemaInput()), false), ("Wall", CinemaPageData.make(cinemaInput(mode: .posterWall)), false),
+                ("Full browse", CinemaPageData.make(cinemaInput(mode: .posterWall, fullBrowse: true)), false),
+                ("Short row with the search field open, while scanning", CinemaPageData.make(narrow), true)]
+            var built = FlayerRenderBuilt(view: env.host(CinemaMoreMenuGallery(cases: cases.map { item in
+                .init(name: item.name, sections: CinemaControls.menu(item.data, stopsScan: item.stopsScan, actions: CinemaPageActions()))
+            }).flayerTextScaleRoot()))
+            built.notes.append("The ⋯ menu of the cinema's top row cannot be opened offscreen: this lists what it holds in four states, drawn from the same entries as the real NSMenu.")
+            return built
+        },
         .init(name: "cinema-shelves-overflow", group: "cinema", size: CGSize(width: 1180, height: 1010)) { env in
             cinemaStage(env, cinemaOverflowInput(scoped: false))
         },
         .init(name: "cinema-wall-shelf-scope", group: "cinema", size: CGSize(width: 1180, height: 900)) { env in
+            cinemaStage(env, cinemaOverflowInput(scoped: true))
+        },
+        .init(name: "cinema-wall-shelf-scope-narrow-520", group: "cinema", size: CGSize(width: 520, height: 900)) { env in
             cinemaStage(env, cinemaOverflowInput(scoped: true))
         },
         .init(name: "cinema-shelves-narrow-640", group: "cinema", size: CGSize(width: 640, height: 900)) { env in cinemaStage(env, cinemaInput()) },
@@ -55,6 +71,11 @@ extension FlayerRenderSurfaces {
             input.sources[1].kind = .webDAV
             return cinemaStage(env, input)
         },
+        .init(name: "cinema-scan-notice", group: "cinema", usesWindowSize: true) { env in
+            var input = cinemaInput()
+            input.scanReport = cinemaScanReport("src-c")
+            return cinemaStage(env, input)
+        },
         .init(name: "cinema-loading", group: "cinema") { env in
             var input = cinemaInput()
             input.hasLoadedOnce = false
@@ -85,7 +106,7 @@ extension FlayerRenderSurfaces {
             return cinemaStage(env, input, search: "没有这部")  // l10n-ignore
         },
         .init(name: "cinema-empty-error", group: "cinema") { env in
-            cinemaStage(env, CinemaPageInput(hasLoadedOnce: false, lastError: FL("无法读取片库")))
+            cinemaStage(env, CinemaPageInput(hasLoadedOnce: false, lastError: CinemaError.invalidRecord.localizedDescription))
         },
         .init(name: "cinema-search-narrow", group: "cinema", size: CGSize(width: 640, height: 720)) { env in
             var input = cinemaInput(mode: .posterWall)
@@ -104,6 +125,11 @@ extension FlayerRenderSurfaces {
             cinemaSourcesDialog(env, CinemaSourcesData.make(sources: cinemaDialogSources(), summaries: cinemaDialogSummaries(), titles: cinemaTitles(), scanning: ["src-c"],
                                                           excluded: [], drives: [], organizerOn: true, isLoaded: true, page: .list, tab: .sources,
                                                           isAdding: false, error: nil, now: cinemaNow))
+        },
+        .init(name: "cinema-sources-scan-report", group: "cinema") { env in
+            cinemaSourcesDialog(env, CinemaSourcesData.make(sources: cinemaDialogSources(), summaries: cinemaDialogSummaries(), reports: ["src-d": cinemaScanReport("src-d")],
+                                                          titles: cinemaTitles(), scanning: [], excluded: [], drives: [], organizerOn: true, isLoaded: true,
+                                                          page: .list, tab: .sources, isAdding: false, error: nil, now: cinemaNow))
         },
         .init(name: "cinema-sources-empty", group: "cinema") { env in
             cinemaSourcesDialog(env, CinemaSourcesData.make(sources: [], summaries: [:], titles: [], scanning: [], excluded: [], drives: [], organizerOn: false,
@@ -199,6 +225,10 @@ extension FlayerRenderSurfaces {
          "src-c": CinemaSourceScanSummary(entryCount: 0, lastScannedAt: nil, lastError: nil)]
     }
 
+    private static func cinemaScanReport(_ sourceID: String) -> CinemaScanReport {
+        CinemaScanReport(sourceID: sourceID, sourceName: "示例网盘", outcome: .partial, missedFolders: 3, reasons: [.timedOut: 3], keptEntries: 5, finishedAt: cinemaNow) // l10n-ignore
+    }
+
     private static func cinemaDrives() -> [CinemaConnectableDrive] {
         [CinemaConnectableDrive(id: "d1", displayName: "示例网盘", kind: .webDAV, rootURL: URL(fileURLWithPath: "/"), isAlreadyAdded: false), // l10n-ignore
          CinemaConnectableDrive(id: "d2", displayName: "示例云盘", kind: .oneDrive, rootURL: URL(fileURLWithPath: "/"), isAlreadyAdded: true)] // l10n-ignore
@@ -231,7 +261,7 @@ extension FlayerRenderSurfaces {
     }
 
     /// `count` synthetic titles: the four invented names in turn (a repeat carries a number), a progress on the first, a finished one, a
-    /// pinned pair and one whose disk is unplugged.
+    /// pinned pair, one whose disk is unplugged and, from a fifth title on, one that is unavailable.
     private static func cinemaTitles(count: Int = 4) -> [CinemaTitle] {
         let categories: [CinemaMediaCategory] = [.movie, .series, .movie, .anime]
         return (0..<count).map { index in
@@ -240,6 +270,7 @@ extension FlayerRenderSurfaces {
             let progress: Double? = index == 0 ? 0.4 : (index == 2 ? 1 : nil)
             var entry = CinemaEntry(id: "e\(index)", sourceID: base == 3 ? "src-b" : "src-a", title: name, category: categories[base], watchProgress: progress)
             if index == 3 { entry.availability = .offlineVolume(volumeName: "示例磁盘") } // l10n-ignore
+            if index == 4 { entry.availability = .unavailable }
             return CinemaTitle(id: "t\(index)", title: name, year: 2021 + index % 8, category: categories[base], genres: base == 0 ? ["878"] : [], entries: [entry],
                                isPinned: index == 1 || index == 5, watchProgress: progress, addedAt: cinemaNow.addingTimeInterval(Double(-index) * 3600))
         }
@@ -264,8 +295,8 @@ extension FlayerRenderSurfaces {
         input.shelves = [CinemaShelf(id: "continue", title: FL("继续观看"), titles: [shelfTitles[0]], kind: .continueWatching),
                          CinemaShelf(id: "myList", title: FL("我的片单"), titles: shelfTitles.filter(\.inMyList), kind: .myList),
                          CinemaShelf(id: "recent", title: FL("最近添加"), titles: shelfTitles, kind: .recentlyAdded),
-                         CinemaShelf(id: "movies", title: FL("电影"), titles: shelfTitles.filter { $0.category == .movie }, kind: .movies),
-                         CinemaShelf(id: "series", title: FL("剧集", context: "series"), titles: shelfTitles.filter { $0.category == .series }, kind: .series),
+                         CinemaShelf(id: "movies", title: FL("电影", context: "films"), titles: shelfTitles.filter { $0.category == .movie }, kind: .movies),
+                         CinemaShelf(id: "series", title: CinemaMediaCategory.series.shelfTitle, titles: shelfTitles.filter { $0.category == .series }, kind: .series),
                          CinemaShelf(id: "genre-878", title: genre, titles: shelfTitles.filter { $0.genres.contains("878") }, kind: .genre(id: "878", name: genre))]
         if withCreator { input.shelves.append(CinemaShelf(id: "creatorPicks", title: FL("创作者精选"), titles: [creator], kind: .creatorPicks)) }
         input.displayMode = mode
@@ -455,5 +486,46 @@ private struct CinemaAddButtonGallery: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Image(nsImage: FlayerRenderImages.poster(seed: 5, size: NSSize(width: 640, height: 200), playMark: false)).resizable())
         .flayerFamilyRoot(.onVideo)
+    }
+}
+
+/// What the ⋯ menu of the cinema holds, as stand-ins for the system's menus.
+private struct CinemaMoreMenuGallery: View {
+    struct Case: Identifiable {
+        let name: String
+        let sections: [[HomeMenuAnchor.MenuItem]]
+        var id: String { name }
+    }
+
+    let cases: [Case]
+
+    var body: some View {
+        HStack(alignment: .top, spacing: FlayerSpace.lg) {
+            ForEach(cases) { item in
+                VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+                    Text(item.name).flayerFont(.eyebrow).foregroundStyle(FlayerPalette.textTertiary).lineLimit(3, reservesSpace: true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(item.sections.enumerated()), id: \.offset) { index, section in
+                            if index > 0 { Rectangle().fill(FlayerPalette.hairline).frame(height: 1).padding(.vertical, FlayerSpace.xs) }
+                            ForEach(Array(section.enumerated()), id: \.offset) { _, entry in
+                                HStack(spacing: FlayerSpace.sm) {
+                                    Image(systemName: "checkmark").font(.flayerGlyph(FlayerGlyph.sm, weight: .semibold)).opacity(entry.isChecked ? 1 : 0)
+                                    Text(entry.title).flayerFont(.rowLabel)
+                                }
+                                .foregroundStyle(FlayerPalette.textPrimary)
+                                .padding(.horizontal, FlayerSpace.sm).frame(height: FlayerMetrics.sidebarRowHeight - FlayerSpace.sm)
+                            }
+                        }
+                    }
+                    .padding(FlayerSpace.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.raised))
+                    .overlay(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).strokeBorder(FlayerPalette.hairline))
+                }
+            }
+        }
+        .padding(FlayerSpace.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(FlayerPalette.Surface.background)
     }
 }

@@ -86,10 +86,16 @@ extension FlayerSession {
     /// refused with a message), never to `LinkExtractor`: the tracker addresses inside it are not pages to open. Returns true when
     /// it took the text. `origin` is `.external` for text that comes from a web page: it always asks first.
     func takeHandoffText(_ text: String, origin: HandoffOrigin = .inApp) -> Bool {
-        let split = HandoffRecogniser.split(text: text, cloudAvailable: cloudModeMatters(for: text) && handoff.cloudAvailable)
-        guard split.tookSomething else { return false }
+        guard let split = handoffSplit(of: text) else { return false }
         applyTextOpening(.handoff(split), origin: origin)
         return true
+    }
+
+    /// What `takeHandoffText` would take out of `text`, nil when it would leave it alone. Asking does nothing: a field says with it
+    /// what Return is going to do.
+    func handoffSplit(of text: String) -> HandoffTextSplit? {
+        let split = HandoffRecogniser.split(text: text, cloudAvailable: cloudModeMatters(for: text) && handoff.cloudAvailable)
+        return split.tookSomething ? split : nil
     }
 
     /// Whether the cloud mode needs to be looked up for `text`: only a text that names the share host can hold a share link, so

@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Metrics of the settings window, the utility panels, the accounts pane and its notice, the sign-in window and About. They
+// Metrics of the settings, the utility panels, the accounts pane and its notice, the sign-in window and About. They
 // live in one file so that the surfaces of this group share their numbers; views use these names and carry no loose number.
 
 extension FlayerRadius {
@@ -8,36 +8,42 @@ extension FlayerRadius {
     static let previewCue: CGFloat = control - FlayerSpace.xs
 }
 
-extension FlayerMetrics {
-    // MARK: Settings window
+extension FlayerPalette {
+    /// Links of the About window: the system link colour, which keeps its contrast where the accent does not.
+    static let linkTint = Color(nsColor: .linkColor)
+}
 
-    static let settingsSidebarMinWidth: CGFloat = 200
-    static let settingsSidebarIdealWidth: CGFloat = 220
-    static let settingsSidebarMaxWidth: CGFloat = 300
-    /// The search field's side margins in the sidebar and the space between the rows.
-    static let settingsSidebarInset: CGFloat = 12
-    static let settingsSidebarRowGap: CGFloat = 2
-    /// The soft top edge of the scrolled sidebar list.
-    static let settingsSidebarFadeHeight: CGFloat = 14
-    /// A pane's title: space above it, and below it before the grouped form.
+extension FlayerMetrics {
+    // MARK: Settings
+
+    /// The column of the categories: at least this wide, at most `settingsColumnMaxWidth`; a longer name takes a second line.
+    static let settingsColumnWidth: CGFloat = 176
+    static let settingsColumnMaxWidth: CGFloat = 250
+    static let settingsColumnGap: CGFloat = 44
+    static let settingsCategoryRow: CGFloat = 36
+    /// The categories stand a little lower than the page's title, whose capitals are taller.
+    static let settingsColumnTop: CGFloat = RoomMetrics.pageTop + 6
+    /// The pop-up of the categories in a narrow window, under the top row; the rows scroll away below it.
+    static let settingsPopupTop: CGFloat = 76
+    static let settingsPopupBottom: CGFloat = 108
+    static let settingsPopupGap: CGFloat = 10
+    /// The title of a tool window: space above it, and below it before the grouped form.
     static let settingsPaneTitleTop: CGFloat = 20
     static let settingsPaneTitleBottom: CGFloat = 2
-    /// The plate behind a pane's title keeps the form's own side margin (the grouped form insets its rows by 20).
-    static let settingsPaneInset: CGFloat = 26
-    /// The fixed form above the command list: rows of about 37.5 pt for the key switches and their notes, the mouse and
-    /// trackpad section and the section headers (the hold-arrow switch and its note added two rows to the old 300 pt).
-    static let settingsKeyListHeight: CGFloat = 375
-    /// The command list's side padding: the grouped form insets its cards by 20, the inset list draws its row stripes 10 inside
-    /// its own edge (E6).
-    static let settingsKeyListSideInset: CGFloat = 10
-    /// The side margin of the grouped form's cards; the command toolbar keeps it, so that its field and button end on the card edges.
+    /// Lines the title of a tool window up with the text inside its cards, past the card margin and its content padding.
+    static let settingsPaneInset: CGFloat = settingsCardInset + FlayerSpace.control
+    /// The smart playlist title follows the text of the list below, rather than a grouped form.
+    static let smartPlaylistTitleInset: CGFloat = FlayerSpace.sm + FlayerSpace.control
+    /// The side margin of the cards of a grouped form (the tool windows).
     static let settingsCardInset: CGFloat = 20
-    /// A row's text starts on the content edge of the cards (their text sits 10 inside the card, the row's 6 inside its stripe).
-    static let settingsKeyRowLeading: CGFloat = 4
     static let settingsKeyChordMinWidth: CGFloat = 110
     /// The label column of the shader chain summary rows.
     static let settingsShaderLabelColumn: CGFloat = 44
     static let settingsSliderMaxWidth: CGFloat = 320
+    /// The least room a custom label of an action row (the update status) keeps beside the buttons before the row stacks.
+    static let settingsActionLabelMinWidth: CGFloat = 140
+    /// The least width the path of a folder row (保存位置, 下载文件夹) keeps beside its buttons before the row takes a second line.
+    static let settingsFolderPathMinWidth: CGFloat = 96
     /// Progress bar width under the 已使用 label in Settings › 网络 › 网络视频缓存 (spec 5.1).
     static let remoteCacheBarMaxWidth: CGFloat = 220
 

@@ -235,13 +235,13 @@ struct AudioUIFixTests {
     }
 
     @Test func theCustomGroupShowsOneFormInEveryLanguage() {
-        // The segmented forms fit in Chinese, Japanese and Korean; in every other language each row's pop-up is sized to its own
-        // row's widest option (Night, Voice and Normalization share one width), so all four rows fit inline beside their labels
-        // (I-S6, I1); the group stacks only when some row's own pop-up does not fit beside its label.
+        // Beside labels of the size all rows of the lists have, the segmented forms fit in Chinese and Korean; elsewhere each row's
+        // pop-up is sized to its own row's widest option (Night, Voice and Normalization share one width) and stands beside its label
+        // (I-S6, I1). The group stacks only where some row's own pop-up does not fit there: the longest label is the Russian one.
         let expectations: [(FlayerL10n.Language, FlayerFit.ChoiceStep)] = [
-            (.zhHans, .segmented), (.zhHant, .segmented), (.ja, .segmented), (.ko, .segmented),
-            (.en, .popupOnRow), (.es, .popupOnRow),
-            (.de, .popupOnRow), (.fr, .popupOnRow), (.ptBR, .popupOnRow), (.ru, .popupOnRow),
+            (.zhHans, .segmented), (.zhHant, .segmented), (.ko, .segmented),
+            (.ja, .popupOnRow), (.en, .popupOnRow), (.es, .popupOnRow),
+            (.de, .popupOnRow), (.fr, .popupOnRow), (.ptBR, .popupOnRow), (.ru, .stacked),
         ]
         for (language, step) in expectations {
             inLanguage(language) {
@@ -262,7 +262,7 @@ struct AudioUIFixTests {
         #expect(AudioEffectInspectorRows(normal).statusPrefixed && AudioEffectInspectorRows(noMedia).statusPrefixed)
     }
 
-    /// The status panel's text column: the tab's width less the panel's padding, the glyph and its gap.
+    /// The note's text column: the tab's width less the glyph and its gap, and less the padding its plate used to have, so a little stricter than the page.
     private static var statusTextWidth: CGFloat {
         InspectorFit.contentWidth(textScale: 1) - FlayerSpace.control * 2 - FlayerMetrics.inspectorStatusGlyph - FlayerSpace.sm
     }

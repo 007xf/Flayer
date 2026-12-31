@@ -427,7 +427,12 @@ public enum NetworkShareBrowser {
     /// NFS-loopback volumes (such as QuarkFS's macFUSE mount under `~/Quark`). System volumes, local disks,
     /// disk images and the boot volume stay out.
     public static func shouldListAsNetworkVolume(_ volume: MountedVolumeInfo) -> Bool {
-        let path = volume.mountPoint.standardizedFileURL.path
+        shouldListAsNetworkVolume(volume, mountPath: volume.mountPoint.standardizedFileURL.path)
+    }
+
+    /// The kernel supplies a canonical mount point. Classification for playback
+    /// must not standardize a URL by querying the mounted filesystem.
+    static func shouldListAsNetworkVolume(_ volume: MountedVolumeInfo, mountPath path: String) -> Bool {
         guard !path.isEmpty, path != "/" else { return false }
         let excludedFlags = UInt32(MNT_ROOTFS) | UInt32(MNT_DONTBROWSE) | UInt32(MNT_AUTOMOUNTED)
         guard (volume.flags & excludedFlags) == 0 else { return false }

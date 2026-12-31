@@ -112,7 +112,7 @@ struct OnlinePosterMatchingSection: View {
             service(name: "TVmaze", address: "https://www.tvmaze.com", line: Self.tvmazeLine)
             tmdbRow
             tmdbKeyRows
-            LabeledContent(FL("已下载的海报")) {
+            FlayerSettingsActionRow(title: FL("已下载的海报")) {
                 SettingsButton(FL("清除已下载的海报")) { model.clearPosters(in: session.controller.library.artworkStore) }
             }
             if let text = model.message { SettingsNote(text: text) }
@@ -149,11 +149,8 @@ struct OnlinePosterMatchingSection: View {
                 SettingsNote(text: FL("已保存的密钥优先于 Flayer 内置的 TMDB 密钥。"))
             }
         } else if model.hasBuiltInKey && !fieldRevealed.value {
-            LabeledContent(FL("TMDB 密钥")) {
-                HStack {
-                    Text(FL("正在使用内置密钥")).foregroundStyle(FlayerPalette.textSecondary)
-                    SettingsButton(FL("改用自己的密钥…")) { fieldRevealed.value = true }
-                }
+            FlayerSettingsActionRow(title: FL("TMDB 密钥"), value: FL("正在使用内置密钥")) {
+                SettingsButton(FL("改用自己的密钥…")) { fieldRevealed.value = true }
             }
         } else {
             SettingsFieldRow(label: FL("TMDB 密钥"), text: $keyText.value, prompt: FL("TMDB v3 API 密钥"), isSecure: true)

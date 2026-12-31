@@ -20,7 +20,7 @@ struct RemoteCacheReadAheadTests {
             if position - anchor >= Self.targetBytes { horizon.continuation.yield((position, anchor)) }
         }) { fetcher, _, store in
             // Leave the cursor at byte zero after response headers, as with a paused consumer.
-            let pause = try #require(await reached.next())
+            let pause = try await Self.requirePacing(await reached.next(), fetcher, store, fixture.identity)
             #expect(pause.anchor == 0)
             #expect(pause.position == Self.targetBytes)
             await fetcher.flushEnqueuedWrites()
@@ -54,8 +54,8 @@ struct RemoteCacheReadAheadTests {
         var reached = horizon.stream.makeAsyncIterator()
         _ = try await withReader(fixture, onPacing: { position, anchor in
             if position - anchor >= Self.targetBytes { horizon.continuation.yield((position, anchor)) }
-        }) { fetcher, _, _ in
-            _ = try #require(await reached.next())
+        }) { fetcher, _, store in
+            _ = try await Self.requirePacing(await reached.next(), fetcher, store, fixture.identity)
             await fetcher.flushEnqueuedWrites()
             let status = try #require(await fetcher.readAheadStatus())
             #expect(status.leadBytes >= Self.targetBytes, "the lead is the whole horizon")
@@ -188,7 +188,7 @@ struct RemoteCacheReadAheadTests {
         let store = try await withReader(fixture, history: false, onPacing: { position, anchor in
             paced.continuation.yield((position, anchor))
         }) { fetcher, reader, store in
-            let pause = try #require(await pauses.next())
+            let pause = try await Self.requirePacing(await pauses.next(), fetcher, store, fixture.identity)
             #expect(pause.anchor == 0)
             #expect(pause.position == Self.legacyHighWater)
             #expect(await store.usage() == 0)
@@ -216,7 +216,7 @@ struct RemoteCacheReadAheadTests {
         let store = try await withReader(fixture, history: true, storeWritable: false, onPacing: { position, anchor in
             paced.continuation.yield((position, anchor))
         }) { fetcher, reader, store in
-            let pause = try #require(await pauses.next())
+            let pause = try await Self.requirePacing(await pauses.next(), fetcher, store, fixture.identity)
             #expect(pause.anchor == 0)
             #expect(pause.position <= Self.legacyHighWater + Self.mib)
             await fetcher.flushEnqueuedWrites()
@@ -268,7 +268,7 @@ struct RemoteCacheReadAheadTests {
                                  timerSleep: { try await clock.sleep(for: $0) }, onPacing: { position, anchor in
             if position - anchor >= horizonBytes { horizon.continuation.yield((position, anchor)) }
         }) { fetcher, reader, store in
-            _ = try #require(await reached.next())
+            _ = try await Self.requirePacing(await reached.next(), fetcher, store, fixture.identity)
             await fetcher.flushEnqueuedWrites()
             await clock.waitUntilPending(atLeast: 1)
             // The reader pauses for longer than the suspension limit (or the bitrate is so low that 8 MiB take longer): the run is closed.
@@ -379,7 +379,7 @@ struct RemoteCacheReadAheadTests {
                                  timerSleep: { try await clock.sleep(for: $0) }, onPacing: { position, anchor in
             if position - anchor >= horizonBytes { horizon.continuation.yield((position, anchor)) }
         }) { fetcher, reader, store in
-            _ = try #require(await reached.next())
+            _ = try await Self.requirePacing(await reached.next(), fetcher, store, fixture.identity)
             await fetcher.flushEnqueuedWrites()
             await clock.waitUntilPending(atLeast: 1)
             await clock.advance(by: 21)
@@ -474,7 +474,7 @@ struct RemoteCacheReadAheadTests {
         let url1 = liveFixture.drive.fileURL
         let reader1 = await liveFetcher.beginReader(upstream: .init(url: url1), persistent: true, acknowledgeDelivery: true)
         _ = try await liveFetcher.open(reader1, method: "GET", rangeHeader: "bytes=0-", range: 0..<liveFixture.drive.size)
-        _ = try #require(await liveWait.next())
+        _ = try await Self.requirePacing(await liveWait.next(), liveFetcher, liveStore, liveFixture.identity)
         await liveFetcher.flushEnqueuedWrites()
         #expect(await liveStore.coveredRanges(for: liveFixture.identity) == [0..<Self.targetBytes])
 
@@ -515,7 +515,7 @@ struct RemoteCacheReadAheadTests {
         let url2 = coldFixture.drive.fileURL
         let firstReader = await coldFetcher.beginReader(upstream: .init(url: url2), persistent: true, acknowledgeDelivery: true)
         _ = try await coldFetcher.open(firstReader, method: "GET", rangeHeader: "bytes=0-", range: 0..<coldFixture.drive.size)
-        _ = try #require(await coldWait.next())
+        _ = try await Self.requirePacing(await coldWait.next(), coldFetcher, coldStore, coldFixture.identity)
         await coldFetcher.flushEnqueuedWrites()
         await coldFetcher.endReader(firstReader)
         for _ in 0..<3_000 {
@@ -562,7 +562,7 @@ struct RemoteCacheReadAheadTests {
         let reader1 = await fetcher.beginReader(upstream: .init(url: url), persistent: true, acknowledgeDelivery: true)
         _ = try await fetcher.open(reader1, method: "GET", rangeHeader: "bytes=\(initialOffset)-",
                                    range: initialOffset..<fixture.drive.size)
-        _ = try #require(await wait.next())
+        _ = try await Self.requirePacing(await wait.next(), fetcher, store, fixture.identity)
         await fetcher.flushEnqueuedWrites()
         #expect(await store.coveredRanges(for: fixture.identity) == [initialOffset..<(initialOffset + Self.targetBytes)])
         await fetcher.endReader(reader1)
@@ -915,7 +915,22 @@ struct RemoteCacheReadAheadTests {
         _ = droppedFetcher
     }
 
-    private final class VirtualTimerClock: @unchecked Sendable {
+    /// The suite's existing limit cancels a parked stream. Capture its state once, at the failing wait site.
+    private static func requirePacing<T: Sendable>(
+        _ value: T?, _ fetcher: RemoteRangeFetcher, _ store: RemoteByteStore, _ identity: RemoteCacheIdentity,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws -> T {
+        if let value { return value }
+        let status = await fetcher.readAheadStatus()
+        let held = await fetcher.heldBufferBytes()
+        let pending = await fetcher.pendingWriteBytesCount()
+        let ranges = await store.coveredRanges(for: identity)
+        return try #require(value,
+            "onPacing ended without an element; readAheadStatus=\(String(describing: status)), heldBufferBytes=\(String(describing: held)), pendingWriteBytesCount=\(pending), coveredRanges=\(ranges)",
+            sourceLocation: sourceLocation)
+    }
+
+    final class VirtualTimerClock: @unchecked Sendable {
         private struct Entry { let id: UUID; let deadline: TimeInterval; let continuation: CheckedContinuation<Void, Error> }
         private let lock = NSLock()
         private var current: TimeInterval = 0

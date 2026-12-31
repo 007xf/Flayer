@@ -13,6 +13,8 @@ Headless steps (always): version, a generated clip without an audio track, `back
 are passed on to the renderer and only make sense together with it).
 `--gui` opens the real window on an isolated data root, with the volume preset to zero and a clip that
 has no audio track, waits until playback advances, and quits it again.
+`--gui --seed pages [--page NAME]` opens the window on the app's sample content instead of the clip (no file argument) and waits
+for the requested page (home by default) with nothing playing.
 `--gui --hold` leaves that window running so that it can be driven by hand or by an agent; the state
 file keeps updating. `--release WORK_DIR` quits it and cleans up.
 
@@ -89,6 +91,9 @@ PS_TIME_ZONE = "UTC"
 UNDECOMPOSED_RANGES = ((0x2000, 0x2FFF), (0xF900, 0xFAFF), (0x2F800, 0x2FAFF))
 CLIP_SIZE = (640, 360)
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+SEED_CLIP_NAME = "seed-clip.mkv"  # FlayerUITestPageSeed.clipName
+SEED_CLIP_SECONDS = 600  # long enough to drag the progress bar and to hold the sample resume positions
+SEED_PAGES = ("home", "recents", "cinema", "vod", "drives", "settings", "detail")
 SUBTITLE_TEXT = """1
 00:00:01,000 --> 00:00:02,500
 First cue
@@ -185,10 +190,12 @@ class Smoke:
         self.language: str | None = args.language
         self.size: str | None = args.size
         self.gui = args.gui
+        self.seed: str | None = args.seed
+        self.page: str = args.page or "home"
         self.hold = args.hold
         self.gui_seconds = args.gui_seconds
         self.window_timeout = args.window_timeout
-        self.clip_seconds = args.clip_seconds
+        self.clip_seconds = args.clip_seconds if args.clip_seconds is not None else SEED_CLIP_SECONDS if args.seed else 8
         self.ffmpeg = args.ffmpeg
         self.results: list[dict[str, object]] = []
         self.home = self.work / "home"
@@ -454,8 +461,11 @@ class Smoke:
             self.unable = (f"--gui needs a graphical session and this one is {manager or 'unknown'}: run without --gui, and say in the "
                            f"commit stamp that the window step was not run")
             return ("skip", f"no graphical session (launchctl managername: {manager or 'unknown'})")
-        if b"FLAYER_UI_TEST_ROOT" not in self.binary.read_bytes():
+        contents = self.binary.read_bytes()
+        if b"FLAYER_UI_TEST_ROOT" not in contents:
             raise StepFailure("this build has no isolated start; opening it would use the real library")
+        if self.seed and b"FLAYER_UI_TEST_SEED" not in contents:
+            raise StepFailure("this build cannot fill the window with sample content")
         # A packaged app keeps window frames in the user's real preferences under its bundle identifier.
         bundle = next((parent for parent in self.binary.parents if parent.suffix == ".app"), None)
         bundle_id: str | None = None
@@ -468,6 +478,10 @@ class Smoke:
         data.mkdir(parents=True, mode=0o700)
         (data / "01 设置.json").write_text('{"lastVolume":0,"rememberVolume":true}', encoding="utf-8")
         suites = defaults_suite_names(data)
+        arguments, extra = [str(self.clip)], {}
+        if self.seed:
+            shutil.copyfile(self.clip, root / SEED_CLIP_NAME)
+            arguments, extra = [], {"FLAYER_UI_TEST_SEED": self.seed, "FLAYER_UI_TEST_PAGE": self.page}
         hold_file = self.work / "hold.json"
         self.window_ran = True
         # Everything the clean-up needs lives in `run`, on self, from here on. window() itself cleans up in its finally
@@ -479,9 +493,9 @@ class Smoke:
             run.log = (self.work / "window.log").open("w", encoding="utf-8")
             launched = time.time()
             with self.deferred():  # the process is stored in `run` before any signal can be raised
-                run.process = subprocess.Popen([str(self.binary), str(self.clip)], stdout=run.log, stderr=subprocess.STDOUT, start_new_session=True,
+                run.process = subprocess.Popen([str(self.binary), *arguments], stdout=run.log, stderr=subprocess.STDOUT, start_new_session=True,
                                                env=self.environment({"FLAYER_UI_TEST_ROOT": str(root), "FLAYER_UI_STATE_FILE": str(self.state_file),
-                                                                     "FLAYER_MPV_LOG_FILE": str(self.mpv_log)}))
+                                                                     "FLAYER_MPV_LOG_FILE": str(self.mpv_log), **extra}))
             process = run.process
             self.check_pending()
             record = {"pid": process.pid, "binary": str(self.binary), "start": process_field(process.pid, "lstart"), "command": None,
@@ -603,6 +617,8 @@ class Smoke:
             raise StepFailure(f"{what} did not happen within {seconds:.0f} s; last state {seen}")
 
         first = wait_for(lambda s: s.get("mainWindowVisible") is True, self.window_timeout, "the main window")
+        if self.seed:
+            return self.observe_seeded(wait_for, first, launched)
         playing = wait_for(lambda s: s.get("playbackPhase") == "playing" and s.get("hasMedia") is True, self.window_timeout, "playback")
         later = wait_for(lambda s: s.get("position", 0) >= playing.get("position", 0) + 1.0, self.gui_seconds + 5,
                          "the position advancing by one second")
@@ -622,6 +638,24 @@ class Smoke:
         cold = f"{window_at - launched:.1f} s to the window" if isinstance(window_at, (int, float)) else "window time unknown"
         return (f"engine {engine}, position {playing.get('position'):.1f} -> {later.get('position'):.1f} s, "
                 f"{frames} frames, {cold}")
+
+    def observe_seeded(self, wait_for, first: dict, launched: float) -> str:
+        """The seeded window passes when it shows the requested page over the sample library with nothing playing."""
+        if first.get("seededPages") is not True:
+            raise StepFailure("the app did not report that it filled the window with sample content")
+        route = "home" if self.page in ("settings", "detail") else self.page
+
+        def arrived(state: dict) -> bool:
+            count = state.get("libraryTitleCount")
+            return (state.get("homePage") == route and isinstance(count, int) and count > 0 and state.get("hasMedia") is False
+                    and state.get("playbackPhase") == "idle" and state.get("titlePageOpen") is (self.page == "detail")
+                    and (self.page != "settings" or state.get("settingsVisible") is True))
+
+        state = wait_for(arrived, self.window_timeout, f"the sample page {self.page!r}")
+        window_at = first.get("firstWindowTimestampUnix")
+        cold = f"{window_at - launched:.1f} s to the window" if isinstance(window_at, (int, float)) else "window time unknown"
+        number = state.get("settingsWindowNumber" if self.page == "settings" else "mainWindowNumber")
+        return (f"sample page {self.page}, {state.get('libraryTitleCount')} titles, window number {number}, {cold}")
 
     @staticmethod
     def quit(process: subprocess.Popen) -> None:
@@ -1115,8 +1149,10 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--gui", action="store_true",
                         help="also open the real window, isolated and silent; it takes keyboard focus for a few seconds")
     parser.add_argument("--gui-seconds", type=float, default=5, help="how long playback may take to advance (default 5)")
-    parser.add_argument("--clip-seconds", type=int, default=8,
-                        help="length of the generated clip (default 8; use a longer one with --hold)")
+    parser.add_argument("--clip-seconds", type=int, default=None,
+                        help="length of the generated clip (default 8, or 600 with --seed; use a longer one with --hold)")
+    parser.add_argument("--seed", choices=["pages"], help="with --gui: open the window on the app's sample content instead of the clip")
+    parser.add_argument("--page", choices=SEED_PAGES, help="with --seed: the first page (default home)")
     parser.add_argument("--window-timeout", type=float, default=20,
                         help="how long the window and the start of playback may each take (default 20)")
     parser.add_argument("--hold", action="store_true",
@@ -1132,6 +1168,10 @@ def parse(argv: list[str]) -> argparse.Namespace:
         return args
     if args.hold and not args.gui:
         parser.error("--hold needs --gui")
+    if args.seed and not args.gui:
+        parser.error("--seed needs --gui")
+    if args.page and not args.seed:
+        parser.error("--page needs --seed")
     if (args.language or args.size) and not args.surface:
         parser.error("--language and --size only apply to --surface")
     if args.language is not None and not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", args.language):

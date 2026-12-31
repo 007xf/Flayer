@@ -24,11 +24,13 @@ public struct BilibiliLiveAdapter: LiveSiteAdapter {
         if status == 0 { throw NativeLiveError(.liveOffline, FL("这个哔哩哔哩直播间尚未开播")) }
         if status == 2 { throw NativeLiveError(.liveOffline, FL("这个哔哩哔哩直播间正在轮播，当前没有正在进行的直播")) }
         if data["is_locked"] as? Bool == true || data["encrypted"] as? Bool == true { throw NativeLiveError(.liveLoginRequired, FL("此直播间受访问限制，请先在 Flayer 中登录并确认权限")) }
-        var info = LiveRoomInfo(platform: platform, roomID: String(room), pageURL: URL(string: "https://live.bilibili.com/\(room)")!, title: FL("哔哩哔哩直播 \(room)"), status: .live)
+        var info = LiveRoomInfo(platform: platform, roomID: String(room), pageURL: URL(string: "https://live.bilibili.com/\(room)")!, title: FL("哔哩哔哩直播 \(room)"), status: .live, titleIsFallback: true)
+        info.biliStreamerUID = LiveRoomStreamer.positiveUID(data["uid"])
         if let metadata = await metadataAttempt, let room = metadata["data"] as? [String: Any] {
+            info.titleIsFallback = LiveNativeUtilities.clean(room["title"]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             info.title = LiveNativeUtilities.clean(room["title"], fallback: info.title)
             info.viewerCount = LiveNativeUtilities.integer(room["online"])
-            if let cover = room["user_cover"] as? String { info.avatarURL = URL(string: cover) }
+            if let cover = room["user_cover"] as? String { info.avatarURL = URL(string: cover); info.coverURL = info.avatarURL }
             if let time = room["live_time"] as? String {
                 let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
                 formatter.timeZone = TimeZone(secondsFromGMT: 8 * 3600); formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -184,7 +186,7 @@ public struct HuyaLiveAdapter: LiveSiteAdapter {
         return .init(platform: LivePlatformMatcher.info("huya"), roomID: roomID, pageURL: pageURL,
             title: LiveNativeUtilities.clean(info["roomName"], fallback: FL("虎牙直播")), streamer: LiveNativeUtilities.clean(info["nick"]),
             viewerCount: LiveNativeUtilities.integer(info["totalCount"]), status: .live,
-            sourceData: try JSONSerialization.data(withJSONObject: root))
+            sourceData: try JSONSerialization.data(withJSONObject: root), titleIsFallback: LiveNativeUtilities.clean(info["roomName"]).isEmpty)
     }
     public func fetchStreams(_ room: LiveRoomInfo, session: LiveHTTPSession) async throws -> [LiveStreamCandidate] {
         guard let data = room.sourceData else { throw NativeLiveError(.livePlatformChanged, FL("虎牙直播信息不完整")) }
@@ -274,7 +276,8 @@ public struct DouyuLiveAdapter: LiveSiteAdapter {
         if LiveNativeUtilities.integer(room["videoLoop"]) == 1 { throw NativeLiveError(.liveOffline, FL("这个斗鱼房间正在轮播")) }
         return .init(platform: platform, roomID: LiveNativeUtilities.integer(room["room_id"]).map(String.init) ?? id,
             pageURL: match.normalizedURL, title: LiveNativeUtilities.clean(room["room_name"], fallback: FL("斗鱼直播")),
-            streamer: LiveNativeUtilities.clean(room["nickname"]), viewerCount: LiveNativeUtilities.integer(room["online"]), status: .live)
+            streamer: LiveNativeUtilities.clean(room["nickname"]), viewerCount: LiveNativeUtilities.integer(room["online"]), status: .live,
+            titleIsFallback: LiveNativeUtilities.clean(room["room_name"]).isEmpty)
     }
     public func fetchStreams(_ room: LiveRoomInfo, session: LiveHTTPSession) async throws -> [LiveStreamCandidate] {
         let did = await session.store.anonymousDeviceID(platformID: platform.id)
@@ -368,7 +371,7 @@ public struct DouyinLiveAdapter: LiveSiteAdapter {
         return .init(platform: platform, roomID: room["id_str"] as? String ?? expanded.roomID ?? "", pageURL: response.url,
             title: LiveNativeUtilities.clean(room["title"], fallback: FL("抖音直播")), streamer: LiveNativeUtilities.clean(owner?["nickname"]),
             viewerCount: LiveNativeUtilities.integer(room["user_count"]), status: .live,
-            sourceData: try JSONSerialization.data(withJSONObject: room))
+            sourceData: try JSONSerialization.data(withJSONObject: room), titleIsFallback: LiveNativeUtilities.clean(room["title"]).isEmpty)
     }
     public func fetchStreams(_ room: LiveRoomInfo, session: LiveHTTPSession) async throws -> [LiveStreamCandidate] {
         guard let data = room.sourceData else { throw NativeLiveError(.livePlatformChanged, FL("抖音直播数据不完整")) }
@@ -494,6 +497,9 @@ public enum LiveScriptJSON {
     public static func findRoom(in object: Any, depth: Int = 0) -> [String: Any]? {
         guard depth < 40 else { return nil }
         if let dict = object as? [String: Any] {
+            // In the existing hydration envelope the room is identified by its position, not a nonessential title.
+            if let store = dict["roomStore"] as? [String: Any], let info = store["roomInfo"] as? [String: Any],
+               let room = info["room"] as? [String: Any], room["status"] != nil, room["id_str"] != nil { return room }
             if dict["status"] != nil, dict["id_str"] != nil, dict["title"] != nil { return dict }
             for key in dict.keys.sorted() { if let room = findRoom(in: dict[key]!, depth: depth + 1) { return room } }
         }

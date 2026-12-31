@@ -88,6 +88,8 @@ import Testing
             ("home specs: many", FlayerRenderHomeFixture.many.map(\.file)),
             ("home specs: few", FlayerRenderHomeFixture.few.map(\.file)),
             ("home specs: mixedRecents", FlayerRenderHomeFixture.mixedRecents.map(\.file)),
+            ("home specs: earlierRecents", FlayerRenderHomeFixture.earlierRecents.map(\.file)),
+            ("home specs: longRecents", FlayerRenderHomeFixture.longRecents.map(\.file)),
             ("home titles of the many scene (as the home page names them)", model.allTitles.map(\.displayTitle)),
             ("fixture recent files", FlayerRenderFixture.recentTitles.map(\.file)),
             ("fixture live room titles", FlayerRenderFixture.liveRoomTitles),

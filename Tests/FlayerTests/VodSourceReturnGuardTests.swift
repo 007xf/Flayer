@@ -4,9 +4,9 @@ import SwiftUI
 import Testing
 @testable import Flayer
 
-/// L3: a Return that confirms an input-method candidate in the 接口地址 or 名字 field of the VOD source form must only put the text
-/// in; it must not also add the source. The guard is one expression in the view's source, so these tests read the source. They look
-/// for the closure that carries the add action, not for a line, so they hold when other lines of the file change.
+/// L3: a Return that confirms an input-method candidate in either VOD source field must not also add the source.
+/// The hidden AppKit editor checks composition ownership. The guard below pins the actual SwiftUI field
+/// and footer routes that deliver Return to the live draft, regardless of where their declarations move.
 @Suite("VOD source form: Return while composing")
 struct VodSourceReturnGuardTests {
     private static let guardName = "FlayerInputOwnership.composingForCurrentEvent"
@@ -136,17 +136,99 @@ struct VodSourceReturnGuardTests {
 
     // MARK: The real source
 
+    /// A source guard is needed for the SwiftUI submit/default-button wiring: the AppKit field-editor
+    /// test below can prove marked-text ownership, but not deliver Return through an active SwiftUI
+    /// key window in the isolated host. The behavioural matrix still exercises these two handlers.
+    private static func bracedBody(after marker: String, in source: String) -> String? {
+        let code = String(blanked(source))
+        guard let declaration = code.range(of: marker, options: .regularExpression) else { return nil }
+        let suffix = code[declaration.upperBound...].drop(while: \.isWhitespace)
+        guard suffix.first == "{" else { return nil }
+        var depth = 1
+        for index in suffix.indices.dropFirst() {
+            if suffix[index] == "{" { depth += 1 }
+            if suffix[index] == "}" {
+                depth -= 1
+                if depth == 0 { return String(suffix[suffix.index(after: suffix.startIndex)..<index]) }
+            }
+        }
+        return nil
+    }
+
+    private static func routedFieldSubmit(in source: String) -> Bool {
+        guard let section = bracedBody(after: #"\bprivate\s+var\s+addSection\s*:\s*some\s+View"#, in: source) else { return false }
+        let handlers = onSubmitClosures(in: section)
+        guard handlers.count == 1, let only = handlers.first else { return false }
+        // A guarded direct actions.add() was the *old* route: it could leave Done handling the same Return.
+        return only.filter { !$0.isWhitespace } == "submitAddFields(acceptsReturn:!" + guardName + ")"
+    }
+
+    /// The Return-key submit route must claim `returnGate` before calling `actions.add()`, so Done cannot also fire on that Return.
+    private static func submitPathClaimsReturnGate(in source: String) -> Bool {
+        guard let submitBody = bracedBody(after: #"\bfunc\s+submitAddFields\s*\([^)]*\)"#, in: source),
+              let addBody = bracedBody(after: #"\bprivate\s+func\s+addIfPossible\s*\(\s*\)"#, in: source) else { return false }
+        let flatSubmit = submitBody.filter { !$0.isWhitespace }
+        guard flatSubmit.contains("case.add:addIfPossible()") else { return false }
+        let flatAdd = addBody.filter { !$0.isWhitespace }
+        guard let claim = flatAdd.range(of: "returnGate.claim()"),
+              let addCall = flatAdd.range(of: "actions.add()") else { return false }
+        return claim.lowerBound < addCall.lowerBound
+    }
+
+    private static func routedListFooter(in source: String) -> Bool {
+        guard let list = bracedBody(after: #"\bprivate\s+func\s+list\s*\([^)]*\)\s*->\s*some\s+View"#, in: source),
+              let footer = bracedBody(after: #"}\s*footer\s*:"#, in: list),
+              let control = bracedBody(after: #"\bVodSourceSubpageFooter"#, in: footer) else { return false }
+        return control.filter { !$0.isWhitespace }
+            == "Self.doneButton(draft:{fixture?.draft??state.draft},returnGate:state.returnGate,close:close)"
+    }
+
     @Test func vodSourceFormGuardsReturnWhileComposing() throws {
         let source = try String(contentsOf: Self.sourceFile, encoding: .utf8)
-        var adding = Self.addClosures(in: source)
-        if adding.isEmpty {
-            // The add action was renamed: every `.onSubmit` of the file stands for the form's Return and has to carry the guard.
-            adding = Self.onSubmitClosures(in: source).map { (body: $0, guarded: Self.carriesGuard($0)) }
-        }
-        #expect(!adding.isEmpty, "the file has no .onSubmit closure any more; the form's Return has moved and the guard has to be found again")
-        for closure in adding {
-            #expect(closure.guarded, "an .onSubmit closure adds the source without asking \(Self.guardName) first: \(closure.body)")
-        }
+        #expect(Self.routedFieldSubmit(in: source), "The actual .onSubmit in addSection must use submitAddFields and live IME ownership")
+        #expect(Self.submitPathClaimsReturnGate(in: source), "The Return-key submit path must claim returnGate before actions.add()")
+        #expect(Self.routedListFooter(in: source), "The actual list footer must use doneButton with the shared Return gate and current draft")
+    }
+
+    @Test func returnWiringGuardRejectsOldFieldAndFooterPathsEvenWithNewHelpersPresent() throws {
+        let source = try String(contentsOf: Self.sourceFile, encoding: .utf8)
+        let submit = ".onSubmit { submitAddFields(acceptsReturn: !FlayerInputOwnership.composingForCurrentEvent) }"
+        try #require(source.contains(submit))
+        let old = source.replacingOccurrences(of: submit,
+            with: ".onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.add() } }")
+        #expect(!Self.routedFieldSubmit(in: old))
+        #expect(Self.routedListFooter(in: old), "Changing only the field leaves the real footer route intact")
+        let unclaimed = source.replacingOccurrences(of: "guard VodSourceManagerRules.canAdd(draft), returnGate.claim() else { return }",
+            with: "guard VodSourceManagerRules.canAdd(draft) else { return }")
+        try #require(unclaimed != source)
+        #expect(!Self.submitPathClaimsReturnGate(in: unclaimed), "Dropping returnGate.claim() from addIfPossible must fail the guard")
+        let directAdd = source.replacingOccurrences(of: "case .add: addIfPossible()", with: "case .add: actions.add()")
+        try #require(directAdd != source)
+        #expect(!Self.submitPathClaimsReturnGate(in: directAdd), "Bypassing addIfPossible in submitAddFields must fail the guard")
+        let footerStart = try #require(source.range(of: "} footer: {\n            VodSourceSubpageFooter {"))
+        let ignored = String(source[..<footerStart.upperBound])
+            + "\n                /* Self.doneButton(draft: { fixture?.draft ?? state.draft }, returnGate: state.returnGate, close: close) */\n"
+            + "                SettingsButton(FL(\"完成\"), action: close)\n            }\n        }\n    }"
+        #expect(!Self.routedListFooter(in: ignored), "A comment or the separate helper declaration cannot satisfy the guard")
+    }
+
+    @Test @MainActor func submitAddFieldsClaimsReturnGateSoSameReturnCannotTriggerDone() throws {
+        let returnEvent = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                        windowNumber: 0, context: nil, characters: "\r",
+                                                        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        let gate = VodSourceReturnGate(currentEvent: { returnEvent }, composing: { false })
+        var draft = VodSourceDraft(address: "https://example.invalid/api", name: "")
+        var added = 0, closed = 0
+        var actions = VodSourceManagerActions()
+        actions.add = { added += 1; draft = VodSourceDraft() }
+        let sections = VodSourceManagerSections(rows: [], draft: Binding(get: { draft }, set: { draft = $0 }),
+                                                actions: actions, returnGate: gate)
+        sections.submitAddFields(acceptsReturn: true)
+        #expect(added == 1)
+        #expect(!gate.claim(), "submitAddFields must have claimed returnGate for this Return event")
+        let done = VodSourceManagerSheet.doneButton(draft: { draft }, returnGate: gate, close: { closed += 1 })
+        done.action()
+        #expect(closed == 0, "doneButton must not also close on the same Return event after add cleared the draft")
     }
 
     // MARK: The reader itself (synthetic sources)

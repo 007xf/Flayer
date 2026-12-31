@@ -292,7 +292,7 @@ extension NASBrowserState {
     }
 
     /// Creates a per-row picture model for a detail page episode row: 250 ms stay-visible delay, shared 60-request gate,
-    /// cancel on disappear, and decoded image bounded by the shared 48 MB cache.
+    /// cancel on disappear, and decoded image bounded by the 96 MiB cache shared with media server posters.
     func makeDetailRowPicture(for entry: NetworkShareEntry, file: TitleDetailFile, folder: DriveFolderRef,
                               query: DriveLookupQuery?, order: Int) -> DriveTilePicture? {
         guard let services, let stable = services.listing.stableSource(for: entry, in: folder) else { return nil }
@@ -379,7 +379,7 @@ extension NASBrowserState {
         }
         switch final {
         case .noData: return DriveDetailFrame(image: nil, noData: true)
-        case .picture(let picture): return DriveDetailFrame(image: await decode(picture), noData: false)
+        case .picture(let picture): return DriveDetailFrame(image: await decode(picture), kind: picture.kind, noData: false)
         case .loading, .generated: return DriveDetailFrame()
         }
     }

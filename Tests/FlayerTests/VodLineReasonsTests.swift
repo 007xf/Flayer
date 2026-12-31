@@ -19,7 +19,7 @@ import Testing
     }
 
     @Test func everyReasonHasText() {
-        let values: [VodLineReason] = [.chosen, .manuallyPreferred, .followQualityUpgrade, .lowerRank, .timeout, .notVideo,
+        let values: [VodLineReason] = [.chosen, .manuallyPreferred, .followQualityUpgrade, .lowerRank, .sourcePlaybackFault, .timeout, .notVideo,
                                        .unreachable, .missingEpisode, .lowResolution, .lowBitrate, .qualityUnknown, .cooldown, .disabled, .unprobed, .noLines]
         let texts = values.map { VodLineReasonRules.reasonText($0, episode: 3, thresholds: thresholds) }
         #expect(!texts.contains("") && Set(texts).count == values.count)

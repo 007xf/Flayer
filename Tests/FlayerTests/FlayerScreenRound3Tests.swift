@@ -20,14 +20,10 @@ import Testing
     @Test func theSidebarFillRunsUnderTheTitleBar() throws {
         let text = try Self.source("DesignSystem/FlayerSidebarBackground.swift")
         #expect(text.contains("fill.ignoresSafeArea(.container, edges: .top)"))
-        // Both sidebars use that background, and the settings window has a full-size content view with a transparent title bar.
-        #expect(try Self.source("Chrome/HomeSidebar.swift").contains(".background(FlayerSidebarBackground())"))
-        #expect(try Self.source("Settings/FlayerSettingsWindow.swift").contains(".background(FlayerSidebarBackground())"))
-        let window = try Self.source("Settings/FlayerSettingsWindow.swift")
-        #expect(window.contains(".fullSizeContentView") && window.contains("titlebarAppearsTransparent = true"))
-        // The home sidebar's trailing hairline runs under the title bar as well, so the divider has no gap at the top.
-        let sidebar = try Self.source("Chrome/HomeSidebar.swift")
-        #expect(sidebar.contains(".frame(width: FlayerMetrics.outlineWidth).ignoresSafeArea(.container, edges: .top)"))
+        // The settings are a page of the main window: their categories lie on its ground too.
+        #expect(!(try Self.source("Settings/FlayerSettingsWindow.swift").contains("FlayerSidebarBackground")))
+        // The home sidebar has neither a ground nor a line at its edge: it lies on the ground of the window.
+        #expect(!(try Self.source("Chrome/HomeSidebar.swift").contains("FlayerSidebarBackground")))
     }
 
     @Test func theDimCoversTheTitleBarStrip() throws {

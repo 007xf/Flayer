@@ -26,16 +26,7 @@ extension FlayerMetrics {
 
     // MARK: Palette, quick search and sheets
 
-    /// The search text of the palette and of quick search is the ramp's `title` size, regular weight.
-    static let overlaySearchText: CGFloat = 15
-    static let overlaySearchGlyph: CGFloat = 15
-    /// The trailing detail of a result row (a path, an alias) gives way to the title beyond this width.
-    static let resultDetailMaxWidth: CGFloat = 280
-    /// The palette's row has the room (it is 640 wide and its titles are short): its path and alias may take this much before they wrap,
-    /// so that the longer words of other languages do not make some rows two lines high and others one.
-    static let paletteDetailMaxWidth: CGFloat = 380
     static let previewPlateHeight: CGFloat = 120
-    static let paletteEmptyHeight: CGFloat = 180
     /// The small "apply" label at the trailing end of a preset row.
     static let rowTagPaddingHorizontal: CGFloat = 10
     static let rowTagPaddingVertical: CGFloat = 3
@@ -147,13 +138,15 @@ struct FlayerReadOnlyValue: View {
 // MARK: - Status plate
 
 /// A status line inside a sheet (a language model is installed, a language pair is not supported): a glyph in its tone and the
-/// text, on the notice plate (radius 12, 5 % fill).
+/// text, on the notice plate (radius 12, 5 % fill); in the room without a plate.
 struct FlayerStatusNotice: View {
     let symbol: String
     let tint: Color
     let text: String
     /// Opt-in balanced break for dialog warning banners (T-C13b / T7); defaults to plain `Text` so other callers stay unchanged.
     var balanced = false
+    @Environment(\.roomForm) private var roomForm
+    @Environment(\.flayerFamily) private var family
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
@@ -170,9 +163,11 @@ struct FlayerStatusNotice: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, FlayerMetrics.noticePaddingVertical)
-        .padding(.horizontal, FlayerMetrics.noticePaddingHorizontal)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill))
+        // A line of its row in a form of the room; the room has no plates anywhere.
+        .padding(.vertical, roomForm ? 0 : family == .room ? FlayerSpace.xs : FlayerMetrics.noticePaddingVertical)
+        .padding(.horizontal, roomForm || family == .room ? 0 : FlayerMetrics.noticePaddingHorizontal)
+        .background { if !roomForm, family != .room { RoundedRectangle(cornerRadius: FlayerRadius.notice, style: .continuous).fill(FlayerPalette.quietFill) } }
+        .roomFormRow(.note)
         .accessibilityElement(children: .combine)
     }
 }
@@ -208,11 +203,12 @@ struct FlayerSheetEmpty: View {
 
 // MARK: - Menu capsule
 
-/// The label of a capsule that opens a menu: the secondary capsule look (height, padding and type of the capsule button) and a
-/// small trailing chevron, so it does not read as a plain button.
+/// The label of a capsule that opens a menu: the secondary capsule look (height, padding and type of the capsule button; glass in the
+/// room) and a small trailing chevron, so it does not read as a plain button.
 struct FlayerMenuCapsuleLabel: View {
     let title: String
     var symbol: String? = nil
+    @Environment(\.flayerFamily) private var family
 
     var body: some View {
         HStack(spacing: FlayerMetrics.capsuleGap) {
@@ -224,7 +220,8 @@ struct FlayerMenuCapsuleLabel: View {
         .foregroundStyle(FlayerPalette.textPrimary)
         .padding(.horizontal, FlayerMetrics.capsulePadding)
         .frame(minHeight: FlayerMetrics.capsuleHeight)
-        .background(Capsule().fill(FlayerPalette.selectedFill))
+        .background { if family != .room { Capsule().fill(FlayerPalette.selectedFill) } }
+        .modifier(FlayerRoomGlass(isOn: family == .room, shape: Capsule(), tint: RoomGlassTint.secondaryAction))
         .contentShape(Capsule())
     }
 }

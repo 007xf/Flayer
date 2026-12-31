@@ -19,6 +19,65 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
     /// Upper bound on in-memory failure entries per map so long sessions stay bounded (N-misc).
     static let maxFailureMemoryEntries = 512
 
+    /// A still may be found by an already stored TMDB identity, even without an explicit backdrop.
+    struct StillFact: Equatable, Sendable {
+        let media: TMDBMediaType
+        let id: String
+        let path: String?
+    }
+
+    struct StillWatch: Sendable {
+        let query: DriveLookupQuery
+        let publish: @MainActor @Sendable (StillFact, Int) -> Void
+    }
+
+    /// Installed by the browser. No listener is required for ordinary lookups and no app/session is retained.
+    @MainActor var stillWatches: (@MainActor (LiveDriveOnlineLookup, Set<String>) -> [StillWatch])?
+
+    private struct BeforeStillWrite {
+        let watch: StillWatch
+        let before: StillFact?
+    }
+
+    private func stillFact(_ query: DriveLookupQuery, policy: DrivePicturePolicy) -> StillFact? {
+        storedStillMatch(for: query, policy: policy).map { StillFact(media: $0.0, id: $0.1, path: $0.2?.path) }
+    }
+
+    private func beforeStillWrite(_ keys: Set<String>, policy: DrivePicturePolicy, generation: Int) async -> [BeforeStillWrite] {
+        guard !keys.isEmpty, artworkStore != nil, currentGeneration == generation,
+              effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy) else { return [] }
+        let watches = await MainActor.run { self.stillWatches?(self, keys) ?? [] }
+        return watches.map { BeforeStillWrite(watch: $0, before: stillFact($0.query, policy: policy)) }
+    }
+
+    private func publishStillGains(_ reads: [BeforeStillWrite], policy: DrivePicturePolicy, generation: Int) async {
+        guard !reads.isEmpty, currentGeneration == generation, effectivePersistHistory(passed: policy),
+              effectiveAllowsLookup(passed: policy) else { return }
+        let gains: [(StillWatch, StillFact)] = reads.compactMap { read in
+            guard let current = stillFact(read.watch.query, policy: policy), current != read.before else { return nil }
+            // Losing only the direct path is not a new opportunity to draw this title.
+            if current.media == read.before?.media, current.id == read.before?.id, current.path == nil { return nil }
+            return (read.watch, current)
+        }
+        if !gains.isEmpty {
+            await MainActor.run { for (watch, fact) in gains { watch.publish(fact, generation) } }
+        }
+    }
+
+    private func watchingStillWrites(_ fetchers: UnitResolverFetchers, policy: DrivePicturePolicy, generation: Int) -> UnitResolverFetchers {
+        var wrapped = fetchers
+        let write = fetchers.writeCache
+        wrapped.writeCache = { [weak self] record in
+            guard let self, !record.isMiss, record.provider == ArtworkService.tmdb.rawValue else {
+                await write(record); return
+            }
+            let before = await self.beforeStillWrite([record.titleKey], policy: policy, generation: generation)
+            await write(record)
+            await self.publishStillGains(before, policy: policy, generation: generation)
+        }
+        return wrapped
+    }
+
     private struct LookupKey: Hashable {
         let query: DriveLookupQuery
         let language: String
@@ -225,13 +284,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
 
         let generation = currentGeneration
         let cacheKey = Self.sharedImageCacheKey(service: service, url: url)
-        let legacyCacheKey = "drive/image/\(ref.provider)/\(url.absoluteString)"
-        if effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache {
-            if let file = cache.imageFile(key: cacheKey, generation: generation) ?? cache.imageFile(key: legacyCacheKey, generation: generation),
-               let data = try? Data(contentsOf: file), !data.isEmpty {
-                return data
-            }
-        }
+        if let data = storedImage(of: service, url: url, policy: policy, generation: generation) { return data }
 
         if let running = imageTasks[ref] {
             let data = await running.value
@@ -247,6 +300,21 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         let data = await task.value
         if imageTasks[ref] == task { imageTasks[ref] = nil }
         guard effectiveAllowsLookup(passed: policy) else { return nil }
+        return data
+    }
+
+    func storedImageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data? {
+        guard effectiveAllowsLookup(passed: policy), let service = ArtworkService(rawValue: ref.provider),
+              let url = Self.resolveImageURL(ref, service: service) else { return nil }
+        syncGeneration()
+        return storedImage(of: service, url: url, policy: policy, generation: currentGeneration)
+    }
+
+    private func storedImage(of service: ArtworkService, url: URL, policy: DrivePicturePolicy, generation: Int) -> Data? {
+        guard effectivePersistHistory(passed: policy), let cache = artworkStore?.detailCache,
+              let file = cache.imageFile(key: Self.sharedImageCacheKey(service: service, url: url), generation: generation)
+                ?? cache.imageFile(key: "drive/image/\(service.rawValue)/\(url.absoluteString)", generation: generation),
+              let data = try? Data(contentsOf: file), !data.isEmpty else { return nil }
         return data
     }
 
@@ -298,7 +366,10 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
               effectiveAllowsLookup(passed: policy),
               let store = artworkStore, !records.isEmpty else { return false }
         let generation = currentGeneration
-        return await Task.detached(priority: .utility) {
+        let keys = Set(records.lazy.filter { !$0.isMiss && $0.provider == ArtworkService.tmdb.rawValue }.map(\.titleKey))
+        let before = await beforeStillWrite(keys, policy: policy, generation: generation)
+        guard generation == currentGeneration, effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy) else { return false }
+        let wrote = await Task.detached(priority: .utility) {
             var wrote = false
             for record in records {
                 guard store.currentGeneration == generation else { return false }
@@ -311,6 +382,8 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             }
             return wrote
         }.value
+        await publishStillGains(before, policy: policy, generation: generation)
+        return wrote
     }
 
     func seriesMovieCandidates(
@@ -399,6 +472,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             },
             now: clock
         )
+        let watchedFetchers = watchingStillWrites(fetchers, policy: policy, generation: generation)
         return await ArtworkRequestLane.$current.withValue(.interactive) {
             await SeriesUnitResolver.resolveOnline(
                 offline: offline,
@@ -406,7 +480,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                 movieCandidates: movieCandidates,
                 movieDetails: movieDetails,
                 preloadedBangumiRelations: preloadedBangumiRelations,
-                fetchers: fetchers,
+                fetchers: watchedFetchers,
                 budget: budget,
                 classificationKnown: true
             )
@@ -487,7 +561,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
 
     private var currentGeneration: Int { artworkStore?.currentGeneration ?? 0 }
 
-    private func effectiveAllowsLookup(passed: DrivePicturePolicy) -> Bool {
+    private nonisolated func effectiveAllowsLookup(passed: DrivePicturePolicy) -> Bool {
         passed.allowsOnlineLookup && (policyProvider?().allowsOnlineLookup ?? true)
     }
 
@@ -764,6 +838,8 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                 details: fetchedDetails
             )
             if let originalLang { originalLanguages[result.providerID] = originalLang }
+            let before = !detailsCancelled && result.provider == ArtworkService.tmdb.rawValue
+                ? await beforeStillWrite([query.titleKey], policy: policy, generation: generation) : []
             if generation == currentGeneration {
                 // D5.2: write automatic match to shared `online_match_cache` (only when history + online matching are on).
                 if !detailsCancelled, effectivePersistHistory(passed: policy), effectiveAllowsLookup(passed: policy),
@@ -809,6 +885,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                     }
                 }
             }
+            await publishStillGains(before, policy: policy, generation: generation)
             return .matched(result)
         }
 
@@ -913,7 +990,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
         let outcome = await SeriesUnitResolver.resolveSingleUnit(
             unit: unit,
             anchor: anchor,
-            fetchers: fetchers,
+            fetchers: watchingStillWrites(fetchers, policy: policy, generation: generation),
             classificationKnown: false
         )
         guard effectiveAllowsLookup(passed: policy) else { return .notAllowed }
@@ -1015,6 +1092,8 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
             details: fetchedDetails
         )
         if let originalLang { originalLanguages[match.providerID] = originalLang }
+        let before = includeDetails && persist && !detailsFailed && !detailsCancelled && match.provider == ArtworkService.tmdb.rawValue
+            ? await beforeStillWrite([query.titleKey], policy: policy, generation: generation) : []
         if generation == currentGeneration {
             if detailsFailed {
                 let now = clock()
@@ -1033,6 +1112,7 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
                 }
             }
         }
+        await publishStillGains(before, policy: policy, generation: generation)
         return .matched(match)
     }
 
@@ -1043,6 +1123,32 @@ actor LiveDriveOnlineLookup: DriveOnlineLookup {
     }
 
     /// D5.2 read order across all surfaces: user-locked artwork row -> unexpired online artwork row -> online_match_cache.
+    nonisolated func allowsStillLookup(_ policy: DrivePicturePolicy) -> Bool {
+        effectiveAllowsLookup(passed: policy)
+    }
+
+    /// Shared/legacy positive records only. Never look up by name, hydrate, or create a negative record.
+    func storedStillMatch(for query: DriveLookupQuery, policy: DrivePicturePolicy) -> (TMDBMediaType, String, TMDBDetailImage?)? {
+        guard allowsStillLookup(policy), let store = artworkStore else { return nil }
+        let result: DriveLookupMatch
+        switch resolveFromSharedStore(query: query, store: store) {
+        case .hit(let value, _): result = value
+        case .miss: return nil
+        case .none:
+            guard query.unitKey == nil else { return nil }
+            let lang = TMDBDetailLanguage.interfaceCode(language())
+            guard let e = store.detailCache.read(CachedMatch.self, key: Self.lookupCacheKey(query: query, lang: lang),
+                                                  generation: store.currentGeneration), e.expiresAt > clock() else { return nil }
+            result = e.value.match
+        }
+        guard result.provider == ArtworkService.tmdb.rawValue, TMDBClient.validDetailProviderID(result.providerID) else { return nil }
+        let backdrop = result.backdrop.flatMap { ref -> TMDBDetailImage? in
+            guard ref.provider == ArtworkService.tmdb.rawValue, ref.id.hasPrefix("backdrop:") else { return nil }
+            return TMDBDetailImage(kind: .backdrop, path: String(ref.id.dropFirst("backdrop:".count)))
+        }
+        return (result.hasEpisodeStills ? .tv : .movie, result.providerID, backdrop)
+    }
+
     private func resolveFromSharedStore(query: DriveLookupQuery, store: ArtworkStore) -> SharedStoreLookup {
         if let unitKey = query.unitKey { return resolveUnitFromSharedStore(query: query, unitKey: unitKey, store: store) }
         let titleKey = query.titleKey

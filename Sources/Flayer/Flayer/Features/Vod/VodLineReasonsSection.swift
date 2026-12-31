@@ -42,6 +42,7 @@ enum VodLineReasonRules {
         case .manuallyPreferred: return FL("你手动选的线路")
         case .followQualityUpgrade: return FL("追更：下一集改用更清晰的线路")
         case .lowerRank: return FL("排名靠后")
+        case .sourcePlaybackFault: return FL("这个源播放时出过故障")
         case .unprobed: return FL("尚未测速")
         case .timeout: return FL("超时")
         case .notVideo: return FL("地址不是视频")
@@ -90,7 +91,7 @@ enum VodLineReasonRules {
             let rank = d.eligible && d.reason != .unprobed ? d.rank : nil
             let style: VodLineReasonRow.Style = switch d.reason {
             case .chosen, .manuallyPreferred, .followQualityUpgrade: .chosen
-            case .lowerRank, .unprobed: .ranked
+            case .lowerRank, .sourcePlaybackFault, .unprobed: .ranked
             case .timeout, .notVideo, .unreachable, .missingEpisode, .lowResolution, .lowBitrate,
                  .qualityUnknown, .cooldown, .disabled, .noLines: .excluded
             }
@@ -151,6 +152,7 @@ struct VodLineReasonsSection: View {
     let model: VodLineReasonsModel
     let expanded: Bool
     let toggle: () -> Void
+    var style = VodSectionStyle.panel
     @Environment(\.flayerIncreaseContrast) private var contrast
     @Environment(\.flayerReduceMotion) private var reduceMotion
     @Environment(\.flayerHoverOverride) private var hoverOverride
@@ -169,15 +171,20 @@ struct VodLineReasonsSection: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(FlayerSpace.md)
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+                .padding(isRoom ? 0 : FlayerSpace.md)
+                .padding(.leading, isRoom ? RoomMetrics.lineGlyphWidth : 0)
+                .background { if !isRoom { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill) } }
                 .overlay {
-                    if contrast { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: 1) }
+                    if contrast, !isRoom { RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).strokeBorder(FlayerPalette.hairline, lineWidth: 1) }
                 }
                 .transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
         }
     }
+
+    private var isRoom: Bool { style == .room }
+    private var titleStyle: FlayerTextStyle { isRoom ? .roomLine : .rowLabel }
+    private var captionStyle: FlayerTextStyle { isRoom ? .roomCaption : .cardCaption }
 
     /// This row alone allows a second summary line; the shared FlayerRow keeps its one-line subtitle.
     private var summaryRow: some View {
@@ -195,37 +202,45 @@ struct VodLineReasonsSection: View {
     }
 
     private func summaryLabel(_ title: String) -> some View {
-        let fill = (hoverOverride ?? summaryHover.value) ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)
+        let hover = hoverOverride ?? summaryHover.value
+        let fill = hover && !isRoom ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)
         return HStack(spacing: FlayerSpace.control) {
             Image(systemName: "questionmark.circle")
                 .font(.flayerGlyph(FlayerMetrics.rowSymbolSize)).foregroundStyle(FlayerPalette.textSecondary)
-                .frame(width: FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph).accessibilityHidden(true)
+                .frame(width: isRoom ? RoomMetrics.lineGlyphWidth - FlayerSpace.control : FlayerMetrics.rowGlyph, height: FlayerMetrics.rowGlyph, alignment: isRoom ? .leading : .center)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                Text(title).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
+                Text(title).flayerFont(titleStyle).foregroundStyle(FlayerPalette.textPrimary)
                     .lineLimit(1).truncationMode(.middle)
-                Text(model.summary).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                Text(model.summary).flayerFont(captionStyle).foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, FlayerSpace.xs)
             Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                .flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
+                .flayerFont(captionStyle).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
         }
-        .padding(.horizontal, FlayerSpace.control)
-        .padding(.vertical, FlayerSpace.xxs)
+        .padding(.horizontal, isRoom ? 0 : FlayerSpace.control)
+        .padding(.vertical, isRoom ? FlayerSpace.gap : FlayerSpace.xxs)
         .frame(maxWidth: .infinity, minHeight: FlayerMetrics.rowHeightTwoLines, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(fill))
+        .background { if hover, isRoom { RoomBeam(strength: RoomPalette.hoverBeam).padding(.leading, -RoomMetrics.beamLead) } }
         .contentShape(Rectangle())
     }
 
     @ViewBuilder private func group(_ heading: String, rows: [VodLineReasonRow], first: Bool) -> some View {
         if !rows.isEmpty {
             // The card already supplies the outer inset. Only a later group needs the header's own top gap.
-            FlayerSectionHeader(title: heading).padding(.top, first ? -FlayerMetrics.groupLabelTop : 0)
+            if isRoom {
+                Text(heading).flayerFont(.roomCategory).foregroundStyle(FlayerPalette.textPrimary).accessibilityAddTraits(.isHeader)
+                    .padding(.top, first ? FlayerSpace.xs : FlayerSpace.lg).padding(.bottom, FlayerSpace.xs)
+            } else {
+                FlayerSectionHeader(title: heading).padding(.top, first ? -FlayerMetrics.groupLabelTop : 0)
+            }
             ForEach(rows) { row in
                 HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
                     Text(row.rankText).flayerFont(.headline).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
-                        .frame(width: FlayerSpace.xl, alignment: .trailing)
+                        .frame(width: FlayerSpace.xl, alignment: isRoom ? .leading : .trailing)
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.sm) {
                             VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
@@ -249,13 +264,13 @@ struct VodLineReasonsSection: View {
     }
 
     private func name(_ row: VodLineReasonRow) -> some View {
-        Text(row.title).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
+        Text(row.title).flayerFont(titleStyle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle)
             .flayerFullText(row.title)
     }
 
     @ViewBuilder private func facts(_ row: VodLineReasonRow) -> some View {
         if !row.facts.isEmpty {
-            Text(row.facts).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+            Text(row.facts).flayerFont(captionStyle).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -263,14 +278,20 @@ struct VodLineReasonsSection: View {
         switch row.style {
         case .chosen:
             ViewThatFits(in: .horizontal) {
-                FlayerBadge(text: row.reason, tone: .accent)
-                Text(row.reason).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.accent).fixedSize(horizontal: false, vertical: true)
+                FlayerBadge(text: row.reason, tone: .neutral)
+                    .flayerLayoutProbe("vod.line.reason.badge.\(row.id)")
+                Text(row.reason).flayerFont(captionStyle).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
             }
         case .excluded:
-            Label(row.reason, systemImage: "exclamationmark.triangle.fill").flayerFont(.cardCaption)
-                .foregroundStyle(FlayerPalette.warning).fixedSize(horizontal: false, vertical: true)
+            Label {
+                Text(row.reason).foregroundStyle(FlayerPalette.warningText)
+                    .flayerLayoutProbe("vod.line.reason.warning.\(row.id)")
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(FlayerPalette.warning)
+            }
+            .flayerFont(captionStyle).fixedSize(horizontal: false, vertical: true)
         case .ranked:
-            Text(row.reason).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+            Text(row.reason).flayerFont(captionStyle).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

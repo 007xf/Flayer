@@ -71,10 +71,7 @@ struct FlayerShaderChainDialog: View {
             if links.isEmpty {
                 FlayerShortText(text: FL("链中还没有着色器。用下方“添加着色器”或“载入预设”开始。"), style: .surfaceBody)
                     .foregroundStyle(FlayerPalette.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, minHeight: FlayerMetrics.shaderEmptyHeight)
-                    .padding(.horizontal, FlayerSpace.md)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
+                    .frame(maxWidth: .infinity, minHeight: FlayerMetrics.shaderEmptyHeight, alignment: .leading)
             } else {
                 FlayerScrollView {
                     VStack(spacing: FlayerSpace.gap) {

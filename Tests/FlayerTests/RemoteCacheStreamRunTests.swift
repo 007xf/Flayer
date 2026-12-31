@@ -1601,22 +1601,60 @@ struct RemoteCacheStreamRunTests {
         //    (within +-15 % of 4 MiB/s cap, matching probe tolerance) + zero corruption.
         let singleBytes = 2 * Self.mib
         let cap = 4.0 * Double(Self.mib)
-        let drive = StreamTestDrive(total: Int64(singleBytes), firstByteDelaySeconds: 0.30, capBytesPerSecond: cap)
+        let singleClock = ManualDriveClock()
+        let drive = StreamTestDrive(total: Int64(singleBytes), firstByteDelaySeconds: 0.30,
+                                    capBytesPerSecond: cap, manualClock: singleClock)
         let base = try await drive.start()
         defer { drive.stop() }
         let url = base.appendingPathComponent("check.bin")
 
-        let t0 = ContinuousClock.now
+        let t0 = singleClock.now()
         let client = try await StreamClient.open(url, range: "bytes=0-\(singleBytes - 1)")
-        let (firstByteTime, received) = try await client.readAllMeasuringFirstByte(since: t0)
-        client.close()
+        defer { client.close() }
+        try await drive.waitForRequest(start: 0)
+
+        let (firstByteTime, received): (Double, Data) = try await {
+            let readProgress = ClientReadProgress()
+            async let clientRead = client.readAllMeasuringFirstByte(
+                clock: { singleClock.now() }, since: t0,
+                onFirstByte: { readProgress.markFirstByte() },
+                onEnded: { readProgress.markEnded() }
+            )
+            var finishedCleanly = false
+            defer {
+                if !finishedCleanly {
+                    client.close()
+                    drive.stop()
+                }
+            }
+            var awaitedFirstByte = false
+            var singleSteps = 0
+            while !drive.allClosed() && !readProgress.snapshot().ended && singleSteps < 10_000 {
+                singleSteps += 1
+                try await drive.step(by: 0.005)
+                if !awaitedFirstByte, let snap = drive.snapshot().first, snap.sent > 0 {
+                    awaitedFirstByte = true
+                    try await waitForFirstByteOrReadEnd(progress: readProgress, drive: drive)
+                }
+            }
+            guard drive.allClosed() else {
+                let snap = drive.snapshot().first
+                throw SelfCheckWaitError(
+                    message: "Single-stream loop stopped before drive closed (steps=\(singleSteps), clientEnded=\(readProgress.snapshot().ended), sent=\(snap?.sent ?? 0)/\(singleBytes))"
+                )
+            }
+            let result = try await clientRead
+            finishedCleanly = true
+            return result
+        }()
 
         let singleSnap = try #require(drive.snapshot().first)
-        let singleStart = try #require(singleSnap.headSentAt)
-        let singleEnd = try #require(singleSnap.lastChunkSentAt)
+        #expect(received.count == singleBytes)
+        let singleStart = try #require(singleSnap.headSentAt, "Single-stream drive never sent response headers")
+        let singleEnd = try #require(singleSnap.lastChunkSentAt,
+                                     "Single-stream drive closed without sending body bytes (sent=\(singleSnap.sent)/\(singleBytes), received=\(received.count))")
         let measuredRate = Double(singleSnap.sent) / max(0.001, singleEnd - singleStart)
 
-        #expect(received.count == singleBytes)
         #expect(Self.matchesPattern(received, from: 0), "StreamTestDrive must deliver zero corrupted bytes")
         #expect(firstByteTime >= 0.27 && firstByteTime <= 1.0,
                 "First-byte delay \(firstByteTime)s must match 0.30s within load-safe tolerance")
@@ -1624,31 +1662,60 @@ struct RemoteCacheStreamRunTests {
                 "Single-stream server rate \(measuredRate) B/s must be within 15% of cap \(cap) B/s")
 
         // 2. Two parallel streams share the same 4 MiB/s cap (server-side combined rate within +-15 % of cap).
-        let sharedDrive = StreamTestDrive(total: Int64(2 * Self.mib), firstByteDelaySeconds: 0, capBytesPerSecond: cap)
+        let sharedClock = ManualDriveClock()
+        let sharedDrive = StreamTestDrive(total: Int64(2 * Self.mib), firstByteDelaySeconds: 0,
+                                          capBytesPerSecond: cap, manualClock: sharedClock)
         let sharedBase = try await sharedDrive.start()
         defer { sharedDrive.stop() }
         let sharedURL = sharedBase.appendingPathComponent("shared.bin")
 
-        async let aData: Data = {
-            let c = try await StreamClient.open(sharedURL, range: "bytes=0-\(Self.mib - 1)")
-            defer { c.close() }
-            return try await c.readAll()
+        let clientA = try await StreamClient.open(sharedURL, range: "bytes=0-\(Self.mib - 1)")
+        defer { clientA.close() }
+        let clientB = try await StreamClient.open(sharedURL, range: "bytes=\(Self.mib)-\(2 * Self.mib - 1)")
+        defer { clientB.close() }
+        try await sharedDrive.waitForRequest(start: 0)
+        try await sharedDrive.waitForRequest(start: Int64(Self.mib))
+
+        let (a, b): (Data, Data) = try await {
+            let progressA = ClientReadProgress()
+            let progressB = ClientReadProgress()
+            async let aData: Data = clientA.readAll(onEnded: { progressA.markEnded() })
+            async let bData: Data = clientB.readAll(onEnded: { progressB.markEnded() })
+            var finishedCleanly = false
+            defer {
+                if !finishedCleanly {
+                    clientA.close()
+                    clientB.close()
+                    sharedDrive.stop()
+                }
+            }
+            var sharedSteps = 0
+            while !sharedDrive.allClosed()
+                && !(progressA.snapshot().ended && progressB.snapshot().ended)
+                && sharedSteps < 10_000 {
+                sharedSteps += 1
+                try await sharedDrive.step(by: 0.005)
+            }
+            guard sharedDrive.allClosed() else {
+                let snaps = sharedDrive.snapshot()
+                let sent = snaps.reduce(Int64(0)) { $0 + $1.sent }
+                throw SelfCheckWaitError(
+                    message: "Shared-stream loop stopped before drive closed (steps=\(sharedSteps), endedA=\(progressA.snapshot().ended), endedB=\(progressB.snapshot().ended), sent=\(sent)/\(2 * Self.mib))"
+                )
+            }
+            let pair = try await (aData, bData)
+            finishedCleanly = true
+            return pair
         }()
-        async let bData: Data = {
-            let c = try await StreamClient.open(sharedURL, range: "bytes=\(Self.mib)-\(2 * Self.mib - 1)")
-            defer { c.close() }
-            return try await c.readAll()
-        }()
-        let (a, b) = try await (aData, bData)
         let snaps = sharedDrive.snapshot()
         #expect(snaps.count == 2)
-        let firstSent = try #require(snaps.compactMap(\.headSentAt).min())
-        let lastSent = try #require(snaps.compactMap(\.lastChunkSentAt).max())
+        #expect(a.count == Self.mib && Self.matchesPattern(a, from: 0))
+        #expect(b.count == Self.mib && Self.matchesPattern(b, from: Int64(Self.mib)))
+        let firstSent = try #require(snaps.compactMap(\.headSentAt).min(), "Shared-stream drive never sent response headers")
+        let lastSent = try #require(snaps.compactMap(\.lastChunkSentAt).max(), "Shared-stream drive closed without sending body bytes")
         let totalServerSent = snaps.reduce(Int64(0)) { $0 + $1.sent }
         let combinedRate = Double(totalServerSent) / max(0.001, lastSent - firstSent)
 
-        #expect(a.count == Self.mib && Self.matchesPattern(a, from: 0))
-        #expect(b.count == Self.mib && Self.matchesPattern(b, from: Int64(Self.mib)))
         #expect(combinedRate >= cap * 0.85 && combinedRate <= cap * 1.15,
                 "Two parallel streams server combined rate \(combinedRate) B/s must share the \(cap) B/s cap")
     }
@@ -2273,6 +2340,50 @@ struct RemoteCacheStreamRunTests {
 
     // MARK: - Loopback test server & client helpers
 
+    private struct SelfCheckWaitError: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
+    private final class ManualDriveClock: Sendable {
+        private let value = OSAllocatedUnfairLock<Double>(initialState: 0)
+        func now() -> Double { value.withLock { $0 } }
+        func advance(by delta: Double) { value.withLock { $0 += delta } }
+    }
+
+    private final class ClientReadProgress: Sendable {
+        struct State {
+            var sawFirstByte = false
+            var ended = false
+        }
+        private let state = OSAllocatedUnfairLock<State>(initialState: State())
+        func markFirstByte() { state.withLock { $0.sawFirstByte = true } }
+        func markEnded() { state.withLock { $0.ended = true } }
+        func snapshot() -> State { state.withLock { $0 } }
+    }
+
+    private func waitForFirstByteOrReadEnd(
+        progress: ClientReadProgress,
+        drive: StreamTestDrive,
+        timeout: Duration = .seconds(30)
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while true {
+            try Task.checkCancellation()
+            let readState = progress.snapshot()
+            let driveState = drive.pendingSendSummary()
+            if readState.sawFirstByte || readState.ended || driveState.stopped { return }
+            let now = clock.now
+            if now >= deadline {
+                throw SelfCheckWaitError(
+                    message: "Timed out after \(timeout) waiting for client first byte or read end (sawFirstByte=\(readState.sawFirstByte), ended=\(readState.ended), pendingSends=\(driveState.pendingSends), openEntries=\(driveState.openEntries))"
+                )
+            }
+            try await Task.sleep(for: min(.milliseconds(1), deadline - now))
+        }
+    }
+
     private final class StreamTestDrive: @unchecked Sendable {
         struct EntrySnapshot: Sendable {
             let id: Int
@@ -2300,6 +2411,7 @@ struct RemoteCacheStreamRunTests {
             var nextOffset: Int64
             var credit = 0.0
             var outstanding = 0
+            var pendingSends = 0
             var sent: Int64 = 0
             var closedAt: Double?
 
@@ -2325,21 +2437,26 @@ struct RemoteCacheStreamRunTests {
         private let firstByteDelaySeconds: Double
         private let capBytesPerSecond: Double
         private let maxResponseSpan: Int64?
+        private let manualClock: ManualDriveClock?
         private let queue = DispatchQueue(label: "Flayer.Tests.StreamTestDrive")
         private var listener: NWListener?
         private var timer: DispatchSourceTimer?
         private var entries: [Entry] = []
         private var closeWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
-        private var startWaiters: [Int64: [(UUID, CheckedContinuation<Void, Never>)]] = [:]
         private var lastTick = ProcessInfo.processInfo.systemUptime
         private var stopped = false
 
         init(total: Int64, firstByteDelaySeconds: Double, capBytesPerSecond: Double,
-             maxResponseSpan: Int64? = nil) {
+             maxResponseSpan: Int64? = nil, manualClock: ManualDriveClock? = nil) {
             self.total = total
             self.firstByteDelaySeconds = firstByteDelaySeconds
             self.capBytesPerSecond = capBytesPerSecond
             self.maxResponseSpan = maxResponseSpan
+            self.manualClock = manualClock
+        }
+
+        private func currentTime() -> Double {
+            manualClock?.now() ?? ProcessInfo.processInfo.systemUptime
         }
 
         deinit { stop() }
@@ -2352,12 +2469,14 @@ struct RemoteCacheStreamRunTests {
             }
             queue.sync {
                 listener = created
-                let timer = DispatchSource.makeTimerSource(queue: queue)
-                timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
-                timer.setEventHandler { [weak self] in self?.tick() }
-                self.timer = timer
-                lastTick = ProcessInfo.processInfo.systemUptime
-                timer.resume()
+                lastTick = currentTime()
+                if manualClock == nil {
+                    let timer = DispatchSource.makeTimerSource(queue: queue)
+                    timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+                    timer.setEventHandler { [weak self] in self?.tick() }
+                    self.timer = timer
+                    timer.resume()
+                }
             }
             return try #require(URL(string: "http://127.0.0.1:\(port)"))
         }
@@ -2369,18 +2488,15 @@ struct RemoteCacheStreamRunTests {
                 timer = nil
                 listener?.cancel()
                 listener = nil
+                let now = currentTime()
                 for entry in entries where entry.closedAt == nil {
-                    entry.closedAt = ProcessInfo.processInfo.systemUptime
+                    entry.closedAt = now
                     entry.connection.cancel()
                 }
                 for waiters in closeWaiters.values {
                     for waiter in waiters { waiter.resume() }
                 }
                 closeWaiters.removeAll()
-                for waiters in startWaiters.values {
-                    for (_, waiter) in waiters { waiter.resume() }
-                }
-                startWaiters.removeAll()
             }
         }
 
@@ -2388,28 +2504,56 @@ struct RemoteCacheStreamRunTests {
             queue.sync { entries.map { $0.snapshot() } }
         }
 
-        func waitForRequest(start: Int64) async throws {
-            let waiterID = UUID()
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    queue.async {
-                        if self.stopped || Task.isCancelled || self.entries.contains(where: { $0.start == start }) {
-                            continuation.resume()
-                        } else {
-                            self.startWaiters[start, default: []].append((waiterID, continuation))
-                        }
-                    }
-                }
-            } onCancel: {
-                self.queue.async {
-                    guard var list = self.startWaiters[start],
-                          let idx = list.firstIndex(where: { $0.0 == waiterID }) else { return }
-                    let (_, continuation) = list.remove(at: idx)
-                    self.startWaiters[start] = list.isEmpty ? nil : list
-                    continuation.resume()
-                }
+        func allClosed() -> Bool {
+            queue.sync { !entries.isEmpty && entries.allSatisfy { $0.closedAt != nil } }
+        }
+
+        func pendingSendSummary() -> (stopped: Bool, pendingSends: Int, openEntries: Int) {
+            queue.sync {
+                let pending = entries.reduce(0) { $0 + $1.pendingSends }
+                let open = entries.filter { $0.closedAt == nil }.count
+                return (stopped, pending, open)
             }
+        }
+
+        func step(by delta: Double, timeout: Duration = .seconds(30)) async throws {
             try Task.checkCancellation()
+            guard let manualClock else { return }
+            queue.sync {
+                manualClock.advance(by: delta)
+                self.tick()
+            }
+            let clock = ContinuousClock()
+            let deadline = clock.now + timeout
+            while true {
+                try Task.checkCancellation()
+                let state = pendingSendSummary()
+                if state.stopped || state.pendingSends == 0 { return }
+                let now = clock.now
+                if now >= deadline {
+                    throw SelfCheckWaitError(
+                        message: "StreamTestDrive.step(by: \(delta)) timed out after \(timeout) waiting for sends to complete (pendingSends=\(state.pendingSends), openEntries=\(state.openEntries), stopped=\(state.stopped))"
+                    )
+                }
+                try await Task.sleep(for: min(.milliseconds(1), deadline - now))
+            }
+        }
+
+        func waitForRequest(start: Int64, timeout: Duration = .seconds(30)) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now + timeout
+            while true {
+                try Task.checkCancellation()
+                let ready = queue.sync { stopped || entries.contains(where: { $0.start == start }) }
+                if ready { return }
+                let now = clock.now
+                if now >= deadline {
+                    throw SelfCheckWaitError(
+                        message: "StreamTestDrive.waitForRequest(start: \(start)) timed out after \(timeout)"
+                    )
+                }
+                try await Task.sleep(for: min(.milliseconds(1), deadline - now))
+            }
         }
 
         func waitUntilClosed(requestID: Int) async throws {
@@ -2460,14 +2604,11 @@ struct RemoteCacheStreamRunTests {
                 if let maxSpan = self.maxResponseSpan {
                     end = min(end, start + maxSpan)
                 }
-                let now = ProcessInfo.processInfo.systemUptime
+                let now = self.currentTime()
                 let entry = Entry(id: self.entries.count + 1, path: path, rangeHeader: range,
                                   start: start, end: end, readyAt: now + self.firstByteDelaySeconds,
                                   connection: connection)
                 self.entries.append(entry)
-                if let waiters = self.startWaiters.removeValue(forKey: start) {
-                    for (_, waiter) in waiters { waiter.resume() }
-                }
                 connection.stateUpdateHandler = { [weak self] state in
                     if case .failed = state { self?.queue.async { self?.markClosed(entry) } }
                     else if case .cancelled = state { self?.queue.async { self?.markClosed(entry) } }
@@ -2480,7 +2621,7 @@ struct RemoteCacheStreamRunTests {
 
         private func markClosed(_ entry: Entry) {
             guard entry.closedAt == nil else { return }
-            entry.closedAt = ProcessInfo.processInfo.systemUptime
+            entry.closedAt = currentTime()
             entry.connection.cancel()
             let waiters = closeWaiters.removeValue(forKey: entry.id) ?? []
             for waiter in waiters { waiter.resume() }
@@ -2488,7 +2629,7 @@ struct RemoteCacheStreamRunTests {
 
         private func tick() {
             guard !stopped else { return }
-            let now = ProcessInfo.processInfo.systemUptime
+            let now = currentTime()
             let dt = now - lastTick
             lastTick = now
             let live = entries.filter { $0.closedAt == nil && $0.readyAt <= now }
@@ -2502,11 +2643,20 @@ struct RemoteCacheStreamRunTests {
                 if entry.rangeHeader != nil {
                     head += "Content-Range: bytes \(entry.start)-\(entry.end - 1)/\(total)\r\n"
                 }
-                entry.connection.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { _ in })
+                entry.pendingSends += 1
+                entry.connection.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { [weak self] _ in
+                    self?.queue.async {
+                        entry.pendingSends -= 1
+                    }
+                })
                 if length == 0 {
+                    entry.pendingSends += 1
                     entry.connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
                                           completion: .contentProcessed { [weak self] _ in
-                        self?.queue.async { self?.markClosed(entry) }
+                        self?.queue.async {
+                            entry.pendingSends -= 1
+                            self?.markClosed(entry)
+                        }
                     })
                 }
             }
@@ -2522,22 +2672,28 @@ struct RemoteCacheStreamRunTests {
                 let data = RemoteCacheStreamRunTests.pattern(from: entry.nextOffset, count: n)
                 entry.nextOffset += Int64(n)
                 entry.outstanding += n
+                entry.pendingSends += 1
                 entry.connection.send(content: data, completion: .contentProcessed { [weak self] error in
                     self?.queue.async {
                         guard let self else { return }
                         entry.outstanding -= n
+                        entry.pendingSends -= 1
                         if error == nil {
                             entry.sent += Int64(n)
-                            entry.lastChunkSentAt = ProcessInfo.processInfo.systemUptime
+                            entry.lastChunkSentAt = self.currentTime()
                         } else {
                             self.markClosed(entry)
                         }
                     }
                 })
                 if entry.nextOffset == entry.end {
+                    entry.pendingSends += 1
                     entry.connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
                                           completion: .contentProcessed { [weak self] _ in
-                        self?.queue.async { self?.markClosed(entry) }
+                        self?.queue.async {
+                            entry.pendingSends -= 1
+                            self?.markClosed(entry)
+                        }
                     })
                 }
             }
@@ -2563,11 +2719,24 @@ struct RemoteCacheStreamRunTests {
             return StreamClient(connection: connection)
         }
 
-        func readAll() async throws -> Data {
-            try await readAllMeasuringFirstByte(since: .now).data
+        func readAll(onEnded: (@Sendable () -> Void)? = nil) async throws -> Data {
+            try await readAllMeasuringFirstByte(clock: { 0 }, since: 0, onEnded: onEnded).data
         }
 
         func readAllMeasuringFirstByte(since start: ContinuousClock.Instant) async throws -> (firstByte: Double, data: Data) {
+            try await readAllMeasuringFirstByte(
+                clock: { RemoteCacheStreamRunTests.seconds(ContinuousClock.now - start) },
+                since: 0
+            )
+        }
+
+        func readAllMeasuringFirstByte(
+            clock: @escaping @Sendable () -> Double,
+            since start: Double,
+            onFirstByte: (@Sendable () -> Void)? = nil,
+            onEnded: (@Sendable () -> Void)? = nil
+        ) async throws -> (firstByte: Double, data: Data) {
+            defer { onEnded?() }
             var body = Data()
             var firstByte: Double?
             while true {
@@ -2579,21 +2748,23 @@ struct RemoteCacheStreamRunTests {
                             headerParsed = true
                             let initial = pending.subdata(in: boundary.upperBound..<pending.endIndex)
                             if !initial.isEmpty && firstByte == nil {
-                                firstByte = RemoteCacheStreamRunTests.seconds(ContinuousClock.now - start)
+                                firstByte = clock() - start
+                                onFirstByte?()
                             }
                             body.append(initial)
                             pending = Data()
                         }
                     } else {
                         if !chunk.isEmpty && firstByte == nil {
-                            firstByte = RemoteCacheStreamRunTests.seconds(ContinuousClock.now - start)
+                            firstByte = clock() - start
+                            onFirstByte?()
                         }
                         body.append(chunk)
                     }
                 }
                 if done { break }
             }
-            return (firstByte ?? RemoteCacheStreamRunTests.seconds(ContinuousClock.now - start), body)
+            return (firstByte ?? (clock() - start), body)
         }
 
         func close() { connection.cancel() }

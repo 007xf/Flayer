@@ -109,7 +109,12 @@ enum CinemaPath {
 
 struct CinemaVolumeResolver: Sendable {
     private let probe: any CinemaVolumeProbing
-    init(probe: any CinemaVolumeProbing = CinemaSystemVolumeProbe()) { self.probe = probe }
+    private let networkMounts: @Sendable () -> [URL]
+    init(probe: any CinemaVolumeProbing = CinemaSystemVolumeProbe(),
+         mountedShares: @escaping @Sendable () -> [URL] = { NetworkShareBrowser.mountedNetworkVolumes() }) {
+        self.probe = probe
+        self.networkMounts = mountedShares
+    }
 
     func source(for folder: URL) throws -> CinemaSource {
         guard let parts = CatalogDisk.components(folder), !parts.isEmpty, CatalogDisk.isDirectory(folder) else {
@@ -127,7 +132,7 @@ struct CinemaVolumeResolver: Sendable {
             try CinemaPath.validate(source)
             return source
         }
-        let network = Self.isMountedShare(folder)
+        let network = Self.isMountedShare(folder, among: networkMounts())
         if !network, let values = try? folder.resourceValues(forKeys: [.volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey]),
            values.volumeIsRemovable == true || values.volumeIsEjectable == true || values.volumeIsInternal == false {
             // An unidentifiable USB disk must not degrade to a path-based source.
@@ -140,9 +145,9 @@ struct CinemaVolumeResolver: Sendable {
         return source
     }
 
-    static func isMountedShare(_ folder: URL) -> Bool {
+    static func isMountedShare(_ folder: URL, among mounts: [URL]) -> Bool {
         guard let selected = CatalogDisk.components(folder) else { return false }
-        return NetworkShareBrowser.mountedNetworkVolumes().contains { root in
+        return mounts.contains { root in
             guard let parts = CatalogDisk.components(root), !parts.isEmpty else { return false }
             return selected.starts(with: parts)
         }
@@ -179,7 +184,7 @@ struct CinemaVolumeResolver: Sendable {
 
     /// Resolving an action re-probes the disk by UUID. A previous mount path is
     /// useful for looking up library history, never for choosing a file to play.
-    func resolve(_ entry: CinemaEntry, in source: CinemaSource) throws -> URL {
+    func resolve(_ entry: CinemaEntry, in source: CinemaSource, mountedShares: [URL]? = nil) throws -> URL {
         try CinemaPath.validate(source)
         guard source.id == entry.sourceID, CinemaPath.relative(entry.relativePath) else { throw CinemaError.invalidEntry }
         if source.kind.isRemote {
@@ -193,7 +198,10 @@ struct CinemaVolumeResolver: Sendable {
             return url
         }
         let folder = try resolve(source)
-        if source.kind == .mountedShare && !Self.isMountedShare(folder) { throw CinemaError.sourceUnavailable }
+        if source.kind == .mountedShare,
+           !Self.isMountedShare(folder, among: mountedShares ?? networkMounts()) {
+            throw CinemaError.sourceUnavailable
+        }
         let url = folder.appendingPathComponent(entry.relativePath, isDirectory: false)
         guard CatalogDisk.isVideo(url), CatalogDisk.isRegular(url, root: folder) else { throw CinemaError.sourceUnavailable }
         return url

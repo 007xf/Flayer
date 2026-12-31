@@ -191,25 +191,33 @@ final class HomeMatchModel: ObservableObject {
     }
 }
 
-/// The match dialog's sheet: title and kind on top, the candidates as rows with poster, title, year and service, and one of the
-/// states for matching off, nothing found, a failed search or no service. 560 pt wide; the list has a fixed height so the sheet
-/// does not jump between states.
+/// The match dialog: title and kind on top, the candidates as rows with poster, title, year and service, and one of the
+/// states for matching off, nothing found, a failed search or no service. The list has a fixed height so the dialog does not jump
+/// between states.
 struct HomeMatchDialog: View {
     @ObservedObject var model: HomeMatchModel
     var autoSearch = true
+    var chooseImage: (() -> Void)? = nil
+    var openSettings: (() -> Void)? = nil
     let finish: (Bool) -> Void
-
-    @StateObject private var hovered = FlayerLocal<String?>(nil)
 
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     static let width = FlayerMetrics.matchDialogWidth
 
+    /// Inspection of the real sheet boundary in an isolated test; no panel, search or image picker is started.
+    @TaskLocal static var inspectPresentation: (@MainActor @Sendable (HomeMatchDialog) -> Void)?
+
+    private static func show(window: NSWindow?, make: (_ finish: @escaping (Bool) -> Void) -> HomeMatchDialog) async {
+        if let inspectPresentation { inspectPresentation(make { _ in }); return }
+        let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in make { finish($0) } }
+    }
+
     /// Presents the dialog as a sheet and returns when it closes.
-    static func present(home: FlayerHomeService, title: HomeTitle, window: NSWindow?) async {
+    static func present(home: FlayerHomeService, title: HomeTitle, window: NSWindow?, chooseImage: (() -> Void)? = nil, openSettings: (() -> Void)? = nil) async {
         let model = HomeMatchModel(title: title, backend: .live(home: home, title: title))
-        let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
-            HomeMatchDialog(model: model) { finish($0) }
+        await show(window: window) { finish in
+            HomeMatchDialog(model: model, chooseImage: chooseImage, openSettings: openSettings, finish: finish)
         }
     }
 
@@ -220,6 +228,7 @@ struct HomeMatchDialog: View {
         year: Int?,
         suggestedCandidates: [ArtworkSearchCandidate] = [],
         window: NSWindow?,
+        openSettings: (() -> Void)? = nil,
         onChoose: @escaping (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
     ) async {
         let backend = HomeMatchModel.Backend(
@@ -230,7 +239,7 @@ struct HomeMatchDialog: View {
         )
         let model = HomeMatchModel(title: initialTitle, year: year, kind: .film, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
-            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty) { finish($0) }
+            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty, openSettings: openSettings) { finish($0) }
         }
     }
 
@@ -241,6 +250,7 @@ struct HomeMatchDialog: View {
         year: Int?,
         suggestedCandidates: [ArtworkSearchCandidate] = [],
         window: NSWindow?,
+        openSettings: (() -> Void)? = nil,
         onChoose: @escaping (ArtworkSearchCandidate) async -> Result<Void, HomeActionError>
     ) async {
         let backend = HomeMatchModel.Backend(
@@ -251,7 +261,7 @@ struct HomeMatchDialog: View {
         )
         let model = HomeMatchModel(title: initialTitle, year: year, kind: .series, phase: .idle, suggestedCandidates: suggestedCandidates, backend: backend)
         let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
-            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty) { finish($0) }
+            HomeMatchDialog(model: model, autoSearch: suggestedCandidates.isEmpty, openSettings: openSettings) { finish($0) }
         }
     }
 
@@ -273,6 +283,8 @@ struct HomeMatchDialog: View {
         context: UnitMatchContext,
         isUnitPage: Bool,
         window: NSWindow?,
+        chooseImage: (() -> Void)? = nil,
+        openSettings: (() -> Void)? = nil,
         onChoose: @escaping (ArtworkSearchCandidate, Bool) async -> Result<Void, HomeActionError>
     ) async {
         let scope = scope(for: context, isUnitPage: isUnitPage)
@@ -286,31 +298,32 @@ struct HomeMatchDialog: View {
             turnOnMatching: { await home.turnOnOnlineMatching() }, awaitsPosterAnswer: { home.showsOnlineNotice }
         )
         let model = HomeMatchModel(title: context.initialQuery, year: nil, kind: .series, phase: .idle, scope: scope, backend: backend)
-        let _: Bool? = await FlayerDialog.run(window: window, width: width) { finish in
-            HomeMatchDialog(model: model) { finish($0) }
+        await show(window: window) { finish in
+            HomeMatchDialog(model: model, chooseImage: isUnitPage ? chooseImage : nil, openSettings: openSettings, finish: finish)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                Text(model.scope?.title ?? FL("匹配海报")).flayerFont(.sectionTitle).foregroundStyle(FlayerPalette.textPrimary)
-                Text(FL("改好片名和类型后搜索，点一张海报就换上它。")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
+        RoomDialogColumn(title: model.scope?.title ?? FL("匹配海报"), message: FL("改好片名和类型后搜索，点一张海报就换上它。")) {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
                 if let line = model.scope?.line { scopeLine(line) }
-            }
-            searchRows
-            Group {
-                if model.phase == .noticeUnanswered || model.showsNoticeWithSuggestions {
-                    pendingResults
-                } else {
-                    results.frame(height: FlayerMetrics.matchListHeight)
+                searchRows
+                Group {
+                    if model.phase == .noticeUnanswered || model.showsNoticeWithSuggestions {
+                        pendingResults
+                    } else {
+                        // One height in every state, so that the dialog does not jump between them.
+                        results.frame(height: FlayerMetrics.matchListHeight)
+                    }
                 }
+                // The rows begin a little left of the text, for the band of light.
+                .padding(.leading, -RoomMetrics.beamLead)
+                .flayerLayoutProbe("home.match.plate")
+                footnote
             }
-                .background(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous).fill(FlayerPalette.quietFill))
-                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.md, style: .continuous))
-            footer
+        } buttons: {
+            FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero, isCancel: true) { finish(false) }
         }
-        .padding(FlayerSpace.xl)
         .task { if autoSearch, model.phase == .idle { await model.search() } }
     }
 
@@ -321,10 +334,9 @@ struct HomeMatchDialog: View {
     private func scopeLine(_ line: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.gap) {
             Image(systemName: "folder").font(.flayerGlyph(13)).foregroundStyle(FlayerPalette.textSecondary).accessibilityHidden(true)
-            Text(line).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textPrimary)
+            Text(line).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textPrimary)
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.top, FlayerSpace.xs)
         .help(model.scope?.folderName ?? "")
         .accessibilityElement(children: .combine)
     }
@@ -336,7 +348,7 @@ struct HomeMatchDialog: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: FlayerSpace.md) {
                 searchField.frame(minWidth: Self.fieldMinimum)
-                kindPicker.frame(minWidth: FlayerMetrics.matchKindPickerWidth).fixedSize(horizontal: true, vertical: false)
+                fittingKinds.segmented.frame(minWidth: FlayerMetrics.matchKindPickerWidth).fixedSize(horizontal: true, vertical: false)
                 searchButton
             }
             VStack(alignment: .leading, spacing: FlayerSpace.sm) {
@@ -344,7 +356,7 @@ struct HomeMatchDialog: View {
                     searchField
                     searchButton
                 }
-                FlayerFittingPicker(label: FL("类型"), selection: $model.kind, items: HomeMatchModel.kinds.map { ($0, Self.kindName($0)) })
+                fittingKinds
             }
         }
     }
@@ -358,17 +370,39 @@ struct HomeMatchDialog: View {
     }
 
     private var searchButton: some View {
-        FlayerPillButton(title: FL("搜索"), style: .prominent, isEnabled: model.canSearch) { Task { await model.search() } }
+        FlayerPillButton(title: FL("搜索"), style: searchStyle, isEnabled: model.canSearch) { Task { await model.search() } }
             .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var kindPicker: some View {
-        Picker(FL("类型"), selection: $model.kind) {
-            ForEach(HomeMatchModel.kinds, id: \.rawValue) { Text(Self.kindName($0)).tag($0) }
+    var searchStyle: FlayerPillButton.Style {
+        (model.phase == .noticeUnanswered || model.showsNoticeWithSuggestions || model.phase == .matchingOff || model.phase == .historyOff) ? .secondary : .prominent
+    }
+
+    var kindItems: [FlayerSegmentItem<MediaKindGuess>] {
+        HomeMatchModel.kinds.map { FlayerSegmentItem(value: $0, title: Self.kindName($0)) }
+    }
+
+    var fittingKinds: FlayerFittingSegmented<MediaKindGuess> {
+        FlayerFittingSegmented(label: FL("类型"), selection: $model.kind, items: kindItems)
+    }
+
+    /// The calling surface owns these routes. Dismiss the modeless panel / sheet before presenting another.
+    struct Recovery {
+        var title: String
+        var style: FlayerPillButton.Style
+        var run: () -> Void
+    }
+
+    var recovery: Recovery? {
+        switch model.phase {
+        case .failed, .noServices:
+            guard let chooseImage else { return nil }
+            return Recovery(title: FL("选择图片…"), style: .secondary) { finish(false); chooseImage() }
+        case .historyOff:
+            guard let openSettings else { return nil }
+            return Recovery(title: FL("打开设置…"), style: .prominent) { finish(false); openSettings() }
+        default: return nil
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .accessibilityLabel(FL("类型"))
     }
 
     static func kindName(_ kind: MediaKindGuess) -> String {
@@ -391,21 +425,19 @@ struct HomeMatchDialog: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            FlayerScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(model.candidates) { candidate in row(candidate) }
-                }
-                .padding(FlayerSpace.sm)
-            }
+            FlayerScrollView(.vertical, showsIndicators: true) { rows.padding(.bottom, RoomMetrics.dialogListFade) }.roomListEnd()
         case .empty:
             noticeWithAnchor(symbol: "magnifyingglass", title: FL("没有找到匹配的海报"), detail: FL("换个片名或类型再试试。"))
         case .failed:
-            noticeWithAnchor(symbol: "wifi.exclamationmark", title: FL("暂时无法连接海报服务"), detail: FL("稍后再试，或者先选一张本地图片。"))
+            noticeWithAnchor(symbol: "wifi.exclamationmark", title: FL("暂时无法连接海报服务"), detail: chooseImage == nil ? FL("稍后再试。") : FL("稍后再试，或者先选一张本地图片。"),
+                             actionTitle: recovery?.title, actionStyle: recovery?.style ?? .secondary, action: recovery?.run)
         case .noServices:
-            noticeWithAnchor(symbol: "externaldrive.badge.xmark", title: FL("这个类型暂时没有可用的海报服务"), detail: FL("可以在访达里选一张本地图片作为海报。"))
+            noticeWithAnchor(symbol: "externaldrive.badge.xmark", title: FL("这个类型暂时没有可用的海报服务"), detail: chooseImage == nil ? nil : FL("可以在访达里选一张本地图片作为海报。"),
+                             actionTitle: recovery?.title, actionStyle: recovery?.style ?? .secondary, action: recovery?.run)
         case .historyOff:
             note(symbol: "clock.badge.xmark", title: FL("记录播放历史已关闭"),
-                 detail: FL("海报匹配需要记录播放历史。在设置里打开后再来。"))
+                 detail: FL("海报匹配需要记录播放历史。在设置里打开后再来。"),
+                 actionTitle: recovery?.title, actionStyle: recovery?.style ?? .prominent, action: recovery?.run)
         case .noticeUnanswered:
             pendingResults
         case .matchingOff:
@@ -420,71 +452,76 @@ struct HomeMatchDialog: View {
     private var pendingResults: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.md) {
             if model.phase == .noticeUnanswered, let anchor = model.scope?.anchor { row(anchor) }
-            Text(TitleDetailText.noticeUnanswered).flayerFont(.cardTitle)
-                .foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
-            Text(FlayerOnlinePosterNotice.text).flayerFont(.surfaceBody)
-                .foregroundStyle(FlayerPalette.textSecondary).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-            FlayerPillButton(title: FL("知道了"), style: .prominent) { Task { await model.turnOnMatching() } }
+            VStack(alignment: .leading, spacing: FlayerSpace.md) {
+                Text(TitleDetailText.noticeUnanswered).flayerFont(.roomLine)
+                    .flayerLayoutProbe("home.match.disclosure")
+                    .foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
+                Text(FlayerOnlinePosterNotice.text).flayerFont(.roomBody)
+                    .foregroundStyle(FlayerPalette.textSecondary).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                FlayerPillButton(title: FL("知道了"), style: .prominent, size: .compact) { Task { await model.turnOnMatching() } }
+            }
+            .padding(.leading, RoomMetrics.beamLead)
             if model.showsNoticeWithSuggestions {
-                FlayerScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: FlayerSpace.xxs) { ForEach(model.candidates) { candidate in row(candidate) } }
-                }
-                .frame(height: min(FlayerMetrics.matchListHeight, CGFloat(model.candidates.count) * (FlayerMetrics.matchRowHeight + FlayerSpace.xxs)))
+                FlayerScrollView(.vertical, showsIndicators: true) { rows }
+                .frame(height: min(FlayerMetrics.matchPendingListMaxHeight, CGFloat(model.candidates.count) * FlayerMetrics.matchRowHeight))
+                .flayerLayoutProbe("home.match.cachedList")
             }
         }
-        .padding(FlayerSpace.md)
         .frame(maxWidth: .infinity, minHeight: FlayerMetrics.matchListHeight, alignment: .topLeading)
     }
 
     /// A state without results: the notice alone, or in a season-scoped dialog the anchor's own row above it (the unit can always go
     /// back to its anchor) and the notice, with its button, under the row.
     @ViewBuilder
-    private func noticeWithAnchor(symbol: String, title: String, detail: String, actionTitle: String? = nil, action: (() -> Void)? = nil) -> some View {
+    private func noticeWithAnchor(symbol: String, title: String, detail: String?, actionTitle: String? = nil,
+                                  actionStyle: FlayerPillButton.Style = .prominent, action: (() -> Void)? = nil) -> some View {
         if model.scope != nil, !model.candidates.isEmpty {
             VStack(spacing: 0) {
-                VStack(spacing: FlayerSpace.xxs) {
-                    ForEach(model.candidates) { candidate in row(candidate) }
-                }
-                .padding(FlayerSpace.sm)
-                note(symbol: symbol, title: title, detail: detail, actionTitle: actionTitle, action: action)
+                rows
+                note(symbol: symbol, title: title, detail: detail, actionTitle: actionTitle, actionStyle: actionStyle, action: action)
             }
         } else {
-            note(symbol: symbol, title: title, detail: detail, actionTitle: actionTitle, action: action)
+            note(symbol: symbol, title: title, detail: detail, actionTitle: actionTitle, actionStyle: actionStyle, action: action)
         }
     }
 
-    /// Every state without rows is the composed empty block (icon square, title, caption, optional capsule) on the plate, which
-    /// keeps its height, so the dialog does not jump between states.
-    private func note(symbol: String, title: String, detail: String, actionTitle: String? = nil, action: (() -> Void)? = nil) -> some View {
-        FlayerEmptyState(symbol: symbol, title: title, message: detail, actionTitle: actionTitle, action: action, actionStyle: .prominent)
+    /// Every state without rows is the composed empty block (title, caption, optional capsule) in the place of the list.
+    private func note(symbol: String, title: String, detail: String?, actionTitle: String? = nil,
+                      actionStyle: FlayerPillButton.Style = .prominent, action: (() -> Void)? = nil) -> some View {
+        FlayerEmptyState(symbol: symbol, title: title, message: detail, actionTitle: actionTitle, action: action, actionStyle: actionStyle)
+            .padding(.leading, RoomMetrics.beamLead)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// No row is "here": a press puts the poster on at once. The one under the pointer has the light.
+    private var rows: some View {
+        RoomBeamList(selection: String?.none) {
+            ForEach(model.candidates) { candidate in row(candidate).roomBeamRow(candidate.id) }
+        }
+    }
+
     private func row(_ candidate: ArtworkSearchCandidate) -> some View {
-        let shape = RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous)
         let busy = model.choosingID == candidate.id
         return Button {
             Task { if await model.choose(candidate) { finish(true) } }
         } label: {
-            HStack(spacing: FlayerSpace.md) {
+            HStack(spacing: FlayerSpace.lg) {
                 thumbnail(model.images[candidate.id])
+                    .flayerLayoutProbe("home.match.poster." + candidate.id)
                 VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    Text(candidate.title).flayerFont(.cardTitle).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2)
-                    Text(detail(candidate)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
+                    Text(candidate.title).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary).lineLimit(2)
+                    Text(detail(candidate)).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
                 }
                 Spacer(minLength: FlayerSpace.md)
                 if let scope = model.scope, model.isAnchor(candidate) { FlayerBadge(text: scope.badge).fixedSize() }
                 if busy { ProgressView().controlSize(.small) }
             }
-            .padding(.horizontal, FlayerSpace.control)
+            .padding(.leading, RoomMetrics.beamLead)
+            .padding(.trailing, FlayerSpace.md)
             .frame(maxWidth: .infinity, minHeight: FlayerMetrics.matchRowHeight, alignment: .leading)
-            .background(shape.fill(hovered.value == candidate.id ? AnyShapeStyle(FlayerPalette.selectedFill) : AnyShapeStyle(Color.clear)))
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.sm))).focusEffectDisabled()
-        .onHover { inside in
-            if inside { hovered.value = candidate.id } else if hovered.value == candidate.id { hovered.value = nil }
-        }
+        .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
         .task(id: candidate.id) { await model.loadPoster(candidate) }
         .accessibilityLabel(candidate.title)
         .accessibilityValue(accessibilityDetail(candidate))
@@ -507,22 +544,16 @@ struct HomeMatchDialog: View {
             }
             .frame(width: FlayerMetrics.matchRowPoster, height: FlayerMetrics.matchRowPoster / FlayerMetrics.posterAspect)
             .clipShape(shape)
-            .overlay(shape.strokeBorder(FlayerPalette.hairline, lineWidth: FlayerMetrics.outlineWidth))
             .accessibilityHidden(true)
     }
 
-    private var footer: some View {
-        HStack(spacing: FlayerSpace.md) {
-            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                if let text = model.errorText { FlayerFormMessage(text: text) }
-                else if !model.failedServices.isEmpty, model.phase == .results {
-                    let names = model.failedServices.map(\.displayName).joined(separator: FL("、"))
-                    Text(FL("没能连上：\(names)"))
-                        .flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
-                }
-            }
-            Spacer(minLength: 0)
-            FlayerPillButton(title: FL("取消"), style: .secondary, isCancel: true) { finish(false) }
+    /// What went wrong, under the list.
+    @ViewBuilder private var footnote: some View {
+        if let text = model.errorText {
+            FlayerFormMessage(text: text)
+        } else if !model.failedServices.isEmpty, model.phase == .results {
+            let names = model.failedServices.map(\.displayName).joined(separator: FL("、"))
+            Text(FL("没能连上：\(names)")).flayerFont(.roomNote).foregroundStyle(FlayerPalette.textTertiary)
         }
     }
 }

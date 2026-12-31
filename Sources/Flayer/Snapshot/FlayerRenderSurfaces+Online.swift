@@ -26,18 +26,13 @@ extension FlayerRenderSurfaces {
             let keys = MetadataKeyLookup(store: MetadataCredentialStore(store), bundleResource: resource, isolated: false)
             let session = env.session
             let model = OnlinePosterSettingsModel(keys: keys)
-            let content = Form {
+            var built = settingsForm(env, size: CGSize(width: 640, height: 740)) {
                 Section(FL("隐私")) {
                     Toggle(FL("记录播放历史与媒体库"), isOn: .constant(true))
                     SettingsNote(text: FL("关闭后不再写入新的历史记录和播放位置；已有记录可在“播放列表与媒体库”中清除。"))
                     OnlinePosterMatchingSection(session: session, model: model, startsRevealed: key == .builtInFieldOpen)
                 }
             }
-            .formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = CGSize(width: 640, height: 740)
-            built.titled = true
-            built.title = FL("Flayer 设置")
             built.notes.append("The privacy section of the general pane around the real online-poster rows; an in-memory store stands in for the Keychain, no request is made.")
             return built
         }

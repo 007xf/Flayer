@@ -227,6 +227,8 @@ struct FlayerPreferences: Codable, Equatable {
     var handoffLocalWatchFolder: String?
     /// Remote folder of a drive the user chose to watch after a cloud hand-off; nil = none.
     var handoffCloudWatchFolder: HandoffCloudFolder?
+    /// The folder of the user's Quark drive that shares are saved to; nil until one was chosen. Counts for its account only.
+    var vodPanSouSaveFolder: VodPanSouSavedFolder?
     /// Tell the user on the home screen when a download finishes (the watchers run only while this is on).
     var handoffRemindsWhenDownloaded = true
     /// Hidden developer fields for the OneDrive and Google Drive client identifiers (no interface). Device-local.
@@ -352,6 +354,7 @@ struct FlayerPreferences: Codable, Equatable {
         handoffSkipConfirmation = v(.handoffSkipConfirmation, defaults.handoffSkipConfirmation)
         handoffLocalWatchFolder = v(.handoffLocalWatchFolder, defaults.handoffLocalWatchFolder)
         handoffCloudWatchFolder = v(.handoffCloudWatchFolder, defaults.handoffCloudWatchFolder)
+        vodPanSouSaveFolder = v(.vodPanSouSaveFolder, defaults.vodPanSouSaveFolder)
         handoffRemindsWhenDownloaded = v(.handoffRemindsWhenDownloaded, defaults.handoffRemindsWhenDownloaded)
         cloudDeveloper = v(.cloudDeveloper, defaults.cloudDeveloper)
         let cloud = (try? c.decodeIfPresent([LossyDecodable<CloudAccountReference>].self, forKey: .cloudAccounts)) ?? []
@@ -402,7 +405,7 @@ struct FlayerPreferences: Codable, Equatable {
             "httpProxy", "iccProfilePath", "smbShares", "webDAVServers", "mediaServers", "mediaServerDeviceID",
             "offlineWebDAVGrants",
             "driveFrameReading", "handoffLocalWatchFolder", "handoffCloudWatchFolder", "handoffApplicationBundleID",
-            "handoffSkipConfirmation", "vodSources", "vodSupply", "vodFeatures", "vodFeaturesDeclined", "vodSourcePolicies", "vodBossShortcut", "vodPanSouEndpoint",
+            "handoffSkipConfirmation", "vodSources", "vodSupply", "vodFeatures", "vodFeaturesDeclined", "vodSourcePolicies", "vodBossShortcut", "vodPanSouEndpoint", "vodPanSouSaveFolder",
             "cinemaEnabled", "fileOrganizerEnabled", "subtitleSyncEnabled", "smartPlaylistsEnabled", "offlinePrefetchEnabled", "episodePatternsEnabled",
             "rememberedLinkHosts", "componentUpdateWeeklyCheck", "appUpdateLastCheck", "appUpdateLastAnnouncedVersion",
             "onlinePosterNoticeVersion", "onlinePosterNoticeDismissed"
@@ -999,7 +1002,9 @@ final class FlayerPreferencesStore {
         if p.persistHistory != old.persistHistory {
             c.configuration.persistHistory = p.persistHistory
             c.remoteCacheHistoryDidChange(p.persistHistory)
+            session.forgetShareFolders()
             if !p.persistHistory {
+                session.forgetPictures()
                 let dirs = c.library.artworkDirectories
                 enqueueDriveFrameCleanup { DriveFrameCache.discardPendingFlush(in: dirs) }
             }

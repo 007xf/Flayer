@@ -80,8 +80,7 @@ struct FlayerRound2DialogLaneTests {
     // MARK: D6 - a hint that is the same on every row is one line
 
     private func quickRow(_ title: String, hint: String?, uniform: Bool = false, path: Bool = false) -> QuickSearchRow {
-        QuickSearchRow(item: QuickSearchItem(id: title, title: title, subtitle: hint, subtitleIsPath: path, subtitleIsUniform: uniform, symbol: "film", action: { _ in }),
-                       isSelected: false, action: {})
+        QuickSearchRow(item: QuickSearchItem(id: title, title: title, subtitle: hint, subtitleIsPath: path, subtitleIsUniform: uniform, symbol: "film", action: { _ in }), action: {})
     }
 
     @Test func aUniformHintNeverMakesARowTallerAndAPathStaysOneLine() {
@@ -113,9 +112,9 @@ struct FlayerRound2DialogLaneTests {
                 CommandPaletteIndex.cache = nil
                 let items = CommandPaletteIndex.items(for: catalog.entries)
                 for item in items.prefix(120) {
-                    let row = PaletteRow(item: item.entry, state: FlayerCommandState(), isSelected: false, action: {})
+                    let row = PaletteRow(item: item.entry, state: FlayerCommandState(), action: {})
                     let height = host(row, width: 600).fittingSize.height
-                    #expect(height == FlayerMetrics.paletteRowHeightSingleLine, "\(language.rawValue) \(item.entry.titleZH): \(height)")
+                    #expect(height == RoomMetrics.lineHeight, "\(language.rawValue) \(item.entry.titleZH): \(height)")
                 }
                 CommandPaletteIndex.cache = nil
             }

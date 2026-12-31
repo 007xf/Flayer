@@ -72,7 +72,7 @@ struct VodFollowStringsTests {
                     var options = FlayerRenderOptions()
                     options.language = language
                     let names = FlayerRenderExpected.vodFollow
-                    #expect(Set(names).count == 20)
+                    #expect(Set(names).count == 27)
                     #expect(Set(FlayerRenderSurfaces.vodFollow.map(\.name)) == Set(names))
                     try FlayerL10n.$override.withValue(language) {
                         for name in names {

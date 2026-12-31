@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Observation
 
 /// Provenance and online decisions only. Never expose provider IDs, paths or URLs to observers.
@@ -38,6 +39,7 @@ private final class PosterLookupLedger {
     @ObservationIgnored var revision: UInt64 = 0
     var invalidatedAllAt: UInt64 = 0
     var invalidatedKeys: [String: UInt64] = [:]
+    var unitMembershipRevisions: [String: UInt64] = [:]
 
     func record(_ value: PosterLookupFacts, for key: String) {
         // The pending fence is consumed. Keep its boundary with the live value so
@@ -51,6 +53,7 @@ private final class PosterLookupLedger {
         revision &+= 1
         invalidatedAllAt = revision
         invalidatedKeys.removeAll()
+        unitMembershipRevisions.removeAll()
         facts.removeAll()
     }
 
@@ -102,6 +105,8 @@ final class FlayerPosterStore: ObservableObject {
     /// by title key. The title page reloads its TMDB details when the number of its title changes, so a match chosen from the
     /// page shows its overview and cast without reopening the page.
     @Published private(set) var decisions: [String: Int] = [:]
+    /// The key of a title that has got another poster file, for whoever keeps the posters of many titles without following each.
+    let posterPublished = PassthroughSubject<String, Never>()
     /// Invoked when the automatic folder-season split pass commits new splits or reverts unlocked splits so Home can refresh (N10, N12).
     var onUnitDecisionsChanged: (@MainActor (AutoSplitPassResult) -> Void)?
 
@@ -248,6 +253,17 @@ final class FlayerPosterStore: ObservableObject {
 
     var lookupRevision: UInt64 { lookups.revision }
 
+    /// Revision of the decisions that can change this title (including a split unit's anchor).
+    /// The pending fence moves into the live fact when consumed; its value does not change.
+    /// Read-only and independent of poster publication and unrelated tiles.
+    func lookupRevision(forKeys keys: [String]) -> UInt64 {
+        let scopes = keys + keys.compactMap { SeriesUnitScope.parse($0)?.anchorKey }
+        return scopes.reduce(lookups.invalidatedAllAt) { boundary, key in
+            max(boundary, lookups.invalidatedKeys[key] ?? lookups.facts[key]?.invalidatedAt ?? 0,
+                lookups.unitMembershipRevisions[key] ?? 0)
+        }
+    }
+
     func lookupFacts(forKey key: String?, fallback: PosterLookupFacts? = nil, readAt: UInt64 = 0,
                      ownerAllowsRefresh: Bool = true) -> PosterLookupFacts? {
         guard let key else { return fallback }
@@ -337,6 +353,22 @@ final class FlayerPosterStore: ObservableObject {
         if let image = seeded[key] { return PosterUpdate(image: image, source: .generated, revision: 0) }
         guard let file = published[key], let image = cache.image(for: PosterImageKey(path: file.url.path, pixelWidth: pixelWidth)) else { return nil }
         return PosterUpdate(image: image, source: file.source, revision: file.revision)
+    }
+
+    /// The poster that is kept for a title, read from memory or from its file. No run is started for the title: nothing is identified,
+    /// made or fetched, and nil means that there is none yet.
+    func storedImage(for title: HomeTitle, pixelWidth: Int) async -> NSImage? {
+        if let image = cachedUpdate(for: title, pixelWidth: pixelWidth)?.image { return image }
+        guard !isPassive else { return nil }
+        let known = publishedFile(for: title), store = artworkStore, key = title.key, generation = decodeGeneration
+        let read = await Task.detached(priority: .userInitiated) { () -> (url: URL, poster: DecodedPoster)? in
+            guard let url = known ?? store.flatMap({ store in store.record(forKey: key).flatMap { store.fileURL(for: $0) } }),
+                  let poster = PosterDecoder.decode(fileAt: url, pixelWidth: pixelWidth) else { return nil }
+            return (url, poster)
+        }.value
+        // A clear while the file was read: what it held must not come back.
+        guard let read, generation == decodeGeneration else { return nil }
+        return NSImage(cgImage: read.poster.image, size: NSSize(width: read.poster.image.width, height: read.poster.image.height))
     }
 
     /// The same poster file the wall last published, when it still exists.
@@ -443,6 +475,8 @@ final class FlayerPosterStore: ObservableObject {
     func noteUnitMembershipChanged(anchorKey: String) {
         guard !anchorKey.isEmpty else { return }
         decisions[anchorKey, default: 0] += 1
+        lookups.revision &+= 1
+        lookups.unitMembershipRevisions[anchorKey] = lookups.revision
     }
 
     /// Invalidates every distinct non-empty key (e.g. a folded multi-key tile or a split unit and its anchor).
@@ -818,6 +852,7 @@ final class FlayerPosterStore: ObservableObject {
         entry.latest = file
         published[key] = file
         for subscriber in entry.subscribers.values { deliver(file, to: subscriber) }
+        posterPublished.send(key)
     }
 
     private func deliver(_ file: PosterFile, to subscriber: Subscriber) {

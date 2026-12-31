@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Testing
@@ -3186,4 +3187,464 @@ struct DriveProxyPolicyTests {
         #expect(dictionary("http://192.168.1.9:5244/dav", authorization: false)?["HTTPProxy"] as? String == "proxy.example.com")
         #expect(dictionary("https://cdn.example.net/a?sign=x", authorization: false)?["HTTPSPort"] as? Int == 3128)
     }
+}
+
+extension DriveStubSerial {
+@Suite("Cinema interactive starts and player waiting notes", .serialized)
+@MainActor struct CinemaPlaybackCoordinatorReadinessTests {
+    /// Use the production registry / WebDAV resolve / startup path with an in-memory URLProtocol.
+    /// The only substituted boundary after successful resolution is mpv's input byte source.
+    private struct LocalPayload: RemoteDriveResolving {
+        let registry: RemoteDriveRegistry
+        let file: URL
+        func owns(_ url: URL) -> Bool { registry.owns(url) }
+        func driveID(of url: URL) -> String? { registry.driveID(of: url) }
+        func preparingNote(for url: URL) -> String? { registry.preparingNote(for: url) }
+        func resolve(_ s: MediaSource) async throws -> MediaSource { throw CancellationError() }
+        func resolveForOpen(_ s: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource {
+            var resolved = try await registry.resolveForOpen(s, knownFile: knownFile, waitForBody: waitForBody)
+            guard resolved.url == s.url else { throw CinemaError.invalidEntry }
+            resolved.url = file; resolved.kind = .file
+            return resolved
+        }
+    }
+
+    private func fixtures(_ world: QuarkWorld) throws -> (URL, Data, URL) {
+        let base = try #require(URL(string: "http://127.0.0.1:54321/"))
+        let file = world.directory.appendingPathComponent("时轨之门.wav")
+        try silentWAV.write(to: file)
+        DriveStubProtocol.install { request in
+            if request.httpMethod == "PROPFIND" {
+                let xml = multistatus([row("/", folder: true), row("/" + ("时轨之门.mkv".addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""), size: silentWAV.count)])
+                return .init(status: 207, body: Data(xml.utf8), headers: ["Content-Type": "application/xml"])
+            }
+            return .init(status: 200, body: silentWAV, headers: ["Content-Type": "audio/wav", "Content-Length": String(silentWAV.count)])
+        }
+        return (base, Data(#"{"infusePort":54321}"#.utf8), file)
+    }
+
+    /// Observe the two real registry operations and hold resolution independently from metadata.
+    /// The cache gets a private transport and the engine records its address without reading it.
+    private struct ReturnCacheProbe: RemoteDriveResolving, RemoteDriveOpenVersionResolving {
+        struct Observations {
+            var versionCalls = 0
+            var versions: [RemoteDriveVersion?] = []
+            var deferred = false
+            var finishedOpenProbes = 0
+        }
+        let registry: RemoteDriveRegistry
+        let heldResolution: OpenGate?
+        let observations = OSAllocatedUnfairLock(initialState: Observations())
+        func owns(_ url: URL) -> Bool { registry.owns(url) }
+        func driveID(of url: URL) -> String? { registry.driveID(of: url) }
+        func requiresRequestAuthorization(for url: URL) -> Bool { registry.requiresRequestAuthorization(for: url) }
+        func reauthorize(_ resolved: MediaSource, for stable: MediaSource, driveID: String?, required: Bool) throws -> MediaSource {
+            try registry.reauthorize(resolved, for: stable, driveID: driveID, required: required)
+        }
+        func preparingNote(for url: URL) -> String? { registry.preparingNote(for: url) }
+        func resolve(_ source: MediaSource) async throws -> MediaSource { try await registry.resolve(source) }
+        func resolveForOpen(_ source: MediaSource, knownFile: Bool, waitForBody: Bool) async throws -> MediaSource {
+            await heldResolution?.pause()
+            try Task.checkCancellation()
+            return try await registry.resolveForOpen(source, knownFile: knownFile, waitForBody: waitForBody)
+        }
+        func cachedVersion(of source: MediaSource) -> RemoteDriveVersion? { registry.cachedVersion(of: source) }
+        func versionForOpen(of source: MediaSource) async throws -> RemoteDriveOpenVersion {
+            defer { observations.withLock { $0.finishedOpenProbes += 1 } }
+            let decision = try await registry.versionForOpen(of: source)
+            observations.withLock {
+                switch decision {
+                case .value(let version): $0.versionCalls += 1; $0.versions.append(version)
+                case .afterResolution: $0.deferred = true
+                }
+            }
+            return decision
+        }
+        func version(of source: MediaSource) async throws -> RemoteDriveVersion? {
+            observations.withLock { $0.versionCalls += 1 }
+            let version = try await registry.version(of: source)
+            observations.withLock { $0.versions.append(version) }
+            return version
+        }
+    }
+
+    @Test(arguments: ["closed", "starting", "ready"])
+    func return1OneOpenKeepsTheCacheAcrossHelperReadiness(_ state: String) async throws {
+        let world = try QuarkWorld()
+        let settings = Data(#"{"infusePort":54321}"#.utf8)
+        let base = try #require(URL(string: "http://127.0.0.1:54321/"))
+        let url = base.appendingPathComponent("时轨之门.mkv")
+        let href = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)).percentEncodedPath
+        let modified = "Fri, 01 Jan 2021 00:00:00 GMT"
+        world.set(version: "1.1.2", running: state != "closed", start: (501, 202),
+                  listeners: state == "ready" ? [world.engineListener] : [], settingsData: settings)
+        let bridge = world.bridge, registry = RemoteDriveRegistry()
+        let launch = OpenGate()
+        let starter = QuarkFSStarter(bridge: bridge, launch: { world.launched(); await launch.pause() },
+                                     timeout: 8, interval: 0.01)
+        var provider = bridge.provider(starter: starter)
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        DriveStubProtocol.install { request in
+            if request.httpMethod == "PROPFIND" {
+                return .init(status: 207, body: Data(multistatus(request.url?.path == "/" ?
+                    [row("/", folder: true)] : [row(href, size: silentWAV.count, modified: modified)]).utf8))
+            }
+            return .init(status: 200, body: silentWAV, headers: ["Content-Type": "audio/wav", "Content-Length": String(silentWAV.count)])
+        }
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("return-cache.sqlite"), drives: registry)
+        defer { library.close() }
+        var config = PlaybackCoordinatorConfiguration(defaultEngine: .mpv, softwareRendering: true, audioEnabled: false,
+                                        persistHistory: false, playbackRangeStorageURL: nil)
+        config.similarFiles = .selected
+        let c = PlaybackCoordinator(configuration: config,
+            playlist: PlaylistStore(fileURL: world.directory.appendingPathComponent("queue.json"), preferences: nil, persistHistory: false),
+            library: library, installsCommandRuntime: false)
+        let resolution = state == "closed" ? nil : OpenGate()
+        let probe = ReturnCacheProbe(registry: registry, heldResolution: resolution)
+        c.drives = probe
+        c.remoteCache = RemoteMediaCache(root: world.directory.appendingPathComponent("RemoteBytes"),
+                       capacity: 1 << 20, minimumFreeSpace: 1024, freeSpace: { _ in 1 << 30 },
+                       transport: .init { _ in throw URLError(.cancelled) })
+        let engine = ScriptedEngine(); engine.reads = false
+        c.scriptedEngineOpen = { _, input in try await engine.open(input) }
+        let before = world.queriedListenerPorts.count
+        let work = Task { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)) }
+        let limit = ContinuousClock.now.advanced(by: .seconds(4))
+        while ContinuousClock.now < limit {
+            let decision = probe.observations.withLock { !$0.versions.isEmpty || $0.deferred }
+            if decision && (state != "closed" || world.launches == 1) { break }
+            await Task.yield()
+        }
+        let beforeReady = probe.observations.withLock { $0 }
+        if state == "ready" {
+            // The resolution gate is closed: a completed Depth-0 verifies true parallel work.
+            #expect(beforeReady.versionCalls == 1 && beforeReady.versions.first.flatMap { $0 } != nil)
+            #expect(DriveStubProtocol.requests.map(\.httpMethod) == ["PROPFIND"])
+            #expect(DriveStubProtocol.requests.first?.url == url)
+        } else {
+            #expect(DriveStubProtocol.requests.isEmpty)
+            #expect(engine.opened.isEmpty)
+            // The old generation (or absent one) may not supply the route.
+            if state == "closed" { #expect(world.launches == 1) }
+        }
+        await resolution?.resume()
+        if state == "starting" {
+            // Leave the helper in its starting state until the real starter begins to check it.
+            let wait = ContinuousClock.now.advanced(by: .seconds(3))
+            while world.queriedListenerPorts.count <= before + 3 && ContinuousClock.now < wait { await Task.yield() }
+        }
+        if state != "ready" {
+            world.set(running: true, start: (502, 202), listeners: [world.engineListener])
+        }
+        await launch.resume()
+        do { try await work.value }
+        catch { await c.shutdown(); throw error }
+        let actual = probe.observations.withLock { $0 }
+        let generation = try #require(provider.quarkFSGeneration)
+        let generationID = try #require(generation())
+        var version = RemoteDriveVersion(size: Int64(silentWAV.count), modified: Date(timeIntervalSince1970: 1_609_459_200))
+        version.helperGeneration = .init(id: generationID, current: generation)
+        let identity = try #require(RemoteCacheRouting.driveIdentity(driveID: provider.id, stable: url, version: version))
+        #expect(actual.versionCalls == 1 && actual.versions == [version])
+        #expect(c.remoteCacheRoute?.identity == identity)
+        #expect(engine.opened.count == 1 && engine.opened.first.map { RemoteCacheRouting.isCacheAddress($0.url) } == true)
+        let methods = DriveStubProtocol.requests.filter { $0.url == url }.map(\.httpMethod)
+        #expect(methods == (state == "ready" ? ["PROPFIND", "GET"] : ["GET", "PROPFIND"]))
+        #expect(world.launches == (state == "closed" ? 1 : 0))
+        #expect(c.openingNote == nil)
+        await c.shutdown()
+    }
+
+
+    @Test(arguments: [false, true])
+    func return1UnsuccessfulStartupLeavesNoVersionRequest(cancel: Bool) async throws {
+        let world = try QuarkWorld()
+        let (origin, settings, _) = try fixtures(world)
+        let url = origin.appendingPathComponent("时轨之门.mkv")
+        world.set(version: "1.1.2", running: false, listeners: [], settingsData: settings)
+        let bridge = world.bridge, registry = RemoteDriveRegistry(), launch = OpenGate()
+        let starter = QuarkFSStarter(bridge: bridge, launch: {
+            world.launched()
+            if cancel { await launch.pause() }
+        }, timeout: cancel ? 8 : 0, interval: 0.01)
+        var provider = bridge.provider(starter: starter)
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("return-cache.sqlite"), drives: registry)
+        defer { library.close() }
+        let c = PlaybackCoordinator(configuration: .init(defaultEngine: .mpv, softwareRendering: true, audioEnabled: false,
+                                       persistHistory: false, playbackRangeStorageURL: nil),
+            playlist: PlaylistStore(fileURL: world.directory.appendingPathComponent("queue.json"), preferences: nil, persistHistory: false),
+            library: library, installsCommandRuntime: false)
+        let probe = ReturnCacheProbe(registry: registry, heldResolution: nil)
+        c.drives = probe
+        c.remoteCache = RemoteMediaCache(root: world.directory.appendingPathComponent("RemoteBytes"),
+            capacity: 1 << 20, minimumFreeSpace: 1024, freeSpace: { _ in 1 << 30 },
+            transport: .init { _ in throw URLError(.cancelled) })
+        let engine = ScriptedEngine(); engine.reads = false
+        c.scriptedEngineOpen = { _, input in try await engine.open(input) }
+        let work = Task { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)) }
+        if cancel {
+            let limit = ContinuousClock.now.advanced(by: .seconds(4))
+            while world.launches == 0 && ContinuousClock.now < limit { await Task.yield() }
+            #expect(world.launches == 1)
+            c.cancelOpen()
+        }
+        let result = await work.result
+        if case .success = result { Issue.record("unsuccessful startup must not play") }
+        if !cancel {
+            if case .failed(let error) = c.model.phase { #expect(error.detail == "quarkfs.notRunning") }
+            else { Issue.record("expected the real starter's not-running failure") }
+        }
+        // Even if the helper becomes ready after the old open has ended, no metadata request survives.
+        world.set(running: true, listeners: [world.engineListener])
+        await launch.resume()
+        #expect(probe.observations.withLock { $0.versionCalls } == 0)
+        #expect(c.remoteCacheRoute == nil && c.openingNote == nil && engine.opened.isEmpty)
+        #expect(DriveStubProtocol.requests.isEmpty)
+        await c.shutdown()
+    }
+
+
+    @Test func return1AClosedHelperCannotReuseItsStillValidEngineRecord() async throws {
+        let world = try QuarkWorld()
+        try world.writeCredentials(); try world.writeRecord()
+        world.set(version: "1.1.3", running: true, listeners: [world.engineListener],
+                  settingsData: Data(#"{"infusePort":54321}"#.utf8))
+        let bridge = world.bridge
+        var provider = bridge.provider(starter: .init(bridge: bridge, launch: { world.launched() }))
+        provider.configuration = { DriveStubProtocol.configuration }
+        let base = provider.rootFolder.url, url = base.appendingPathComponent("时轨之门.mkv")
+        let href = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)).percentEncodedPath
+        DriveStubProtocol.install { _ in
+            .init(status: 207, body: Data(multistatus([row("/", folder: true),
+                row(href, size: silentWAV.count, modified: "Fri, 01 Jan 2021 00:00:00 GMT")]).utf8))
+        }
+        #expect(await provider.listIfReady(provider.rootFolder)?.first?.url == url)
+        let media = MediaSource(url: url, kind: .url)
+        let listed = try #require(provider.cachedVersion(of: media))
+        let generation = try #require(listed.helperGeneration)
+        world.set(running: false, listeners: [])
+        // The fixture still has the old engine record and process; its cached generation alone is misleading.
+        #expect(generation.isCurrent)
+        #expect(provider.cachedVersion(of: media) == nil)
+        #expect(try await provider.version(of: media) == nil)
+        #expect(DriveStubProtocol.requests.count == 1 && world.launches == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func return1CancellingLiveMetadataLeavesNoOldRegistration(replace: Bool) async throws {
+        let world = try QuarkWorld()
+        let (origin, settings, payload) = try fixtures(world)
+        let url = origin.appendingPathComponent("时轨之门.mkv")
+        world.set(version: "1.1.2", running: true, listeners: [world.engineListener], settingsData: settings)
+        let bridge = world.bridge, registry = RemoteDriveRegistry()
+        var provider = bridge.provider(starter: .init(bridge: bridge, launch: { world.launched() }))
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        DriveStubProtocol.install { request in
+            if request.httpMethod == "PROPFIND" { return .init(holdResponse: true) }
+            return .init(status: 200, body: silentWAV, headers: ["Content-Type": "audio/wav", "Content-Length": String(silentWAV.count)])
+        }
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("return-cache.sqlite"), drives: registry)
+        defer { library.close() }
+        let c = PlaybackCoordinator(configuration: .init(defaultEngine: .mpv, softwareRendering: true, audioEnabled: false,
+                                       persistHistory: false, playbackRangeStorageURL: nil),
+            playlist: PlaylistStore(fileURL: world.directory.appendingPathComponent("queue.json"), preferences: nil, persistHistory: false),
+            library: library, installsCommandRuntime: false)
+        let probe = ReturnCacheProbe(registry: registry, heldResolution: nil)
+        c.drives = probe
+        c.remoteCache = RemoteMediaCache(root: world.directory.appendingPathComponent("RemoteBytes"),
+            capacity: 1 << 20, minimumFreeSpace: 1024, freeSpace: { _ in 1 << 30 },
+            transport: .init { _ in throw URLError(.cancelled) })
+        let engine = ScriptedEngine(); engine.reads = false
+        c.scriptedEngineOpen = { _, input in try await engine.open(input) }
+        let work = Task { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)) }
+        let limit = ContinuousClock.now.advanced(by: .seconds(4))
+        while ContinuousClock.now < limit {
+            if Set(DriveStubProtocol.requests.filter { $0.url == url }.compactMap(\.httpMethod)) == ["GET", "PROPFIND"] { break }
+            await Task.yield()
+        }
+        #expect(Set(DriveStubProtocol.requests.filter { $0.url == url }.compactMap(\.httpMethod)) == ["GET", "PROPFIND"])
+        #expect(probe.observations.withLock { $0.finishedOpenProbes } == 0 && engine.opened.isEmpty)
+        let cancelling = ContinuousClock.now
+        if replace {
+            try await c.open(.init(source: .files([payload]), autoplay: false, enginePreference: .mpv))
+        } else { c.cancelOpen() }
+        if case .success = await work.result { Issue.record("the cancelled open must not complete") }
+        let stoppedBy = cancelling.advanced(by: .seconds(5))
+        while probe.observations.withLock({ $0.finishedOpenProbes }) == 0 && ContinuousClock.now < stoppedBy { await Task.yield() }
+        #expect(ContinuousClock.now < stoppedBy)
+        #expect(probe.observations.withLock { $0.finishedOpenProbes } == 1)
+        #expect(c.remoteCacheRoute == nil && c.openingNote == nil)
+        #expect(DriveStubProtocol.requests.filter { $0.httpMethod == "PROPFIND" }.count == 1)
+        #expect(world.launches == 0)
+        if replace {
+            #expect(c.originalSource?.url == payload && engine.opened.map(\.url) == [payload])
+        } else {
+            #expect(engine.opened.isEmpty && c.model.phase == .idle)
+        }
+        await c.shutdown()
+    }
+
+    @Test func stoppedHelperWithOccupiedPortIsNotStartable() throws {
+        let world = try QuarkWorld()
+        let (origin, settings, _) = try fixtures(world)
+        world.set(version: "1.1.2", running: false, listeners: [.init(pid: 6789, path: "/synthetic/other")], settingsData: settings)
+        let provider = world.bridge.provider(starter: .init(bridge: world.bridge, launch: { world.launched() }))
+        let registry = RemoteDriveRegistry(); registry.setProviders([provider], for: .quarkFS)
+        let source = CinemaSource(kind: .quarkFS, name: "时轨之门", path: origin.absoluteString, shareID: provider.id)
+        #expect(CinemaLiveRemoteListing(registry: registry, mountedShares: { [] }).readings(for: [source], mounts: []).sources[source.id]?.state == .unavailable)
+        #expect(world.launches == 0 && DriveStubProtocol.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func cinemaPlayHandoffWaitsThenOpens(startedButDAVStopped: Bool) async throws {
+        let world = try QuarkWorld()
+        let (origin, settings, payload) = try fixtures(world)
+        world.set(version: "1.1.2", running: startedButDAVStopped, listeners: [], settingsData: settings)
+        let registry = RemoteDriveRegistry(), bridge = world.bridge, center = NotificationCenter()
+        let starter = QuarkFSStarter(bridge: bridge, launch: { world.launched() }, timeout: 8, interval: 0.01)
+        var provider = bridge.provider(starter: starter)
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("cinema.sqlite"), drives: registry)
+        defer { library.close() }
+        let db = try #require(library.database)
+        let store = try CinemaStore(database: db)
+        let prefs = FlayerPreferencesStore(fileURL: world.directory.appendingPathComponent("prefs.json"),
+                                           mediaServerTokens: MemoryMediaServerTokenStore())
+        prefs.value.onlinePosterMatching = false
+        let queue = PlaylistStore(fileURL: world.directory.appendingPathComponent("playlist.json"), preferences: nil, persistHistory: false)
+        let posters = FlayerPosterStore(artworkStore: nil, resolver: nil, isPassive: true)
+        let artwork = CinemaArtworkService(posters: posters, allowsOnlineEnrichment: { false }, isPassive: true,
+                                           artworkDirectories: library.artworkDirectories, remoteFetcher: { _ in nil })
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, playbackRangeStorageURL: nil),
+                                   playlist: queue, library: library, installsCommandRuntime: false)
+        c.drives = LocalPayload(registry: registry, file: payload)
+        var opening: Task<Void, Error>?
+        let service = CinemaService(library: library, store: store, volumeMonitor: .init(notificationCenter: center),
+            artwork: artwork, preferencesProvider: { prefs }, drivesProvider: { registry }, mountedSharesProvider: { [] },
+            playlistProvider: { queue }, opener: { request in
+                var sample = request; sample.autoplay = false; sample.enginePreference = .mpv
+                opening = Task { try await c.open(sample) }
+            })
+        defer { service.stop() }
+        let source = try store.upsertSource(.init(kind: .quarkFS, name: "时轨之门", path: origin.absoluteString, shareID: provider.id))
+        let url = origin.appendingPathComponent("时轨之门.mkv")
+        let entry = CinemaEntry(id: UUID().uuidString, sourceID: source.id, relativePath: "时轨之门.mkv", title: "时轨之门", stableURL: url)
+        try store.commit(.init(entries: [entry], missedPaths: []), for: source)
+        try store.setOnline(false, sourceID: source.id)
+        try db.run("INSERT INTO media(path,title,duration,resume_position,last_played,play_count) VALUES(?, '时轨之门', 150, 50, 1700000000, 1)", [.text(url.absoluteString)])
+        service.start()
+        await service.refresh().value
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        await service.scanSource(id: source.id)
+        await service.refresh().value
+        let title = try #require(service.continueWatching.first)
+        #expect(title.primaryEntry?.isAvailable == true && service.sources.allSatisfy(\.isOnline))
+        let media = MediaSource(url: url, kind: .url)
+        #expect(await provider.resolveIfReady(media) == nil)
+        #expect(try await provider.resolveForPreviewIfReady(media) == nil)
+        #expect(await provider.listIfReady(provider.rootFolder) == nil)
+        #expect(try await provider.version(of: media) == nil)
+        #expect(try await provider.siblingSidecars(of: media).subtitles.isEmpty)
+        #expect(world.launches == 0 && DriveStubProtocol.requests.isEmpty)
+        let before = world.queriedListenerPorts.count
+        #expect(await service.playEntry(entry, in: title, fromStart: true))
+        let work = try #require(opening)
+        let clock = ContinuousClock(); let limit = clock.now.advanced(by: .seconds(4))
+        // No sleeps or production process. Wait until the fake starter actually enters its wait.
+        while clock.now < limit {
+            if startedButDAVStopped ? world.queriedListenerPorts.count > before + 3 : world.launches == 1 { break }
+            await Task.yield()
+        }
+        #expect(startedButDAVStopped ? world.queriedListenerPorts.count > before + 3 : world.launches == 1)
+        #expect(c.openingNote == (startedButDAVStopped ? nil : FL("正在启动 QuarkFS…")))
+        #expect(c.model.media == nil && DriveStubProtocol.requests.isEmpty)
+        world.set(running: true, listeners: [world.engineListener])
+        try await work.value
+        #expect(c.openingNote == nil && c.item.stage == .ready && c.originalSource?.url == url)
+        #expect(world.launches == (startedButDAVStopped ? 0 : 1))
+        #expect(DriveStubProtocol.requests.contains { $0.httpMethod == "GET" && $0.url?.lastPathComponent == "时轨之门.mkv" })
+        await c.shutdown()
+    }
+
+    @Test(arguments: ["notRunning", "webDAVStopped", "portTaken", "needsSetup", "notInstalled"])
+    func startupFailureReachesThePlayerAndAnotherClickTriesAgain(_ failure: String) async throws {
+        let world = try QuarkWorld()
+        let (origin, settings, payload) = try fixtures(world)
+        let bridge = world.bridge, registry = RemoteDriveRegistry()
+        let url = origin.appendingPathComponent("时轨之门.mkv")
+        world.set(version: "1.1.2", running: false, listeners: [], settingsData: settings)
+        let starter = QuarkFSStarter(bridge: bridge, launch: {
+            world.launched()
+            if world.launches > 1 { world.set(running: true, listeners: [world.engineListener]); return }
+            switch failure {
+            case "notRunning": break
+            case "webDAVStopped": world.set(running: true)
+            case "notInstalled": world.set(installed: false)
+            case "needsSetup": world.set(version: "1.1.3", running: true)
+            case "portTaken": world.set(running: true, listeners: [.init(pid: 6789, path: "/synthetic/not-our-listener")])
+            default: break
+            }
+        }, timeout: 0, interval: 0.01)
+        var provider = bridge.provider(starter: starter)
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("cinema.sqlite"), drives: registry)
+        defer { library.close() }
+        let queue = PlaylistStore(fileURL: world.directory.appendingPathComponent("playlist.json"), preferences: nil, persistHistory: false)
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, playbackRangeStorageURL: nil),
+                                    playlist: queue, library: library, installsCommandRuntime: false)
+        c.drives = LocalPayload(registry: registry, file: payload)
+        do { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)); Issue.record("open should fail") }
+        catch let error as FlayerError { #expect(error.detail == "quarkfs." + failure) }
+        if case .failed(let reason) = c.model.phase { #expect(reason.detail == "quarkfs." + failure) }
+        else { Issue.record("failure must be visible in the player") }
+        #expect(c.openingNote == nil && world.launches == 1 && DriveStubProtocol.requests.isEmpty)
+        world.set(installed: true, version: "1.1.2", running: false, listeners: [])
+        bridge.refresh()
+        try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv))
+        #expect(world.launches == 2 && c.item.stage == .ready && c.openingNote == nil)
+        await c.shutdown()
+    }
+
+    @Test func cancelStopsTheWaitAndANewerOpenOwnsItsNote() async throws {
+        let world = try QuarkWorld()
+        let (origin, settings, payload) = try fixtures(world)
+        world.set(version: "1.1.2", running: false, listeners: [], settingsData: settings)
+        let bridge = world.bridge, registry = RemoteDriveRegistry()
+        let starter = QuarkFSStarter(bridge: bridge, launch: { world.launched() }, timeout: 20, interval: 0.01)
+        var provider = bridge.provider(starter: starter)
+        provider.configuration = { DriveStubProtocol.configuration }
+        registry.setProviders([provider], for: .quarkFS)
+        let library = MediaLibrary(databaseURL: world.directory.appendingPathComponent("cinema.sqlite"), drives: registry)
+        defer { library.close() }
+        let queue = PlaylistStore(fileURL: world.directory.appendingPathComponent("playlist.json"), preferences: nil, persistHistory: false)
+        let c = PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, playbackRangeStorageURL: nil),
+                                   playlist: queue, library: library, installsCommandRuntime: false)
+        c.drives = LocalPayload(registry: registry, file: payload)
+        let url = origin.appendingPathComponent("时轨之门.mkv"), clock = ContinuousClock()
+        let now = clock.now
+        let old = Task { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)) }
+        while world.launches < 1 && clock.now < now.advanced(by: .seconds(4)) { await Task.yield() }
+        #expect(c.openingNote == FL("正在启动 QuarkFS…"))
+        c.cancelOpen()
+        _ = await old.result
+        #expect(c.openingNote == nil && c.model.phase == .idle && DriveStubProtocol.requests.isEmpty)
+        #expect(clock.now < now.advanced(by: .seconds(5)))
+        let retry = Task { try await c.open(.init(source: .url(url), autoplay: false, enginePreference: .mpv)) }
+        let until = clock.now.advanced(by: .seconds(4))
+        while world.launches < 2 && clock.now < until { await Task.yield() }
+        #expect(world.launches == 2 && c.openingNote == FL("正在启动 QuarkFS…"))
+        let replacement = world.directory.appendingPathComponent("星环战记.wav")
+        try silentWAV.write(to: replacement)
+        try await c.open(.init(source: .files([replacement]), autoplay: false, enginePreference: .mpv))
+        _ = await retry.result
+        #expect(c.openingNote == nil && c.originalSource?.url == replacement && DriveStubProtocol.requests.isEmpty)
+        await c.shutdown()
+    }
+}
 }

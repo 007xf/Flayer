@@ -55,6 +55,8 @@ final class FlayerHomeService {
     var revealer: ([URL]) -> Void
     /// Clears the playlist thumbnail cache (the other cache the 清除缩略图缓存 command empties).
     var thumbnailCacheClearer: @MainActor () -> Void
+    /// Deletes the stored ground of the last film (`RoomStage`): it shows what was watched.
+    private let lastGroundRemover: @MainActor () -> Void
     private let transcriptCache: FlayerTranscriptCache?
     private let translationCacheDirectory: @MainActor () -> URL?
     private let classicRecentURLsClearer: @MainActor () -> Void
@@ -88,6 +90,7 @@ final class FlayerHomeService {
          opener: @escaping (FlayerOpenRequest) -> Void = { _ in },
          queueWidener: @escaping @MainActor (_ title: HomeTitle, _ detail: TitleDetailLocal, _ playingURL: URL, _ queue: [MediaSource]) -> Void = { _, _, _, _ in },
          revealer: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
+         lastGroundRemover: @escaping @MainActor () -> Void = {},
          thumbnailCacheClearer: @escaping @MainActor () -> Void = {}, transcriptCache: FlayerTranscriptCache? = nil,
          translationCacheDirectory: @escaping @MainActor () -> URL? = { nil },
          classicRecentURLsClearer: @escaping @MainActor () -> Void = {},
@@ -131,6 +134,7 @@ final class FlayerHomeService {
         self.opener = opener
         self.queueWidener = queueWidener
         self.revealer = revealer
+        self.lastGroundRemover = lastGroundRemover
         self.thumbnailCacheClearer = thumbnailCacheClearer
         self.transcriptCache = transcriptCache
         self.translationCacheDirectory = translationCacheDirectory
@@ -350,6 +354,7 @@ final class FlayerHomeService {
         artworkPlaybackCaptureInvalidator()
         classicRecentURLsClearer()
         playlistAutosaveClearer()
+        lastGroundRemover()
         thumbnailCacheClearer()
         transcriptCache?.clear()
         remoteCacheClearer()

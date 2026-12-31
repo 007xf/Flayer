@@ -387,12 +387,14 @@ struct OfflineEpisodesSheetBody: View {
             if let row = data.confirming { confirmPage(row) } else { listPage }
         }
         .animation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.confirming?.id)
+        // A sheet of the same family as the tool windows.
+        .flayerFamilyRoot(.room)
     }
 
     // MARK: List page
 
     private var listPage: some View {
-        SheetFrame(symbol: "arrow.down.circle", title: FL("管理离线剧集"),
+        SheetFrame(title: FL("管理离线剧集"),
                    message: FL("离线剧集是从你允许的 WebDAV 服务器上完整存到本机的文件，只给 Flayer 播放用。")) {
             switch data.phase {
             case .loading: skeleton
@@ -462,7 +464,7 @@ struct OfflineEpisodesSheetBody: View {
         VStack(alignment: .leading, spacing: FlayerSpace.xs) {
             FlayerSectionHeader(title: FL("空间"))
             Text(OfflineEpisodesSheetRules.usedLine(data)).flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary)
-            FlayerProgressBar(fraction: OfflineEpisodesSheetRules.fraction(data)).accessibilityLabel(FL("已用空间"))
+            RoomRunProgressBar(fraction: OfflineEpisodesSheetRules.fraction(data)).accessibilityLabel(FL("已用空间"))
             Text(OfflineEpisodesSheetRules.pinnedLine(data)).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
             Text(FL("空间不够时，Flayer 先删去最久没看、没有固定的离线剧集。")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -500,7 +502,10 @@ struct OfflineEpisodesSheetBody: View {
 
     private func seriesRows(inline: Bool, reserveBusy: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(data.series) { seriesRow($0, inline: inline, reserveBusy: reserveBusy) }
+            ForEach(data.series) { row in
+                seriesRow(row, inline: inline, reserveBusy: reserveBusy)
+                    .overlay(alignment: .bottom) { if row.id != data.series.last?.id { RoomHairline() } }
+            }
         }
     }
 
@@ -520,7 +525,8 @@ struct OfflineEpisodesSheetBody: View {
             }
             if let error = row.error { FlayerFormMessage(text: error) }
         }
-        .frame(minHeight: 34)
+        .padding(.vertical, FlayerSpace.xs)
+        .frame(minHeight: RoomMetrics.toolRowHeight)
         .accessibilityElement(children: .contain)
     }
 
@@ -552,7 +558,6 @@ struct OfflineEpisodesSheetBody: View {
         }
         .frame(height: OfflineEpisodesSheetRules.listHeight(content: measuredHeight.value))
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.quietFill))
     }
 
     var stackedCopyRows: some View {
@@ -562,7 +567,10 @@ struct OfflineEpisodesSheetBody: View {
 
     private func copyRows(columns: OfflineEpisodesSheetRules.CopyColumns?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(data.copies) { copyRow($0, columns: columns) }
+            ForEach(data.copies) { row in
+                copyRow(row, columns: columns)
+                    .overlay(alignment: .bottom) { if row.id != data.copies.last?.id { RoomHairline() } }
+            }
         }
     }
 
@@ -582,9 +590,8 @@ struct OfflineEpisodesSheetBody: View {
             }
             if let error = row.error { FlayerFormMessage(text: error) }
         }
-        .padding(.horizontal, FlayerSpace.md)
         .padding(.vertical, FlayerSpace.xs)
-        .frame(minHeight: 34)
+        .frame(minHeight: RoomMetrics.toolRowHeight)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(row.name + FL("，") + OfflineEpisodesSheetRules.bytes(row.bytes))
         .accessibilityValue([row.isPinned ? FL("已固定") : nil, row.isPlayable ? nil : FL("已损坏")].compactMap { $0 }.joined(separator: FL("，")))
@@ -636,19 +643,14 @@ struct OfflineEpisodesSheetBody: View {
     }
 }
 
-/// The layout of the form: the icon block, the title and message, the content and the row of buttons (`FlayerDialogFrame` has only two).
+/// The layout of the form: the title and message, the content and the buttons at the right (`FlayerDialogFrame` has only two).
 private struct SheetFrame<Content: View, Buttons: View>: View {
-    let symbol: String
-    var tint: Color = FlayerPalette.accent
     let title: String
     let message: String?
     let content: Content
     let buttons: Buttons
 
-    init(symbol: String, tint: Color = FlayerPalette.accent, title: String, message: String? = nil,
-         @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons) {
-        self.symbol = symbol
-        self.tint = tint
+    init(title: String, message: String? = nil, @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons) {
         self.title = title
         self.message = message
         self.content = content()
@@ -656,27 +658,25 @@ private struct SheetFrame<Content: View, Buttons: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.lg) {
-            HStack(alignment: message == nil ? .center : .top, spacing: FlayerSpace.md) {
-                Image(systemName: symbol)
-                    .font(.flayerGlyph(FlayerMetrics.dialogIconGlyph, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: FlayerMetrics.actionIconTile, height: FlayerMetrics.actionIconTile)
-                    .background(RoundedRectangle(cornerRadius: FlayerRadius.iconTile, style: .continuous).fill(FlayerPalette.selectedFill))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                    FlayerShortText(text: title, style: .sectionTitle)
+        RoomDialogKeepingButtons {
+            VStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                VStack(alignment: .leading, spacing: RoomMetrics.toolSubtitleTop) {
+                    FlayerShortText(text: title, style: .roomWord)
                         .foregroundStyle(FlayerPalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                     if let message { FlayerDialogMessage(text: message) }
                 }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                content
             }
-            content
-            HStack(spacing: FlayerSpace.sm) { buttons }
+            .padding([.horizontal, .top], RoomMetrics.toolInset)
+        } buttons: {
+            HStack(spacing: RoomMetrics.heroActionGap) { buttons }
+                // The content brings the space of its fade along, which is more than the gap between the two.
+                .padding(.top, FlayerSpace.lg - RoomMetrics.dialogListFade)
+                .padding([.horizontal, .bottom], RoomMetrics.toolInset)
         }
-        .padding(FlayerSpace.xl)
     }
 }
 
@@ -714,7 +714,7 @@ private struct SheetFrame<Content: View, Buttons: View>: View {
 
     var body: some View {
         let revision = session.offline.revision
-        OfflineEpisodesSheetBody(model: model, close: close)
+        RoomToolWindow(stage: session.ui.stage) { OfflineEpisodesSheetBody(model: model, close: close) }
             .task(id: revision) {
                 let quiet = hasLoaded.value
                 hasLoaded.value = true

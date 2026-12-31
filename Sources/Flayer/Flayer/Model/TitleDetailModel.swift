@@ -76,6 +76,8 @@ final class TitleDetailModel: ObservableObject {
     /// The drive item the page shows (drive-browser spec 5); nil on a library page.
     let drive: DriveDetailBinding?
     private let home: FlayerHomeService?
+    /// A file page can be embedded in a surface with stricter consent than Home.
+    let ownerAllowsLookup: @MainActor () -> Bool
     private let fixture: TitleDetailFixture?
     private var driveObservation: AnyCancellable?
     private var driveWatchObservation: AnyCancellable?
@@ -84,14 +86,21 @@ final class TitleDetailModel: ObservableObject {
     @Published private(set) var local: TitleDetailLocal
     /// nil until the stream has said anything (the overview area is then empty rather than a skeleton that may not be needed).
     @Published private(set) var enrichment: TitleDetailEnrichment<TMDBTitleDetails>?
+    private var ownerWroteMatchingOff = false
     @Published private(set) var seasonData: [Int: TMDBSeasonDetails] = [:]
     @Published private(set) var poster: NSImage?
     @Published private(set) var backdrop: NSImage?
+    /// `backdrop` was made for the title and came from an online service (a drive's page); else it is a frame of the file.
+    private var backdropIsOnline = false
+    /// The online services may not be used, and what they gave is gone. `lostOnlinePicture` (a drive's page): there was a wide one.
+    @Published private(set) var isOffline = false
+    private(set) var lostOnlinePicture = false
     @Published private(set) var tmdbBackdrop: NSImage?
     @Published private(set) var graded: HomeBackdrop.Result?
     @Published private(set) var missing: Set<Int64> = []
-    @Published private(set) var images: [TMDBDetailImage: NSImage] = [:]
-    @Published private(set) var frames: [URL: NSImage] = [:]
+    /// The stills and portraits of the TMDB payload, and the frames of files. Not `@Published`: see `TitleDetailPictures`.
+    private(set) var images = TitleDetailPictures<TMDBDetailImage, NSImage>()
+    private(set) var frames = TitleDetailPictures<URL, NSImage>()
     @Published var selectedSeason: TitleDetailSeason.ID?
     /// Drive page: the drive sent no data for the clicked file (the notice above the card).
     @Published private(set) var driveNoData = false
@@ -180,6 +189,16 @@ final class TitleDetailModel: ObservableObject {
     private var requestedSeasons = Set<Int>()
     private var requestedImages = Set<TMDBDetailImage>()
     private var requestedFrames = Set<URL>()
+    /// What is being fetched for a chosen work at this moment, from the call that asks for it to its end, however it ends. The number tells
+    /// a fetch that was started again from the one before it.
+    private let fetching = TitleDetailPictures<Fetch, Int>()
+    private var fetchCount = 0
+
+    private enum Fetch: Hashable {
+        case image(TMDBDetailImage), frame(URL), filmPoster(String), relatedPoster(String)
+        /// The details that name the pictures, and what comes before them for a film without a match: the page's own, and the search.
+        case movie(String), tvFilm(String), related(String), title, movieSearch
+    }
     private var requestedMovieCandidates = false
     private var movieCandidatesSettled = false
     private var requestedMovieDetails = Set<String>()
@@ -382,6 +401,73 @@ final class TitleDetailModel: ObservableObject {
         return tmdbBackdrop ?? backdrop
     }
 
+    /// Whether a picture of the page is only a frame of a file (`backdrop` is one unless it came from an online service), and not one that was made for the title.
+    func isFrame(_ image: NSImage?) -> Bool {
+        guard let image else { return false }
+        return image === backdrop && !backdropIsOnline || frames.held.contains { $0 === image }
+    }
+
+    /// Counts from this call on, not from when the task begins: between the two the page is drawn once.
+    private func begin(_ fetch: Fetch) -> Int {
+        fetchCount += 1
+        fetching[fetch] = fetchCount
+        return fetchCount
+    }
+
+    private func end(_ fetch: Fetch, _ number: Int) {
+        if fetching[fetch] == number { fetching[fetch] = nil }
+    }
+
+    private func isFetching(_ image: TMDBDetailImage?) -> Bool { image.map { fetching[.image($0)] != nil } ?? false }
+
+    /// The pictures the window's ground may show for what is chosen on the page. They are only ever its own: a picture of the series shown
+    /// under the name of a related one would be kept as that one's, and its real picture then never replaces it.
+    struct GroundPictures {
+        /// The chosen film, related series or part; nil: the title itself.
+        var chosen: String?
+        var still: NSImage?
+        var poster: NSImage?
+        /// One of them, or the details that may name one, is being fetched. A picture that is only named, that could not be had or that may
+        /// not be asked for does not count.
+        var mayCome = false
+
+        var isEmpty: Bool { still == nil && poster == nil }
+    }
+
+    var groundPictures: GroundPictures {
+        func image(_ ref: TMDBDetailImage?) -> NSImage? { ref.flatMap { images[$0] } }
+        if let part = selectedCollectionPart, part.id != title?.key {
+            let details = selectedCollectionPartDetails
+            return GroundPictures(chosen: part.id, still: selectedCollectionPartBackdrop, poster: selectedCollectionPartPoster,
+                                  mayCome: fixture != nil ? enrichment == .loading
+                                      : part.tmdbMovieID.map { fetching[.movie($0)] != nil } ?? false || isFetching(details?.backdrop) || isFetching(details?.poster)
+                                          || fetching[.filmPoster(part.id)] != nil || part.playbackFile.frameThumbnailFile.map { fetching[.frame($0)] != nil } ?? false)
+        }
+        if selectedSeason == .films, let film = selectedFilm {
+            let details = selectedFilmDetails, match = selectedFilmMatch
+            let still = image(details?.backdrop ?? match?.candidate?.backdrop) ?? film.file.frameThumbnailFile.flatMap { frames[$0] }
+            return GroundPictures(chosen: film.id, still: still, poster: filmPosterImage(for: film),
+                                  mayCome: fixture != nil ? enrichment == .loading
+                                      : isFetchingDetails(of: film, match) || isFetching(details?.backdrop) || isFetching(details?.poster)
+                                          || isFetching(match?.candidate?.backdrop) || isFetching(match?.candidate?.poster) || fetching[.filmPoster(film.id)] != nil
+                                          || film.file.frameThumbnailFile.map { fetching[.frame($0)] != nil } ?? false)
+        }
+        if case .related(let key)? = selectedSeason {
+            let details = relatedDetails[key]
+            return GroundPictures(chosen: key, still: image(details?.backdrop), poster: image(details?.poster) ?? relatedLocalPosters[key],
+                                  mayCome: fixture != nil ? relatedEnrichments[key] == .loading
+                                      : fetching[.related(key)] != nil || fetching[.relatedPoster(key)] != nil || isFetching(details?.backdrop) || isFetching(details?.poster))
+        }
+        return GroundPictures(still: selectedCollectionPartBackdrop ?? tmdbBackdrop ?? backdrop, poster: poster)
+    }
+
+    /// The film's own details; for one without a match, what may still find it one.
+    private func isFetchingDetails(of film: TitleDetailMemberFilm, _ match: SeriesFilmMatcher.FilmMatchResult?) -> Bool {
+        if let match { return fetching[.movie(match.tmdbMovieID)] != nil }
+        if let tvID = film.lockedTMDBTVSeriesID { return fetching[.tvFilm(tvID)] != nil }
+        return fetching[.title] != nil || fetching[.movieSearch] != nil
+    }
+
     /// Best poster image available for `film` (TMDB movie/TV poster, candidate poster, or local cached poster).
     func filmPosterImage(for film: TitleDetailMemberFilm) -> NSImage? {
         if let match = filmMatches[film.id] {
@@ -415,7 +501,7 @@ final class TitleDetailModel: ObservableObject {
         if let folder = film.unitFolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !folder.isEmpty {
             return folder
         }
-        return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+        return film.descriptor.fallbackTitle(prefix: TitleDetailText.film)
     }
 
     /// Median regular-episode length in seconds, combining local episode durations with TMDB's episode runtime.
@@ -423,7 +509,9 @@ final class TitleDetailModel: ObservableObject {
         SeriesFilmMatcher.medianEpisodeDuration(files: baseLocal.files, tmdbRuntimeMinutes: tmdb?.runtimeMinutes)
     }
 
-    init(title: HomeTitle, home: FlayerHomeService?, fixture: TitleDetailFixture? = nil) {
+    init(title: HomeTitle, home: FlayerHomeService?, fixture: TitleDetailFixture? = nil,
+         ownerAllowsLookup: @escaping @MainActor () -> Bool = { true }) {
+        self.ownerAllowsLookup = ownerAllowsLookup
         self.title = title
         self.drive = nil
         self.home = home
@@ -435,8 +523,8 @@ final class TitleDetailModel: ObservableObject {
             seasonData = fixture.seasons
             backdrop = fixture.backdrop
             tmdbBackdrop = fixture.tmdbBackdrop
-            images = fixture.images
-            frames = fixture.frames
+            images = TitleDetailPictures(fixture.images)
+            frames = TitleDetailPictures(fixture.frames)
             missing = fixture.missing
             movieCandidates = fixture.movieCandidates
             filmDetails = fixture.filmDetails
@@ -479,6 +567,7 @@ final class TitleDetailModel: ObservableObject {
 
     /// The page of a drive item. A fixture (snapshots only) fills it settled and starts no task.
     init(drive: DriveDetailBinding, fixture: TitleDetailFixture? = nil) {
+        ownerAllowsLookup = { true }
         title = nil
         self.drive = drive
         home = nil
@@ -490,8 +579,8 @@ final class TitleDetailModel: ObservableObject {
             seasonData = fixture.seasons
             backdrop = fixture.backdrop
             tmdbBackdrop = fixture.tmdbBackdrop
-            images = fixture.images
-            frames = fixture.frames
+            images = TitleDetailPictures(fixture.images)
+            frames = TitleDetailPictures(fixture.frames)
             missing = fixture.missing
             driveNoData = fixture.driveNoData
             movieCandidates = fixture.movieCandidates
@@ -615,14 +704,47 @@ final class TitleDetailModel: ObservableObject {
             if let tvID = film.lockedTMDBTVSeriesID, let t = filmTVDetails[tvID]?.title, !t.isEmpty { return t }
             if let t = film.matchedTitle, !t.isEmpty { return t }
             if let folder = film.unitFolderName, !folder.isEmpty { return folder }
-            return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+            return film.descriptor.fallbackTitle(prefix: TitleDetailText.film)
         }
         if selectedFilmKey == nil || !sortedFilms.contains(where: { $0.id == selectedFilmKey }) {
             selectedFilmKey = TitleDetailEpisodes.defaultFilmKey(in: sortedFilms, initialFilmKey: local.initialFilmKey)
         }
     }
 
+    /// Both ends of each asynchronous online operation use the same live check. This is not a
+    /// privacy settings snapshot: a response may return before SwiftUI has restarted the page.
+    private func mayLoadOnline(_ generation: Int) -> Bool {
+        guard !Task.isCancelled, runGeneration == generation else { return false }
+        guard ownerAllowsLookup() else {
+            if enrichment != .some(.none(.matchingOff)) {
+                ownerWroteMatchingOff = true
+                enrichment = .none(.matchingOff)
+            }
+            // Without a title stream its .none answer cannot settle the specials check.
+            if fixture == nil, let title, !HomeModelBuilder.isNetworkKey(title.key), !title.isCollection,
+               !completedSeasonLoads.contains(0) {
+                completedSeasonLoads.insert(0)
+            }
+            return false
+        }
+        return true
+    }
+
     // MARK: Loading
+
+    /// Keep local frames/posters and the file list; do not keep showing an old online detail.
+    private func forgetOnlineDetails() {
+        seasonData = [:]
+        movieCandidates = []
+        filmDetails = [:]
+        filmTVDetails = [:]
+        relatedDetails = [:]
+        relatedEnrichments = [:]
+        relatedSeasonData = [:]
+        images.removeAll()
+        tmdbBackdrop = nil
+        if activeBackdropGroundSource == nil { gradedSource = nil; graded = nil } else { regrade() }
+    }
 
     /// Reads the local details, then follows TMDB. Cancelled (and restarted) when the title, the interface language or the matching and
     /// history preferences change.
@@ -667,17 +789,37 @@ final class TitleDetailModel: ObservableObject {
         }
         completedSeasonLoads = []
         let service = home.titleDetail
-        children.append(Task { [weak self] in
-            for await update in home.posters.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth) {
-                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
-                self.setPoster(update.image)
+        let isAllowed = mayLoadOnline(generation), isOffline = !isAllowed || !service.allowsStillLookup
+        if self.isOffline != isOffline { self.isOffline = isOffline }
+        if isOffline { forgetOnlineDetails() }
+        if isAllowed {
+            // A page-owned denial is not a settled answer for this newly allowed load. A denial
+            // from the shared service (including Home's) retains its original loading order.
+            if ownerWroteMatchingOff {
+                ownerWroteMatchingOff = false
+                if enrichment == .some(.none(.matchingOff)) { enrichment = nil }
             }
-        })
+            children.append(Task { [weak self] in
+                guard self?.mayLoadOnline(generation) == true else { return }
+                for await update in home.posters.updates(for: title, pixelWidth: FlayerMetrics.posterPixelWidth) {
+                    guard let self, self.mayLoadOnline(generation) else { break }
+                    self.setPoster(update.image)
+                }
+            })
+        }
         var tmdbTask: Task<Void, Never>?
-        for await detail in service.localDetailsUpdates(for: title) {
+        var localPosterRead = false
+        for await detail in service.localDetailsUpdates(for: title, allowsAutoSplit: ownerAllowsLookup) {
             guard !Task.isCancelled, runGeneration == generation, detail.titleKey == title.key else { return }
             // A row action that reloaded the list in the meantime owns the rows; the online details and the backdrop still start here.
             if localReloadGeneration == reloadSeq { await applyHomeLocal(detail) }
+            // localDetailsUpdates also finds a cold stored poster without starting the artwork resolver.
+            if !ownerAllowsLookup(), poster == nil, !localPosterRead,
+               let file = detail.posterFile, file.isFileURL {
+                localPosterRead = true
+                if let image = await home.posters.image(at: file, pixelWidth: FlayerMetrics.posterPixelWidth),
+                   !Task.isCancelled, runGeneration == generation { setPoster(image) }
+            }
             if tmdbTask == nil {
                 if !title.isCollection {
                     children.append(Task { [weak self] in
@@ -686,10 +828,14 @@ final class TitleDetailModel: ObservableObject {
                         self.setBackdrop(image)
                     })
                 }
-                if !HomeModelBuilder.isNetworkKey(title.key) && !title.isCollection {
+                if mayLoadOnline(generation), !HomeModelBuilder.isNetworkKey(title.key) && !title.isCollection {
+                    let number = begin(.title)
                     let task = Task { [weak self] in
+                        defer { self?.end(.title, number) }
+                        guard self?.mayLoadOnline(generation) == true else { return }
                         for await state in service.titleDetails(for: title) {
-                            guard !Task.isCancelled, let self, self.runGeneration == generation, self.title?.key == title.key else { break }
+                            guard let self, self.mayLoadOnline(generation), self.title?.key == title.key else { break }
+                            self.ownerWroteMatchingOff = false
                             self.enrichment = state
                             switch state {
                             case .ready(let details, _):
@@ -1418,7 +1564,7 @@ final class TitleDetailModel: ObservableObject {
             if let tvID = film.lockedTMDBTVSeriesID, let t = filmTVDetails[tvID]?.title, !t.isEmpty { return t }
             if let t = film.matchedTitle, !t.isEmpty { return t }
             if let folder = film.unitFolderName, !folder.isEmpty { return folder }
-            return film.descriptor.fallbackTitle(prefix: TitleDetailText.films)
+            return film.descriptor.fallbackTitle(prefix: TitleDetailText.film)
         }
 
         // A split season folder stays reachable as a related group of the predecessor: the groups the reader (local) or the drive
@@ -1578,7 +1724,7 @@ final class TitleDetailModel: ObservableObject {
         if let drive {
             guard drive.allowsOnlineLookup() else { return }
         } else if let home {
-            guard home.preferences.value.allowsOnlinePosterMatching else { return }
+            guard home.preferences.value.allowsOnlinePosterMatching, mayLoadOnline(runGeneration) else { return }
         } else {
             return
         }
@@ -1615,8 +1761,8 @@ final class TitleDetailModel: ObservableObject {
                     preloadedRelations,
                     budget
                 )
-            } else if let home = self.home {
-                output = await home.titleDetail.resolveUnitsOnline(
+            } else if let service = self.home?.titleDetail, self.mayLoadOnline(generation) {
+                output = await service.resolveUnitsOnline(
                     offline: batchOffline,
                     anchor: anchor,
                     movieCandidates: movieCandidates,
@@ -1627,7 +1773,7 @@ final class TitleDetailModel: ObservableObject {
             } else {
                 return
             }
-            guard !Task.isCancelled, self.runGeneration == generation else { return }
+            guard self.mayLoadOnline(generation) else { return }
             if !output.loadedBangumiRelations.isEmpty {
                 self.loadedAnchorBangumiRelations = output.loadedBangumiRelations
             }
@@ -1658,7 +1804,7 @@ final class TitleDetailModel: ObservableObject {
         seriesYear: Int?,
         seriesFacts: PosterContentFacts?
     ) {
-        guard fixture == nil, !requestedMovieCandidates, let details = tmdb else { return }
+        guard fixture == nil, !requestedMovieCandidates, mayLoadOnline(runGeneration), let details = tmdb else { return }
         let hasUnmatchedFilm = films.contains { $0.lockedTMDBMovieID == nil && $0.lockedTMDBTVSeriesID == nil }
         // Only search for episode outliers once a long duration is actually known — never for ordinary series with unknown-duration extras.
         let hasKnownOutlierEpisode: Bool = {
@@ -1680,12 +1826,14 @@ final class TitleDetailModel: ObservableObject {
                   TMDBClient.validDetailProviderID(tmdbID) else { return }
             requestedMovieCandidates = true
             let generation = runGeneration
+            let number = begin(.movieSearch)
             let task = Task { [weak self] in
                 defer {
                     if !Task.isCancelled, let self, self.runGeneration == generation, !self.movieCandidatesSettled {
                         self.movieCandidatesSettled = true
                         self.recomputeSeriesFilmsAndLengthRules()
                     }
+                    self?.end(.movieSearch, number)
                 }
                 let candidates = await drive.seriesMovieCandidates(tmdbID, searchTitles, seriesYear, seriesFacts)
                 guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
@@ -1698,23 +1846,26 @@ final class TitleDetailModel: ObservableObject {
             return
         }
 
-        guard let home, let title else { return }
+        guard let service = home?.titleDetail, let title else { return }
         requestedMovieCandidates = true
         let generation = runGeneration
+        let number = begin(.movieSearch)
         let task = Task { [weak self] in
             defer {
                 if !Task.isCancelled, let self, self.runGeneration == generation, !self.movieCandidatesSettled {
                     self.movieCandidatesSettled = true
                     self.recomputeSeriesFilmsAndLengthRules()
                 }
+                self?.end(.movieSearch, number)
             }
-            for await state in home.titleDetail.seriesMovieCandidates(
+            guard self?.mayLoadOnline(generation) == true else { return }
+            for await state in service.seriesMovieCandidates(
                 for: title,
                 seriesTitles: searchTitles,
                 seriesYear: seriesYear,
                 seriesFacts: seriesFacts
             ) {
-                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+                guard let self, self.mayLoadOnline(generation) else { break }
                 switch state {
                 case .ready(let candidates, let freshness):
                     self.movieCandidates = candidates
@@ -1753,7 +1904,9 @@ final class TitleDetailModel: ObservableObject {
             if let home, let posterFile = film.posterFile,
                filmLocalPosters[film.id] == nil,
                requestedFilmPosterFiles.insert(film.id).inserted {
+                let number = begin(.filmPoster(film.id))
                 children.append(Task { [weak self] in
+                    defer { self?.end(.filmPoster(film.id), number) }
                     guard let image = await home.posters.image(at: posterFile, pixelWidth: FlayerMetrics.posterPixelWidth),
                           !Task.isCancelled, let self, self.runGeneration == generation else { return }
                     self.filmLocalPosters[film.id] = image
@@ -1764,17 +1917,20 @@ final class TitleDetailModel: ObservableObject {
                       let provider = film.provider, provider != ArtworkService.tmdb.rawValue,
                       filmLocalPosters[film.id] == nil,
                       requestedFilmPosterFiles.insert(film.id).inserted {
+                let number = begin(.filmPoster(film.id))
                 children.append(Task { [weak self] in
+                    defer { self?.end(.filmPoster(film.id), number) }
                     guard let self else { return }
                     let image: NSImage?
-                    if let home = self.home {
-                        image = await home.titleDetail.remotePosterImage(url: posterURL, provider: provider, pixelWidth: FlayerMetrics.posterPixelWidth)
+                    if let service = self.home?.titleDetail {
+                        guard self.mayLoadOnline(generation) else { return }
+                        image = await service.remotePosterImage(url: posterURL, provider: provider, pixelWidth: FlayerMetrics.posterPixelWidth)
                     } else if let drive = self.drive {
                         image = await drive.lookupImage(DriveArtworkRef(provider: provider, id: "url:" + posterURL.absoluteString))
                     } else {
                         image = nil
                     }
-                    guard let image, !Task.isCancelled, self.runGeneration == generation else { return }
+                    guard let image, self.mayLoadOnline(generation) else { return }
                     self.filmLocalPosters[film.id] = image
                     self.regrade()
                 })
@@ -1792,6 +1948,8 @@ final class TitleDetailModel: ObservableObject {
         }
         // Load full details, poster, backdrop, and cast portraits for the selected film when `剧场版` is active.
         if selectedSeason == .films, let film = selectedFilm {
+            // Its own picture, whatever TMDB knows about it.
+            if home != nil, let frame = film.file.frameThumbnailFile { requestFrame(frame) }
             if let match = filmMatches[film.id] {
                 requestMovieDetails(movieID: match.tmdbMovieID)
                 if let details = filmDetails[match.tmdbMovieID] {
@@ -1809,12 +1967,14 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private func requestTVFilmDetails(tvID: String) {
-        guard fixture == nil,
+        guard fixture == nil, mayLoadOnline(runGeneration),
               TMDBClient.validDetailProviderID(tvID),
               requestedTVFilmDetails.insert(tvID).inserted else { return }
         let generation = runGeneration
         if let drive {
+            let number = begin(.tvFilm(tvID))
             let task = Task { [weak self] in
+                defer { self?.end(.tvFilm(tvID), number) }
                 guard let details = await drive.relatedTVDetails(tvID),
                       !Task.isCancelled, let self, self.runGeneration == generation else { return }
                 self.filmTVDetails[tvID] = details
@@ -1824,10 +1984,13 @@ final class TitleDetailModel: ObservableObject {
             children.append(task)
             return
         }
-        guard let home else { return }
+        guard let service = home?.titleDetail else { return }
+        let number = begin(.tvFilm(tvID))
         let task = Task { [weak self] in
-            for await state in home.titleDetail.tvDetails(tvID: tvID) {
-                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+            defer { self?.end(.tvFilm(tvID), number) }
+            guard self?.mayLoadOnline(generation) == true else { return }
+            for await state in service.tvDetails(tvID: tvID) {
+                guard let self, self.mayLoadOnline(generation) else { break }
                 if case .ready(let details, _) = state {
                     self.filmTVDetails[tvID] = details
                     self.loadFilmArt(details)
@@ -1838,17 +2001,35 @@ final class TitleDetailModel: ObservableObject {
         children.append(task)
     }
 
+    /// A drive may decline a lookup for three different privacy reasons. None is a failed request.
+    private var relatedLookupsAllowed: Bool {
+        guard let drive else { return true }
+        return drive.historyOn() && drive.allowsOnlineLookup()
+    }
+
+    /// If consent changes mid-request, leave the group retryable rather than recording an online failure.
+    private func mayRequestRelatedDetails(_ key: String) -> Bool {
+        guard !relatedLookupsAllowed else { return true }
+        if relatedDetails[key] == nil {
+            requestedRelatedDetails.remove(key)
+            if relatedEnrichments[key] != nil { relatedEnrichments[key] = nil }
+        }
+        return false
+    }
+
     /// Lazily fetches TMDB title + season data for a `.related(key:)` group ONLY when the user selects it AND
     /// the group is a TMDB TV match (`group.canFetchTMDBTVData`, S3). Non-TMDB matches (e.g. Bangumi) load only
     /// their local/remote poster with ZERO `/3/tv/<id>` requests.
     private func requestRelatedSeriesDataIfNeeded(for key: String) {
-        guard fixture == nil, (home != nil || drive != nil),
+        guard fixture == nil, (home != nil || drive != nil), mayRequestRelatedDetails(key),
               let group = local.relatedGroup(for: key) else { return }
         let generation = runGeneration
         if let home, let posterFile = group.posterFile,
            relatedLocalPosters[key] == nil,
            requestedRelatedPosterFiles.insert(key).inserted {
+            let number = begin(.relatedPoster(key))
             children.append(Task { [weak self] in
+                defer { self?.end(.relatedPoster(key), number) }
                 guard let image = await home.posters.image(at: posterFile, pixelWidth: FlayerMetrics.posterPixelWidth),
                       !Task.isCancelled, let self, self.runGeneration == generation else { return }
                 self.relatedLocalPosters[key] = image
@@ -1859,31 +2040,46 @@ final class TitleDetailModel: ObservableObject {
                   let provider = group.provider, provider != ArtworkService.tmdb.rawValue,
                   relatedLocalPosters[key] == nil,
                   requestedRelatedPosterFiles.insert(key).inserted {
+            let number = begin(.relatedPoster(key))
             children.append(Task { [weak self] in
+                defer { self?.end(.relatedPoster(key), number) }
                 guard let self else { return }
                 let image: NSImage?
-                if let home = self.home {
-                    image = await home.titleDetail.remotePosterImage(url: posterURL, provider: provider, pixelWidth: FlayerMetrics.posterPixelWidth)
+                if let service = self.home?.titleDetail {
+                    guard self.mayLoadOnline(generation) else { return }
+                    image = await service.remotePosterImage(url: posterURL, provider: provider, pixelWidth: FlayerMetrics.posterPixelWidth)
                 } else if let drive = self.drive {
+                    guard self.relatedLookupsAllowed else {
+                        self.requestedRelatedPosterFiles.remove(key)
+                        return
+                    }
                     image = await drive.lookupImage(DriveArtworkRef(provider: provider, id: "url:" + posterURL.absoluteString))
+                    guard self.runGeneration == generation, !Task.isCancelled else { return }
+                    guard self.relatedLookupsAllowed else {
+                        self.requestedRelatedPosterFiles.remove(key)
+                        return
+                    }
                 } else {
                     image = nil
                 }
-                guard let image, !Task.isCancelled, self.runGeneration == generation else { return }
+                guard let image, self.mayLoadOnline(generation) else { return }
                 self.relatedLocalPosters[key] = image
                 self.regrade()
             })
         }
-        guard group.canFetchTMDBTVData,
+        guard mayLoadOnline(generation), group.canFetchTMDBTVData,
               let tvID = group.tmdbSeriesID,
               TMDBClient.validDetailProviderID(tvID) else { return }
         if requestedRelatedDetails.insert(key).inserted {
             if let drive {
+                let number = begin(.related(key))
                 let task = Task { [weak self] in
-                    guard let self else { return }
+                    defer { self?.end(.related(key), number) }
+                    guard let self, !Task.isCancelled, self.runGeneration == generation, self.mayRequestRelatedDetails(key) else { return }
                     self.relatedEnrichments[key] = .loading
-                    if let details = await drive.relatedTVDetails(tvID) {
-                        guard !Task.isCancelled, self.runGeneration == generation else { return }
+                    let result = await drive.relatedTVDetails(tvID)
+                    guard !Task.isCancelled, self.runGeneration == generation, self.mayRequestRelatedDetails(key) else { return }
+                    if let details = result {
                         self.relatedEnrichments[key] = .ready(details, freshness: .fresh)
                         self.relatedDetails[key] = details
                         if let poster = details.poster { self.request(poster, width: FlayerMetrics.posterPixelWidth) }
@@ -1894,7 +2090,6 @@ final class TitleDetailModel: ObservableObject {
                         self.requestRelatedSeasons(for: group, tvID: tvID, originalLanguage: details.originalLanguage)
                         self.regrade()
                     } else {
-                        guard !Task.isCancelled, self.runGeneration == generation else { return }
                         self.relatedEnrichments[key] = .unavailable
                     }
                 }
@@ -1902,10 +2097,13 @@ final class TitleDetailModel: ObservableObject {
                 children.append(task)
                 return
             }
-            guard let home else { return }
+            guard let service = home?.titleDetail else { return }
+            let number = begin(.related(key))
             let task = Task { [weak self] in
-                for await state in home.titleDetail.tvDetails(tvID: tvID) {
-                    guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+                defer { self?.end(.related(key), number) }
+                guard self?.mayLoadOnline(generation) == true else { return }
+                for await state in service.tvDetails(tvID: tvID) {
+                    guard let self, self.mayLoadOnline(generation) else { break }
                     self.relatedEnrichments[key] = state
                     if case .ready(let details, _) = state {
                         self.relatedDetails[key] = details
@@ -1933,7 +2131,7 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private func requestRelatedSeasons(for group: TitleDetailRelatedSeries, tvID: String, originalLanguage: String?) {
-        guard fixture == nil, (home != nil || drive != nil) else { return }
+        guard fixture == nil, (home != nil || drive != nil), relatedLookupsAllowed, mayLoadOnline(runGeneration) else { return }
         var seasonNumbers = Set(group.episodes.compactMap(\.season).filter { $0 > 0 })
         if seasonNumbers.isEmpty { seasonNumbers.insert(1) }
         let generation = runGeneration
@@ -1941,8 +2139,18 @@ final class TitleDetailModel: ObservableObject {
             guard requestedRelatedSeasons[group.key, default: []].insert(seasonNumber).inserted else { continue }
             if let drive {
                 let task = Task { [weak self] in
-                    guard let season = await drive.relatedTVSeason(tvID, seasonNumber, originalLanguage),
-                          !Task.isCancelled, let self, self.runGeneration == generation else { return }
+                    guard let self, !Task.isCancelled, self.runGeneration == generation else { return }
+                    guard self.relatedLookupsAllowed else {
+                        self.requestedRelatedSeasons[group.key]?.remove(seasonNumber)
+                        return
+                    }
+                    let result = await drive.relatedTVSeason(tvID, seasonNumber, originalLanguage)
+                    guard !Task.isCancelled, self.runGeneration == generation else { return }
+                    guard self.relatedLookupsAllowed else {
+                        self.requestedRelatedSeasons[group.key]?.remove(seasonNumber)
+                        return
+                    }
+                    guard let season = result else { return }
                     var map = self.relatedSeasonData[group.key] ?? [:]
                     map[seasonNumber] = season
                     self.relatedSeasonData[group.key] = map
@@ -1956,10 +2164,11 @@ final class TitleDetailModel: ObservableObject {
                 children.append(task)
                 continue
             }
-            guard let home else { continue }
+            guard let service = home?.titleDetail else { continue }
             let task = Task { [weak self] in
-                for await state in home.titleDetail.tvSeasonDetails(tvID: tvID, seasonNumber: seasonNumber, originalLanguage: originalLanguage) {
-                    guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+                guard self?.mayLoadOnline(generation) == true else { return }
+                for await state in service.tvSeasonDetails(tvID: tvID, seasonNumber: seasonNumber, originalLanguage: originalLanguage) {
+                    guard let self, self.mayLoadOnline(generation) else { break }
                     if case .ready(let season, _) = state {
                         var map = self.relatedSeasonData[group.key] ?? [:]
                         map[seasonNumber] = season
@@ -1984,7 +2193,9 @@ final class TitleDetailModel: ObservableObject {
             if let posterFile = part.film.posterFile,
                filmLocalPosters[part.id] == nil,
                requestedFilmPosterFiles.insert(part.id).inserted {
+                let number = begin(.filmPoster(part.id))
                 children.append(Task { [weak self] in
+                    defer { self?.end(.filmPoster(part.id), number) }
                     guard let image = await home.posters.image(at: posterFile, pixelWidth: FlayerMetrics.posterPixelWidth),
                           !Task.isCancelled, let self, self.runGeneration == generation else { return }
                     self.filmLocalPosters[part.id] = image
@@ -2006,12 +2217,14 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private func requestMovieDetails(movieID: String) {
-        guard fixture == nil,
+        guard fixture == nil, mayLoadOnline(runGeneration),
               TMDBClient.validDetailProviderID(movieID),
               requestedMovieDetails.insert(movieID).inserted else { return }
         let generation = runGeneration
         if let drive {
+            let number = begin(.movie(movieID))
             let task = Task { [weak self] in
+                defer { self?.end(.movie(movieID), number) }
                 self?.filmEnrichments[movieID] = .loading
                 let details = await drive.movieDetails(movieID)
                 guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
@@ -2029,10 +2242,13 @@ final class TitleDetailModel: ObservableObject {
             children.append(task)
             return
         }
-        guard let home else { return }
+        guard let service = home?.titleDetail else { return }
+        let number = begin(.movie(movieID))
         let task = Task { [weak self] in
-            for await state in home.titleDetail.movieDetails(movieID: movieID) {
-                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+            defer { self?.end(.movie(movieID), number) }
+            guard self?.mayLoadOnline(generation) == true else { return }
+            for await state in service.movieDetails(movieID: movieID) {
+                guard let self, self.mayLoadOnline(generation) else { break }
                 self.filmEnrichments[movieID] = state
                 switch state {
                 case .ready(let details, let freshness):
@@ -2183,6 +2399,7 @@ final class TitleDetailModel: ObservableObject {
     private func stopDriveWork() {
         for task in children { task.cancel() }
         children = []
+        fetching.removeAll()
         driveUnitDiscoveryTask?.cancel()
         driveUnitDiscoveryTask = nil
         driveWatchRefreshTask?.cancel()
@@ -2230,8 +2447,9 @@ final class TitleDetailModel: ObservableObject {
         regrade()
     }
 
-    private func setBackdrop(_ image: NSImage?) {
+    private func setBackdrop(_ image: NSImage?, isOnline: Bool = false) {
         backdrop = image
+        backdropIsOnline = isOnline
         regrade()
     }
 
@@ -2280,7 +2498,7 @@ final class TitleDetailModel: ObservableObject {
     private func loadArt(_ details: TMDBTitleDetails) {
         if let backdrop = details.backdrop {
             children.append(Task { [weak self] in
-                guard let self, let image = await self.fetch(backdrop, width: FlayerMetrics.detailBackdropPixelWidth), !Task.isCancelled else { return }
+                guard let self, let image = await self.fetch(backdrop, width: FlayerMetrics.detailBackdropPixelWidth), !Task.isCancelled, self.ownerAllowsLookup() else { return }
                 withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: FlayerAccessibility.reduceMotion)) { self.tmdbBackdrop = image }
                 self.regrade()
             })
@@ -2288,7 +2506,7 @@ final class TitleDetailModel: ObservableObject {
         // The wall's poster wins; TMDB's only stands in when the wall has none.
         if poster == nil, let remote = details.poster {
             children.append(Task { [weak self] in
-                guard let self, let image = await self.fetch(remote, width: FlayerMetrics.posterPixelWidth), self.poster == nil, !Task.isCancelled else { return }
+                guard let self, let image = await self.fetch(remote, width: FlayerMetrics.posterPixelWidth), self.poster == nil, !Task.isCancelled, self.ownerAllowsLookup() else { return }
                 self.setPoster(image)
             })
         }
@@ -2309,9 +2527,11 @@ final class TitleDetailModel: ObservableObject {
 
     /// A picture of the TMDB payload for a row or an avatar, requested once; it arrives in `images`.
     func request(_ image: TMDBDetailImage, width: Int) {
-        guard fixture == nil, requestedImages.insert(image).inserted else { return }
+        guard fixture == nil, mayLoadOnline(runGeneration), requestedImages.insert(image).inserted else { return }
+        let number = begin(.image(image))
         children.append(Task { [weak self] in
-            guard let self, let decoded = await self.fetch(image, width: width), !Task.isCancelled else { return }
+            defer { self?.end(.image(image), number) }
+            guard let self, let decoded = await self.fetch(image, width: width), !Task.isCancelled, self.ownerAllowsLookup() else { return }
             withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: FlayerAccessibility.reduceMotion)) { self.images[image] = decoded }
             self.regrade()
         })
@@ -2321,7 +2541,9 @@ final class TitleDetailModel: ObservableObject {
     func requestFrame(_ url: URL, width: Int = FlayerMetrics.detailStillPixelWidth) {
         if let drive { requestDriveFrame(url, drive: drive); return }
         guard fixture == nil, let home, requestedFrames.insert(url).inserted else { return }
+        let number = begin(.frame(url))
         children.append(Task { [weak self] in
+            defer { self?.end(.frame(url), number) }
             guard let decoded = await home.titleDetail.localFrame(for: url, pixelWidth: width), !Task.isCancelled else { return }
             self?.frames[url] = decoded
         })
@@ -2349,8 +2571,10 @@ final class TitleDetailModel: ObservableObject {
             let ref = DriveArtworkRef(provider: ArtworkService.tmdb.rawValue, id: "\(image.kind.rawValue):\(image.path)")
             return await drive.lookupImage(ref)
         }
-        guard let home, let title else { return nil }
-        return await home.titleDetail.onlineImage(image, for: title, pixelWidth: width)
+        let generation = runGeneration
+        guard let service = home?.titleDetail, let title, mayLoadOnline(generation) else { return nil }
+        let decoded = await service.onlineImage(image, for: title, pixelWidth: width)
+        return mayLoadOnline(generation) ? decoded : nil
     }
 
     // MARK: Seasons
@@ -2738,7 +2962,7 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private func requestSeason(_ number: Int) {
-        guard fixture == nil, drive == nil, let home, let title = self.title else {
+        guard fixture == nil, drive == nil, let service = home?.titleDetail, let title = self.title, mayLoadOnline(runGeneration) else {
             completedSeasonLoads.insert(number)
             return
         }
@@ -2751,8 +2975,9 @@ final class TitleDetailModel: ObservableObject {
                     self.completedSeasonLoads.insert(number)
                 }
             }
-            for await state in home.titleDetail.seasonDetails(for: title, seasonNumber: number, originalLanguage: original) {
-                guard !Task.isCancelled, let self, self.runGeneration == generation else { break }
+            guard self?.mayLoadOnline(generation) == true else { return }
+            for await state in service.seasonDetails(for: title, seasonNumber: number, originalLanguage: original) {
+                guard let self, self.mayLoadOnline(generation) else { break }
                 switch state {
                 case .ready(let season, let freshness):
                     withAnimation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: FlayerAccessibility.reduceMotion)) { self.seasonData[number] = season }
@@ -3273,12 +3498,11 @@ final class TitleDetailModel: ObservableObject {
     }
 
     private func reloadHomeLocal() async {
-        guard fixture == nil, drive == nil, let home, let title else { return }
+        guard fixture == nil, drive == nil, let service = home?.titleDetail, let title else { return }
         let generation = runGeneration
         localReloadGeneration &+= 1
         let reloadSeq = localReloadGeneration
         localReloadTask?.cancel()
-        let service = home.titleDetail
         await withCheckedContinuation { (firstApplied: CheckedContinuation<Void, Never>) in
             var resumed = false
             let resumeOnce = {
@@ -3286,9 +3510,9 @@ final class TitleDetailModel: ObservableObject {
                 resumed = true
                 firstApplied.resume()
             }
-            localReloadTask = Task { [weak self] in
+            localReloadTask = Task { [weak self, ownerAllowsLookup] in
                 defer { resumeOnce() }
-                for await detail in service.localDetailsUpdates(for: title) {
+                for await detail in service.localDetailsUpdates(for: title, allowsAutoSplit: ownerAllowsLookup) {
                     guard !Task.isCancelled, let self,
                           self.runGeneration == generation,
                           self.localReloadGeneration == reloadSeq,
@@ -3438,6 +3662,14 @@ final class TitleDetailModel: ObservableObject {
         relatedEnrichments = [:]
         relatedSeasonData = [:]
         driveRunStarted = true
+        isOffline = !drive.allowsOnlineLookup()
+        if isOffline {
+            // As a page of the library does: the file's own frame and the poster stay, what was fetched for the title goes.
+            if tmdbBackdrop != nil || backdropIsOnline { lostOnlinePicture = true }
+            images.removeAll()
+            tmdbBackdrop = nil
+            if backdropIsOnline { setBackdrop(nil) }
+        }
         regrade()
         if drive.canLookUp { resetDriveRowPicturesForOnlineLookup() }
         if let file = local.playbackFile { requestDriveFrame(file.url, drive: drive) }
@@ -3592,7 +3824,7 @@ final class TitleDetailModel: ObservableObject {
         withAnimation(FlayerMotion.optional(FlayerMotion.standard, reduceMotion: FlayerAccessibility.reduceMotion)) {
             enrichment = result.enrichment
             seasonData = result.seasons
-            if !result.images.isEmpty { images.merge(result.images) { _, new in new } }
+            images.merge(result.images)
             if let image = result.backdrop { tmdbBackdrop = image }
         }
         if let image = result.poster { setPoster(image) } else { regrade() }
@@ -3662,9 +3894,9 @@ final class TitleDetailModel: ObservableObject {
         children.append(Task { [weak self] in
             let result = await drive.frame(file)
             guard !Task.isCancelled, let self else { return }
-            if let image = result.image {
-                setBackdrop(image)
-            }
+            let isOnline = result.kind?.isOnline ?? false
+            // The service may still have an online picture in its memory after the permission has gone.
+            if let image = result.image, !isOnline || drive.allowsOnlineLookup() { setBackdrop(image, isOnline: isOnline) }
             driveNoData = result.noData
         })
     }

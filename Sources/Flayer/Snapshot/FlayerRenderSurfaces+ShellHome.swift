@@ -49,6 +49,19 @@ extension FlayerRenderSurfaces {
         return built
     }
 
+    /// The block alone, in the width it has on the page of a wide window and of a 520 pt one: on the page it is below the first screen.
+    private static func followRows(width: CGFloat) -> FlayerRenderSurface {
+        .init(name: "shell-news-rows-" + String(Int(width)), group: "shell-home", size: CGSize(width: width + 48, height: 440)) { env in
+            env.fixture.apply(.home)
+            let block = HomeFollowUpdatesSection(data: shellHomeFollowRows(count: 3, narrow: true)).padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(FlayerPalette.Surface.background).flayerFamilyRoot(.room).flayerTextScaleRoot()
+            var built = FlayerRenderBuilt(view: env.host(block))
+            built.notes.append("Every line says which episode it plays: beside the title, or under it when the width or the text size leaves no room.")
+            return built
+        }
+    }
+
     static func shellHomeShare(hasCode: Bool) -> HandoffItem {
         .shareLink(HandoffShareLink(link: "https://pan.example.invalid/s/1a2b3c4d", shareID: "1a2b3c4d", extractionCode: hasCode ? "x7k2" : nil))
     }
@@ -68,7 +81,7 @@ extension FlayerRenderSurfaces {
                                                 panSou: info, finish: { _ in })
                 let height = HandoffSheetPresenter.openingHeight(items: [shellHomeShare], candidates: candidates, preselected: preselected,
                                                                  services: shellHomeServices, designed: designed, panSou: info)
-                sheet.tint(FlayerPalette.accent).frame(height: height)
+                sheet.frame(minHeight: height, alignment: .top)
             }
             built.notes.append("The hand-off sheet of a 网盘资源 share at the height the presenter opens it at; the application icon is a symbol, and the picture is the sheet's content (the way the system opens it is not drawn).")  // l10n-ignore: a render note, never shown
             built.notes.append(note)
@@ -122,8 +135,9 @@ extension FlayerRenderSurfaces {
             followStage(env, data: shellHomeFollowRows(count: 5), note: "Five series have news: the first three rows and 全部 5 部 at the right of the title.")   // l10n-ignore: a render note, never shown
         },
         .init(name: "shell-follow-updates-narrow-520", group: "shell-home", size: CGSize(width: 520, height: 900)) { env in
-            followStage(env, data: shellHomeFollowRows(count: 3, narrow: true), cinema: true, note: "A 520 pt window, cinema enabled, no sidebar: a row whose text and buttons do not fit on one line puts the buttons on a second line, right-aligned.")
+            followStage(env, data: shellHomeFollowRows(count: 3, narrow: true), cinema: true, note: "A 520 pt window, cinema enabled, no sidebar: a row whose news and episode do not fit beside the title says them under it.")
         },
+        followRows(width: 700), followRows(width: 472),
         .init(name: "shell-follow-updates-error", group: "shell-home", size: CGSize(width: 1180, height: 900)) { env in
             followStage(env, data: HomeFollowUpdatesData(rows: [], totalRows: 0, notice: .readFailed(.storage)),
                         note: "The follow records could not be read: only the title and the notice 无法读取剧集更新。无法读写追更记录。 with 重试 and 知道了.")   // l10n-ignore: a render note, never shown

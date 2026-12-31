@@ -248,6 +248,129 @@ struct NetworkShareTests {
         #expect(state.selection == nil)
     }
 
+    // MARK: Where the shares were opened
+
+    /// Each share at a place of its name, as under `/Volumes`.
+    private struct PlacesMounter: NetworkShareMounting {
+        let root: URL
+        func mount(_ url: URL, guest: Bool) async throws -> URL { root.appendingPathComponent(NetworkShareURL.shareName(url) ?? "", isDirectory: true) }
+        func unmount(_ volume: URL) async throws {}
+    }
+
+    /// Browsers of one application after another, on the preferences of one session.
+    @MainActor private final class ShareWorld {
+        let root: URL, session: FlayerSession, preferences: FlayerPreferencesStore, shares: [FlayerSMBShare]
+
+        init(_ addresses: [String]) throws {
+            root = try NetworkShareTests.makeFolder()
+            for name in ["Media/Films", "Media/Series", "Other"] { try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
+            shares = try addresses.map { FlayerSMBShare(name: $0, url: try NetworkShareURL.validate($0)) }
+            preferences = FlayerPreferencesStore(fileURL: root.appendingPathComponent("preferences.json"), mediaServerTokens: MemoryMediaServerTokenStore())
+            preferences.value.smbShares = shares
+            session = FlayerSession(controller: PlaybackCoordinator(configuration: .init(softwareRendering: true, audioEnabled: false, persistHistory: true),
+                                                                    playlist: PlaylistStore(fileURL: root.appendingPathComponent("playlist.json")),
+                                                                    library: MediaLibrary(databaseURL: root.appendingPathComponent("library.sqlite"))))
+            preferences.attach(to: session)
+        }
+        func browser() -> NASBrowserState {
+            let state = NASBrowserState(environment: NASBrowserEnvironment(
+                mounter: PlacesMounter(root: root), playlist: session.controller.playlist, open: { _ in }, openItem: { _, _ in }, loadSubtitle: { _ in },
+                makeClient: { MediaServerClient(account: $0, tokens: MemoryMediaServerTokenStore(), deviceID: MockMediaServer.deviceID) }, probe: { _ in throw CancellationError() }, dismiss: {},
+                mountedVolumes: { [] }, savedShares: { [unowned self] in shares }))
+            session.driveBrowser = state
+            return state
+        }
+        func open(_ index: Int, in state: NASBrowserState, stays: Bool = false) async throws {
+            state.connect(shares[index])
+            try await NetworkShareTests.wait { !state.loading && !state.path.isEmpty }
+            guard !stays else { return }
+            state.disconnect(shares[index])
+            try await NetworkShareTests.wait { state.mountedShares[self.shares[index].id] == nil }
+        }
+        /// The folders below the place of all mounts.
+        func roots(_ state: NASBrowserState) -> [String?] {
+            state.refreshVolumes()
+            return state.artPlaces(shares.map { DriveSourceItem(id: $0.name, kind: .share, title: $0.name, status: .needsConnect, place: .share($0.id)) })
+                .map { $0.root.map { $0.standardizedFileURL.pathComponents.dropFirst(root.standardizedFileURL.pathComponents.count).joined(separator: "/") } }
+        }
+
+        /// Closed also where the test stops with an error.
+        static func with(_ addresses: [String], _ test: (ShareWorld) async throws -> Void) async throws {
+            let world = try ShareWorld(addresses)
+            let result: Result<Void, any Error>
+            do { result = .success(try await test(world)) } catch { result = .failure(error) }
+            await world.session.controller.shutdown()
+            world.session.controller.library.close()
+            try? FileManager.default.removeItem(at: world.root)
+            try result.get()
+        }
+    }
+    private static let twoServers = ["smb://one.local/Media", "smb://two.local/Media"]
+
+    /// Two servers with a share of one name are mounted at the same place, one after the other. Nothing is written down.
+    @MainActor @Test func aShareAtThePlaceOfAnotherTakesItsFilmsWithIt() async throws {
+        try await ShareWorld.with(Self.twoServers) { world in
+            let state = world.browser()
+            #expect(world.roots(state) == [nil, nil])
+            try await world.open(0, in: state)
+            #expect(world.roots(state) == ["Media", nil], "its films are known though it is not mounted")
+            try await world.open(1, in: state)
+            #expect(world.roots(state) == [nil, "Media"])
+            #expect(world.roots(world.browser()) == [nil, nil], "the next start knows nothing of it")
+            state.forgetShareFolders()
+            #expect(world.roots(state) == [nil, nil])
+        }
+    }
+
+    @MainActor @Test func twoSavedFoldersOfOneShareKeepTheirFilms() async throws {
+        try await ShareWorld.with(["smb://anna@one.local/Media/Films", "smb://anna@one.local/Media/Series"]) { world in
+            let state = world.browser()
+            for index in [0, 1] { try await world.open(index, in: state) }
+            #expect(world.roots(state) == ["Media/Films", "Media/Series"])
+        }
+    }
+
+    /// What is connected now stays on the page.
+    @MainActor @Test func theBrowserForgetsTheSharesWithTheHistory() async throws {
+        for isCleared in [true, false] {
+            try await ShareWorld.with(["smb://anna@one.local/Media", "smb://anna@one.local/Other"]) { world in
+                let state = world.browser()
+                try await world.open(0, in: state)
+                try await world.open(1, in: state, stays: true)
+                if isCleared { #expect(world.session.home.clearPlayHistory().didCommit) } else { world.preferences.value.persistHistory = false }
+                #expect(world.roots(state) == [nil, "Other"], "cleared: \(isCleared)")
+            }
+        }
+    }
+
+    /// Nothing that was opened without a history is known once there is one again.
+    @MainActor @Test func whatWasOpenedWithoutAHistoryIsForgottenWhenItIsSwitchedOn() async throws {
+        try await ShareWorld.with(["smb://anna@one.local/Media", "smb://anna@one.local/Other"]) { world in
+            let state = world.browser()
+            world.preferences.value.persistHistory = false
+            try await world.open(0, in: state)
+            try await world.open(1, in: state, stays: true)
+            world.preferences.value.persistHistory = true
+            #expect(world.roots(state) == [nil, "Other"], "what is connected stays")
+        }
+    }
+
+    /// Both ways between this version and the last one.
+    @MainActor @Test func thePreferencesGoToTheLastVersionAndBack() throws {
+        struct Last: Decodable { let version: Int, persistHistory: Bool, smbShares: [FlayerSMBShare], onlinePosterMatching: Bool }
+        let id = UUID(uuidString: "6F1A2B3C-0000-4000-8000-000000000001")!
+        let old = """
+            {"version":1,"persistHistory":true,"onlinePosterMatching":false,"resumePlayback":true,"smbShares":[{"id":"\(id.uuidString)","name":"Media","url":"smb:\\/\\/anna@one.local\\/Media","guest":false}],
+             "webDAVServers":[],"mediaServers":[],"driveBrowserLayout":"list"}
+            """
+        let preferences = try JSONDecoder().decode(FlayerPreferences.self, from: Data(old.utf8))
+        #expect(preferences.smbShares.map(\.id) == [id] && preferences.smbShares[0].url.absoluteString == "smb://anna@one.local/Media")
+        #expect(!preferences.onlinePosterMatching && preferences.driveBrowserLayout == .list)
+        let written = try JSONEncoder().encode(preferences), last = try JSONDecoder().decode(Last.self, from: written)
+        #expect(!String(decoding: written, as: UTF8.self).contains("hareFolders"), "where a share was opened is not written down")
+        #expect(last.version == 1 && last.persistHistory && !last.onlinePosterMatching && last.smbShares == preferences.smbShares)
+    }
+
     @MainActor @Test func addingASourceValidatesBeforeAnythingIsSaved() async throws {
         let state = NASBrowserState(environment: NASBrowserEnvironment(
             mounter: FakeShareMounter(mountPoint: FileManager.default.temporaryDirectory), playlist: PlaylistStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("nas-\(UUID().uuidString).json")),
@@ -419,7 +542,7 @@ struct NetworkShareTests {
         return rep.representation(using: .png, properties: [:])!
     }()
 
-    @MainActor private static func wait(_ predicate: () -> Bool) async throws {
+    @MainActor fileprivate static func wait(_ predicate: () -> Bool) async throws {
         for _ in 0..<250 { if predicate() { return }; try await Task.sleep(nanoseconds: 20_000_000) }
         throw MPVBackendError.timedOut
     }

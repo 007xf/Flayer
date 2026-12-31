@@ -269,7 +269,8 @@ struct TranscriptionRunBarTests {
 
         // Measure the full panel fitting height vs the same form without footer + standalone bar height.
         let fullHeight = try #require(FlayerUtilityWindows.fittingHeight(of: FlayerTranscriptionPanel(session: session, snapshot: snapshot), width: width))
-        let formOnly = UtilityPanelPage(title: FL("AI 字幕识别"), status: nil) {
+        let formOnly = UtilityPanelPage(title: FL("AI 字幕识别"), status: nil, inRoom: true,
+                                        subtitle: FL("听“\(verbatim: "Season 1/Episode 04.mkv")”里的对白，生成一份字幕。识别在这台 Mac 上完成。")) {
             TranscriptionRunSettingsSummary(
                 rows: TranscriptionRunSettingsSummary.rows(
                     engine: .whisper, model: models[0].url, availableModels: models, quality: .balanced,

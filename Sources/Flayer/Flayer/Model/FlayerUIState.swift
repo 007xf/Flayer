@@ -30,6 +30,40 @@ enum FlayerInspectorTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// The four words at the player's lower right: a way of showing the tabs, which stay what every command, menu and key goes by.
+enum PlayerWord: String, CaseIterable, Identifiable {
+    case chapters, subtitles, sound, picture
+    var id: String { rawValue }
+
+    /// The tabs behind the word, the one it opens with first. A live room has its own first.
+    func tabs(isLive: Bool) -> [FlayerInspectorTab] {
+        switch self {
+        case .chapters: return isLive ? [.live, .chapters, .playlist] : [.chapters, .playlist]
+        case .subtitles: return [.subtitles]
+        case .sound: return [.audio]
+        case .picture: return [.video, .info]
+        }
+    }
+
+    func title(isLive: Bool) -> String {
+        switch self {
+        case .chapters: return isLive ? FL("直播") : FL("章节")
+        case .subtitles: return FL("字幕")
+        case .sound: return FL("声音", context: "player")
+        case .picture: return FL("画面")
+        }
+    }
+
+    init(tab: FlayerInspectorTab) {
+        switch tab {
+        case .playlist, .chapters, .live: self = .chapters
+        case .subtitles: self = .subtitles
+        case .audio: self = .sound
+        case .video, .info: self = .picture
+        }
+    }
+}
+
 enum FlayerOverlay: Equatable {
     case none
     case palette
@@ -45,6 +79,14 @@ enum FlayerOverlay: Equatable {
     case nasBrowser
     /// The lines and episodes of the 影视 item that plays, in a panel over the video (the player's 在详情页里选…).
     case vodDetail
+    /// The settings over the film that plays. While nothing plays they are a page (`HomeRoute.settings`).
+    case settings
+}
+
+extension FlayerUIState {
+    /// A list screen or a dialog of the window lies over the film: the controls, the window's buttons and an open list go with the light
+    /// and come back when it closes. The one place that says which overlays do so; a menu that hangs on a control is none of them.
+    var overlayHidesControls: Bool { overlay != .none || settingsUnderPalette }
 }
 
 struct FlayerOSDItem: Equatable, Identifiable {
@@ -126,9 +168,52 @@ struct FlayerActionNoticeItem: Equatable, Identifiable {
 @Observable
 final class FlayerUIState {
     var chromeVisible = true
-    var inspectorVisible = false
+    /// A word at the lower right is open. The controls do not hide while it is; when it closes they get their time again. It would open
+    /// unseen under the settings: a command that shows it leaves them.
+    var inspectorVisible = false { didSet { if inspectorVisible { leaveSettingsOverFilm() } else if oldValue { scheduleHide() } } }
+    private func leaveSettingsOverFilm() {
+        settingsUnderPalette = false
+        if overlay == .settings { overlay = .none }
+    }
     var inspectorTab: FlayerInspectorTab = .playlist
-    var overlay: FlayerOverlay = .none { didSet { if overlay != .none { disarmDoubleClick() } } }
+    /// A click beside the rows closed the list. The second press of a double click then lies over the film, which must not get it: the
+    /// window takes it (`FlayerWindowController.handleMouseDown`), by the count the system gave the press and not by a clock.
+    @ObservationIgnored private var listWasClickedAway = false
+    func closeListByClick() {
+        listWasClickedAway = true
+        inspectorVisible = false
+    }
+    /// The next press of the left button. Whether it only continues the click that closed the list.
+    func takesPressAfterClosingList(clickCount: Int) -> Bool {
+        if clickCount < 2 || inspectorVisible { listWasClickedAway = false }
+        return listWasClickedAway
+    }
+    /// The film is left for the room (not: one follows another). What was open over it is not to be open over the next one.
+    func filmWasLeft() {
+        if inspectorVisible { inspectorVisible = false }
+        pointerInsideChrome = false
+    }
+    var overlay: FlayerOverlay = .none {
+        didSet {
+            keepSettingsUnderPalette(from: oldValue)
+            // What lies under the pointer is covered or gone and is not told that the pointer has left it.
+            if overlay != .none { disarmDoubleClick(); pointerInsideChrome = false } else if oldValue != .none { scheduleHide() }
+        }
+    }
+    /// The command palette was opened over the settings that lie on the film: they stay built under it and are back when it closes.
+    var settingsUnderPalette = false
+    private func keepSettingsUnderPalette(from old: FlayerOverlay) {
+        switch overlay {
+        case .palette:
+            if old == .settings { settingsUnderPalette = true }
+        case .none where settingsUnderPalette:
+            settingsUnderPalette = false
+            overlay = .settings
+        default:
+            // Something else was opened from the palette: the settings are left for good.
+            if settingsUnderPalette { settingsUnderPalette = false }
+        }
+    }
     /// Pending or running Apple translation. The session it needs is bound to a view, so the host lives in the overlay
     /// host, which outlasts the translate sheet.
     var appleTranslation: AppleTranslationRequest?
@@ -157,10 +242,21 @@ final class FlayerUIState {
     /// Kept here, not in the home view, because the home view is torn down while media plays.
     var navigation = HomeNavigation() {
         didSet {
-            if oldValue.route.page == .vod, navigation.route.page != .vod { vodDepartureGeneration &+= 1 }
+            if oldValue.pageBehindSettings == .vod, navigation.pageBehindSettings != .vod { vodDepartureGeneration &+= 1 }
+            let page = navigation.routeBehindSettings
+            if page != .home, oldValue.routeBehindSettings != page { homeDepartures &+= 1 }
         }
     }
     @ObservationIgnored private(set) var vodDepartureGeneration: UInt64 = 0
+    /// Counts the pages other than the home page that were gone to: what was asked of the home page before is no longer wanted after one.
+    @ObservationIgnored private(set) var homeDepartures: UInt64 = 0
+    /// Changes the navigation state and writes it only when something came of it. A change made in place tells every reader, also when it
+    /// left everything as it was, and the reader is the whole page. For what the player reports again and again while media runs.
+    func updateNavigation(_ change: (inout HomeNavigation) -> Void) {
+        var next = navigation
+        change(&next)
+        if next != navigation { navigation = next }
+    }
     /// What the interface noted about the 影视 item that plays.
     var vodPlayback = FlayerVodPlaybackUIState()
     /// The one actionable notice over the video; at most one at a time (a new one replaces the old).
@@ -182,6 +278,10 @@ final class FlayerUIState {
     func driveBrowserOnScreen(hasMedia: Bool) -> Bool {
         overlay == .nasBrowser || (overlay == .none && !hasMedia && navigation.route == .drives)
     }
+    /// The settings are what the window shows: their page (nothing plays), or their layer over the film.
+    func settingsOnScreen(hasMedia: Bool) -> Bool {
+        overlay == .settings || (overlay == .none && !hasMedia && navigation.route == .settings)
+    }
     /// Extra double-click disarm hook (wired by `FlayerSession` for the drive browser without lazily creating it).
     @ObservationIgnored var onDisarmDoubleClick: (() -> Void)?
     /// Forgets a pending poster or drive double-click; the navigation state is only written when one is pending.
@@ -191,8 +291,16 @@ final class FlayerUIState {
     }
     /// Each home page's scroll offset when it was left for a title page, so that going back puts it where it was.
     @ObservationIgnored var homeScrollOffsets: [HomePage: CGFloat] = [:]
+    /// The film of 继续观看 the user put on the ground; nil: the one played last.
+    var homeSelection: HomeSelection?
     /// Text prefilled into the live / URL sheet (clipboard, drag).
     var pendingURLText = ""
+    /// What stands in the address field of the 直播 page. Not `pendingURLText`: 打开网址 over that page has a text of its own.
+    var liveAddress = ""
+    /// The 直播 page was asked for: its field takes the keyboard once, and clears this.
+    var liveFieldWantsFocus = false
+    /// The list of the 直播 page that was chosen last; it is still there after a room was watched.
+    var liveSection = LiveSection.recent
     /// Persisted frontend options (stacking, OSD, playlist style, seek bar...).
     var options: FlayerUIOptions { didSet { if options != oldValue { options.save() } } }
     /// Playlist rows selected in the inspector (feeds the command runtime selection).
@@ -205,6 +313,12 @@ final class FlayerUIState {
     @ObservationIgnored var snapshotAIResults: [FlayerTrackID: AISubtitleTrackResult]?
     /// Snapshots only: the notice a failed delete leaves at the top of the subtitle list.
     @ObservationIgnored var snapshotSubtitleNotice: String?
+    /// What the line under 正在载入… and 正在缓冲… said last, and how slow the waits of this film have been.
+    @ObservationIgnored let bufferMemory = PlayerBufferMemory()
+    /// Set for snapshots and tests only: what is said under 正在缓冲… and 正在载入…, which is otherwise asked of the playback.
+    @ObservationIgnored var snapshotBufferWord: PlayerBufferWord?
+    /// Snapshots only: the drive has been slow for long enough.
+    @ObservationIgnored var snapshotSlowDrive = false
     var isMiniMode = false
     var isDesktopMode = false
     /// The AirPlay route popover is open: the chrome must not auto-hide under it.
@@ -218,9 +332,76 @@ final class FlayerUIState {
 
     /// Controls holding keyboard focus (键盘导航); the chrome stays up while one does.
     @ObservationIgnored let keyboardFocus = FlayerKeyboardFocus()
+    /// The part of it that is in the row of the player's controls and on the line over it.
+    @ObservationIgnored private(set) lazy var rowFocus: FlayerKeyboardFocus = {
+        let row = FlayerKeyboardFocus()
+        row.parent = keyboardFocus
+        return row
+    }()
+    /// The ground of the main window. It outlives every page and playback itself.
+    @ObservationIgnored let stage = RoomStage()
+    /// Whether something lies over the page (the drawer, a list, a dialog), so that its text steps back.
+    @ObservationIgnored let roomCover = RoomCover()
+    /// How bright the pages and the player are while the camera is between them.
+    @ObservationIgnored let roomLights = RoomLights()
+    /// The camera is on its way into the film or back; nil while the window rests, and then only what is loaded decides what it shows.
+    var roomMove: RoomMove? {
+        didSet {
+            if roomMove != .leaving { controlsStayOut = false }
+            if roomMove != oldValue { roomChanged?() }
+        }
+    }
+    /// The film was left while its controls were hidden. It is paused for the way back, and a paused film shows its controls: not now.
+    /// Not observed: it is raised where they are hidden already, and nobody sees them when it falls.
+    @ObservationIgnored var controlsStayOut = false
+    /// The size the pages keep while the window changes its own, so that they are not laid out again for every frame.
+    var roomFrozenSize: CGSize?
+    /// The pages are in the tree. They are taken down a moment after the film has the window, as they always were while media plays, and
+    /// put up again before the way back begins.
+    var pagesMounted = true { didSet { if pagesMounted != oldValue { roomChanged?() } } }
+    /// `roomMove` or `pagesMounted` has another value (`FlayerSession.settlePages`).
+    @ObservationIgnored var roomChanged: (() -> Void)?
+    /// Told of every evaluation of the pages. For tests; nothing in the app sets it.
+    @ObservationIgnored var pagesObserver: ((String) -> Void)?
+    /// The player's controls are in the tree before a film: transparent, without clicks, focus or VoiceOver. Set when the window has been
+    /// idle for a moment, and cleared shortly after a film was closed, so that no search or notice of its panels reaches the next one.
+    var playerMounted = false
+    /// Raised where a film starts before the controls of the last one were taken down: they are made anew.
+    var playerNumber = 0
+    /// Something is dragged over the window, whichever of its two hosts noticed.
+    var dropTargeted = false
+    /// While the camera is on its way into a film nobody sees the controls yet, so they read nothing of it: they are laid out once, when
+    /// it has arrived. Not observed, so that raising it evaluates nothing; `controlsRelease` tells them that it is over.
+    @ObservationIgnored private(set) var controlsHeld = false
+    private var controlsRelease = 0
+
+    /// For a view of the player: true while it should draw itself without looking at the film. It is evaluated again on arrival.
+    func controlsWait() -> Bool { _ = controlsRelease; return controlsHeld }
+    func holdControls() { controlsHeld = true }
+    func releaseControls() {
+        guard controlsHeld else { return }
+        controlsHeld = false
+        controlsRelease &+= 1
+    }
+
+    /// Where the film was when the controls were last seen (`FlayerSession.playhead`).
+    @ObservationIgnored var lastPlayhead = PlayerPlayhead()
+    /// The same for a broadcast: whether it was behind its newest picture (`FlayerSession.liveIsBehindAsSeen`).
+    @ObservationIgnored var lastLiveIsBehind = false
+
+    /// The four words are the one word 选项 at present (a narrow window, or a language whose words do not fit): the list then carries them.
+    var wordsFolded = false
+
+    /// Whether the controls are on screen: the one decision for them, the window's buttons and the lifted subtitles.
+    nonisolated static func controlsShown(visible: Bool, running: Bool, covered: Bool, listOpen: Bool) -> Bool {
+        !covered && (visible || !running || listOpen)
+    }
+
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var osdTask: Task<Void, Never>?
     @ObservationIgnored var isPlaying: () -> Bool = { false }
+    /// Whether the left button of the mouse is down.
+    @ObservationIgnored var isPressed: () -> Bool = { false }
 
     init(options: FlayerUIOptions = .load()) { self.options = options }
 
@@ -234,19 +415,21 @@ final class FlayerUIState {
         hideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(FlayerMotion.chromeIdleDelay))
             guard !Task.isCancelled, let self else { return }
+            // The line or the volume is being dragged, and the pointer may have left the controls with it: not before it is let go.
+            if self.isPressed() { return self.scheduleHide() }
             guard Self.shouldAutoHide(autoHide: self.options.chromeAutoHide, playing: self.isPlaying(), pointerInside: self.pointerInsideChrome,
-                                      overlay: self.overlay, keyboardFocused: self.keyboardFocus.holdsKeys),
+                                      overlay: self.overlay, keyboardFocused: self.keyboardFocus.holdsKeys, listOpen: self.inspectorVisible && !self.isMiniMode),
                   !self.routePickerOpen else { return }
             self.chromeVisible = false
-            if self.options.hideCursorWhilePlaying { NSCursor.setHiddenUntilMouseMoves(true) }
+            if self.options.hideCursorWhilePlaying { FlayerPointer.hideUntilMoved() }
         }
     }
 
     /// Playback began running (a source finished opening): the idle delay may have passed already, so the hide is scheduled again.
     nonisolated static func shouldRescheduleHide(wasRunning: Bool, isRunning: Bool) -> Bool { isRunning && !wasRunning }
 
-    nonisolated static func shouldAutoHide(autoHide: Bool, playing: Bool, pointerInside: Bool, overlay: FlayerOverlay, keyboardFocused: Bool) -> Bool {
-        autoHide && playing && !pointerInside && overlay == .none && !keyboardFocused
+    nonisolated static func shouldAutoHide(autoHide: Bool, playing: Bool, pointerInside: Bool, overlay: FlayerOverlay, keyboardFocused: Bool, listOpen: Bool = false) -> Bool {
+        autoHide && playing && !pointerInside && overlay == .none && !keyboardFocused && !listOpen
     }
 
     /// `ignoringSetting`: the message is shown even with 显示操作提示（OSD） off. Only for a notice the user must not miss
@@ -327,13 +510,60 @@ final class FlayerUIState {
     }
 
     func toggleInspector(_ tab: FlayerInspectorTab? = nil) {
-        if let tab, inspectorVisible, inspectorTab != tab {
-            inspectorTab = tab
-            return
-        }
+        let changesTab = tab != nil && inspectorTab != tab
         if let tab { inspectorTab = tab }
-        inspectorVisible.toggle()
+        // Under the settings an open inspector is not seen: the command means to show it.
+        if overlay == .settings || settingsUnderPalette {
+            inspectorVisible = true
+        } else if !(inspectorVisible && changesTab) {
+            inspectorVisible.toggle()
+        }
     }
+
+    /// A word was pressed: opens its list, changes to it, or closes the one that is open.
+    func press(_ word: PlayerWord, isLive: Bool) {
+        let tabs = word.tabs(isLive: isLive)
+        if inspectorVisible, tabs.contains(inspectorTab) { inspectorVisible = false; return }
+        inspectorTab = tabs[0]
+        inspectorVisible = true
+    }
+}
+
+extension FlayerSession {
+    /// The controls are on screen (`FlayerUIState.controlsShown`).
+    var controlsShown: Bool {
+        !ui.controlsStayOut && FlayerUIState.controlsShown(visible: ui.chromeVisible, running: isPlaybackRunning, covered: ui.overlayHidesControls,
+                                    listOpen: ui.inspectorVisible && !ui.isMiniMode)
+    }
+    /// The list of a word is on screen.
+    var listShown: Bool { listIsOpen && !ui.overlayHidesControls }
+    /// The list is open over the film, though something else may lie over both: it then waits unseen, with its search and its place.
+    var listIsOpen: Bool { hasMedia && ui.inspectorVisible && !ui.isMiniMode }
+
+    /// Where the film is, for the controls. While they are hidden they do not follow it: the player reports it some twenty times a second,
+    /// and each time costs the main thread a few milliseconds for something nobody sees. The evaluation that shows them reads it anew.
+    func playhead() -> PlayerPlayhead {
+        guard controlsShown else { return ui.lastPlayhead }
+        let now = PlayerPlayhead(position: model.position, buffered: ScrubberTimelineRanges.displayedBufferedRanges(
+            buffered: model.bufferedRanges, cacheStatus: controller.remoteCacheStatus, itemIdentity: controller.item.identity, duration: model.duration))
+        ui.lastPlayhead = now
+        return now
+    }
+
+    /// Whether the broadcast is behind its newest picture, for the controls. It is reckoned from the position, so while they are hidden
+    /// they do not follow it either.
+    func liveIsBehindAsSeen() -> Bool {
+        guard controlsShown else { return ui.lastLiveIsBehind }
+        let now = liveIsBehind
+        ui.lastLiveIsBehind = now
+        return now
+    }
+}
+
+/// What of the film changes all the time while it plays.
+struct PlayerPlayhead: Equatable {
+    var position: Double = 0
+    var buffered: [ClosedRange<Double>] = []
 }
 
 /// What the translate sheet asks the long-lived Apple translation host to run.
@@ -358,4 +588,20 @@ extension FlayerMotion {
     static let actionNoticeDuration: TimeInterval = 5
     static let actionNoticeUpgradeDuration: TimeInterval = 6
     static let actionNoticeResume: TimeInterval = 2
+}
+
+/// Over a film that plays the pointer is hidden with the controls. AppKit shows it again when the mouse moves, but not when another program
+/// moves the pointer (screen sharing, remote control, assistive tools), and while it is hidden SwiftUI gives no view a hover, in any window:
+/// the controls would stay away and the pages would not answer. So the first movement the window hears of shows it.
+@MainActor enum FlayerPointer {
+    private(set) static var isHidden = false
+    static var setHidden: (Bool) -> Void = { NSCursor.setHiddenUntilMouseMoves($0) }
+
+    static func hideUntilMoved() { isHidden = true; setHidden(true) }
+
+    static func moved() {
+        guard isHidden else { return }
+        isHidden = false
+        setHidden(false)
+    }
 }

@@ -99,6 +99,9 @@ struct OfflineGrantWiringTests {
             controller.stop()
             _ = await reached({ controller.job?.isRunning == false })
         }
+        // The job reports its end a moment before the service lets go of it.
+        let released = ContinuousClock.now.advanced(by: .seconds(2))
+        while await service.summary().activeJobID != nil, ContinuousClock.now < released { await Task.yield() }
         let summary = await service.summary()
         #expect(summary.activeJobID == nil && summary.episodeCount == 0)
     }

@@ -26,6 +26,24 @@ struct CatalogSidecarScope {
         return basename == stem + "-poster" ||
                (basename == stem && !Self.genericStems.contains(Self.key(basename)))
     }
+    /// The backdrop layout has three additional file-specific stems. Keep poster/NFO ownership unchanged.
+    mutating func backdropDecision(_ file: URL) -> LibraryWallLocalArtState {
+        if file.deletingLastPathComponent().path == video.deletingLastPathComponent().path {
+            let stem = video.deletingPathExtension().lastPathComponent
+            let name = file.deletingPathExtension().lastPathComponent
+            if ["-landscape", "-thumb", "-fanart"].contains(where: { name == stem + $0 }) { return .found }
+            // A film literally named "fanart" must not turn a generic backdrop into file-specific art.
+            if specific(file) {
+                let directory = file.deletingLastPathComponent()
+                if let known = decisions[directory.path] { return known }
+                let checked = check(directory, parentOfSeason: false)
+                decisions[directory.path] = checked
+                return checked
+            }
+        }
+        return decision(file)
+    }
+
     /// Called only for existing generic files. Never lists a real mount to search for art;
     /// each visible card inspects at most two in-scope directory name lists, with a hard cap.
     mutating func decision(_ file: URL) -> LibraryWallLocalArtState {

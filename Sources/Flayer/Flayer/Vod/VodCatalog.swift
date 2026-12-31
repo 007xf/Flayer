@@ -50,7 +50,7 @@ public struct VodOffer: Equatable, Hashable, Sendable, Identifiable {
             source: source,
             vodID: item.vodID,
             title: item.name,
-            posterURL: item.posterURL.flatMap { VodProbe.isAllowedFetchURL($0, initialURL: source.baseURL) ? $0 : nil },
+            posterURL: item.posterURL.flatMap { VodProbe.isAllowedFetchURL($0, initialURL: source.baseURL, initialIsConfiguredSource: true) ? $0 : nil },
             year: item.year,
             remarks: item.remarks,
             overview: item.overview,
@@ -469,7 +469,7 @@ public struct VodCatalog: Sendable {
                 merged.lines = item.parsedLines
                 merged.detailLoaded = true
                 if merged.posterURL == nil {
-                    merged.posterURL = item.posterURL.flatMap { VodProbe.isAllowedFetchURL($0, initialURL: offer.source.baseURL) ? $0 : nil }
+                    merged.posterURL = item.posterURL.flatMap { VodProbe.isAllowedFetchURL($0, initialURL: offer.source.baseURL, initialIsConfiguredSource: true) ? $0 : nil }
                 }
                 if merged.year == nil { merged.year = item.year }
                 if merged.remarks == nil { merged.remarks = item.remarks }

@@ -27,7 +27,7 @@ final class FlayerThumbnailCache {
     private let gate = ThumbnailExtractionGate(limit: FlayerThumbnailCache.maximumConcurrentExtractions)
     private let directory: URL
     private let persistsThumbnails: @MainActor () -> Bool
-    private let extractFrame: @Sendable (URL, Double, Int) async -> Frame?
+    private let extractFrame: @Sendable (URL, Double, Int, Bool) async -> Frame?
     // Tests can hold submitted disk work until the history switch starts the drain.
     var submitDiskAccessForTesting: (@MainActor (DispatchQueue, @escaping @Sendable () -> Void) -> Void)?
     static var willDrainDiskForTesting: (@MainActor () -> Void)?
@@ -41,7 +41,11 @@ final class FlayerThumbnailCache {
          extractFrame: (@Sendable (URL, Double, Int) async -> Frame?)? = nil) {
         self.directory = directory ?? FlayerStorageLocations.caches.appendingPathComponent("Thumbnails", isDirectory: true)
         self.persistsThumbnails = persistsThumbnails
-        self.extractFrame = extractFrame ?? { await Self.extract(url: $0, at: $1, width: $2) }
+        if let extractFrame {
+            self.extractFrame = { url, time, width, _ in await extractFrame(url, time, width) }
+        } else {
+            self.extractFrame = { await Self.extract(url: $0, at: $1, width: $2, still: $3) }
+        }
         memory.countLimit = 300
         memory.totalCostLimit = 64 * 1024 * 1024
         let folder = self.directory
@@ -102,7 +106,7 @@ final class FlayerThumbnailCache {
                     return cached
                 }
                 guard await gate.acquire() else { return nil }   // cancelled while queued
-                let frame = Task.isCancelled ? nil : await extract(url, seconds ?? 60, width)
+                let frame = Task.isCancelled ? nil : await extract(url, seconds ?? 60, width, false)
                 var wrote = false
                 if let jpeg = frame?.jpeg, requestedPersistence, let self {
                     wrote = await self.accessDisk(generation: requestedGeneration, fallback: false) {
@@ -136,6 +140,43 @@ final class FlayerThumbnailCache {
         if inflight[key] == task { inflight[key] = nil }
         if let image, !task.isCancelled { memory.setObject(image, forKey: key as NSString, cost: Self.imageMemoryCost(image)) }
         return Task.isCancelled || task.isCancelled ? nil : image
+    }
+
+    enum StillFrameResult: Sendable {
+        case found(image: NSImage, file: URL?)
+        case absent
+        case unavailable
+    }
+
+    func stillFrame(for url: URL, videoWidth: Int?) async -> (image: NSImage, file: URL?)? {
+        if case .found(let image, let file) = await stillFrameResult(for: url, videoWidth: videoWidth) {
+            return (image, file)
+        }
+        return nil
+    }
+
+    /// Large landscape fallback. The subscriber's still cache owns these pixels, not the row-thumbnail
+    /// memory/disk tier. No extractions in passive or snapshot sessions. Readability can itself block
+    /// on a mounted share; it shares the side-car's two actual thread slots for that volume.
+    func stillFrameResult(for url: URL, videoWidth: Int?, isPassive: Bool = false, duration: Double? = nil) async -> StillFrameResult {
+        guard url.isFileURL, !isPassive, !FlayerSnapshotMode.isActive else { return .absent }
+        guard !Task.isCancelled else { return .unavailable }
+        let width = videoWidth.flatMap { $0 > 0 ? min($0, 1920) : nil } ?? 1280
+        // A third into a short clip: its very start is often black.
+        let time = duration.flatMap { $0.isFinite && $0 > 0 ? min(60, $0 / 3) : nil } ?? 60
+        let requestedGeneration = generation, gate = self.gate, extract = self.extractFrame
+        guard await StillLocalIOPool.shared.read(at: url, { FileManager.default.isReadableFile(atPath: url.path) }) == true,
+              !Task.isCancelled, requestedGeneration == generation, !FlayerSnapshotMode.isActive else { return .unavailable }
+        let task = Task.detached(priority: .utility) { () -> NSImage? in
+            guard !Task.isCancelled, await gate.acquire() else { return nil }
+            let frame = Task.isCancelled ? nil : await extract(url, time, width, true)
+            _ = await gate.release()
+            return Task.isCancelled ? nil : frame?.image
+        }
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard !Task.isCancelled, requestedGeneration == generation, !FlayerSnapshotMode.isActive,
+              let result else { return .unavailable }
+        return .found(image: result, file: nil)
     }
 
     private func readCachedFrame(at output: URL, generation: UUID) async -> NSImage? {
@@ -177,12 +218,14 @@ final class FlayerThumbnailCache {
     /// For tests: extractions still queued or running.
     var inflightCount: Int { inflight.count }
 
-    nonisolated private static func extract(url: URL, at time: Double, width: Int) async -> Frame? {
+    nonisolated private static func extract(url: URL, at time: Double, width: Int, still: Bool) async -> Frame? {
         if let ffmpeg = BackendToolLocator.executable("ffmpeg") {
             let runner = LiveProcessRunner(maximumOutputBytes: 4 * 1024 * 1024)
             func frame(at seconds: Double) async -> Frame? {
-                let arguments = ["-hide_banner", "-loglevel", "error", "-ss", String(format: "%.3f", max(0, seconds)),
-                                 "-i", url.path, "-frames:v", "1", "-vf", "scale=\(width):-2", "-q:v", "4",
+                let scale = still ? "scale='min(\(width),iw)':-2" : "scale=\(width):-2"
+                let arguments = ["-hide_banner", "-loglevel", "error", "-ss", String(format: "%.3f", max(0, seconds))]
+                    + (still ? ["-protocol_whitelist", "file"] : [])
+                    + ["-i", url.path, "-frames:v", "1", "-vf", scale, "-q:v", "4",
                                  "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"]
                 guard let result = try? await runner.run(executable: ffmpeg, arguments: arguments, timeout: 20),
                       result.exitCode == 0, let image = NSImage(data: result.stdout) else { return nil }
@@ -193,11 +236,16 @@ final class FlayerThumbnailCache {
             if time > 0, !Task.isCancelled, let frame = await frame(at: 0) { return frame }
         }
         guard !Task.isCancelled else { return nil }
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let options: [String: Any]? = still ? [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue] : nil
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url, options: options))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: width, height: width)
-        guard let cgImage = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image else { return nil }
-        return Frame(image: NSImage(cgImage: cgImage, size: .zero))
+        if let image = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image {
+            return Frame(image: NSImage(cgImage: image, size: .zero))
+        }
+        // Like the FFmpeg still path, permit short local clips when the preferred timestamp is beyond EOF.
+        guard still, time > 0, !Task.isCancelled, let image = try? await generator.image(at: .zero).image else { return nil }
+        return Frame(image: NSImage(cgImage: image, size: .zero))
     }
 
     nonisolated static func cacheKey(_ url: URL, seconds: Double?, width: Int) -> String {

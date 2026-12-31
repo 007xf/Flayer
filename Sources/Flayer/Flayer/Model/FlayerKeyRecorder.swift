@@ -116,9 +116,15 @@ final class FlayerKeyRecorder {
         disarm()
     }
 
+    /// The recorder that waits for a chord. The player window has a key monitor of its own, which must leave the keys of its window alone
+    /// meanwhile, whichever of the two monitors is asked first.
+    private(set) static weak var waiting: FlayerKeyRecorder?
+    static func isWaiting(in window: NSWindow) -> Bool { waiting.map { $0.window === window } ?? false }
+
     /// Installs the one monitor and the observers that end the recording; the observers are scoped to `window`.
     private func arm(in window: NSWindow) {
         self.window = window
+        Self.waiting = self
         monitor = environment.addMonitor { [weak self] event in
             guard let self else { return event }
             return self.handle(event, from: event.window, keyWindow: self.environment.keyWindow())
@@ -146,6 +152,7 @@ final class FlayerKeyRecorder {
         guard let monitor else { return }
         environment.removeMonitor(monitor)
         self.monitor = nil
+        if Self.waiting === self { Self.waiting = nil }
         for token in observers { environment.center.removeObserver(token) }
         observers = []
         globalHotKeys.resume()

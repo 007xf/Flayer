@@ -168,10 +168,17 @@ final class CinemaArtworkService {
         return title.posterURL == nil ? CinemaArtworkOrigin.none : nil
     }
 
-    private func allowsLookup(for title: CinemaTitle?, startingRequest: Bool = false) -> Bool {
+    /// Common authorization for a file-backed title, including when the read-only folder
+    /// lookup has not opened the cinema facade. Curated routes still need their owner below.
+    static func allowsFileLookup(isPassive: Bool, recordsHistory: Bool, enrichment: () -> Bool) -> Bool {
+        !isPassive && recordsHistory && enrichment()
+    }
+
+    func allowsLookup(for title: CinemaTitle?, startingRequest: Bool = false) -> Bool {
         // Cinema owns direct URL requests. A passive Home resolver can still
         // supply its decoder without granting or denying those requests.
-        guard !isPassive, posters.observedRecordsHistory, allowsOnlineEnrichment() else { return false }
+        guard Self.allowsFileLookup(isPassive: isPassive, recordsHistory: posters.observedRecordsHistory,
+                                    enrichment: allowsOnlineEnrichment) else { return false }
         // A refreshed URL may differ from the curated snapshot. Never infer permission
         // from URL equality: direct VOD requests always require their owner to be enabled.
         let vod = title.map { homeKey(for: $0) == nil && $0.entries.contains { $0.vod != nil } } ?? false

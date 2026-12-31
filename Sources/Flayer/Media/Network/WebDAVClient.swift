@@ -126,6 +126,108 @@ public struct WebDAVClient: Sendable {
         return NetworkShareBrowser.sorted(entries)
     }
 
+    /// PROPFIND Depth 1 for library scans: classifies raw transport/HTTP/parse errors and surfaces
+    /// direct children named with a non-2xx status instead of silently dropping them.
+    func listForScan(_ folder: URL, passiveRetry: Bool = false, timeoutOverride: TimeInterval? = nil) async throws -> RemoteDriveScanListing {
+        guard Self.isInside(folder, base: baseURL) else { throw RemoteDriveScanError(reason: .forbidden) }
+        let folder = Self.directoryURL(folder)
+        var request = URLRequest(url: folder)
+        request.httpMethod = "PROPFIND"
+        request.setValue("1", forHTTPHeaderField: "Depth")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/xml, text/xml", forHTTPHeaderField: "Accept")
+        request.httpBody = Data(Self.propfindBody.utf8)
+        let effectiveLimit: TimeInterval? = timeoutOverride.map { value in
+            let cap = timeout.isFinite ? max(0.1, timeout) : 20
+            return min(cap, max(0.05, value))
+        }
+        var budget: WebDAVRetryPolicy.Budget? = passiveRetry
+            ? WebDAVRetryPolicy.Budget(policy: retryPolicy, knownFile: false, passive: true,
+                                       passiveDeadline: effectiveLimit.map { .seconds($0) })
+            : nil
+        let response = try await requestWithRetry(&budget, mapError: Self.scanError(for:), response: {
+            ($0.http.statusCode, $0.http.value(forHTTPHeaderField: "Retry-After"))
+        }) { attemptTimeout in
+            let chosenTimeout = attemptTimeout ?? effectiveLimit
+            return try await run(request, limit: Self.listingLimit, attemptTimeout: chosenTimeout, preserveURLError: true)
+        }
+        let status = response.http.statusCode
+        guard status == 207 else {
+            throw RemoteDriveScanError(reason: Self.scanReason(forStatus: status), httpStatus: status)
+        }
+        guard let parsed = WebDAVMultistatus.parseForScan(response.data) else {
+            throw RemoteDriveScanError(reason: .unreadable, httpStatus: status)
+        }
+        if let refusedEmpty = parsed.refusedEmptyHrefStatus {
+            throw RemoteDriveScanError(reason: Self.scanReason(forStatus: refusedEmpty), httpStatus: refusedEmpty)
+        }
+        guard parsed.rows.count <= Self.entryLimit else {
+            throw RemoteDriveScanError(reason: .tooLarge, httpStatus: status)
+        }
+        var entries: [NetworkShareEntry] = [], refused: [RemoteDriveRefusedChild] = []
+        var preservedNames: [String] = [], inferredMediaNames: [String] = []
+        let parent = Self.pathComponents(folder)
+        // Parent components follow normal DAV canonical equality; only siblings keep raw identity.
+        var seen = Set<[UInt8]>(), refusedNames = Set<[UInt8]>()
+        var hasInsideRow = false, skippedRows = parsed.skippedEmptyHrefCount
+        for row in parsed.rows {
+            let rowDenial = row.scanDenial
+            let isRefused = !row.scanUsable
+            guard let url = Self.resolve(row.href, relativeTo: folder), Self.sameOrigin(url, folder),
+                  Self.isInside(url, base: baseURL) else {
+                if let denied = rowDenial { throw RemoteDriveScanError(reason: Self.scanReason(forStatus: denied), httpStatus: denied) }
+                skippedRows += 1
+                continue
+            }
+            let path = Self.pathComponents(url)
+            if path == parent {
+                if isRefused {
+                    throw RemoteDriveScanError(reason: rowDenial.map(Self.scanReason(forStatus:)) ?? .unreadable,
+                                               httpStatus: rowDenial ?? status)
+                }
+                hasInsideRow = true
+                continue
+            }
+            guard path.count == parent.count + 1, path.dropLast().elementsEqual(parent), let name = path.last else {
+                if let denied = rowDenial { throw RemoteDriveScanError(reason: Self.scanReason(forStatus: denied), httpStatus: denied) }
+                skippedRows += 1
+                continue
+            }
+            // Direct children, even ignored or refused rows, prove the reply refers to this folder.
+            hasInsideRow = true
+            guard !NetworkShareBrowser.isIgnored(name: name) else { continue }
+            let rawName = Array(name.utf8)
+            let slash = row.href.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/")
+            if isRefused || (!row.resourceTypeSucceeded && slash) {
+                let looksLikeFile = !row.isCollection && !slash && row.resourceTypeFailedStatus == nil
+                    && NetworkShareBrowser.kind(of: url, isFolder: false) != nil
+                if refusedNames.insert(rawName).inserted {
+                    refused.append(RemoteDriveRefusedChild(name: name, isFolder: !looksLikeFile,
+                                                           reason: rowDenial.map(Self.scanReason(forStatus:)) ?? .unreadable,
+                                                           httpStatus: rowDenial))
+                }
+                continue
+            }
+            let isPlaylist = PlaylistStore.isPlaylistFile(url)
+            let kind = NetworkShareBrowser.kind(of: url, isFolder: row.isCollection)
+            if !row.resourceTypeSucceeded && (kind != .media || isPlaylist || PlaylistStore.isAudioFile(url)) {
+                preservedNames.append(name)
+                skippedRows += 1
+                continue
+            }
+            guard !isPlaylist, let kind, seen.insert(rawName).inserted else { continue }
+            if !row.resourceTypeSucceeded { inferredMediaNames.append(name) }
+            let entryURL = row.isCollection ? Self.directoryURL(url) : url
+            entries.append(NetworkShareEntry(url: entryURL, name: name, kind: kind, size: row.isCollection ? nil : row.size,
+                                             modified: row.modified, etag: row.isCollection ? nil : row.etag))
+        }
+        // Some servers omit the self row. A response without even one in-folder row is not an empty folder.
+        guard hasInsideRow else { throw RemoteDriveScanError(reason: .unreadable, httpStatus: status) }
+        if !refusedNames.isEmpty { entries.removeAll { refusedNames.contains(Array($0.name.utf8)) } }
+        return RemoteDriveScanListing(entries: NetworkShareBrowser.sorted(entries), refusedChildren: refused,
+                                      skippedRows: skippedRows, preservedNames: preservedNames, inferredMediaNames: inferredMediaNames)
+    }
+
     /// Fetches just the file's properties. Never resolves its signed download URL.
     public func version(of file: URL) async throws -> RemoteDriveVersion? {
         guard Self.isInside(file, base: baseURL) else { throw Self.outside() }
@@ -465,6 +567,7 @@ public struct WebDAVClient: Sendable {
 
     private func requestWithRetry<Response: Sendable>(
         _ budget: inout WebDAVRetryPolicy.Budget?,
+        mapError: (Error) -> Error = WebDAVClient.map,
         response: (Response) -> (Int, String?),
         perform: (TimeInterval?) async throws -> Response
     ) async throws -> Response {
@@ -476,7 +579,7 @@ public struct WebDAVClient: Sendable {
                 result = try await perform(budget?.attemptTimeout(maximum: maximum))
             } catch {
                 try Task.checkCancellation()
-                guard let delay = budget?.delay(for: error) else { throw Self.map(error) }
+                guard let delay = budget?.delay(for: error) else { throw mapError(error) }
                 try await retryPolicy.sleep(delay)
                 continue
             }
@@ -498,12 +601,12 @@ public struct WebDAVClient: Sendable {
     }
 
     private func run(_ request: URLRequest, limit: Int, destination: URL? = nil,
-                     attemptTimeout: TimeInterval? = nil) async throws -> BoundedHTTPTransfer.Response {
+                     attemptTimeout: TimeInterval? = nil, preserveURLError: Bool = false) async throws -> BoundedHTTPTransfer.Response {
         let request = try authorized(request)
         let configuration = self.configuration(for: request, attemptTimeout: attemptTimeout)
         let transfer = BoundedHTTPTransfer(configuration: configuration, maximumBytes: limit,
                                            redirects: .sameOrigin(maximum: 3), destination: destination,
-                                           preserveURLErrorCode: attemptTimeout != nil,
+                                           preserveURLErrorCode: preserveURLError || attemptTimeout != nil,
                                            prepareRedirect: { request in
                                                guard recheckRedirectAuthorization else { return request }
                                                return try authorized(request)
@@ -517,6 +620,50 @@ public struct WebDAVClient: Sendable {
             request.setValue(try authorization(url), forHTTPHeaderField: "Authorization")
         }
         return request
+    }
+
+    static func scanReason(forStatus status: Int) -> RemoteDriveScanReason {
+        switch status {
+        case 401: return .signInNeeded
+        case 403: return .forbidden
+        case 404, 410: return .vanished
+        case 408: return .timedOut
+        case 413: return .tooLarge
+        case 429, 500...599: return .serverBusy
+        case 200...399: return .unreadable
+        default: return .other
+        }
+    }
+
+    static func scanError(for error: Error) -> Error {
+        if error is CancellationError || error is RemoteDriveScanError { return error }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled: return CancellationError()
+            case .timedOut: return RemoteDriveScanError(reason: .timedOut)
+            case .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed,
+                 .notConnectedToInternet, .internationalRoamingOff, .dataNotAllowed, .cannotLoadFromNetwork,
+                 .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .clientCertificateRejected, .clientCertificateRequired:
+                return RemoteDriveScanError(reason: .unreachable)
+            case .badServerResponse, .cannotDecodeRawData, .cannotDecodeContentData, .cannotParseResponse,
+                 .zeroByteResource, .redirectToNonExistentLocation, .httpTooManyRedirects:
+                return RemoteDriveScanError(reason: .unreadable)
+            case .dataLengthExceedsMaximum:
+                return RemoteDriveScanError(reason: .tooLarge)
+            default:
+                return RemoteDriveScanError(reason: .other)
+            }
+        }
+        switch error as? BoundedHTTPTransfer.TransferError {
+        case .timeout?: return RemoteDriveScanError(reason: .timedOut)
+        case .network?: return RemoteDriveScanError(reason: .unreachable)
+        case .redirectRefused?, .invalidResponse?: return RemoteDriveScanError(reason: .unreadable)
+        case .tooLarge?: return RemoteDriveScanError(reason: .tooLarge)
+        case .file?: return RemoteDriveScanError(reason: .other)
+        case .none: return RemoteDriveScanError(reason: .other)
+        }
     }
 
     static func map(_ error: Error) -> Error {
@@ -626,11 +773,24 @@ struct WebDAVMultistatusRow: Equatable {
     var resourceStatus: Int?
     var successfulProperties = false
     var failedPropertiesStatus: Int?
+    var resourceTypeSucceeded = false
+    var resourceTypeFailedStatus: Int?
+    var nonMissingPropstatFailure: Int?
     var denial: Int? {
         if let resourceStatus, !(200..<300).contains(resourceStatus) { return resourceStatus }
         return !successfulProperties && resourceStatus == nil ? failedPropertiesStatus : nil
     }
     var usable: Bool { denial == nil && (successfulProperties || resourceStatus.map { (200..<300).contains($0) } == true) }
+    /// A missing type property is not a refused resource. A resource-level 404 still is.
+    var scanDenial: Int? {
+        if let resourceStatus, !(200..<300).contains(resourceStatus) { return resourceStatus }
+        if !resourceTypeSucceeded, let status = resourceTypeFailedStatus, status != 404 { return status }
+        if !successfulProperties, resourceStatus == nil, resourceTypeFailedStatus == 404 {
+            return nonMissingPropstatFailure
+        }
+        return denial
+    }
+    var scanUsable: Bool { scanDenial == nil && (usable || resourceTypeFailedStatus == 404) }
     var isCollection = false
     var size: Int64?
     var modified: Date?
@@ -641,6 +801,10 @@ struct WebDAVMultistatusRow: Equatable {
 /// External entities are not resolved.
 final class WebDAVMultistatus: NSObject, XMLParserDelegate {
     static func parse(_ data: Data) -> [WebDAVMultistatusRow]? {
+        parseForScan(data)?.rows
+    }
+
+    static func parseForScan(_ data: Data) -> (rows: [WebDAVMultistatusRow], refusedEmptyHrefStatus: Int?, skippedEmptyHrefCount: Int)? {
         let parser = XMLParser(data: data)
         let handler = WebDAVMultistatus()
         defer {
@@ -650,14 +814,17 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         parser.shouldProcessNamespaces = true
         parser.shouldResolveExternalEntities = false
         guard parser.parse(), handler.sawMultistatus else { return nil }
-        return handler.rows
+        return (handler.rows, handler.refusedEmptyHrefStatus, handler.skippedEmptyHrefCount)
     }
 
     private var rows: [WebDAVMultistatusRow] = []
     private var sawMultistatus = false
+    private var refusedEmptyHrefStatus: Int?
+    private var skippedEmptyHrefCount = 0
     private var row: WebDAVMultistatusRow?
     private var propstat: WebDAVMultistatusRow?
     private var propstatStatus: Int?
+    private var propstatSawResourceType = false
     private var text = ""
     private var inResourceType = false
     private var depth = 0
@@ -671,8 +838,8 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
         switch name {
         case "multistatus": sawMultistatus = true
         case "response": row = WebDAVMultistatusRow()
-        case "propstat": propstat = WebDAVMultistatusRow(); propstatStatus = nil
-        case "resourcetype": inResourceType = true
+        case "propstat": propstat = WebDAVMultistatusRow(); propstatStatus = nil; propstatSawResourceType = false
+        case "resourcetype": inResourceType = true; if propstat != nil { propstatSawResourceType = true }
         case "collection": if inResourceType { propstat?.isCollection = true }
         default: break
         }
@@ -701,17 +868,36 @@ final class WebDAVMultistatus: NSObject, XMLParserDelegate {
             if propstat != nil { propstatStatus = status }
             else if depth == 3 { row?.resourceStatus = status }
         case "propstat":
-            if let status = propstatStatus, !(200..<300).contains(status) { row?.failedPropertiesStatus = status }
+            if let status = propstatStatus, !(200..<300).contains(status) {
+                row?.failedPropertiesStatus = status
+                if status != 404 { row?.nonMissingPropstatFailure = status }
+                if propstatSawResourceType, row?.resourceTypeFailedStatus == nil || status != 404 {
+                    row?.resourceTypeFailedStatus = status
+                }
+            }
             if let found = propstat, let status = propstatStatus, (200..<300).contains(status), row != nil {
                 row?.successfulProperties = true
+                if propstatSawResourceType { row?.resourceTypeSucceeded = true }
                 if found.isCollection { row?.isCollection = true }
                 if let size = found.size { row?.size = size }
                 if let date = found.modified { row?.modified = date }
                 if let etag = found.etag { row?.etag = etag }
             }
             propstat = nil
+            propstatSawResourceType = false
         case "response":
-            if let finished = row, !finished.href.isEmpty { rows.append(finished) }
+            if let finished = row {
+                if finished.href.isEmpty {
+                    if let denied = finished.scanDenial {
+                        refusedEmptyHrefStatus = refusedEmptyHrefStatus ?? denied
+
+                    } else {
+                        skippedEmptyHrefCount += 1
+                    }
+                } else {
+                    rows.append(finished)
+                }
+            }
             row = nil
         default: break
         }

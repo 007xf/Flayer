@@ -423,8 +423,10 @@ struct OpenAICompatibleSettingsSection: View {
                     Image(systemName: "chevron.up.chevron.down")
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .tint(FlayerPalette.textSecondary)
                 .help(FL("从列表选择模型"))
                 .accessibilityLabel(FL("从列表选择模型"))
+                .flayerLayoutProbe("openai.modelMenu")
             }
             Button {
                 state.commitKey(service: service)
@@ -437,9 +439,11 @@ struct OpenAICompatibleSettingsSection: View {
                 }
             }
             .buttonStyle(.borderless)
+            .tint(FlayerPalette.textSecondary)
             .disabled(state.modelList == .loading || state.baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
             .help(FL("刷新模型列表"))
             .accessibilityLabel(FL("刷新模型列表"))
+            .flayerLayoutProbe("openai.refreshModels")
         }
         .frame(width: Self.controlsWidth, alignment: .trailing)
     }

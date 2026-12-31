@@ -123,7 +123,7 @@ struct FlayerScrubberTrackFrameKey: PreferenceKey {
 /// with the current item's on-disk remote cache ranges without modifying `FlayerPlayerModel.bufferedRanges`.
 @MainActor
 enum ScrubberTimelineRanges {
-    /// Returns sorted, merged ranges in seconds for drawing with `FlayerPalette.trackBuffered`.
+    /// Returns sorted, merged ranges in seconds for drawing over the line (`ScrubberView.loadedColor`).
     /// Ignores cache ranges when `cacheStatus.generation` does not match `itemIdentity` or when caching is non-persistent.
     static func displayedBufferedRanges(
         buffered: [ClosedRange<Double>],

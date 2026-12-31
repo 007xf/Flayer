@@ -1102,6 +1102,40 @@ extension FlayerRenderSurfaces {
         return FlayerRenderSurface(name: name, group: "home", usesWindowSize: true, build: build)
     }
 
+    /// The shelf of the films and the related series alone: on the page it is below the first screen.
+    private static func filmShelf() -> FlayerRenderSurface {
+        .init(name: "detail-film-shelf", group: "home", size: CGSize(width: 900, height: 460)) { env in
+            env.fixture.apply(.home)
+            func file(_ id: Int64, resume: Double = 0) -> TitleDetailFile {
+                TitleDetailFile(id: id, url: URL(fileURLWithPath: "/Fixture/\(id).mkv"), title: String(id), duration: 5400, resumePosition: resume,
+                                lastPlayed: resume > 0 ? Date(timeIntervalSince1970: 1_790_000_000) : nil)
+            }
+            let parts = [file(1, resume: 1800), file(2), file(3)]
+            let films = [
+                TitleDetailMemberFilm(id: "one", file: parts[0], files: parts, matchedTitle: "星环战记", placementNote: .byLengthFilm(folderLabel: "S1", fileMinutes: 90, episodeMinutes: 24)),  // l10n-ignore
+                TitleDetailMemberFilm(id: "two", file: file(4), matchedTitle: "晴空物语", placementNote: .manual),  // l10n-ignore
+                TitleDetailMemberFilm(id: "three", file: file(5), matchedTitle: "雾港的回声"),  // l10n-ignore
+            ]
+            let related = TitleDetailRelatedSeries(key: "0", folderName: "0", compositeKey: "k0", compositeTitle: "时轨之门", tmdbSeriesID: "9102", matchedTitle: "时轨之门",  // l10n-ignore
+                                                   folderURL: URL(fileURLWithPath: "/Fixture/0"), episodes: [file(6)])
+            let local = TitleDetailLocal(titleKey: "k", displayTitle: "时轨之门", kind: .series, files: films.map(\.file), films: films, relatedSeries: [related])  // l10n-ignore
+            guard let home = try? env.fixture.homeFixture() else { return FlayerRenderBuilt(view: NSView()) }
+            home.reset()
+            home.install(.many)
+            FlayerRenderHome.prepare(home.session)
+            guard let title = home.session.home.model.model.allTitles.first else { return FlayerRenderBuilt(view: NSView()) }
+            let rows = TitleDetailFilms.rows(films: films, matches: [:], movieDetails: [:], selectedFilmKey: "two", missing: [2, 5])
+            let shelf = TitleDetailRelatedShelf(films: films, rows: rows, related: [related], activeGroup: .films,
+                                                model: TitleDetailModel(title: title, home: nil, fixture: TitleDetailFixture(local: local)), session: env.session,
+                                                choose: { _, _ in }, play: { _, _ in }, reveal: { _ in }, revealFolder: { _ in })
+                .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(FlayerPalette.Surface.background).flayerFamilyRoot(.room).flayerTextScaleRoot()
+            var built = FlayerRenderBuilt(view: env.host(shelf))
+            built.notes.append("Under each poster: what is left (or that the file is gone), then missing parts, then why the film is there.")
+            return built
+        }
+    }
+
     static let detail: [FlayerRenderSurface] = [
         detailSurface("detail-film", .film, note: "A film matched on TMDB (fresh): twelve people in the cast, one file, the details panel."),
         detailSurface("detail-film-few-cast", .filmFewCast, note: "Three people in the cast (no fade, no chevrons); the second file is not on disk."),
@@ -1109,6 +1143,7 @@ extension FlayerRenderSurfaces {
         detailSurface("detail-film-overview-expanded", .filmOverviewExpanded, note: "The same overview expanded: the card grows and the buttons move down with it."),
         detailSurface("detail-series", .series, note: "Specials, two seasons, an inline decimal-special pointer row after episode 8, and an unnumbered file; S1E4 is partly watched and next up; S1E7-8 is one file; E6 has no still and no synopsis."),
         detailSurface("detail-series-films", .seriesFilms, size: CGSize(width: 1180, height: 980), note: "Series with Films selected: partly watched film selected in the header card, one row marked by length, and one unmatched film row marked manual."),
+        filmShelf(),
         detailSurface("detail-series-season", .seriesSeason, note: "Series with Season 2 selected: the header card shows Season 2's poster, name, overview, and play button."),
         detailSurface("detail-series-specials-card", .seriesSpecialsCard, note: "Series with Specials selected: header card falls back to the series poster and overview with the fallback info chip; one OVA row carries the length note."),
         detailSurface("detail-series-films-unnumbered", .seriesFilmsUnnumbered, size: CGSize(width: 1180, height: 980), note: "Series with both Films and Unnumbered groups: Unnumbered selected with its fallback chip and a row carrying the manual placement note."),

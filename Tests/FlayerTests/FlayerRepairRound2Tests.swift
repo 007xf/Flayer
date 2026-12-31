@@ -16,9 +16,10 @@ import Testing
 
     /// Every panel read over the picture asks for the stronger underlay; taking `reading: true` off any of them fails here, so the 4.5:1
     /// arithmetic of the contrast test stays tied to what the panels really draw.
+    /// The lists of the player have no panel since 0.8.0: the picture itself goes dark behind them, and
+    /// `PlayerRoomTests.theDarkeningCarriesTheTextOnAWhitePicture` holds them to the same 4.5:1.
     @Test func everyReadingPanelAsksForTheStrongerUnderlay() throws {
-        for path in ["Overlays/OverlayHostView.swift", "Inspector/InspectorView.swift", "Features/QuickSearchView.swift",
-                     "Features/NASBrowserView.swift", "Overlays/CommandPaletteView.swift"] {
+        for path in ["Overlays/OverlayHostView.swift", "Features/NASBrowserView.swift"] {
             #expect(try Self.source(path).contains("reading: true"), "\(path) must draw its panel with reading: true")
         }
     }

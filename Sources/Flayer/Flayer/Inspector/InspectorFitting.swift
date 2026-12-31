@@ -54,13 +54,12 @@ struct InspectorMenuRow<Items: View>: View {
     let title: String
     var symbol: String? = nil
     @ViewBuilder var items: Items
-    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View { adaptive }
 
     private var stacked: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-            labelText.fixedSize(horizontal: false, vertical: true)
+            PlayerListTitle(label).fixedSize(horizontal: false, vertical: true)
             InspectorMenu(title: title, symbol: symbol, fills: true) { items }
         }
     }
@@ -78,13 +77,9 @@ struct InspectorMenuRow<Items: View>: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var labelText: some View {
-        Text(label).flayerFont(.body).foregroundStyle(isEnabled ? AnyShapeStyle(FlayerPalette.textPrimary) : AnyShapeStyle(FlayerPalette.textDisabled))
-    }
-
     private var sideBySide: some View {
         HStack(alignment: .center, spacing: FlayerSpace.md) {
-            labelText.fixedSize(horizontal: true, vertical: false)
+            PlayerListTitle(label).fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
             InspectorMenu(title: title, symbol: symbol) { items }
         }
@@ -110,10 +105,11 @@ struct InspectorFormRow<Control: View>: View {
 
 /// Chips and small buttons of the inspector: each as wide as its text, as many rows as needed (P5).
 struct InspectorChipFlow<Content: View>: View {
+    var spacing: CGFloat = FlayerSpace.sm
     @ViewBuilder var content: Content
 
     var body: some View {
-        FlayerFlowLayout(spacing: FlayerSpace.sm, lineSpacing: FlayerSpace.xs) { content }
+        FlayerFlowLayout(spacing: spacing, lineSpacing: FlayerSpace.xs) { content }
     }
 }
 

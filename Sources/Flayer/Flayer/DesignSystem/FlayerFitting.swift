@@ -2,23 +2,22 @@ import AppKit
 import SwiftUI
 
 // Pieces that let one layout hold text of any length. The interface was drawn in Simplified Chinese and runs in ten languages;
-// these are the shared answers to the layout rules of `lab/design/l10n-layout-spec.md` (G1-G6, P12). Each piece names its rule,
-// takes the design tokens as they are and adds no visual style of its own.
+// these shared helpers adapt columns, single-line labels, segmented controls, sidebars, choice rows, paths, and titles to the
+// language in use while taking the design tokens as they are and adding no visual style of its own.
 //
-//   G1  FlayerLabelValueGrid / FlayerFit.labelColumnWidth     a label column as wide as its widest label, never a broken word
-//   G2b FlayerFitLabel, View.flayerSingleLine                 scale to 0.85, then truncate the tail with the full text as tooltip
-//   G2c FlayerFlowLayout, FlayerAdaptiveRow, FlayerAdaptivePair   another arrangement chosen by the layout itself
-//   G3  FlayerFittingSegmented, FlayerFittingPicker           a segmented control that becomes a pop-up menu
-//   G6  FlayerFit.sidebarWidth, FlayerSidebarEntryText        a sidebar as wide as its widest entry, an entry may take a second line
-//
-// Round 2 (`lab/design/l10n-layout-round2.md`):
-//   D2  FlayerChoiceRow, FlayerFit.choiceStep                 label + choice: segmented on the row, pop-up on the row, stacked
-//   D3  FlayerSegmentPopup, FlayerFittingMenuForm             the pop-up form has the frame and fill of the segmented form
-//   D5  FlayerArrangementGroup, FlayerArrangedRow, FlayerFit.groupArrangement   rows of one run decide together (F1: an object in
+//   FlayerLabelValueGrid / FlayerFit.labelColumnWidth           a label column as wide as its widest label, never a broken word
+//   FlayerFitLabel                                              scale to 0.85, wrap onto up to maxLines lines, then truncate at tail
+//   View.flayerSingleLine                                       scale to 0.85, then truncate the tail with the full text as tooltip
+//   FlayerFlowLayout, FlayerAdaptiveRow, FlayerAdaptivePair     another arrangement chosen by the layout itself
+//   FlayerFittingSegmented, FlayerFittingPicker                 a segmented control that becomes a pop-up menu
+//   FlayerFit.sidebarWidth, FlayerSidebarEntryText              a sidebar as wide as its widest entry, an entry may take a second line
+//   FlayerChoiceRow, FlayerFit.choiceStep                       label + choice: segmented on the row, pop-up on the row, stacked
+//   FlayerSegmentPopup, FlayerFittingMenuForm                   the pop-up form has the frame and fill of the segmented form
+//   FlayerArrangementGroup, FlayerArrangedRow, FlayerFit.groupArrangement   rows of one run decide together (carried via an object in
 //       the environment, so it works across the rows of a Form or List; a row never measures its own inline width)
-//   D6  FlayerTitleHintRow, FlayerFit.hintColumnWidth         a hint gives way to its title
-//   D14 FlayerPathLabel, FlayerFit.middleTruncated            a path on one or two lines, cut in the middle, full path as tooltip
-//   E4  FlayerBalancedTitle, FlayerFit.balancedTitleWidth     a title never ends with one word alone on its last line
+//   FlayerTitleHintRow, FlayerFit.hintColumnWidth               a hint gives way to its title
+//   FlayerPathLabel, FlayerFit.middleTruncated                  a path on one or two lines, cut in the middle, full path as tooltip
+//   FlayerBalancedTitle, FlayerFit.balancedTitleWidth           a title never ends with one word alone on its last line
 
 // MARK: - Measuring (pure)
 
@@ -70,6 +69,9 @@ enum FlayerFit {
         guard !text.isEmpty else { return 0 }
         return ceil((text as NSString).size(withAttributes: [.font: font]).width)
     }
+
+    /// The height of one line of the font, which is that of a text field in it, whatever is typed.
+    static func lineHeight(_ font: NSFont) -> CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
 
     /// Number of lines the text takes in a column of `width` points (word wrap, as `Text` does).
     static func lineCount(_ text: String, font: NSFont, width: CGFloat) -> Int {
@@ -386,6 +388,7 @@ struct FlayerFittingSegmented<Value: Hashable>: View {
     var menuAlignment: Alignment? = nil
     var pulsingValue: Value? = nil
     @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerFamily) private var family
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -401,8 +404,7 @@ struct FlayerFittingSegmented<Value: Hashable>: View {
     /// The segmented form at no less than its natural width.
     var segmented: some View {
         FlayerSegmented(selection: $selection, items: items, compact: compact, pulsingValue: pulsingValue)
-            .frame(minWidth: FlayerFit.segmentedNaturalWidth(titles: items.map(\.title), symbols: items.map(\.symbol), style: .caption,
-                                                            scale: textScale, compact: compact))
+            .frame(minWidth: FlayerSegmented.naturalWidth(items, compact: compact, scale: textScale, family: family), alignment: .leading)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(label)
     }
@@ -429,7 +431,7 @@ struct FlayerFittingPicker<Value: Hashable>: View {
     @ViewBuilder var menu: some View {
         switch menuForm {
         case .fullWidth: FlayerSegmentPopup(label: label, selection: $selection, items: items, form: .fullWidth).frame(maxWidth: .infinity)
-        case .compact: picker.pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity, alignment: .leading)
+        case .compact: picker.pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).roomPopUpValue().frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -472,9 +474,11 @@ enum FlayerChoiceControl {
 /// leaving enabled labels completely untouched.
 struct FlayerDisabledLabelStyle: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.flayerFamily) private var family
 
     func body(content: Content) -> some View {
-        if isEnabled { content } else { content.foregroundStyle(FlayerPalette.textTertiary) }
+        // The third ink of the room is still a reading ink, a step below the second: a label that is off would look as if it were on.
+        if isEnabled { content } else { content.foregroundStyle(family == .room ? FlayerPalette.textDisabled : FlayerPalette.textTertiary) }
     }
 }
 
@@ -495,6 +499,7 @@ struct FlayerChoiceRow<Value: Hashable, Label: View>: View {
     var preferPopup = false
     @ViewBuilder var rowLabel: Label
     @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.flayerFamily) private var family
 
     private var styledLabel: some View { rowLabel.flayerDisabledLabel() }
 
@@ -526,8 +531,7 @@ struct FlayerChoiceRow<Value: Hashable, Label: View>: View {
         switch control {
         case .flayer:
             FlayerSegmented(selection: $selection, items: items, compact: compact)
-                .frame(minWidth: FlayerFit.segmentedNaturalWidth(titles: items.map(\.title), symbols: items.map(\.symbol), style: .caption,
-                                                                scale: textScale, compact: compact))
+                .frame(minWidth: FlayerSegmented.naturalWidth(items, compact: compact, scale: textScale, family: family))
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(label)
@@ -544,7 +548,7 @@ struct FlayerChoiceRow<Value: Hashable, Label: View>: View {
             Picker(label, selection: $selection) {
                 ForEach(Array(pairs.enumerated()), id: \.offset) { _, item in Text(item.1).tag(item.0) }
             }
-            .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).accessibilityLabel(label)
+            .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).roomPopUpValue().accessibilityLabel(label)
         }
     }
 }
@@ -637,7 +641,9 @@ struct FlayerArrangedRow<Inline: View, Narrowest: View, Stacked: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
+            // Only measured: its parts report no layout probes of their own.
             narrowest.fixedSize(horizontal: true, vertical: false).hidden().accessibilityHidden(true)
+                .environment(\.flayerLayoutProbe, nil)
                 .background(GeometryReader { proxy in Color.clear.preference(key: FlayerRowIdealWidthKey.self, value: proxy.size.width) })
                 .frame(maxWidth: .infinity, alignment: .leading).frame(height: 0)
                 .clipped()

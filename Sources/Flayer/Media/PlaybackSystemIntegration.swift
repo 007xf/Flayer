@@ -13,6 +13,7 @@ import Accelerate
 @MainActor
 public final class PlaybackNowPlayingController: PlaybackNowPlayingRegistration {
     private weak var controller: (any FlayerPlayerControlling)?
+    private let allowsCommand: @MainActor (any FlayerPlayerControlling) -> Bool
     private var registrations: [(MPRemoteCommand, Any)] = []
     private var active = true
     private var queueObservation: AnyCancellable?
@@ -54,28 +55,41 @@ public final class PlaybackNowPlayingController: PlaybackNowPlayingRegistration 
     private var artwork: MPMediaItemArtwork?
     private var artworkTask: Task<Void, Never>?
     nonisolated static let remoteRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
-    public init(controller: any FlayerPlayerControlling) {
+    enum Command: Sendable {
+        case play, pause, toggle, stop, skipForward, skipBackward, next, previous
+        case rate(Double), position(Double)
+    }
+
+    // The system supplies the event objects; the decoded commands need no system registration.
+    init(commandTarget controller: any FlayerPlayerControlling,
+         allowsCommand: @escaping @MainActor (any FlayerPlayerControlling) -> Bool = {
+             ($0 as? PlaybackCoordinator)?.allowsSystemPlaybackCommand() ?? true
+         }) {
         self.controller = controller
+        self.allowsCommand = allowsCommand
+    }
+
+    public convenience init(controller: any FlayerPlayerControlling) {
+        self.init(commandTarget: controller)
         let remote = MPRemoteCommandCenter.shared()
-        add(remote.playCommand) { $0.play() }
-        add(remote.pauseCommand) { $0.pause() }
-        add(remote.togglePlayPauseCommand) { $0.togglePlayPause() }
-        add(remote.stopCommand) { $0.stop() }
-        add(remote.skipForwardCommand) { $0.seek(.relative(10)) }
-        add(remote.skipBackwardCommand) { $0.seek(.relative(-10)) }
-        // Media keys ⏮ / ⏭ step through the play queue like the 上一个 / 下一个 commands.
-        add(remote.nextTrackCommand) { $0.perform(.init(rawValue: "flayer.play.next")) }
-        add(remote.previousTrackCommand) { $0.perform(.init(rawValue: "flayer.play.previous")) }
+        add(remote.playCommand, .play)
+        add(remote.pauseCommand, .pause)
+        add(remote.togglePlayPauseCommand, .toggle)
+        add(remote.stopCommand, .stop)
+        add(remote.skipForwardCommand, .skipForward)
+        add(remote.skipBackwardCommand, .skipBackward)
+        add(remote.nextTrackCommand, .next)
+        add(remote.previousTrackCommand, .previous)
         remote.changePlaybackRateCommand.supportedPlaybackRates = Self.remoteRates.map { NSNumber(value: $0) }
         let rateToken = remote.changePlaybackRateCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackRateCommandEvent, event.playbackRate > 0 else { return .commandFailed }
-            Task { @MainActor in self?.controller?.setRate(Double(event.playbackRate)) }
+            self?.enqueue(.rate(Double(event.playbackRate)))
             return .success
         }
         registrations.append((remote.changePlaybackRateCommand, rateToken))
         let token = remote.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent, event.positionTime.isFinite else { return .commandFailed }
-            Task { @MainActor in self?.controller?.seek(.absolute(event.positionTime)) }
+            self?.enqueue(.position(event.positionTime))
             return .success
         }
         registrations.append((remote.changePlaybackPositionCommand, token))
@@ -87,12 +101,32 @@ public final class PlaybackNowPlayingController: PlaybackNowPlayingRegistration 
         }
         observe()
     }
-    private func add(_ command: MPRemoteCommand, action: @escaping @MainActor (any FlayerPlayerControlling) -> Void) {
+    private func add(_ command: MPRemoteCommand, _ action: Command) {
         let token = command.addTarget { [weak self] _ in
-            Task { @MainActor in if let controller = self?.controller { action(controller) } }
+            self?.enqueue(action)
             return .success
         }
         registrations.append((command, token))
+    }
+
+    /// A remote event can arrive off the main actor. Ask immediately before acting, not before the hop.
+    @discardableResult
+    nonisolated func enqueue(_ command: Command) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            guard let self, let controller = self.controller, self.allowsCommand(controller) else { return }
+            switch command {
+            case .play: controller.play()
+            case .pause: controller.pause()
+            case .toggle: controller.togglePlayPause()
+            case .stop: controller.stop()
+            case .skipForward: controller.seek(.relative(10))
+            case .skipBackward: controller.seek(.relative(-10))
+            case .next: controller.perform(.init(rawValue: "flayer.play.next"))
+            case .previous: controller.perform(.init(rawValue: "flayer.play.previous"))
+            case .rate(let value): controller.setRate(value)
+            case .position(let value): controller.seek(.absolute(value))
+            }
+        }
     }
     private func observe() {
         guard active, let controller else { return }

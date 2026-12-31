@@ -11,6 +11,10 @@ enum HomeRoute: Equatable, Sendable {
     case vod
     /// The private cinema (影院), a page of the column like 最近播放. Its own state lives in the cinema service.
     case cinema
+    /// The live rooms (直播): an address field, the rooms watched lately and the platforms.
+    case live
+    /// The settings, a page of the column. Where they were opened from is remembered (`HomeNavigation.closeSettings`).
+    case settings
     case title(key: String, from: HomePage)
 
     /// The sidebar row that is selected: the title page belongs to the page it was opened from.
@@ -21,6 +25,8 @@ enum HomeRoute: Equatable, Sendable {
         case .drives: return .drives
         case .vod: return .vod
         case .cinema: return .cinema
+        case .live: return .live
+        case .settings: return .settings
         case .title(_, let from): return from
         }
     }
@@ -33,6 +39,8 @@ enum HomeRoute: Equatable, Sendable {
         case .drives: return .drives
         case .vod: return .vod
         case .cinema: return .cinema
+        case .live: return .live
+        case .settings: return .settings
         }
     }
 
@@ -66,6 +74,8 @@ struct HomeNavigation: Equatable, Sendable {
     private(set) var origin: PlaybackOrigin?
     /// The tile that opened the page.
     private(set) var focusKey: String?
+    /// It was the first screen's own button that opened the page, not a tile: going back, the button gets the focus.
+    private(set) var openedFromHero = false
     /// Set when the title page is left by going back: the home page puts its scroll offset and keyboard focus back (on the tile with
     /// this key) once, and takes it.
     private(set) var pendingRestore: String?
@@ -83,6 +93,8 @@ struct HomeNavigation: Equatable, Sendable {
     /// The user hid the sidebar (显示 › 隐藏侧栏, and the cinema's full browse). Lives only as long as the session and is never written
     /// to the preferences; `select`, `back` and `mediaChanged` leave it alone.
     private(set) var sidebarHidden = false
+    /// What the column showed when the settings were opened, a title's page included.
+    private(set) var settingsOrigin: HomeRoute?
 
     /// A season (a folder season of a series) the page of `key` selects when it opens.
     struct PendingSeason: Equatable, Sendable {
@@ -99,6 +111,36 @@ struct HomeNavigation: Equatable, Sendable {
         transientTitle = nil
         pendingSeason = nil
         isReplacingTitle = false
+        settingsOrigin = nil
+    }
+
+    /// The settings take the place of the page, which is kept for the way back. Asking again while they are open changes nothing.
+    mutating func openSettings() {
+        guard route != .settings else { return }
+        settingsOrigin = route
+        route = .settings
+        armedDoubleClick = nil
+    }
+
+    /// Back to the page the settings were opened from. Returns false when they are not open.
+    @discardableResult
+    mutating func closeSettings() -> Bool {
+        guard route == .settings else { return false }
+        route = settingsOrigin ?? .home
+        settingsOrigin = nil
+        return true
+    }
+
+    /// What the column shows under the settings; without them the route itself. The settings only lie over it: it stays built, with its
+    /// scroll offsets, its search results and a sign-in in progress.
+    var routeBehindSettings: HomeRoute { route == .settings ? settingsOrigin ?? .home : route }
+
+    /// The page shown, or while the settings are open the one behind them. A title found from the settings belongs to that page.
+    var pageBehindSettings: HomePage { routeBehindSettings.page }
+
+    /// The column goes elsewhere on its own (a title vanished, a merge was written): the settings over it stay open.
+    private mutating func moveColumn(to next: HomeRoute) {
+        if route == .settings { settingsOrigin = next } else { route = next }
     }
 
     mutating func setSidebarHidden(_ hidden: Bool) { sidebarHidden = hidden }
@@ -110,9 +152,10 @@ struct HomeNavigation: Equatable, Sendable {
     }
 
     /// A tile or a hero poster opened the page of `key`. The page is a child of the page it was opened from.
-    mutating func openTitle(key: String) {
+    mutating func openTitle(key: String, fromHero: Bool = false) {
         focusKey = key
-        route = .title(key: key, from: route.page)
+        openedFromHero = fromHero
+        route = .title(key: key, from: pageBehindSettings)
         armedDoubleClick = nil
         pendingSeason = nil
         isReplacingTitle = false
@@ -124,15 +167,16 @@ struct HomeNavigation: Equatable, Sendable {
     /// user came from. Outside a title page this just opens the page.
     mutating func replaceTitle(key: String, selectingSeason season: Int?) {
         isReplacingTitle = false
-        guard case .title(_, let from) = route else {
+        guard case .title(_, let from) = routeBehindSettings else {
             // The page was already left (a stale-page drop got there first): open it from the home page, leaving no restore behind.
             pendingRestore = nil
             openTitle(key: key)
             pendingSeason = season.map { PendingSeason(key: key, season: $0) }
             return
         }
-        route = .title(key: key, from: from)
+        moveColumn(to: .title(key: key, from: from))
         focusKey = key
+        openedFromHero = false
         pendingRestore = nil
         armedDoubleClick = nil
         pendingSeason = season.map { PendingSeason(key: key, season: $0) }
@@ -140,13 +184,13 @@ struct HomeNavigation: Equatable, Sendable {
     }
 
     /// A merge back is being written on a split unit's own page: the page is about to be replaced (see `isReplacingTitle`).
-    mutating func beginReplacingTitle() { if route.titleKey != nil { isReplacingTitle = true } }
+    mutating func beginReplacingTitle() { if routeBehindSettings.titleKey != nil { isReplacingTitle = true } }
 
     /// The merge is written: if the page of `unitKey` is still the one shown, `key`'s page replaces it (see `replaceTitle`). If the user
     /// went elsewhere meanwhile, nothing is replaced and nothing is opened unasked; the replacement only ends. Returns whether it replaced.
     @discardableResult
     mutating func replaceTitle(ifShowing unitKey: String, with key: String, selectingSeason season: Int?) -> Bool {
-        guard route.titleKey == unitKey else {
+        guard routeBehindSettings.titleKey == unitKey else {
             isReplacingTitle = false
             return false
         }
@@ -176,8 +220,9 @@ struct HomeNavigation: Equatable, Sendable {
     /// fallback `HomeTitle` in case its episodes have not yet been played into `HomeModel.allTitles`.
     mutating func openStandaloneTitle(_ title: HomeTitle) {
         focusKey = title.key
+        openedFromHero = false
         transientTitle = title
-        route = .title(key: title.key, from: route.page)
+        route = .title(key: title.key, from: pageBehindSettings)
         armedDoubleClick = nil
         pendingSeason = nil
         isReplacingTitle = false
@@ -205,8 +250,8 @@ struct HomeNavigation: Equatable, Sendable {
     /// Back button, Escape, ⌘[, swipe, mouse button 4: to the page the title page was opened from. Returns false outside a title page.
     @discardableResult
     mutating func back() -> Bool {
-        guard case .title(_, let from) = route else { return false }
-        route = HomeRoute.root(of: from)
+        guard case .title(_, let from) = routeBehindSettings else { return false }
+        moveColumn(to: HomeRoute.root(of: from))
         pendingRestore = focusKey
         armedDoubleClick = nil
         transientTitle = nil
@@ -239,6 +284,7 @@ struct HomeNavigation: Equatable, Sendable {
             origin = nil
             return
         }
+        closeSettings()   // the film was not started from them: the way back leads to the page they were opened from
         armedDoubleClick = nil   // media is starting (or running): a later click is not the second half of anything
         guard let url else { return }   // still opening: nothing to judge yet
         if let origin, origin.urls.contains(url), route.titleKey == origin.key { return }
@@ -253,20 +299,69 @@ struct HomeNavigation: Equatable, Sendable {
 
 // MARK: - Click rule
 
-/// What a click on a poster does. A plain click opens the title's page (the poster is the object); a double-click, the play button
-/// that shows on a wall poster under the pointer and ⌘Return play. The small posters of the hero's 接着看 strip follow the same rule
-/// (every item there is a title with a page); the hero's own 继续播放 button is the immediate play button.
+/// What a click on a poster does. On the wall a plain click opens the title's page (the poster is the object); a double-click, the play
+/// button that shows on the poster under the pointer and ⌘Return play.
+///
+/// The stills of 继续观看 choose the film the whole window is about: a click (or Return) on another one puts that film on the ground and
+/// in the hero, on the current one it plays. A double-click and ⌘Return play any of them at once. Their page is reached by Space, by the
+/// context menu and by the hero's 查看详情 button.
 enum HomePosterRule {
-    enum Surface: Equatable { case wallTile, heroPoster, stripPoster }
+    enum Surface: Equatable { case wallTile, still(isCurrent: Bool) }
     enum Gesture: Equatable { case click, doubleClick, hoverPlayButton, returnKey, spaceKey, commandReturn }
-    enum Outcome: Equatable { case openDetail, play }
+    enum Outcome: Equatable { case openDetail, play, choose }
 
     static func outcome(on surface: Surface, _ gesture: Gesture) -> Outcome {
         switch gesture {
-        case .click, .returnKey, .spaceKey: return .openDetail
         case .doubleClick, .hoverPlayButton, .commandReturn: return .play
+        case .spaceKey: return .openDetail
+        case .click, .returnKey:
+            guard case .still(let isCurrent) = surface else { return .openDetail }
+            return isCurrent ? .play : .choose
         }
     }
+}
+
+/// The film 继续观看 has on the ground: the one the user chose, for as long as nothing else has been played since. Then the first still, the
+/// film played last, is the current one again. It lives in the session, so coming back from playback finds the same film.
+struct HomeSelection: Equatable, Sendable {
+    var key: String
+    /// The first film of the row when the choice was made.
+    var newest: String?
+
+    /// The current one of `keys` (the row, newest first).
+    static func current(_ selection: HomeSelection?, in keys: [String]) -> String? {
+        guard let selection, keys.contains(selection.key), selection.newest == keys.first || selection.key == keys.first else { return keys.first }
+        return selection.key
+    }
+
+    /// What is left of a choice once something plays: the film that plays, however it was started. One the library does not know yet is
+    /// the newest as soon as it is recorded, so it needs no choice.
+    static func playing(_ url: URL, in model: HomeModel) -> HomeSelection? {
+        guard let title = model.allTitles.first(where: { $0.resumeItem.url == url || $0.items.contains { $0.url == url } }) else { return nil }
+        return HomeSelection(key: title.key, newest: (model.hero ?? model.continueWatching.first)?.key)
+    }
+}
+
+/// Runs `HomePosterRule` for one still. The first click of a double-click has already done its part when the second arrives: a film that
+/// it started is not started twice.
+@MainActor
+final class HomeStillClickResolver {
+    private let perform: (HomePosterRule.Outcome) -> Void
+    private var played = false
+
+    init(perform: @escaping (HomePosterRule.Outcome) -> Void) { self.perform = perform }
+
+    /// `clickCount` is 0 for a press that is not a mouse click (VoiceOver, the keyboard).
+    func press(clickCount: Int, isCurrent: Bool) {
+        if clickCount < 2 { played = false }
+        let outcome = HomePosterRule.outcome(on: .still(isCurrent: isCurrent), clickCount >= 2 ? .doubleClick : .click)
+        guard outcome == .play else { return perform(outcome) }
+        guard !played else { return }
+        played = clickCount > 0
+        perform(.play)
+    }
+
+    func key(_ gesture: HomePosterRule.Gesture, isCurrent: Bool) { perform(HomePosterRule.outcome(on: .still(isCurrent: isCurrent), gesture)) }
 }
 
 /// What a press on a poster does, with the click count of the mouse event behind it. A single click opens the page at once and arms

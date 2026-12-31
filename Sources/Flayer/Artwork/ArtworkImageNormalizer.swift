@@ -52,11 +52,17 @@ public enum ArtworkImageNormalizer {
     }
 
     public static func normalize(_ data: Data) throws -> NormalizedArtwork {
+        try normalize(data, boxWidth: boxWidth, boxHeight: boxHeight)
+    }
+
+    /// Use a different output tier without changing the input or metadata policy.
+    public static func normalize(_ data: Data, boxWidth: Int, boxHeight: Int) throws -> NormalizedArtwork {
+        guard boxWidth > 0, boxHeight > 0 else { throw ArtworkImageError.tooSmall }
         guard !data.isEmpty else { throw ArtworkImageError.empty }
         guard data.count <= maximumInputBytes else { throw ArtworkImageError.tooLarge }
         let format = try sniff(data)
         guard isComplete(data, format: format) else { throw ArtworkImageError.truncated }
-        return try autoreleasepool { try decodeAndEncode(data, format: format) }
+        return try autoreleasepool { try decodeAndEncode(data, format: format, boxWidth: boxWidth, boxHeight: boxHeight) }
     }
 
     // MARK: Type and completeness from the bytes
@@ -95,7 +101,7 @@ public enum ArtworkImageNormalizer {
 
     // MARK: Decode, scale, encode
 
-    private static func decodeAndEncode(_ data: Data, format: Format) throws -> NormalizedArtwork {
+    private static func decodeAndEncode(_ data: Data, format: Format, boxWidth: Int, boxHeight: Int) throws -> NormalizedArtwork {
         let options: [CFString: Any] = [kCGImageSourceShouldCache: false, kCGImageSourceShouldAllowFloat: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary), CGImageSourceGetCount(source) >= 1 else {
             throw ArtworkImageError.decodeFailed

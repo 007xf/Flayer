@@ -28,8 +28,9 @@ struct HomeTile: View {
     private var caption: String { compactCaption ? title.compactCaptionText : title.captionText }
 
     var body: some View {
-        clicks.openDetail = { openDetail(title, $0) }
-        clicks.play = { perform(.play, title) }
+        // The tile owns `clicks`, so the closures take what they need and not the tile: it would keep itself and its picture.
+        clicks.openDetail = { [title, openDetail] in openDetail(title, $0) }
+        clicks.play = { [title, perform] in perform(.play, title) }
         return HomeArtLoader(title: title, home: home) { art in
             FlayerPosterTile(title: title.displayTitle, caption: caption.isEmpty ? nil : caption,
                              spokenCaption: caption.isEmpty ? nil : title.captionText, image: art.image,
@@ -63,6 +64,7 @@ struct HomeWallGrid: View {
     let titles: [HomeTitle]
     let columns: Int
     let tileWidth: CGFloat
+    var gap: CGFloat = FlayerMetrics.homeTileGap
     let home: FlayerHomeService
     let perform: (HomeTitleAction, HomeTitle) -> Void
     var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
@@ -86,11 +88,12 @@ struct HomeWallGrid: View {
 
     var body: some View {
         let compact = compactCaptions
-        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileWidth), spacing: FlayerMetrics.homeTileGap, alignment: .top), count: max(columns, 1)),
-                  alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileWidth), spacing: gap, alignment: .top), count: max(columns, 1)),
+                  alignment: .leading, spacing: gap) {
             ForEach(titles) { title in
                 HomeTile(title: title, compactCaption: compact, home: home, perform: perform, openDetail: openDetail)
                     .id(title.key)
+                    .flayerLayoutProbe("home.wall.tile." + title.key)
                     .focused($focused, equals: title.key)
                     .onAppear { if pending.value == title.key { focused = title.key; pending.value = nil } }
             }
@@ -105,7 +108,7 @@ struct HomeWallGrid: View {
             if key == pending.value { pending.value = nil; return }
             guard let key, let index = titles.firstIndex(where: { $0.key == key }), let scroll else { return }
             if let anchor = HomeLayout.revealAnchor(forIndex: index, count: titles.count, columns: columns, gridTop: geometry.frame.minY,
-                                                   gridHeight: geometry.frame.height, viewportHeight: scroll.viewportHeight) {
+                                                   gridHeight: geometry.frame.height, viewportHeight: scroll.viewportHeight, gap: gap) {
                 scroll.scrollTo(key, anchor)
             }
         }
@@ -119,7 +122,7 @@ struct HomeWallGrid: View {
             default: direction = .down
             }
             guard let step = HomeLayout.keyStep(keys: titles.map(\.key), from: key, columns: columns, direction: direction, gridTop: geometry.frame.minY,
-                                                gridHeight: geometry.frame.height, viewportHeight: scroll?.viewportHeight ?? 0) else {
+                                                gridHeight: geometry.frame.height, viewportHeight: scroll?.viewportHeight ?? 0, gap: gap) else {
                 return titles.contains(where: { $0.key == key }) ? .handled : .ignored
             }
             pending.value = step.key
@@ -136,8 +139,8 @@ final class HomeWallGeometry: ObservableObject {
     var frame = CGRect.zero
 }
 
-/// 最近播放: the section header (its number is the number of tiles under it) and the wall; with few titles the wall keeps its tile size and the opening actions stand
-/// beside it (or below it when the column is too narrow), so that the page never looks empty.
+/// 最近播放: the section header (its number is the number of tiles under it) and the wall. After a short wall come the opening actions, a
+/// line each, so that the page never ends in nothing.
 struct HomeWallSection: View {
     let titles: [HomeTitle]
     let layout: HomeLayout.Frame
@@ -146,158 +149,85 @@ struct HomeWallSection: View {
     let openAction: (HomeOpenAction) -> Void
     var openDetail: (HomeTitle, _ byClick: Bool) -> Void = { _, _ in }
     var restoreFocusKey: String?
+    @Environment(\.roomFrame) private var frame
 
-    /// The number beside 最近播放 is the number of tiles under the header: on the home page the hero's title is not counted (it is
-    /// above, in the banner); on the 最近播放 page every title is a tile.
+    /// The number beside 最近播放 is the number of tiles under the header: on the home page the films of 继续观看 are not counted (they are
+    /// above, as stills); on the 最近播放 page every title is a tile.
     nonisolated static func countText(shown: Int) -> String { FL("\(shown) 部") }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerMetrics.homeBlockGap) {
+        VStack(alignment: .leading, spacing: FlayerMetrics.detailSectionGap) {
             if !titles.isEmpty {
-                FlayerSectionHeader(title: FL("最近播放"), count: Self.countText(shown: titles.count))
+                VStack(alignment: .leading, spacing: RoomMetrics.shelfHeadGap) {
+                    let header = FlayerSectionHeader(title: FL("最近播放"), count: Self.countText(shown: titles.count))
+                    header.flayerLayoutProbe("home.wall.count." + (header.count ?? ""))
+                    HomeWallGrid(titles: titles, columns: frame?.wall.columns ?? layout.columns, tileWidth: frame?.wall.posterWidth ?? layout.tileWidth,
+                                 gap: frame?.pictureGap ?? FlayerMetrics.homeTileGap, home: home, perform: perform, openDetail: openDetail,
+                                 restoreFocusKey: restoreFocusKey)
+                }
             }
-            if HomeLayout.isFewTitles(wallCount: titles.count, frame: layout) {
-                few
-            } else {
-                HomeWallGrid(titles: titles, columns: layout.columns, tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
-            }
-        }
-    }
-
-    @ViewBuilder private var few: some View {
-        if titles.isEmpty {
-            HomeActionCards(openAction: openAction, axis: layout.innerWidth >= FlayerMetrics.homeFewCardsMin * 2 ? .horizontal : .vertical)
-        } else if HomeLayout.cardsBesideWall(innerWidth: layout.innerWidth, wallCount: titles.count, tileWidth: layout.tileWidth) {
-            HStack(alignment: .top, spacing: FlayerMetrics.homeFewGap) {
-                HomeWallGrid(titles: titles, columns: titles.count, tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
-                    .fixedSize()
-                HomeActionCards(openAction: openAction, axis: .vertical)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: FlayerMetrics.homeBlockGap) {
-                HomeWallGrid(titles: titles, columns: min(titles.count, layout.columns), tileWidth: layout.tileWidth, home: home, perform: perform, openDetail: openDetail, restoreFocusKey: restoreFocusKey)
-                HomeActionCards(openAction: openAction, axis: HomeLayout.cardsRowBelowWall(innerWidth: layout.innerWidth) ? .horizontal : .vertical)
-            }
+            if HomeLayout.isFewTitles(wallCount: titles.count, frame: layout) { HomeActionLines(openAction: openAction) }
         }
     }
 }
 
-/// The three opening actions as cards: stacked beside a short wall, or in a row below it.
-struct HomeActionCards: View {
+/// The opening actions as three lines: a file or folder, an address, a live room.
+struct HomeActionLines: View {
     let openAction: (HomeOpenAction) -> Void
-    let axis: Axis
-
-    /// The cards of a row share their title height (E4); in a column each card has its own row and needs no sharing.
-    @StateObject private var titleHeights = HomeTitleHeights()
 
     var body: some View {
-        Group {
-            if axis == .vertical {
-                FlayerEqualHeightRow(spacing: FlayerMetrics.homeCardGap, axis: .vertical) { cardViews(fillsHeight: true) }
-            } else {
-                FlayerEqualHeightRow(spacing: FlayerMetrics.homeCardRowGap) { cardViews(fillsHeight: true) }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(HomeOpenAction.cards, id: \.rawValue) { action in
+                if let card = action.card {
+                    FlayerActionCard(symbol: action.symbol, title: card.title, caption: card.caption) { openAction(action) }
+                        .flayerLayoutProbe("home.wall.card." + action.rawValue)
+                }
             }
         }
+        .frame(maxWidth: RoomMetrics.lineWidth, alignment: .leading)
+        // The icons stand at the text's edge; the light under the pointer begins before it.
+        .padding(.leading, -RoomMetrics.beamLead)
         .focusSection()
-    }
-
-    @ViewBuilder private func cardViews(fillsHeight: Bool) -> some View {
-        ForEach(HomeOpenAction.cards, id: \.rawValue) { action in
-            if let card = action.card {
-                HomeActionCard(id: action.rawValue, symbol: action.symbol, title: card.title, caption: card.caption, layout: .horizontal,
-                               fillsHeight: fillsHeight, group: axis == .horizontal ? titleHeights : nil) { openAction(action) }
-            }
-        }
     }
 }
 
 // MARK: - First launch
 
-/// The first-launch screen: no hero and no wall; the mark, a headline, one line of help and the three actions as vertical cards.
-/// Nothing is drawn as a drop box: the whole content area takes a drop, and shows it only while something is over the window.
+/// The first launch: no film, no ground but the empty room; a headline, one line of help and the two ways to open something, where the
+/// film's title stands later. The other ways are in the sidebar. The whole window takes a drop and says so only while something is over it.
 struct HomeFirstLaunch: View {
-    let innerWidth: CGFloat
     let openAction: (HomeOpenAction) -> Void
 
-    @StateObject private var titleHeights = HomeTitleHeights()
-
     var body: some View {
-        VStack(spacing: FlayerMetrics.homeFirstLaunchMarkGap) {
-            FlayerBrandImage(size: FlayerMetrics.firstLaunchMark).accessibilityHidden(true)
-            Text(FL("今天看点什么？")).flayerFont(.emptyTitle).foregroundStyle(FlayerPalette.textPrimary)
-                .padding(.top, FlayerMetrics.homeFirstLaunchTitleTop).multilineTextAlignment(.center)
-            Text(FL("把视频、文件夹或网址拖进窗口，或者从下面开始。")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
-                .multilineTextAlignment(.center)
-            cards
-                .frame(maxWidth: FlayerMetrics.homeFirstLaunchCardsWidth)
-                .padding(.top, FlayerMetrics.homeFirstLaunchCardsTop)
-            Text(FL("看过的视频会以海报的样子留在这里。")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textTertiary)
-                .padding(.top, FlayerMetrics.homeFirstLaunchHintTop).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder private var cards: some View {
-        if innerWidth >= FlayerMetrics.homeFirstLaunchCardsWidth * 0.75 {
-            FlayerEqualHeightRow(spacing: FlayerMetrics.homeCardRowGap) {
-                ForEach(HomeOpenAction.cards, id: \.rawValue) { action in
-                    if let card = action.card {
-                        HomeActionCard(id: action.rawValue, symbol: action.symbol, title: card.title, caption: card.caption, layout: .vertical,
-                                       fillsHeight: true, group: titleHeights) { openAction(action) }
-                    }
-                }
-            }
-        } else {
-            HomeActionCards(openAction: openAction, axis: .vertical)
+        RoomHero(title: FL("今天看点什么？"), overview: FL("把视频、文件夹或网址拖进窗口，或者从下面开始。")) {
+            FlayerPillButton(title: FL("打开文件"), symbol: "folder", style: .prominent, size: .hero) { openAction(.open) }
+                .flayerLayoutProbe("home.first.open")
+            FlayerPillButton(title: FL("打开网址"), symbol: "link", size: .hero) { openAction(.url) }
+                .flayerLayoutProbe("home.first.url")
         }
     }
 }
 
 // MARK: - Live rooms
 
-/// 最近直播间: a compact list of the rooms played recently, one row each (platform dot, room name, platform name).
+/// 最近直播间: the rooms played recently, a line each (the platform's dot, the room, the platform).
 struct HomeLiveRooms: View {
     let rooms: [(LibraryItem, FlayerLivePlatformInfo)]
     let open: (LibraryItem) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+        VStack(alignment: .leading, spacing: FlayerSpace.control) {
             FlayerSectionHeader(title: FL("最近直播间"), count: nil)
-            VStack(spacing: FlayerMetrics.homeSidebarRowGap) {
+            RoomBeamList(selection: String?.none) {
                 ForEach(rooms, id: \.0.id) { item, platform in
-                    HomeLiveRoomRow(item: item, platform: platform) { open(item) }
+                    let name = item.title.isEmpty ? item.url.host ?? item.url.absoluteString : item.title
+                    RoomLine(title: name, columns: [platform.displayName], brandHex: platform.brandColorHex) { open(item) }
+                        .roomBeamRow(item.url.absoluteString) { open(item) }
+                        .help(item.url.absoluteString)
                 }
             }
+            .padding(.leading, -RoomMetrics.beamLead)
         }
-    }
-}
-
-private struct HomeLiveRoomRow: View {
-    let item: LibraryItem
-    let platform: FlayerLivePlatformInfo
-    let action: () -> Void
-    @StateObject private var hovering = FlayerLocal(false)
-
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous) }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: FlayerSpace.md) {
-                FlayerBrandDot(hex: platform.brandColorHex, size: FlayerMetrics.homeLiveDot)
-                Text(item.title.isEmpty ? item.url.host ?? item.url.absoluteString : item.title)
-                    .flayerFont(.rowLabel).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1)
-                Spacer(minLength: FlayerSpace.md)
-                Text(platform.displayName).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary).lineLimit(1)
-            }
-            .padding(.horizontal, FlayerMetrics.homeLiveRowPadding)
-            .frame(maxWidth: .infinity, minHeight: FlayerMetrics.sidebarRowHeight, alignment: .leading)
-            .background(shape.fill(hovering.value ? AnyShapeStyle(FlayerPalette.quietFill) : AnyShapeStyle(Color.clear)))
-            .contentShape(shape)
-        }
-        .buttonStyle(FlayerPressStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-        .onHover { hovering.value = $0 }
-        .help(item.url.absoluteString)
-        .accessibilityLabel(FL("\(platform.displayName)：\(item.title)"))
     }
 }
 
@@ -332,7 +262,7 @@ extension HomeCaption {
     /// other caption is as short as it gets and returns `text`.
     var compactText: String {
         if case .episode(let season?, let episode?) = self, season > 0 { return FL("第 \(season) 季 · 第 \(episode) 集", context: "compact") }
-        if case .seriesFilm = self { return FL("剧场版") }
+        if case .seriesFilm = self { return FL("剧场版", context: "film") }
         return text
     }
 }

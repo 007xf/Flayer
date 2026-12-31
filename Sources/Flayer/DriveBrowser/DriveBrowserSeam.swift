@@ -249,6 +249,8 @@ enum DrivePictureFailure: String, Equatable, Sendable, Codable, CaseIterable {
 /// Where a shown picture came from (spec 3.1 order).
 enum DrivePictureKind: String, Equatable, Sendable {
     case onlineStill, onlineBackdrop, cachedBytesFrame, driveFrame, shareFrame
+
+    var isOnline: Bool { self == .onlineStill || self == .onlineBackdrop }
 }
 
 /// An encoded picture (JPEG or PNG) ready for the decoded-image cache. `cacheKey` is stable for the same picture.
@@ -542,6 +544,8 @@ protocol DriveOnlineLookup: Sendable {
     func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome
     func seasonEpisodes(of match: DriveLookupMatch, season: Int, policy: DrivePicturePolicy) async -> [DriveEpisodeStill]
     func imageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data?
+    /// The same picture where it is on this disk already; nothing is fetched.
+    func storedImageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data?
 
     // S3: Drive series detail page unit resolution sharing `SeriesUnitResolver`, `UnitResolutionBudget`, and `online_match_cache`.
     func loadUnitOfflineState(for units: [TitleDetailDiscoveredUnit], anchorKey: String) async -> DriveUnitOfflineState
@@ -557,6 +561,7 @@ protocol DriveOnlineLookup: Sendable {
 }
 
 extension DriveOnlineLookup {
+    func storedImageData(_ ref: DriveArtworkRef, policy: DrivePicturePolicy) async -> Data? { nil }
     func unitDecisions(forAnchorKey anchorKey: String) -> [Int: SeriesUnitDecision] { [:] }
 
     func lookup(_ query: DriveLookupQuery, policy: DrivePicturePolicy, includeDetails: Bool) async -> DriveLookupOutcome {
@@ -586,12 +591,35 @@ extension DriveOnlineLookup {
 
 // MARK: - The services the interface receives
 
+/// The library's own pictures for folders and sources: which films lie below, and their stills on this disk. Nobody lists a folder or goes online
+/// for an answer. A listing asks once, and the page follows `revisions()`; no tile does.
+@MainActor protocol DriveLibraryArtProviding: AnyObject, Sendable {
+    /// The present number at once, and a new one whenever the films or their posters have changed.
+    func revisions() -> AsyncStream<UInt64>
+    /// `levels`: the folders from the source down to `folder`. A folder without a film below it may be answered by the title its name says.
+    func choices(below folder: URL, children: [NetworkShareEntry], levels: [DriveArtLevel]) async -> DriveArtAnswers<URL>
+    func choices(at places: [DriveArtPlace]) async -> DriveArtAnswers<String>
+    /// The stored stills by the key of the question.
+    func stills(_ queries: [StoredStillQuery]) async -> [String: URL]
+}
+
+/// No library: every folder keeps to what it has by itself.
+@MainActor final class NoDriveLibraryArt: DriveLibraryArtProviding {
+    nonisolated static let shared = NoDriveLibraryArt()
+    private nonisolated init() {}
+    func revisions() -> AsyncStream<UInt64> { AsyncStream { $0.yield(0); $0.finish() } }
+    func choices(below folder: URL, children: [NetworkShareEntry], levels: [DriveArtLevel]) async -> DriveArtAnswers<URL> { .init() }
+    func choices(at places: [DriveArtPlace]) async -> DriveArtAnswers<String> { .init() }
+    func stills(_ queries: [StoredStillQuery]) async -> [String: URL] { [:] }
+}
+
 /// One injection point for the browser: the live adapter in the app, fakes in tests and render fixtures.
 struct DriveBrowserServices: Sendable {
     var listing: any DriveBrowserListing
     var watch: any DriveWatchStateStore
     var pictures: any DrivePictureService
     var lookup: any DriveOnlineLookup
+    var art: any DriveLibraryArtProviding = NoDriveLibraryArt.shared
 }
 
 // MARK: - Preferences (B12)

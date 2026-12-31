@@ -155,7 +155,7 @@ import Testing
     @Test func theStartPageShowsRecentsFoldedAndNoneMeansTheOldPage() throws {
         let names = FlayerRenderSurfaces.all.map(\.name)
         for name in ["live-browser-start", "live-browser-start-recents", "live-browser-start-recents-expanded"] { #expect(names.contains(name)) }
-        #expect(FlayerMetrics.liveRecentTileMinimum == 160 && FlayerMetrics.liveRecentTileHeight == 84 && FlayerMetrics.liveRecentDot == 34)
+        #expect(FlayerMetrics.liveRecentTileMinimum == 200 && FlayerMetrics.liveRecentTileHeight == 84 && FlayerMetrics.liveRecentDot == 34)
         #expect(FlayerMetrics.liveDisclosureRowHeight == 34 && FlayerMetrics.liveRecentLimit == 8)
     }
 

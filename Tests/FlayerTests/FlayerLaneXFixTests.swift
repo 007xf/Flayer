@@ -27,13 +27,13 @@ import Testing
 
     // MARK: F1
 
-    @Test func theWashRunsUnderTheTitleBar() throws {
+    /// The home page draws no ground of its own any more: it names the film and `RoomStage` fills the whole window with it.
+    @Test func theHomePageNamesItsFilmAndDrawsNoWash() throws {
         let view = try Self.source("Chrome/HomeView.swift")
-        let wash = try #require(view.range(of: "private func wash(model:"))
-        let scroller = try #require(view.range(of: "private func scroller("))
-        let body = String(view[wash.lowerBound..<scroller.lowerBound])
-        #expect(body.components(separatedBy: ".ignoresSafeArea(.container, edges: .top)").count == 3, "both washes (poster and first launch)")
-        #expect(try Self.source("Chrome/HomeSidebar.swift").contains(".ignoresSafeArea(.container, edges: .top)"), "the scrolled top row's material too")
+        #expect(!view.contains("func wash(") && !view.contains("homeWashHeight"))
+        #expect(view.contains("RoomPage(page: page, focus: roomFocus, subject: roomSubject"), "it hands both to the page it is built on")
+        let page = try Self.source("Room/RoomPage.swift")
+        #expect(page.contains(".roomSubject(subject)") && page.contains(".roomFocus(focus)"), "which tells the ground")
     }
 
     // MARK: F2
@@ -86,7 +86,7 @@ import Testing
     private struct PageProbe: View {
         @ObservedObject var box: PageBox
         var body: some View {
-            HomePageScroll(page: box.page) {
+            RoomPage(page: box.page) { _ in
                 VStack(spacing: 0) { Color.blue.frame(height: 4000) }
             }
         }
@@ -126,10 +126,9 @@ import Testing
         let favourites = try #require(panels.range(of: "// MARK: - Favorites"))
         let body = String(panels[scene.lowerBound..<favourites.lowerBound])
         #expect(!body.contains("LazyVGrid") && body.contains(".lineLimit(1).truncationMode(.tail)"))
-        #expect(FlayerMetrics.sceneGridMinHeight + 100 >= FlayerMetrics.emptyStateMinHeight)
-        let layout = SceneBrowserView.columns(innerWidth: FlayerMetrics.sceneSheetWidth - FlayerSpace.xl * 2)
+        let layout = SceneBrowserView.columns(innerWidth: RoomMetrics.textColumn)
         #expect(layout.count >= 1 && layout.width >= FlayerMetrics.sceneThumbMinWidth)
-        #expect(SceneBrowserView.fitsWithoutScrolling(count: 7) && !SceneBrowserView.fitsWithoutScrolling(count: 48), "a few scenes size the sheet, many scroll")
+        #expect(layout.width * CGFloat(layout.count) + FlayerSpace.control * CGFloat(layout.count - 1) <= RoomMetrics.textColumn + 0.01, "the row fits the column")
     }
 
     @Test func matchDialogStatesUseTheComposedEmptyBlock() throws {
@@ -152,7 +151,7 @@ import Testing
 
     @Test func inspectorChoiceListsShowTheTrailingCheck() throws {
         let inspector = try Self.source("Inspector/InspectorView.swift")
-        let choiceRows = inspector.components(separatedBy: "\n").filter { $0.contains("isSelected:") && $0.contains("FlayerRow(") || $0.contains("isSelected: model.currentChapterIndex") || $0.contains("isSelected: quality.") || $0.contains("isSelected: variant.") }
+        let choiceRows = inspector.components(separatedBy: "\n").filter { $0.contains("isSelected:") && $0.contains("PlayerListRow(") || $0.contains("isSelected: model.currentChapterIndex") || $0.contains("isSelected: quality.") || $0.contains("isSelected: variant.") }
         #expect(choiceRows.count >= 9)
         for line in choiceRows { #expect(line.contains("showsCheckmark: true"), "\(line)") }
         // The playing item of the playlist is marked by its glyph only.

@@ -42,6 +42,8 @@ enum HomeTitleAction: String, CaseIterable, Identifiable {
 @MainActor
 struct HomeTitleActions {
     let session: FlayerSession
+    /// File choice is separate from assigning the picked picture; tests can cancel it without presenting a panel.
+    var pickPosterURL: @MainActor () -> URL? = HomeTitleActions.openPosterPanel
 
     private var home: FlayerHomeService { session.home }
 
@@ -54,7 +56,11 @@ struct HomeTitleActions {
         switch action {
         case .play: home.play(title)
         case .playFromStart: home.playFromStart(title)
-        case .matchPoster: Task { await HomeMatchDialog.present(home: home, title: title, window: NSApp.keyWindow ?? NSApp.mainWindow) }
+        case .matchPoster:
+            Task {
+                await HomeMatchDialog.present(home: home, title: title, window: NSApp.keyWindow ?? NSApp.mainWindow,
+                                              chooseImage: { chooseImage(for: title) }, openSettings: { session.onShowSettings?(.general) })
+            }
         case .chooseImage: chooseImage(for: title)
         case .restoreAutomatic: Task { report(await home.restoreAutomaticPoster(for: title)) }
         case .addToSeries:
@@ -65,24 +71,33 @@ struct HomeTitleActions {
                     window: NSApp.keyWindow ?? NSApp.mainWindow
                 ) else { return }
                 await home.model.refreshAndWait()
-                if session.ui.navigation.route.titleKey == title.key {
-                    session.ui.navigation.openTitle(key: chosenSeriesKey)
-                }
+                showSeries(chosenSeriesKey, insteadOf: title)
             }
         case .reveal: home.reveal(title)
         case .remove: home.removeFromRecent(title)
         }
     }
 
+    /// The film now belongs to a series: its page, if it is still the one there, becomes the page of the series. The settings may have
+    /// been opened over it meanwhile, and stay.
+    func showSeries(_ key: String, insteadOf film: HomeTitle) {
+        guard session.ui.navigation.routeBehindSettings.titleKey == film.key else { return }
+        session.ui.navigation.replaceTitle(key: key, selectingSeason: nil)
+    }
+
     private func chooseImage(for title: HomeTitle) {
+        guard let url = pickPosterURL() else { return }
+        Task { report(await home.chooseImage(for: title, at: url)) }
+    }
+
+    static func openPosterPanel() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.jpeg, .png, .webP]
         panel.message = FL("选择一张图片作为海报")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { report(await home.chooseImage(for: title, at: url)) }
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     private func report(_ result: Result<Void, HomeActionError>) {
@@ -112,6 +127,8 @@ struct HomeTitleMenu: View {
 @MainActor
 final class HomeMenuAnchor: ObservableObject {
     fileprivate weak var view: NSView?
+    /// Shows a finished menu and says whether something was chosen. It waits until the menu is closed, so a test puts its own here.
+    static var present: (_ menu: NSMenu, _ point: NSPoint, _ view: NSView) -> Bool = { $0.popUp(positioning: nil, at: $1, in: $2) }
 
     struct MenuItem {
         var title: String
@@ -149,7 +166,7 @@ final class HomeMenuAnchor: ObservableObject {
         let point = atTrailingEdge
             ? NSPoint(x: view.bounds.maxX - 16, y: view.bounds.midY)
             : NSPoint(x: view.bounds.midX, y: view.bounds.midY)
-        let chosen = menu.popUp(positioning: nil, at: point, in: view)
+        let chosen = Self.present(menu, point, view)
         if !chosen {
             if let previousResponder, window.firstResponder !== previousResponder {
                 _ = window.makeFirstResponder(previousResponder)

@@ -369,13 +369,13 @@ struct HandoffViewsTests {
             _ = RunLoop.main.run(mode: .default, before: .distantPast)
         }
 
-        let titleFrame = try #require(frames.values["utility.title"])
+        let titleFrame = try #require(frames.values["dialog.title"])
         let primaryFrame = try #require(frames.values["handoff.primary"])
-        let expectedInset = FlayerMetrics.settingsCardInset
+        let expectedInset = FlayerSpace.xl
         let trailingInset = width - primaryFrame.maxX
-        #expect(abs(titleFrame.minX - expectedInset) <= 1.0, "title minX \(titleFrame.minX) should match card inset \(expectedInset)")
+        #expect(abs(titleFrame.minX - expectedInset) <= 1.0, "title minX \(titleFrame.minX) should match the column \(expectedInset)")
         #expect(abs(trailingInset - expectedInset) <= 1.0,
-                "footer trailing inset \(trailingInset) should match card inset \(expectedInset)")
+                "footer trailing inset \(trailingInset) should match the column \(expectedInset)")
     }
 
     @Test func confirmSheetReadsTorrentFileSizeOnceInInitNotDuringBody() {

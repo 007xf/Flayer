@@ -24,7 +24,8 @@ enum FlayerGlassSupport {
 /// Floating chrome material. Over video (the on-video family) it is Liquid Glass on macOS 26+, a material on
 /// older systems and an opaque panel under Reduce Transparency, each over a dark underlay that keeps small text
 /// legible on bright frames. Off video (the surface family: panels on the home screen) it is a system material
-/// that follows light and dark, or the opaque panel colour under Reduce Transparency.
+/// that follows light and dark, or the opaque panel colour under Reduce Transparency. In the room (the main window while
+/// nothing plays) there are no panels: `chrome` and `clear` draw nothing, and what really floats there uses `roomGlass`.
 struct FlayerGlassModifier<S: InsettableShape>: ViewModifier {
     var level: FlayerGlassLevel
     var shape: S
@@ -38,7 +39,11 @@ struct FlayerGlassModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if level == .prominent || level == .live {
+        if family == .room, level == .chrome || level == .clear {
+            content
+        } else if family == .room, level == .prominent {
+            content.roomGlass(in: shape, tint: RoomGlassTint.toast, interactive: interactive)
+        } else if level == .prominent || level == .live {
             tinted(content)
         } else if family == .surface {
             surface(content)

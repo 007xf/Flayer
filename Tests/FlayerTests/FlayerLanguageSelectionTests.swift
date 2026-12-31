@@ -2,8 +2,7 @@ import Foundation
 import Testing
 @testable import Flayer
 
-/// The ten interface languages, how the one in use is decided at launch, and that a choice sticks (rules L1, L2, L3, L7 of
-/// lab/design/l10n-spec.md).
+/// The ten interface languages, how the active language is resolved at launch, and that a user's language choice persists across launches.
 @Suite("Interface language selection")
 struct FlayerLanguageSelectionTests {
     typealias Language = FlayerL10n.Language

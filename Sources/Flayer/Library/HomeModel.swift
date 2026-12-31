@@ -90,7 +90,7 @@ public enum HomeCaption: Equatable, Sendable {
             }
             return base
         case .seriesFilm(let title):
-            let base = FL("剧场版")
+            let base = FL("剧场版", context: "film")
             let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return base }
             if cleaned.hasPrefix(base) { return cleaned }
@@ -1204,7 +1204,7 @@ public struct HomeModelBuilder: Sendable {
                     let knownSeriesTitles = profilesByIndex[seriesIdx]?.knownTitles ?? [series.displayTitle]
                     let descriptor = SeriesFilmRules.parseFilmDescriptor(from: film.resumeItem.url, seriesTitles: knownSeriesTitles)
                     if !descriptor.isEmpty {
-                        return descriptor.fallbackTitle(prefix: FL("剧场版"))
+                        return descriptor.fallbackTitle(prefix: FL("剧场版", context: "film"))
                     }
                     return film.displayTitle
                 }()

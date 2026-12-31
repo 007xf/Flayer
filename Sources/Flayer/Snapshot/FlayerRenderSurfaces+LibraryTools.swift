@@ -54,7 +54,9 @@ extension FlayerRenderSurfaces {
         .init(name: name, group: "dialog") { env in
             env.fixture.apply(.playing)
             let model = OfflineEpisodesSheetModel(fixture: data())
-            let hosting = FlayerDialog.hostingView(width: FlayerMetrics.dialogWideWidth, content: env.decorate(OfflineEpisodesSheetBody(model: model, close: {})))
+            let stage = prepareToolStage(env, size: CGSize(width: FlayerMetrics.dialogWideWidth, height: FlayerMetrics.dialogWideWidth))
+            let body = RoomToolWindow(stage: stage) { OfflineEpisodesSheetBody(model: model, close: {}) }
+            let hosting = FlayerDialog.hostingView(width: FlayerMetrics.dialogWideWidth, content: env.decorate(body))
             let size = hosting.fittingSize
             var built = FlayerRenderBuilt(view: hosting)
             built.size = CGSize(width: ceil(size.width), height: ceil(size.height))
@@ -186,11 +188,7 @@ extension FlayerRenderSurfaces {
             prefs.webDAVServers = [server]
             prefs.offlineWebDAVGrants = [server.offlineExportBinding]
             FlayerPreferencesStore.shared.value = prefs
-            let content = Form { NASSettingsSection() }.formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content.flayerTextScaleRoot()))
-            built.size = CGSize(width: 640, height: 520)
-            built.titled = true
-            built.title = FL("Flayer 设置")
+            var built = settingsForm(env, size: CGSize(width: 640, height: 520)) { NASSettingsSection() }
             built.notes.append("The NAS section of the Network pane with one fixture WebDAV server whose offline prefetch switch is on (the caption under it is shown).")
             return built
         },

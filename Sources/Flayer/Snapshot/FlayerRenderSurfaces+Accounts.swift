@@ -17,16 +17,12 @@ extension FlayerRenderSurfaces {
                                      states: [String: AccountsPaneDisplay.RowState] = [:], selection: YtDlpBrowser? = nil,
                                      defaultBrowser: DefaultBrowser.Info = .init(appName: "Safari", browser: .safari), note: String) -> FlayerRenderSurface {
         .init(name: name, group: "settings", size: accountsSize) { env in
-            var built = titledWindow(env, title: FL("Flayer 设置"), size: accountsSize) {
-                let state = FlayerSettingsState(session: env.session)
-                let _ = {
-                    state.selection = .accounts
-                    state.accountsFixture = AccountsPaneFixture(display: AccountsPaneDisplay(
-                        isEnabled: enabled, phase: phase(), browserSelection: selection?.rawValue ?? "", defaultInfo: defaultBrowser,
-                        installed: [.safari, .chrome, .firefox], effectiveBrowser: selection ?? defaultBrowser.browser,
-                        rows: AccountsPaneDisplay.rows(states), now: accountsNow))
-                }()
-                FlayerSettingsRoot(state: state)
+            var built = settingsWindow(env, size: accountsSize) { state in
+                state.selection = .accounts
+                state.accountsFixture = AccountsPaneFixture(display: AccountsPaneDisplay(
+                    isEnabled: enabled, phase: phase(), browserSelection: selection?.rawValue ?? "", defaultInfo: defaultBrowser,
+                    installed: [.safari, .chrome, .firefox], effectiveBrowser: selection ?? defaultBrowser.browser,
+                    rows: AccountsPaneDisplay.rows(states), now: accountsNow))
             }
             built.notes.append(note)
             built.notes.append("Fixture states and a fixture browser list; no store, cookie, browser or system registry was read.")
@@ -53,7 +49,7 @@ extension FlayerRenderSurfaces {
                               loading: (progress: Double, target: String)? = nil, failure: String? = nil, note: String) -> FlayerRenderSurface {
         .init(name: name, group: "window", size: loginSize) { env in
             let platform = LoginPlatforms.platform(platformID)!
-            var built = titledWindow(env, title: FL("登录\(platform.displayName)"), size: loginSize) {
+            var built = toolWindow(env, title: FL("登录\(platform.displayName)"), size: loginSize, hidesTitle: false) {
                 let model = LoginWindowModel(platform: platform)
                 let _ = {
                     model.host = host; model.isSecure = secure; model.notice = notice
@@ -61,7 +57,7 @@ extension FlayerRenderSurfaces {
                     if let failure { model.targetHost = platform.loginURL.host ?? ""; model.failure = failure }
                     if notice == .googleSignIn, host.isEmpty { model.targetHost = platform.loginURL.host ?? "" }
                 }()
-                LoginWindowView(model: model).flayerTextScaleRoot()
+                return LoginWindowView(model: model)
             }
             built.notes.append("The web area is a neutral placeholder (a web view draws nothing offscreen, and no page was loaded).")
             built.notes.append(note)

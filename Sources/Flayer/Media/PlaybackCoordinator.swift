@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import ImageIO
 import Observation
+import os
 import UniformTypeIdentifiers
 
 public enum SimilarFilesPolicy: String, Codable, Sendable { case selected, similar, all }
@@ -92,6 +93,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     public let events: AsyncStream<FlayerEvent>
     public let playlist: PlaylistStore
     public let library: MediaLibrary
+    var readMeterMounts: @Sendable () -> [NetworkShareBrowser.MountedVolumeInfo] = NetworkShareBrowser.systemMounts
     public var configuration: PlaybackCoordinatorConfiguration {
         didSet {
             if configuration.persistHistory != oldValue.persistHistory || configuration.rememberSeriesTracks != oldValue.rememberSeriesTracks {
@@ -117,13 +119,48 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         }
     }
     public private(set) var mpv: MPVBackend?
+    /// The engine before a film adopts it as `mpv`.
+    let enginePreparation = MPVEnginePreparation()
     public let avEngine: PlaybackEngine
     public private(set) var originalSource: MediaSource?
     /// What the address being opened is (from the link classifier), set before the opening phase starts. The phase enum is
     /// part of the contract and cannot carry it; the progress label reads it beside the phase.
     public private(set) var openingAddressKind: LinkKind?
-    public private(set) var generation: UInt64 = 0
+    /// Existing provider text, visible only to the interactive open that owns this resolution.
+    public private(set) var openingNote: String?
+    public private(set) var generation: UInt64 = 0 {
+        // Native loads for a quality switch share this open. A new open invalidates its outstanding picture writers.
+        didSet {
+            auxiliaryOpeningFence.cancel(); auxiliaryOpeningFence = MPVPropertyTransactionFence()
+            legacyVideoFence?.cancel()
+            if legacyVideoPending { videoAdjustments = appliedVideoAdjustments; legacyVideoRevision &+= 1 }
+            legacyVideoPending = false; pendingLegacyDeinterlaceIntent = nil
+        }
+    }
     public let item = PlaybackItemState()
+    /// Which open has shown its first picture (see `firstFramePresented`).
+    let firstFrame = PlaybackFirstFrame()
+    /// The open whose engine plays from the wanted position. From then on every state of the engine starts the wait for the picture
+    /// when none runs (`ensureFirstFrameWatch`), so that a stream replaced, refused or cancelled in between cannot leave a film covered.
+    private var firstFrameOpen: UInt64?
+    /// What the wait that runs belongs to: mpv's load or the system engine's item.
+    private var firstFrameNative: UInt64?
+    private var firstFrameAVItem: ObjectIdentifier?
+    private var firstFrameRevision: UInt64 = 0
+    private let firstFrameWork = PlaybackFirstFrameWork()
+    private var firstFrameClockSample: (revision: UInt64, origin: Double, last: Double)?
+    /// Test observation of real clock samples, after the presentation decision.
+    var firstFrameClockObserver: ((Double, Double) -> Void)?
+    var firstFrameDisplayEnvironment = MPVDisplayEnvironment()
+    var beforeFirstFrameWait: (@MainActor (MPVBackend, UInt64) async -> Void)?
+    typealias PictureDelivery = @MainActor @Sendable () async -> Void
+    var deliverFirstFrameSwap: @Sendable (@escaping PictureDelivery) -> Void = { delivery in Task { await delivery() } }
+    var firstFrameLayerReady: @MainActor (AVPlayerLayer) -> Bool = { $0.isReadyForDisplay }
+    var observeFirstFrameLayer: @MainActor (AVPlayerLayer, @escaping @Sendable () -> Void) -> NSKeyValueObservation = { layer, notify in
+        layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { _, _ in notify() }
+    }
+    var firstFrameDrawDeadlineArmed: Bool { firstFrameWork.deadline != nil }
+    var firstFrameCoverIsVisible: Bool { container.coverIsVisible }
     /// Keep the coordinator and decoder machinery non-observable. Only the small set of
     /// tokens projected by the player indicators needs tracking.
     @MainActor @Observable fileprivate final class IndicatorTokens {
@@ -185,6 +222,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     private var automaticRouting: PlaybackRoutingInput?
     /// HDR signalling of what the active engine plays (mpv: video-params and track-list).
     private var sourceHDR = HDRMetadata()
+    var readHDREligibility: @MainActor () -> Bool = { AVPlayer.eligibleForHDRPlayback }
+    private var cachedHDREligibility: Bool?
     /// EDR transfer mpv's colour targets were last written for; nil while they hold the user's values.
     private var appliedEDRLayer: MPVLayerOutput?
     private var noticedGeneration: (adjustments: UInt64?, dolbyVision: UInt64?) = (nil, nil)
@@ -312,10 +351,28 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     private var eventTask: Task<Void, Never>?
     private var commandTasks: [UUID: Task<Void, Never>] = [:]
     private var cancellables = Set<AnyCancellable>()
+    private var systemItemObservation: NSKeyValueObservation?
+    private var presentationSizeObservation: NSKeyValueObservation?
+    /// mpv's load that another stream replaces within the same open: its late snapshots say nothing about the picture any more.
+    private var replacedNativeGeneration: UInt64?
+    private var decodedOrientation: (open: UInt64, native: UInt64, portrait: Bool)?
+    /// A property of the film, not of the picture shown. Reject old loads (even a reopen of the same URL).
+    var sourceIsPortrait: Bool? {
+        if model.engine == .avfoundation {
+            // The system composition turns and crops *inside* the fixed presentation canvas (VideoEffectPipeline).
+            guard item.stage != .resolving, originalSource?.isImage == false, avEngine.currentSource != nil,
+                  let size = avEngine.player.currentItem?.presentationSize, size.width > 0, size.height > 0 else { return nil }
+            return size.height > size.width
+        }
+        guard let value = decodedOrientation, value.open == generation, value.native == nativeGeneration,
+              value.native != replacedNativeGeneration, model.engine == .mpv else { return nil }
+        return value.portrait
+    }
     private var mpvChapters = MPVModelChapterProjection()
+    private var mpvSourceFrameRate = MPVSourceFrameRate()
     private var didReadChapters = false
     private var nativeGeneration: UInt64? {
-        didSet { if nativeGeneration != oldValue { mpvChapters = .init() } }
+        didSet { if nativeGeneration != oldValue { mpvChapters = .init(); mpvSourceFrameRate.reset() } }
     }
     private(set) var liveResolution: LiveRoomResolution?
     public let liveHTTPSession = LiveHTTPSession()
@@ -374,6 +431,9 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         didSet {
             openingPlaybackIntent?.update(userWantsPlayback)
             if webQuality.playsAfterSwitch != userWantsPlayback { webQuality.playsAfterSwitch = userWantsPlayback }
+            if model.engine == .mpv, !isLiveTransport, !firstFramePresented {
+                bufferStatus.setOpeningReadPaused(generation: generation, paused: !userWantsPlayback)
+            }
         }
     }
     private var danmakuConnector: (any LiveDanmakuConnector)?
@@ -391,6 +451,20 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
     private var vodUndoRestore: VodUndoRestore?
     private let artworkCapture = PlaybackArtworkCapture()
+    private var liveHistoryPicture: LiveHistoryPicture?
+    // The current visit's durable receipt survives a terminal engine event until close/next open.
+    private var liveHistoryPrivacyVisit: LiveHistoryPicture?
+    private var liveHistoryPrivacyEpoch: UInt64 = 0
+    var liveLastFrame: @MainActor (MPVBackend, UInt64) async -> RGBFrame? = { core, native in
+        await core.artworkFrame(expectedGeneration: native, minimumPosition: 0)
+    }
+    let liveRoomStreamer = LiveRoomStreamer()
+    var liveCoverFetch: LiveRoomPicture.Fetch = LiveRoomPicture.fetch
+    var livePictureEncode: LiveRoomPicture.Encode = LiveRoomPicture.encodeFrame
+    var liveFrameDeadline: LiveLeavingFrame.Deadline = { try await Task.sleep(for: .milliseconds(150)) }
+    private(set) var lastLivePictureTask: Task<Void, Never>?
+    /// Observes an accepted frame after its durable-write task has been queued; does not await that task.
+    var acceptedLiveEarlyFrame: (@MainActor (URL) -> Void)?
     private var artworkPlaybackSource: URL?
     private var artworkCaptureDisabledGeneration: UInt64?
     private var virtualSources: [URL: MediaSource] = [:]
@@ -438,6 +512,9 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     private var legacyVideoFence: MPVPropertyTransactionFence?
     private var legacyAudioFence: MPVPropertyTransactionFence?
     private let legacyPropertyNamespace = UUID().uuidString
+    private let videoFilterGate = SerialGate()
+    private var auxiliaryVideoRevision: UInt64 = 0
+    private var auxiliaryOpeningFence = MPVPropertyTransactionFence()
     private var legacyVideoPending = false
     private var legacyAudioPending = false
     private var pendingLegacyDeinterlaceIntent: Bool?
@@ -496,9 +573,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     var remoteCacheRelease: Task<Void, Never>?
     /// Serializes configure / history-switch / clear calls to the cache actor so rapid changes apply in order.
     var remoteCacheControlTask: Task<Void, Never>?
+    // Standalone players accept commands; a session supplies its live transition state.
+    var allowsSystemPlaybackCommand: @MainActor () -> Bool = { true }
     private var nowPlaying: (any PlaybackNowPlayingRegistration)?
     private let makeNowPlaying: @MainActor (PlaybackCoordinator) -> any PlaybackNowPlayingRegistration
     private var hasShutDown = false
+    /// An open may revive a dormant player, never one whose shutdowns are still draining.
+    private var shutdownsInFlight = 0
     private func reconcileNowPlaying() {
         if !hasShutDown && configuration.persistHistory && configuration.audioEnabled {
             if nowPlaying == nil { nowPlaying = makeNowPlaying(self) }
@@ -560,7 +641,11 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         self.events = stream.stream; self.continuation = stream.continuation
         self.container = CoordinatorVideoContainer(player: self.avEngine.player)
         self.videoView = container
-        self.container.onDisplayChange = { [weak self] in self?.refreshHDRPresentation() }
+        self.container.onDisplayChange = { [weak self] invalidatesEligibility in
+            guard let self else { return }
+            if invalidatesEligibility { self.cachedHDREligibility = nil }
+            self.refreshHDRPresentation()
+        }
         self.avEngine.configureFFmpeg(enabled: false, path: "")
         self.audioProcessor.attach(to: self.avEngine.player)
         bindAVFoundation()
@@ -617,6 +702,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
 
     deinit {
+        // firstFrameWork's own deinit retires its waiter, timer, renderer observation and KVO.
         openTask?.cancel(); discoveredSubtitlesTask?.cancel(); eventTask?.cancel(); liveWatchdog?.cancel(); continuation.finish()
         holdOperation?.cancel(); bufferAheadTask?.cancel()
     }
@@ -656,10 +742,12 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                       offline explicitOffline: OfflinePlaybackSelection? = nil) async throws {
         try Task.checkCancellation()
         if let expectedGeneration { try check(expectedGeneration) }
+        guard shutdownsInFlight == 0 else { throw CancellationError() }
         if request.appendToPlaylist {
             let appended = try await sources(for: request.source, expandSimilar: false).compactMap(persistableSource)
             try Task.checkCancellation()
             if let expectedGeneration { try check(expectedGeneration) }
+            guard shutdownsInFlight == 0 else { throw CancellationError() }
             playlist.add(contentsOf: appended)
             return
         }
@@ -670,6 +758,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                 virtualSources.removeValue(forKey:handle); creatorMediaHandle = nil
             }
         }
+        if hasShutDown { hasShutDown = false; reconcileNowPlaying() }
         let previousHold = finishHoldPlayback(resume: false, commitRewind: false)
         discoveredSubtitlesTask?.cancel(); discoveredSubtitlesTask = nil
         lastOpenRequest = request
@@ -680,6 +769,10 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         offlineSelection = offline
         cancelPendingCommands(); advancedMedia.cancel(); liveStartupPolicy.cancel(); subtitleEditing.cancel()
         openTask?.cancel()
+        liveRoomStreamer.cancel()
+        finishLiveHistoryPicture()
+        liveHistoryPrivacyVisit = nil
+        resetFirstFrame()
         artworkCapture.reset()
         generation &+= 1
         pictureInPicture.stop()
@@ -746,6 +839,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             // Superseded by a newer open or a close (also while the engine stops below): the
             // failure no longer describes what is playing, so callers see a cancellation.
             guard generation == token else { throw CancellationError() }
+            liveRoomStreamer.cancel()
+            resetFirstFrame()
             pictureInPicture.stop()
             if let hook = willCleanUpFailedOpen { willCleanUpFailedOpen = nil; hook() }
             artworkCapture.reset()
@@ -761,11 +856,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             setArtworkPlaybackSource(nil)
             resetWebQuality()
             dropRemoteCacheRoute()
+            bufferStatus.reset() // a failed first load may have had no native callback to retire its meter
             let retiring = takeOfflineOwner()
             if let retiring { await retiring.invalidate(); guard generation == token else { throw CancellationError() } }
             let failure = Self.openFailure(mapError(error), request: request)
             // The source stays: the error card's engine switch reopens it. The item stage (.failed) gates everything else.
             liveResolution = nil; nativeGeneration = nil
+            firstFrame.setDisplaySize(nil)
             if failure.category == .cancelled { item.clear(generation: token); model.phase = .idle }
             else { item.setStage(.failed); model.phase = .failed(failure); emit(.error(failure)) }
             throw mapError(error)
@@ -861,6 +958,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             publishKnownItem(source)
             guard let image = NSImage(contentsOf: source.url) else { throw FlayerError(category: .unsupportedFormat, message: FL("无法读取图片")) }
             container.showImage(image)
+            firstFrame.mark(token)
+            firstFrame.setDisplaySize(image.size)
             model.media = .init(title: source.displayTitle, sourceURL: source.url, isStillImage: true,
                                 engine: .avfoundation, renderer: "CALayer")
             model.engine = .avfoundation; model.phase = .paused; model.capabilities = .init()
@@ -872,7 +971,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         var webCacheHit = false
         var webOptions: LiveRankingOptions?
         var webCacheRevision: UInt64?
-        func useWebResolution(_ result: LiveRoomResolution) {
+        func useWebResolution(_ incoming: LiveRoomResolution) {
+            let result = liveRoomStreamer.applying(to: incoming)
             var selected = result.selected
             webQualityAtOpen = nil
             if result.room.isLive != true {
@@ -918,6 +1018,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             }
             try check(token)
             useWebResolution(result)
+            startLiveRoomStreamer(result.room, token: token)
             model.phase = .opening(.selectingVariant)
         }
         try check(token)
@@ -1061,6 +1162,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                     catch where automaticRouting != nil && generation == token && !(error is CancellationError)
                         && (error as? FlayerError)?.category != .cancelled
                         && !DriveFileBodyFailure.isBodyFailure(error) {
+                        resetFirstFrame()
                         let upstreamFailure = await cacheRoute?.upstreamNetworkFailure()
                         if upstreamFailure == .quarkFSReadRefused { throw QuarkFSBridge.deniedReadError }
                         if let cacheRoute, await cacheRoute.bodyEndedEarly() {
@@ -1099,10 +1201,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             }
         }
         func resetFailedStart() async throws {
+            bufferStatus.reset()
+            resetFirstFrame()
             openingHasCurrentEngine = false
             avEngine.unload()
             let failedLoad = nativeGeneration
             nativeGeneration = nil
+            firstFrame.setDisplaySize(nil)
             if let core = mpv, let failedLoad { _ = await core.stopIfGeneration(failedLoad) }
             try check(token)
             model.phase = .opening(.startingPlayback)
@@ -1131,27 +1236,60 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             let cachedVersion: RemoteDriveVersion? = (isDriveOpen && resolvedDriveID != nil && (expectsCache || !requiresRequestAuth))
                 ? resolver.cachedVersion(of: source) : nil
             let versionDeadline = driveVersionDeadline
-            let versionTask: Task<RemoteDriveVersion?, Never>? = if expectsCache, isDriveOpen, resolvedDriveID != nil, cachedVersion == nil {
-                // The parent can retry another rendition. Pin metadata to this open's stable source.
+            let versionProbe: Task<RemoteDriveOpenVersion?, Never>? = if expectsCache, isDriveOpen, resolvedDriveID != nil, cachedVersion == nil {
                 Task { [source] in
-                    await RemoteCacheRouting.withDeadline(versionDeadline) {
-                        try? await resolver.version(of: source)
+                    guard token == generation, !Task.isCancelled else { return nil }
+                    return await RemoteCacheRouting.withDeadline(versionDeadline) {
+                        guard !Task.isCancelled else { return nil }
+                        if let passive = resolver as? any RemoteDriveOpenVersionResolving {
+                            return try? await passive.versionForOpen(of: source)
+                        }
+                        return .value(try? await resolver.version(of: source))
                     }
                 }
             } else {
                 nil
             }
-            defer { versionTask?.cancel() }
-            // Only an actual hit needs to wait here. On a cold open, Depth-0 and first-byte
-            // resolution still run in parallel. Reuse this same bounded task for the cache route.
+            let readVersion: @Sendable () async -> RemoteDriveVersion? = { [source] in
+                await RemoteCacheRouting.withDeadline(versionDeadline) {
+                    guard !Task.isCancelled else { return nil }
+                    return try? await resolver.version(of: source)
+                }
+            }
+            // Only called after the open has its resolved address (or a valid cached one).
+            // A helper that was not ready takes its own fresh metadata deadline now.
+            func finishVersionProbe() -> Task<RemoteDriveVersion?, Never>? {
+                guard let versionProbe else { return nil }
+                return Task {
+                    let result = await withTaskCancellationHandler { await versionProbe.value } onCancel: { versionProbe.cancel() }
+                    guard token == generation, !Task.isCancelled else { return nil }
+                    switch result {
+                    case .some(.value(let version)):
+                        guard version?.helperGeneration?.isCurrent == false else { return version }
+                        return await readVersion()
+                    case .some(.afterResolution): return await readVersion()
+                    case nil: return nil
+                    }
+                }
+            }
+            var versionTask: Task<RemoteDriveVersion?, Never>?
+            defer { versionProbe?.cancel(); versionTask?.cancel() }
+            // A running drive still does Depth-0 and first-byte resolution in parallel.
             var addressVersion = cachedVersion
-            if let versionTask, driveResolutionCache.hasCandidate(source: playable, resolver: resolver) {
-                addressVersion = await versionTask.value
+            var mustResolve = false
+            if let versionProbe, driveResolutionCache.hasCandidate(source: playable, resolver: resolver) {
+                let result = await withTaskCancellationHandler { await versionProbe.value } onCancel: { versionProbe.cancel() }
+                switch result {
+                case .some(.value(let version)): addressVersion = version
+                case .some(.afterResolution): mustResolve = true
+                case nil: addressVersion = nil
+                }
                 try check(token)
             }
-            if driveRevision == resolver.resolutionCacheRevision,
+            if !mustResolve, driveRevision == resolver.resolutionCacheRevision,
                let cached = driveResolutionCache.lookup(source: playable, resolver: resolver, matching: addressVersion) {
                 do {
+                    versionTask = finishVersionProbe()
                     try await startEngine(playable, resolved: cached, driveID: driveID, requiresRequestAuth: requiresRequestAuth,
                                           prefetchedVersion: addressVersion, versionTask: versionTask)
                     return
@@ -1166,8 +1304,23 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             let resolved = try await VodDriveProvider.$promotionAttempt.withValue(linePromotion) {
                 try await engineSource(for: playable, token: token, interactive: true, waitForBody: !expectsCache)
             }
+            try check(token)
+            versionTask?.cancel()
+            // If the pinned listing was from a helper that restarted during resolution,
+            // do not use its old version for the new helper.
+            let versionForRoute: RemoteDriveVersion?
+            if expectsCache, cachedVersion?.helperGeneration?.isCurrent == false {
+                addressVersion = nil; versionForRoute = nil
+                versionTask = Task {
+                    guard token == generation, !Task.isCancelled else { return nil }
+                    return await readVersion()
+                }
+            } else {
+                versionForRoute = cachedVersion
+                versionTask = finishVersionProbe()
+            }
             try await startEngine(playable, resolved: resolved, driveID: driveID, requiresRequestAuth: requiresRequestAuth,
-                                  prefetchedVersion: cachedVersion, versionTask: versionTask,
+                                  prefetchedVersion: versionForRoute, versionTask: versionTask,
                                   skippedProbeBodyWait: expectsCache && isDriveOpen)
             try check(token)
             // A successful drive cache route has already awaited its metadata task. Remember the
@@ -1260,6 +1413,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         beginArtworkPlaybackCapture(source, request: request)
         if model.live != nil, model.engine == .mpv, mpv != nil { startLiveWatchdog(token: token) }
         if model.engine == .mpv, let runtime = commandRuntime {
+            // Arm before the first suspension: a hand turn after this open wins over a late decoder notification.
+            try? runtime.videoService?.applyAutoRotate()
             // Per-file command state (3D from name, resize/filter conditions, audio/subtitle modes).
             Task { [weak self, weak runtime] in
                 guard let runtime, self?.generation == token else { return }
@@ -1331,15 +1486,17 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                 adjusted.headers = [:]; adjusted.referer = nil
             }
         }
-        let core = try ensureMPV()
-        container.showMPV()
+        let core = try await ensureMPV(for: token)
+        try check(token)
+        // The layer still holds the last picture of the film before. A preloaded file follows it without a gap and needs no cover.
+        container.showMPV(covered: preloadHandoff == nil)
         await syncAudioSettings(to: core, token: token)
         if subtitleStyleStale { try? await applySubtitleStyle(to: core) }
         try await liveStartupPolicy.configure(live: playable.isLiveStream == true, core: core)
         try check(token)
         mark("initializeEngine")
         // Decoding follows the current preference on every open, so the Settings toggle needs no relaunch.
-        let hwdec = mpvHWDec(deinterlace: advancedMedia.nativeDeinterlaceMode(base: currentVideoAdjustments.deinterlace))
+        let hwdec = mpvHWDec()
         if (try? await core.propertyString("hwdec")) != hwdec { try? await core.setProperty("hwdec", string: hwdec) }
         // The per-file sync policy goes in before the file loads: the model reports "playing"
         // from engine events while open() is still finishing, and a delay the user sets in
@@ -1383,6 +1540,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             willHandOffToEngine?(.mpv)
             adjusted = try await reauthorizeForEngine(adjusted, stable: playable, driveID: driveID, required: requiresRequestAuth, token: token)
         }
+        // A directory behind a privacy prompt can block even a local-file mount lookup.
+        let readsOverNetwork: Bool
+        if adjusted.url.isFileURL {
+            let file = adjusted.url, mounts = readMeterMounts
+            readsOverNetwork = try await PlaybackDirectoryProbe.run { MountedShareReadMeter.contains(file, mounts: mounts()) }
+            try check(token)
+        } else { readsOverNetwork = true }
         let cacheRouting: MPVNetworkCachePolicy.Source.Routing
         if let cacheRoute {
             let storeWritable = await cacheRoute.cache.isWritable
@@ -1403,7 +1567,11 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             && remoteCacheFetcherGeneration == token && remoteCacheFetcher != nil
         bufferStatus.begin(generation: token, fileSizeBytes: knownFileBytes, durationSeconds: knownDuration,
                            usesRemoteCache: cacheRoute != nil, isPersistentCache: canExtendOnDisk,
-                           isManifest: isManifestAddress)
+                           isManifest: isManifestAddress,
+                           openingPaused: readsOverNetwork && !userWantsPlayback && !isLiveTransport)
+        bufferStatus.configureReadMeter(enabled: readsOverNetwork,
+                                        fetcher: cacheRoute != nil && remoteCacheFetcherGeneration == token ? remoteCacheFetcher : nil,
+                                        localURL: cacheRoute?.source.url)
         let networkCache = MPVNetworkCachePolicy.Source.classify(
             adjusted.url, isLive: playable.isLiveStream,
             isKnownFile: source.driveID != nil || drives.owns(source.url),
@@ -1435,6 +1603,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             if position < info.duration - 5 { try await core.seek(to: position) }
         }
         try check(token)
+        firstFrameOpen = token
+        ensureFirstFrameWatch()
         let pending = externalSubtitles(token: token, source: source)
         let explicitSubtitles = attached + [source.subtitleURL].compactMap { $0 }
         let requestedSubtitleKey = source.subtitleURL.map(Self.subtitleFileKey)
@@ -1522,6 +1692,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                                    driveID: String?, requiresRequestAuth: Bool, token: UInt64,
                                    automatic: Bool) async throws {
         if let core = mpv, let preloadHandoff { _ = await core.stopIfGeneration(preloadHandoff); self.preloadHandoff = nil }
+        try check(token)
         try willStartAVFoundation?()
         container.showAVFoundation()
         var adjusted = resolved
@@ -1576,7 +1747,227 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             }
         }
         if let openingPlaybackIntent { avEngine.applyOpeningPlaybackIntent(openingPlaybackIntent) }
+        firstFrameOpen = token
         applyAVFoundation()
+        refreshSystemFirstFrame()
+    }
+
+    /// The current open has a picture of its own on the screen: at its resume position, not the beginning mpv shows before it has sought
+    /// there, and not the last picture of the film before. True as well once it is certain that there will be none (music).
+    var firstFramePresented: Bool { firstFrame.generation == generation }
+
+    /// The size the current picture is shown at: rotation, pixel aspect, aspect override and crop applied. Nil without a picture.
+    /// Observable; `model.media` keeps the decoded size.
+    public var displaySize: CGSize? { firstFrame.displaySize }
+
+    /// Ends the wait that runs. The mark stays: it belongs to the open, not to one of its streams.
+    private func retireFirstFrameWatch() {
+        firstFrameRevision &+= 1
+        firstFrameWork.retire()
+        firstFrameNative = nil; firstFrameAVItem = nil
+        firstFrameClockSample = nil
+    }
+
+    /// Another open, another engine for this one, or none any more: there is no picture until a new wait has seen one.
+    private func resetFirstFrame() {
+        retireFirstFrameWatch()
+        firstFrameOpen = nil
+        firstFrame.reset()
+    }
+
+    private func finishFirstFrame(token: UInt64, revision: UInt64) {
+        guard !hasShutDown, generation == token, firstFrameRevision == revision, !firstFramePresented else { return }
+        firstFrameWork.retire()
+        firstFrameClockSample = nil
+        container.uncover()
+        if model.engine == .mpv, !isLiveTransport { bufferStatus.finishOpeningReadMeter(generation: token) }
+        firstFrame.mark(token)
+        if liveHistoryPicture != nil, model.engine == .mpv { captureArtworkPlaybackFrame() }
+    }
+
+    /// The media clock is also affirmative evidence, independent of the native
+    /// restart or local drawable. Only real, continuously advancing engine
+    /// samples count, not wall time or a position jump from a seek.
+    private func observeFirstFrameClock(position: Double, discontinuity: UInt64, canMeasure: Bool) {
+        guard !hasShutDown, !firstFramePresented, model.phase == .playing, canMeasure, position.isFinite else {
+            firstFrameClockSample = nil
+            return
+        }
+        let origin: Double
+        if let sample = firstFrameClockSample, sample.revision == discontinuity, position >= sample.last {
+            origin = sample.origin
+        } else {
+            origin = position
+        }
+        firstFrameClockSample = (discontinuity, origin, position)
+        if position - origin >= 1 {
+            finishFirstFrame(token: generation, revision: firstFrameRevision)
+        }
+        firstFrameClockObserver?(origin, position)
+    }
+
+    private func nativeFirstFrameIsCurrent(token: UInt64, revision: UInt64, core: MPVBackend, native: UInt64) -> Bool {
+        !Task.isCancelled && !hasShutDown && generation == token && firstFrameRevision == revision
+            && model.engine == .mpv && mpv === core && nativeGeneration == native && !firstFramePresented
+    }
+
+    /// Starts the wait of mpv's current load unless it runs or the picture was reported. Not for a stream that another one is about to
+    /// replace: its picture would stand for the new one.
+    private func ensureFirstFrameWatch() {
+        guard !hasShutDown, firstFrameOpen == generation, !firstFramePresented, model.engine == .mpv, let core = mpv,
+              let native = nativeGeneration, native != replacedNativeGeneration,
+              native != firstFrameNative || firstFrameWork.task == nil else { return }
+        // The same load again after a wait that ended early: what its clock has shown so far still counts.
+        if native != firstFrameNative { retireFirstFrameWatch(); firstFrameNative = native }
+        waitForNativePicture(token: generation, revision: firstFrameRevision, core: core, native: native, before: beforeFirstFrameWait)
+    }
+
+    /// An invalidated receipt starts a new wait. Never retain self across a native wait.
+    private func waitForNativePicture(token: UInt64, revision: UInt64, core: MPVBackend, native: UInt64,
+                                      before: (@MainActor (MPVBackend, UInt64) async -> Void)? = nil) {
+        let renderer = core.renderer
+        firstFrameWork.task = Task { [weak self] in
+            await before?(core, native)
+            while self?.nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) == true {
+                let id = UUID()
+                let result = await core.waitForPicture(generation: native, observationID: id)
+                guard self?.nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) == true else { return }
+                if result == .terminated {
+                    self?.firstFrameWork.task = nil // mpv's next state starts another wait, should this load go on after all
+                    return
+                }
+                let valid = await core.isCurrentPicture(generation: native, observationID: id)
+                guard self?.nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) == true else { return }
+                guard valid else { continue }
+                if result == .noVideo || renderer.mode == .software {
+                    // Software has no layer; the mark means mpv holds this
+                    // picture, not that its separately copied front buffer is ready.
+                    self?.finishFirstFrame(token: token, revision: revision)
+                    return
+                }
+
+                // Register on D's display queue, after any draw already in progress. Awaiting the
+                // registration suspends main, never blocks it. Then ask for one forced display.
+                guard let deliver = self?.deliverFirstFrameSwap else { return }
+                self?.firstFrameWork.swap = (renderer, id)
+                await renderer.observeNextAttributedSwap(id: id) { [weak self] in
+                    deliver { [weak self] in
+                        await self?.completeNativeDraw(token: token, revision: revision, core: core, native: native, id: id)
+                    }
+                }
+                guard self?.nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) == true else {
+                    renderer.cancelSwapObservation(id: id)
+                    return
+                }
+                let stillHeld = await core.isCurrentPicture(generation: native, observationID: id)
+                guard self?.nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) == true else {
+                    renderer.cancelSwapObservation(id: id)
+                    return
+                }
+                guard stillHeld else { self?.firstFrameWork.cancelDraw(); continue }
+                if self?.armFirstFrameDrawDeadline(token: token, revision: revision, core: core, native: native, id: id) == true {
+                    // Registration may already have observed a swap; don't complete before the
+                    // forced display was requested and its deadline installed.
+                    await self?.completeNativeDraw(token: token, revision: revision, core: core, native: native, id: id)
+                }
+                return
+            }
+        }
+    }
+
+    /// The only three-second deadline is for presenting a picture mpv already holds, including
+    /// a hidden/minimised layer. It is independent of D's frame scheduling alarms.
+    private func armFirstFrameDrawDeadline(token: UInt64, revision: UInt64, core: MPVBackend, native: UInt64, id: UUID) -> Bool {
+        guard let layer = container.mpvLayer else {
+            firstFrameWork.cancelDraw()
+            return false
+        }
+        layer.requestDisplay(force: true)
+        firstFrameWork.deadline = firstFrameDisplayEnvironment.alarm(.main, 3_000_000_000) { [weak self] in
+            Task { @MainActor in
+                await self?.completeNativeDraw(token: token, revision: revision, core: core, native: native, id: id)
+            }
+        }
+        return firstFrameWork.swapBeforeDeadline
+    }
+
+    private func completeNativeDraw(token: UInt64, revision: UInt64, core: MPVBackend, native: UInt64, id: UUID) async {
+        guard nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native),
+              firstFrameWork.swap?.id == id else { return }
+        guard firstFrameWork.deadline != nil else {
+            firstFrameWork.swapBeforeDeadline = true
+            return
+        }
+        // Claim the winning route before the actor hop. Even a timer handler already enqueued
+        // cannot win a second time. Validate the native receipt again, including a newer seek.
+        firstFrameWork.cancelDraw()
+        let valid = await core.isCurrentPicture(generation: native, observationID: id)
+        guard nativeFirstFrameIsCurrent(token: token, revision: revision, core: core, native: native) else { return }
+        if valid { finishFirstFrame(token: token, revision: revision) }
+        else { waitForNativePicture(token: token, revision: revision, core: core, native: native) }
+    }
+
+    /// The system engine's layer lost its player when the open began (`showAVFoundation`), so that it cannot report the picture of the item
+    /// before. It gets the player back once the new item is ready, its initial seek included. An item that takes the place of another
+    /// within the same open keeps the layer: taking the player away would end picture in picture and could leave a paused film black.
+    private func refreshSystemFirstFrame(layerChanged: Bool = false) {
+        guard !hasShutDown, firstFrameOpen == generation, model.engine == .avfoundation, avEngine.isReadyForPlayback,
+              let current = avEngine.player.currentItem else { return }
+        let player = avEngine.player, layer = container.playerLayer
+        if layer.player !== player { layer.player = player }
+        guard !firstFramePresented else { return }
+        switch avEngine.state {
+        case .idle, .failed: return
+        default: break
+        }
+        let identity = ObjectIdentifier(current)
+        if firstFrameAVItem != identity { retireFirstFrameWatch(); firstFrameAVItem = identity }
+        let token = generation, revision = firstFrameRevision
+        let metadata = avEngine.metadata
+        if route.externalPlaybackActive || (metadata.videoTracks.isEmpty && !metadata.audioTracks.isEmpty) {
+            finishFirstFrame(token: token, revision: revision)
+            return
+        }
+        // Unrelated model updates must not act as new readiness notifications.
+        let installing = firstFrameWork.layerObservation == nil
+        if installing {
+            firstFrameWork.layerObservation = observeFirstFrameLayer(layer) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.generation == token, self.firstFrameRevision == revision,
+                          self.firstFrameAVItem == identity,
+                          self.avEngine.player.currentItem.map(ObjectIdentifier.init) == identity else { return }
+                    self.refreshSystemFirstFrame(layerChanged: true)
+                }
+            }
+        }
+        if (installing || layerChanged), layer.player === player, player.currentItem === current, firstFrameLayerReady(layer) {
+            finishFirstFrame(token: token, revision: revision)
+        }
+    }
+
+    private func screenPictureTarget(longestSide: Int) -> (core: MPVBackend, width: Int, height: Int)? {
+        guard longestSide > 0, model.engine == .mpv, !configuration.softwareRendering, firstFramePresented, let core = mpv,
+              let size = displaySize else { return nil }
+        let scale = min(1, Double(min(8192, longestSide)) / max(size.width, size.height))
+        return (core, max(2, Int((size.width * scale).rounded())), max(2, Int((size.height * scale).rounded())))
+    }
+
+    /// Read the current picture off the main actor; a close, new open, switch or another shape of the picture invalidates it.
+    func pictureOnScreenAsync(longestSide: Int = 1600,
+                              readFrame: @escaping @Sendable (MPVRenderer, Int, Int) throws -> MPVSoftwareFrame = {
+                                  try $0.readFrame(width: $1, height: $2)
+                              }) async -> CGImage? {
+        guard !Task.isCancelled, let target = screenPictureTarget(longestSide: longestSide) else { return nil }
+        let token = generation, native = nativeGeneration, geometry = firstFrame.geometryRevision, renderer = target.core.renderer
+        // The renderer retains its native storage throughout the read, including a concurrent close.
+        let frame: MPVSoftwareFrame? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: try? readFrame(renderer, target.width, target.height))
+            }
+        }
+        guard !Task.isCancelled, generation == token, nativeGeneration == native, mpv === target.core,
+              model.engine == .mpv, firstFramePresented, firstFrame.geometryRevision == geometry else { return nil }
+        return frame?.image
     }
 
     private func releaseOfflineOnUnload() {
@@ -1595,6 +1986,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
     public func cancelOpen() {
         guard openTask != nil else { return }
+        liveRoomStreamer.cancel()
+        resetFirstFrame()
         subtitleEditing.cancel()
         generation &+= 1; openTask?.cancel(); openTask = nil
         pictureInPicture.stop()
@@ -1610,11 +2003,15 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         model.phase = .idle; model.media = nil; model.live = nil; model.capabilities = .init()
     }
     public func close() {
+        liveRoomStreamer.cancel()
+        finishLiveHistoryPicture()
+        liveHistoryPrivacyVisit = nil
         if let handle = creatorMediaHandle { virtualSources.removeValue(forKey: handle); creatorMediaHandle = nil }
         _ = finishHoldPlayback(resume: false, commitRewind: false)
         discoveredSubtitlesTask?.cancel(); discoveredSubtitlesTask = nil
         autoAdvance.cancel()
         saveResume(force: true); generation &+= 1
+        resetFirstFrame()
         pictureInPicture.stop()
         clearCurrentItem()
         artworkCapture.reset(); setArtworkPlaybackSource(nil)
@@ -1624,6 +2021,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         liveWatchdog?.cancel(); liveWatchdog = nil
         if let connection = danmakuConnector { danmakuConnector = nil; Task { await connection.close() } }
         openTask?.cancel(); openTask = nil; cancelPendingCommands()
+        enginePreparation.discard()
         openingPlaybackIntent = nil
         avEngine.unload()
         releaseOfflineOnUnload()
@@ -1660,6 +2058,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     /// files (with history off they are the only copy) and the record of generated translation tracks.
     private func resetItemState(carrying subtitles: [URL], reopeningSameFile: Bool = false) -> [TranscriptionScratchFiles] {
         vodHLSLease = nil
+        firstFrame.setDisplaySize(nil); replacedNativeGeneration = nil
         followLiveAfterPause = nil; manualLiveTimeshift = nil; returningToLive = nil
         resetSeriesTracks()
         clearVodUndoRestore()
@@ -1670,6 +2069,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         bufferStatus.reset()
         manuallyAttachedSubtitleFiles.removeAll()
         openingAddressKind = nil
+        openingNote = nil
         model.subtitleDelay = 0; model.audioDelay = 0; model.currentChapterIndex = nil
         sourceHDR = .init()
         hdrPresentation.output = .sdr; hdrPresentation.reason = nil
@@ -1690,6 +2090,8 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         return retiringFiles
     }
     public func shutdown() async {
+        shutdownsInFlight += 1
+        defer { shutdownsInFlight -= 1 }
         hasShutDown = true
         reconcileNowPlaying()
         close(); activeTranslationService?.cancelAll(); commandRuntime?.shutdown(); eventTask?.cancel(); eventTask = nil
@@ -1698,7 +2100,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         await offlineRetirement?.value; offlineRetirement = nil
         await remoteCacheControlTask?.value
         await captureService.playbackWillChange(waitForSave: true)
-        await thumbnails.clear(); await mpv?.close(); mpv = nil; liveStartupPolicy.clear()
+        await thumbnails.clear(); await enginePreparation.waitUntilRetired(); await mpv?.close(); mpv = nil; liveStartupPolicy.clear()
         try? await subtitleExporter?.clearTemporaryExports()
     }
 
@@ -1899,6 +2301,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
 
     private func performSeek(_ target: FlayerSeekTarget, precision: PlaybackSeekPrecision, restoringVodUndo restoreID: UUID?) {
         playingSample = nil
+        firstFrameClockSample = nil
         let wasEnded = restoreID != nil && transportHasEnded
         endBufferAheadRestoringPlayback()
         let previousHold = finishHoldPlayback(resume: true, commitRewind: false)
@@ -2007,6 +2410,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     /// room's auth/proxy policy. Never seek to "100%" (EOF for some streams) to catch up.
     func returnToLive() {
         guard isLiveTransport, !hasOpenInFlight else { return }
+        firstFrameClockSample = nil
         followLiveAfterPause = nil; manualLiveTimeshift = nil
         let token = generation
         userWantsPlayback = true
@@ -2958,6 +3362,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             source.referer = candidate.headers.first { $0.key.lowercased() == "referer" }?.value
             source.startPosition = start
             // Loaded paused: play/pause pressed while it loads must not be overridden by the state at the start.
+            streamWillBeReplaced()
             await avEngine.load(source, autoplay: false)
             if let hook = webQualityWillRestore { await hook() }
             for _ in 0..<1000 {
@@ -3005,10 +3410,14 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             isManifest: candidate.transport == .hls || candidate.transport == .dash,
             routing: cacheRouting)
         let extendedNetworkTimeout = MPVNetworkCachePolicy.usesExtendedNetworkTimeout(url: candidate.url, source: networkCache)
-        let loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: false,
+        streamWillBeReplaced()
+        let loaded: UInt64
+        do {
+            loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: false,
                                          startPosition: start > 0.5 ? start : nil,
                                          networkCache: networkCache,
                                          openingPlaybackIntent: nil)
+        } catch { await streamWasNotReplaced(core: core, token: token); throw error }
         do {
             if let hook = webQualityWillRestore { await hook() }
             try await restoreWebCandidate(candidate, loaded: loaded, start: start, core: core,
@@ -3101,7 +3510,6 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         // Play/pause pressed during the switch counts.
         if userWantsPlayback { try await core.play() } else { try? await core.pause() }
         applyMPV(await core.playbackSnapshot())
-        try current()
     }
     private func makeLiveDanmakuConnector(for room: LiveRoomInfo) -> (any LiveDanmakuConnector)? {
         let token = generation
@@ -3155,8 +3563,32 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
 
     // MARK: Backend integration
-    private func ensureMPV() throws -> MPVBackend {
+    /// Makes the mpv engine ahead of the first film, off the main thread. Returns at once; without this
+    /// call the first film makes the engine. Nothing is published and the current item is not touched.
+    public func prepareEngine() {
+        guard !hasShutDown, mpv == nil, !configuration.softwareRendering else { return }
+        enginePreparation.prepare(makeMPVConfiguration())
+    }
+
+    private func ensureMPV(for token: UInt64) async throws -> MPVBackend {
         if let mpv { return mpv }
+        var adopted: MPVBackend?
+        try await enginePreparation.claim(wanted: {
+            let configuration = makeMPVConfiguration()
+            var live = MPVEnginePreparation.LiveSettings(configuration)
+            live.hwdec = mpvHWDec()
+            return (configuration, live)
+        }, adopt: { core in
+            try check(token)
+            adoptMPV(core); adopted = core
+        })
+        guard let adopted else { throw CancellationError() }
+        return adopted
+    }
+
+    private func makeMPVConfiguration() -> MPVBackendConfiguration {
+        let interval = MPVEnginePreparation.signposter.beginInterval("EngineConfiguration")
+        defer { MPVEnginePreparation.signposter.endInterval("EngineConfiguration", interval) }
         var backendConfiguration = MPVBackendConfiguration(audioEnabled: configuration.audioEnabled,
             renderMode: configuration.softwareRendering ? .software : .openGL, hardwareDecoding: configuration.hardwareDecoding,
             videoQuality: configuration.videoQuality, floatFramebuffer: configuration.mpvEDROutput && !configuration.softwareRendering)
@@ -3164,22 +3596,64 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         // Set these before initialization so the first snapshot and file both see the chosen values.
         backendConfiguration.initialVolume = model.volume * 100
         backendConfiguration.initiallyMuted = model.isMuted
-        let core = try MPVBackend(configuration: backendConfiguration)
+        return backendConfiguration
+    }
+
+    private func adoptMPV(_ core: MPVBackend) {
+        let signposter = MPVEnginePreparation.signposter
+        let interval = signposter.beginInterval("EngineAdopt")
+        defer { signposter.endInterval("EngineAdopt", interval) }
         mpv = core; appliedEDRLayer = nil; coreAudioSettings = FlayerAudioSettings()
-        if !configuration.softwareRendering { container.installMPV(MPVVideoView(backend: core)) }
+        if !configuration.softwareRendering {
+            let layer = signposter.withIntervalSignpost("EngineLayerCreate") { MPVVideoLayer(renderer: core.renderer, environment: firstFrameDisplayEnvironment) }
+            let view = signposter.withIntervalSignpost("EngineViewCreate") { MPVVideoView(videoLayer: layer) }
+            signposter.withIntervalSignpost("EngineViewInstall") { container.installMPV(view) }
+        }
         eventTask = Task { [weak self] in
             for await snapshot in await core.snapshots() {
-                guard let self else { return }
+                guard let self, self.mpv === core else { return }
                 if self.model.engine == .mpv, self.originalSource != nil { self.applyMPV(snapshot) }
             }
         }
-        return core
     }
     private func bindAVFoundation() {
         avEngine.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in
             guard let self, self.model.engine == .avfoundation, self.originalSource != nil else { return }
             self.applyAVFoundation()
         }.store(in: &cancellables)
+        systemItemObservation = avEngine.player.observe(\.currentItem, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.observePresentationSize() }
+        }
+    }
+    private func observePresentationSize() {
+        presentationSizeObservation = avEngine.player.currentItem?.observe(\.presentationSize, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.applyPresentationSize() }
+        }
+        applyPresentationSize()
+        refreshSystemFirstFrame()
+    }
+    /// Reads the item that plays now, whichever item's notification led here, so a late one cannot bring an old size back.
+    /// On an AirPlay receiver the picture is not shown here.
+    private func applyPresentationSize() {
+        guard item.stage != .resolving, model.engine == .avfoundation, let source = originalSource, !source.isImage else { return }
+        let size = avEngine.player.currentItem?.presentationSize
+        firstFrame.setDisplaySize(avEngine.isExternalPlaybackActive ? nil : size)
+        if let size, size.width > 0, size.height > 0 { commandRuntime?.videoService?.sourceOrientationArrived() }
+    }
+    /// Another stream takes the place of this one within the same open: there is no picture until it brings its own.
+    private func streamWillBeReplaced() {
+        if !firstFramePresented { retireFirstFrameWatch() }
+        replacedNativeGeneration = nativeGeneration
+        firstFrame.setDisplaySize(nil)
+    }
+    /// mpv refuses some addresses and headers before it leaves the stream it plays: that one goes on, and so does its picture.
+    /// The system engine has no such case, it lets go of its item first.
+    private func streamWasNotReplaced(core: MPVBackend, token: UInt64) async {
+        guard generation == token, let replaced = replacedNativeGeneration else { return }
+        let state = await core.playbackSnapshot()
+        guard generation == token, replacedNativeGeneration == replaced, state.generation == replaced else { return }
+        replacedNativeGeneration = nil
+        applyMPV(state)
     }
     func applyMPV(_ state: MPVPlaybackSnapshot) {
         guard item.stage != .resolving, model.engine == .mpv, nativeGeneration == state.generation, let source = originalSource else { return }
@@ -3192,10 +3666,19 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         case .ended: phase = .ended
         case .failed: phase = .failed(.init(category: .decoderFailure, message: FL("媒体播放失败"), recoveries: [.retry, .switchEngine(.avfoundation)]))
         }
+        if state.state == .ended || state.state == .failed { finishLiveHistoryPicture() }
         if state.state == .failed { artworkCapture.reset(); setArtworkPlaybackSource(nil) }
         if state.state == .ended { setArtworkPlaybackSource(nil) }
         if model.phase != phase { model.phase = phase }
         projectPosition(state.position, advancing: phase == .playing)
+        switch phase {
+        case .playing, .paused, .buffering, .ended: ensureFirstFrameWatch()
+        default: break
+        }
+        if firstFrameNative == state.generation {
+            observeFirstFrameClock(position: state.position, discontinuity: state.pictureClockRevision,
+                                   canMeasure: state.pictureClockCanMeasure)
+        }
         model.duration = state.duration > 0 ? state.duration : nil
         if isLiveTransport {
             model.seekableRange = state.seekable ? state.bufferedRanges.first { $0.contains(state.position) } : nil
@@ -3214,6 +3697,11 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             displayFPS: state.displayFPS, avSyncSeconds: state.avSyncSeconds, videoBitrate: state.videoBitrate,
             audioBitrate: state.audioBitrate, cacheSeconds: state.cacheSeconds, downloadBytesPerSecond: state.downloadBytesPerSecond)
         let isBufferingPhase: Bool = if case .buffering = phase { true } else { false }
+        // FILE_LOADED can publish playing long before its first picture. Keep
+        // the existing opening observation for this item until the receipt,
+        // not for an old rendition, a live room, or an already pictured item.
+        let beforePicture = !firstFramePresented && !isLiveTransport && state.generation != replacedNativeGeneration
+        let awaitingPicture = beforePicture && (state.state == .playing || state.state == .paused)
         bufferStatus.updateMPV(generation: generation,
                                forwardBytes: state.forwardCacheBytes,
                                cacheSeconds: state.cacheSeconds,
@@ -3224,7 +3712,10 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                                videoBitrate: state.videoBitrate,
                                audioBitrate: state.audioBitrate,
                                isBuffering: isBufferingPhase,
-                               cacheEOF: state.cacheEOF)
+                               cacheEOF: state.cacheEOF,
+                               playbackPaused: (state.state != .playing && state.state != .loading)
+                                   || (beforePicture && !userWantsPlayback),
+                               playbackLoading: state.state == .loading || awaitingPicture)
         bufferStatus.setLiveStream(isLiveTransport)
         probeForwardBudget(isBuffering: isBufferingPhase)
         syncRemoteCacheReadAheadForCurrentItem()
@@ -3235,11 +3726,19 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         let media = FlayerMediaInfo(title: source.kind == .virtual ? source.displayTitle : (titleOverride ?? liveResolution?.room.title ?? state.title), subtitle: liveResolution?.room.streamer, sourceURL: source.url,
             isLive: model.live != nil, isAudioOnly: video == nil && audio != nil, container: source.url.pathExtension,
             videoCodec: state.videoCodec ?? video?.codec, videoProfile: state.videoProfile, bitDepth: state.bitDepth,
-            width: state.width, height: state.height, framesPerSecond: state.displayFPS, hdr: hdr,
+            width: state.width, height: state.height,
+            framesPerSecond: mpvSourceFrameRate.value(container: state.containerFPS, estimate: state.state == .loading ? nil : state.displayFPS), hdr: hdr,
             audioCodec: state.audioCodec ?? audio?.codec, audioChannels: state.audioChannels,
             audioSampleRate: state.audioSampleRate, hardwareDecoding: !state.hardwareDecoder.isEmpty && state.hardwareDecoder != "no",
             engine: .mpv, renderer: state.renderer)
         if model.media != media { model.media = media }
+        firstFrame.setDisplaySize(state.generation == replacedNativeGeneration ? nil : state.displaySize)
+        if state.generation != replacedNativeGeneration, let portrait = state.sourceIsPortrait {
+            if sourceIsPortrait != portrait {
+                decodedOrientation = (generation, state.generation, portrait)
+                commandRuntime?.videoService?.sourceOrientationArrived()
+            }
+        } else { decodedOrientation = nil }
         var signalled = HDRMetadata()
         signalled.transferFunction = state.transferFunction ?? ""; signalled.colorPrimaries = state.colorPrimaries ?? ""
         signalled.isDolbyVision = dolbyVision; signalled.dolbyVisionProfile = video?.dolbyVisionProfile
@@ -3299,7 +3798,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     /// An open unloads the system engine before it chooses the next file's engine, and the change
     /// notifications of that unload arrive while `model.engine` still names the previous file's
     /// engine: they must not show the opening file as an idle, audio-only system-engine file.
-    private func applyAVFoundation() {
+    func applyAVFoundation() {
         guard item.stage != .resolving, model.engine == .avfoundation, avEngine.currentSource != nil, let source = originalSource else { return }
         switch avEngine.state {
         case .idle: model.phase = .idle
@@ -3307,8 +3806,9 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         case .playing:
             model.phase = userWantsPlayback && avEngine.isWaitingForData ? .buffering(progress: nil) : .playing
         case .paused: model.phase = .paused
-        case .ended: model.phase = .ended; setArtworkPlaybackSource(nil)
+        case .ended: finishLiveHistoryPicture(); model.phase = .ended; setArtworkPlaybackSource(nil)
         case .failed:
+            finishLiveHistoryPicture()
             model.phase = .failed(Self.avPlaybackFailure)
             artworkCapture.reset(); setArtworkPlaybackSource(nil)
         }
@@ -3320,10 +3820,11 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         let metadata = avEngine.metadata
         let video = metadata.videoTracks.first, audio = metadata.audioTracks.first
         let hdr: FlayerHDRKind = metadata.hdr.isDolbyVision ? .dolbyVision : metadata.hdr.isHDR ? (metadata.hdr.isHLG ? .hlg : .hdr10) : .sdr
-        model.media = FlayerMediaInfo(title: source.displayTitle, sourceURL: source.url, isAudioOnly: video == nil,
+        model.media = FlayerMediaInfo(title: source.displayTitle, sourceURL: source.url, isAudioOnly: avEngine.isReadyForPlayback && video == nil && audio != nil,
             container: metadata.container, videoCodec: video?.codec, width: video?.width, height: video?.height,
             framesPerSecond: video?.frameRate, hdr: hdr,
             audioCodec: audio?.codec, audioChannels: audio?.channels, engine: .avfoundation, renderer: "AVPlayerLayer")
+        applyPresentationSize()
         if metadata.hdr != sourceHDR { sourceHDR = metadata.hdr; refreshHDRPresentation() }
         model.tracks = (metadata.videoTracks + metadata.audioTracks + metadata.subtitleTracks).map { track in
             let kind = FlayerTrackKind(rawValue: track.kind == .subtitle ? "subtitle" : track.kind.rawValue)!
@@ -3350,6 +3851,10 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         model.capabilities = caps
         applyAVFoundationRoute(videoCodec: video?.codec, externalPlaybackActive: avEngine.isExternalPlaybackActive,
                                isPlaying: avEngine.state == .playing)
+        if firstFrameAVItem != nil {
+            observeFirstFrameClock(position: avEngine.currentTime, discontinuity: avEngine.pictureClockRevision,
+                                   canMeasure: avEngine.pictureClockCanMeasure)
+        }
         updateHoldPlayback(for: model.phase)
         if !hasPlaybackHold, playbackRanges.onPlaybackUpdate() == nil { sampleVodPlayback() }
         saveResume()
@@ -3361,6 +3866,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         let becameExternal = externalPlaybackActive && !route.externalPlaybackActive
         route.update(engine: .avfoundation, videoCodec: videoCodec, externalPlaybackActive: externalPlaybackActive,
                      isPlaying: isPlaying)
+        refreshSystemFirstFrame()
         return becameExternal ? reopenCachedAVFoundationForAirPlay() : nil
     }
 
@@ -3453,7 +3959,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
     /// The screen the video is on (the main screen while no window hosts it).
     func currentDisplayCapability() -> HDRDisplayCapability {
-        configuration.displayCapabilityOverride ?? HDRDisplayCapability.current(for: container.window?.screen)
+        if let override = configuration.displayCapabilityOverride { return override }
+        return HDRDisplayCapability.current(for: container.window?.screen) {
+            if let cachedHDREligibility { return cachedHDREligibility }
+            let answer = readHDREligibility()
+            cachedHDREligibility = answer
+            return answer
+        }
     }
     /// mpv runs on the float framebuffer it was asked for; before the backend exists, the setting decides.
     private var mpvEDRAvailable: Bool {
@@ -3539,13 +4051,35 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         mpv?.renderer.outputEncoding = output
         container.mpvLayer?.apply(output)
     }
-    /// mpv's hwdec for the current preference and filter chain: CPU filters and deinterlacing need copy-back.
-    func mpvHWDec(deinterlace: AdvancedDeinterlaceMode) -> String {
-        let filters = PlaybackCoordinator.appendMPVFilter(PlaybackCoordinator.composeFilters(PlaybackFilterBuilder.videoFilters(currentVideoAdjustments),
-                                                         extra: auxiliaryVideoFilters), configuration.extraMPVVideoFilter)
-        return MPVDecoderPolicy.hwdec(enabled: configuration.hardwareDecoding,
-                                      renderMode: mpv?.renderer.mode ?? (configuration.softwareRendering ? .software : .openGL),
-                                      needsSoftwareFrames: !filters.isEmpty || deinterlace != .off)
+    func composedMPVVideoFilters(_ settings: FlayerVideoAdjustments, auxiliary: [String: String]? = nil) -> String {
+        Self.appendMPVFilter(Self.composeFilters(PlaybackFilterBuilder.videoFilters(settings), extra: auxiliary ?? auxiliaryVideoFilters),
+                             configuration.extraMPVVideoFilter)
+    }
+    /// Only a CPU filter needs frames copied back. mpv can deinterlace native hardware frames.
+    func mpvHWDec(for filters: String? = nil) -> String {
+        MPVDecoderPolicy.hwdec(enabled: configuration.hardwareDecoding,
+                               renderMode: mpv?.renderer.mode ?? (configuration.softwareRendering ? .software : .openGL),
+                               needsSoftwareFrames: !(filters ?? composedMPVVideoFilters(currentVideoAdjustments)).isEmpty)
+    }
+    /// Stage, compose and publish under the same FIFO gate as legacy picture edits.
+    /// A failed or superseded native write must not publish an uninstalled slot.
+    func applyComposedVideoFilters(_ edit: (inout [String: String]) -> Void = { _ in }) async throws {
+        guard model.engine == .mpv, let core = mpv else { return }
+        let token = generation, fence = auxiliaryOpeningFence
+        try await videoFilterGate.run {
+            try Task.checkCancellation()
+            guard generation == token, mpv === core else { throw CancellationError() }
+            var slots = auxiliaryVideoFilters
+            edit(&slots)
+            let filters = composedMPVVideoFilters(currentVideoAdjustments, auxiliary: slots)
+            auxiliaryVideoRevision &+= 1
+            _ = try await core.applyVideoFilterTransaction([.string("vf", filters)], filters: filters,
+                desiredDecoder: configuration.softwareRendering ? nil : mpvHWDec(for: filters),
+                expectedGeneration: nil, namespace: legacyPropertyNamespace, domain: "auxiliary-video",
+                revision: auxiliaryVideoRevision, fence: fence)
+            guard generation == token, mpv === core else { throw CancellationError() }
+            auxiliaryVideoFilters = slots
+        }
     }
     /// 画质预设: applied now to a playing mpv source, otherwise at the next open.
     public func setVideoQuality(_ preset: MPVVideoQualityPreset) {
@@ -3686,16 +4220,47 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         originalSource = playlist.followOrganizer(receipt, root: root, playing: originalSource)
     }
 
+    /// Playback never awaits the profile. If it wins the race, recordOpened sees the
+    /// enriched room; otherwise only the still-current privacy-checked visit is updated.
+    private func startLiveRoomStreamer(_ room: LiveRoomInfo, token: UInt64) {
+        liveRoomStreamer.start(room) { [weak self] name in
+            guard let self, generation == token, !hasShutDown,
+                  let current = liveResolution, liveRoomStreamer.matches(current.room) else { return }
+            liveResolution = liveRoomStreamer.applying(to: current)
+            if model.live?.platform.id == current.room.platform.id && model.live?.roomID == current.room.roomID {
+                model.live?.streamer = name
+            }
+            if let visit = liveHistoryPrivacyVisit, visit.generation == token, livePictureAllowed(visit) {
+                library.saveRoomStreamer(name, for: visit.visit)
+            }
+        }
+    }
+
     func noteSuccessfulOpen(_ source: MediaSource) {
         guard configuration.persistHistory else { return }
+        if liveResolution?.room.isLive == true, artworkCaptureDisabledGeneration == generation { return }
         if source.url.scheme == VodURLCodec.scheme { onVodSubscriptionPlayback?(source.url, false, model.media?.height) }
-        library.notePlaybackOpened(source: source, resumeSource: resumeSource(for: source, opened: true))
+        let room = liveResolution?.room
+        if let visit = library.notePlaybackOpened(source: source, resumeSource: resumeSource(for: source, opened: true), liveRoom: room) {
+            let picture = LiveHistoryPicture(visit, cover: room?.coverURL, generation: generation, privacyEpoch: liveHistoryPrivacyEpoch)
+            liveHistoryPicture = picture
+            liveHistoryPrivacyVisit = picture
+        }
         library.recordTrackCounts(for: source, tracks: model.tracks, chapterCount: model.chapters.isEmpty && !didReadChapters ? nil : model.chapters.count)
     }
 
     func invalidateArtworkPlaybackCapture() {
+        liveHistoryPrivacyEpoch &+= 1
+        let visit = liveHistoryPrivacyVisit
+        liveHistoryPrivacyVisit = nil
+        liveHistoryPicture?.capture.reset()
+        liveHistoryPicture = nil
+        visit?.initialTask?.cancel()
         artworkCaptureDisabledGeneration = generation
         artworkCapture.reset()
+        if !configuration.persistHistory, let visit, visit.generation == generation, visit.wrotePicture {
+            library.discardRoomPicture(for: visit.visit)
+        }
     }
 
     private func setArtworkPlaybackSource(_ url: URL?) {
@@ -3706,7 +4271,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
 
     private func beginArtworkPlaybackCapture(_ source: MediaSource, request: FlayerOpenRequest) {
         guard configuration.persistHistory, artworkCaptureDisabledGeneration != generation,
-              model.live == nil, let saved = persistableSource(source) else { return }
+              let saved = persistableSource(source) else { return }
+        if let live = liveHistoryPicture, live.generation == generation {
+            live.capture.begin(url: saved.url, storeGeneration: 0, start: model.position, keepWholeFrame: true)
+            captureArtworkPlaybackFrame()
+            return
+        }
+        guard model.live == nil else { return }
         onArtworkPlaybackOpened?(saved.url)
         guard onArtworkPlaybackFrame != nil, let store = library.artworkStore else { return }
         let duration = model.duration ?? 0
@@ -3720,20 +4291,112 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     }
 
     private func captureArtworkPlaybackFrame() {
-        guard configuration.persistHistory, resumedGeneration == generation, model.capabilities.canSnapshot,
-              model.phase == .playing || (model.phase == .ended && userWantsPlayback), !webQuality.isSwitching,
-              let offer = onArtworkPlaybackFrame else { return }
+        guard configuration.persistHistory, resumedGeneration == generation,
+              model.phase == .playing || (model.phase == .ended && userWantsPlayback) || (liveHistoryPicture != nil && model.phase == .paused),
+              !webQuality.isSwitching, liveHistoryPicture != nil || onArtworkPlaybackFrame != nil else { return }
+        let live = liveHistoryPicture, offer = onArtworkPlaybackFrame, accepted = acceptedLiveEarlyFrame
+        if live?.initialTask != nil { return }
         let engine = model.engine
         let item = engine == .avfoundation ? avEngine.player.currentItem : nil
-        guard engine == .mpv || item != nil else { return }
+        // A paused room has no later clock tick. Do not spend its first opportunity before this load holds a picture.
+        // Even with no video, a live visit observes the end of the same capture window and can use its cover.
+        let canSample = model.capabilities.canSnapshot && (live == nil || engine != .mpv || firstFramePresented)
+            && (engine == .mpv || item != nil)
+        guard live != nil || canSample else { return }
         let core = mpv, native = nativeGeneration
-        artworkCapture.observe(position: model.position, playerItem: item) { minimumPosition in
+        (live?.capture ?? artworkCapture).observe(position: model.position, playerItem: item, samplingEnabled: canSample) { minimumPosition in
             guard let core, let native else { return nil }
             return await core.artworkFrame(expectedGeneration: native, minimumPosition: minimumPosition)
-        } offer: { url, frame, storeGeneration in
-            offer(url, frame, storeGeneration)
+        } offer: { [weak self] url, frame, storeGeneration in
+            if let live {
+                self?.startInitialRoomPicture(live, frame: frame)
+                accepted?(url)
+            } else { offer?(url, frame, storeGeneration) }
+        } onExhausted: { [weak self] in
+            if let live { self?.startInitialRoomPicture(live, frame: nil) }
         }
     }
+
+    private func livePictureAllowed(_ live: LiveHistoryPicture) -> Bool {
+        configuration.persistHistory && liveHistoryPrivacyEpoch == live.privacyEpoch && library.roomVisitIsCurrent(live.visit)
+    }
+
+    @discardableResult
+    private func writeLivePicture(_ jpeg: Data, for live: LiveHistoryPicture, leaving: Bool) -> Bool {
+        guard !Task.isCancelled, !live.wroteLeavingPicture, livePictureAllowed(live),
+              library.saveRoomPicture(jpeg, for: live.visit) else { return false }
+        live.wrotePicture = true
+        if leaving { live.wroteLeavingPicture = true }
+        // A synchronous library observer could opt out during publication. Retire this visit's receipt too.
+        if liveHistoryPrivacyEpoch != live.privacyEpoch {
+            library.discardRoomPicture(for: live.visit)
+            return false
+        }
+        return true
+    }
+
+    /// The frame is durable before a normal application quit, without a second capture on the quit path.
+    /// Once this visit has an initial attempt, even an invalid image or an empty cover is not fetched again.
+    @discardableResult
+    private func startInitialRoomPicture(_ live: LiveHistoryPicture, frame: RGBFrame?) -> Task<Void, Never>? {
+        if let task = live.initialTask { return task }
+        guard !live.wroteLeavingPicture, livePictureAllowed(live) else { return nil }
+        let encode = livePictureEncode, fetch = liveCoverFetch
+        let task = Task { [weak self] in
+            guard !Task.isCancelled, !live.wroteLeavingPicture, self?.livePictureAllowed(live) == true else { return }
+            var jpeg: Data?
+            if let frame { jpeg = await encode(frame) }
+            if jpeg == nil, !Task.isCancelled, !live.wroteLeavingPicture, self?.livePictureAllowed(live) == true {
+                jpeg = await LiveRoomPicture.coverJPEG(live.cover, fetch: fetch)
+            }
+            if let jpeg { self?.writeLivePicture(jpeg, for: live, leaving: false) }
+        }
+        live.initialTask = task
+        if liveHistoryPicture === live { lastLivePictureTask = task }
+        return task
+    }
+
+    /// Never await from close, next open, shutdown or a terminal engine callback. They own playback, not artwork.
+    private func finishLiveHistoryPicture() {
+        guard let live = liveHistoryPicture else { return }
+        liveHistoryPicture = nil
+        guard live.generation == generation, configuration.persistHistory,
+              liveHistoryPrivacyEpoch == live.privacyEpoch else { live.capture.reset(); return }
+        let core = model.engine == .mpv ? mpv : nil, native = nativeGeneration
+        let lastAV = model.engine == .avfoundation ? live.capture.bufferedLeavingFrame(for: avEngine.player.currentItem) : nil
+        let read = liveLastFrame, encode = livePictureEncode, deadline = liveFrameDeadline
+        let pendingEarly = live.capture.task
+        let allowed: @MainActor () -> Bool = { [weak self] in self?.livePictureAllowed(live) == true }
+        // Queue the generation-bound request before teardown/replacement, not only after another task has suspended.
+        let leaving: Task<RGBFrame?, Never>?
+        if let core, let native {
+            leaving = Task { guard allowed() else { return nil }; return await read(core, native) }
+        } else { leaving = nil }
+        lastLivePictureTask = Task { [weak self] in
+            defer { leaving?.cancel(); live.capture.reset() }
+            guard allowed() else { return }
+            let late: RGBFrame?
+            if let leaving {
+                late = await LiveLeavingFrame().read(deadline: deadline) { await leaving.value }
+                leaving.cancel()
+            } else { late = lastAV?() }
+            guard allowed() else { return }
+            if let late, let jpeg = await encode(late), allowed(),
+               self?.writeLivePicture(jpeg, for: live, leaving: true) == true {
+                live.initialTask?.cancel()
+                return
+            }
+            if live.initialTask == nil, let pendingEarly, allowed() {
+                _ = await LiveLeavingFrame().read(deadline: deadline) { await pendingEarly.value; return nil }
+            }
+            live.capture.reset()
+            guard allowed() else { return }
+            // No usable leaving frame: finish the existing initial attempt, or start its sole cover fallback.
+            // In particular, never re-encode a durable early frame or fetch an already attempted cover.
+            if let initial = self?.startInitialRoomPicture(live, frame: nil) { await initial.value }
+        }
+    }
+
     private func restoreBookmarks() {
         guard let source = originalSource, source.isLocalFile || offlineSelection?.original == source.url else { return }; bookIDs.removeAll()
         model.bookmarks = library.bookmarks(for: source.url).map { saved in
@@ -4044,6 +4707,13 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
     /// (in memory only; everything else keeps the stable `source`). Called right before an engine gets the URL.
     func engineSource(for source: MediaSource, token: UInt64, interactive: Bool = false, waitForBody: Bool = true) async throws -> MediaSource {
         guard isDriveOpenSource(source, resolver: drives) else { return source }
+        if interactive {
+            let resolver = drives
+            let note = await Task.detached(priority: .userInitiated) { resolver.preparingNote(for: source.url) }.value
+            try check(token)
+            openingNote = note
+        }
+        defer { if interactive, token == generation { openingNote = nil } }
         var resolved = try await interactive
             ? drives.resolveForOpen(source, knownFile: library.item(for: source.url) != nil, waitForBody: waitForBody)
             : drives.resolve(source)
@@ -4271,7 +4941,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         if !requested.isEmpty && requested.allSatisfy({ ($0.expiresAt ?? .distantFuture) <= Date().addingTimeInterval(5) }),
            let original = originalSource?.url {
             resolution = try await liveResolver.resolve(url: original, policy: livePolicy, preferredVariantID: variantID, preferredLineID: line, options: liveRankingOptions)
-            try checkLive(token, revision); liveResolution = resolution
+            try checkLive(token, revision); liveResolution = liveRoomStreamer.applying(to: resolution)
         }
         let ranked = try LiveStreamSelector.rank(resolution.candidates, policy: livePolicy, preferredVariantID: variantID,
                                                   preferredLineID: line, options: liveRankingOptions)
@@ -4312,8 +4982,12 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
         try checkLive(token, revision)
         // Re-check after proxy/startup configuration: a recording can start at an await.
         if protectCapture && captureService.hasActiveJobs { reportSeekRefusal(.notSeekable); return }
-        let loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: shouldPlay,
+        streamWillBeReplaced()
+        let loaded: UInt64
+        do {
+            loaded = try await core.load(url: candidate.url, headers: candidate.headers, autoplay: shouldPlay,
                                          confirmedDirectLive: candidate.transport != .hls && candidate.transport != .dash, openingPlaybackIntent: nil)
+        } catch { await streamWasNotReplaced(core: core, token: token); throw error }
         do {
             try checkLive(token, revision); nativeGeneration = loaded
             try await core.waitUntilReady(timeout: readyTimeout); try checkLive(token, revision)
@@ -4333,6 +5007,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
             emit(.liveVariantChanged(candidate.label))
         } catch {
             // A failed waiter stops only its own load, never a subsequent command's player.
+            if generation == token, nativeGeneration == loaded { firstFrame.setDisplaySize(nil) }
             _ = await core.stopIfGeneration(loaded)
             throw error
         }
@@ -4453,7 +5128,7 @@ public final class PlaybackCoordinator: FlayerPlayerControlling {
                         }
                         try ensureCurrent()
                         if refreshing && !liveHealth.gainedLease(fresh.selected) { return }
-                        liveResolution = fresh
+                        liveResolution = liveRoomStreamer.applying(to: fresh)
                         announceBrowserCookieReadFailure(fresh.browserCookieReadFailure, token: token)
                         episode.plan.restartCycle(); episode.plan.markTried(fresh.selected.id); candidate = fresh.selected
                     } catch is CancellationError { throw CancellationError() }
@@ -4539,10 +5214,13 @@ private final class CoordinatorVideoContainer: NSView {
     private let avLayer: AVPlayerLayer
     private let imageLayer = CALayer()
     private var mpvView: NSView?
+    /// Black over mpv's layer from a new open until its own first picture is there.
+    private let cover = NSView()
     var playerLayer: AVPlayerLayer { avLayer }
+    var coverIsVisible: Bool { !cover.isHidden }
     var mpvLayer: MPVVideoLayer? { (mpvView as? MPVVideoView)?.videoLayer }
-    /// The screen under the video or its HDR capability changed.
-    var onDisplayChange: (@MainActor () -> Void)?
+    /// A mount only refreshes headroom; a display notification also invalidates eligibility.
+    var onDisplayChange: (@MainActor (_ invalidatesEligibility: Bool) -> Void)?
     func installPiPSource(_ sample: CALayer) {
         sample.frame = bounds.isEmpty ? CGRect(x: 0, y: 0, width: 854, height: 480) : bounds
         sample.opacity = 1; sample.isHidden = false
@@ -4553,6 +5231,8 @@ private final class CoordinatorVideoContainer: NSView {
         super.init(frame: .zero); wantsLayer = true; layer?.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(avLayer); layer?.addSublayer(imageLayer)
         avLayer.videoGravity = .resizeAspect; imageLayer.contentsGravity = .resizeAspect
+        cover.wantsLayer = true; cover.layer?.backgroundColor = NSColor.black.cgColor; cover.autoresizingMask = [.width, .height]
+        addSubview(cover)
         clear()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(displayDidChange(_:)), name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -4564,16 +5244,21 @@ private final class CoordinatorVideoContainer: NSView {
         if let window { NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: window) }
         if let newWindow { NotificationCenter.default.addObserver(self, selector: #selector(displayDidChange(_:)), name: NSWindow.didChangeScreenNotification, object: newWindow) }
     }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); onDisplayChange?() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); onDisplayChange?(false) }
     @objc nonisolated private func displayDidChange(_ notification: Notification) {
-        Task { @MainActor [weak self] in self?.onDisplayChange?() }
+        Task { @MainActor [weak self] in self?.onDisplayChange?(true) }
     }
-    override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); avLayer.frame = bounds; imageLayer.frame = bounds; mpvView?.frame = bounds; CATransaction.commit() }
-    func installMPV(_ view: NSView) { mpvView?.removeFromSuperview(); mpvView = view; view.frame = bounds; view.autoresizingMask = [.width,.height]; addSubview(view) }
-    func showMPV() { avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = false }
-    func showAVFoundation() { avLayer.isHidden = false; imageLayer.isHidden = true; mpvView?.isHidden = true }
-    func showImage(_ image: NSImage) { avLayer.isHidden = true; mpvView?.isHidden = true; imageLayer.contents = image; imageLayer.isHidden = false }
-    func clear() { avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = true }
+    override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); avLayer.frame = bounds; imageLayer.frame = bounds; mpvView?.frame = bounds; cover.frame = bounds; CATransaction.commit() }
+    func installMPV(_ view: NSView) { mpvView?.removeFromSuperview(); mpvView = view; view.frame = bounds; view.autoresizingMask = [.width,.height]; addSubview(view, positioned: .below, relativeTo: cover) }
+    func showMPV(covered: Bool) { avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = false; cover.isHidden = !covered }
+    func uncover() { cover.isHidden = true }
+    func showAVFoundation() {
+        avLayer.player = nil
+        uncover()
+        avLayer.isHidden = false; imageLayer.isHidden = true; mpvView?.isHidden = true
+    }
+    func showImage(_ image: NSImage) { uncover(); avLayer.isHidden = true; mpvView?.isHidden = true; imageLayer.contents = image; imageLayer.isHidden = false }
+    func clear() { uncover(); avLayer.isHidden = true; imageLayer.isHidden = true; mpvView?.isHidden = true }
 }
 
 extension PlaybackCoordinator {
@@ -4657,6 +5342,7 @@ extension PlaybackCoordinator {
         }
         let deinterlaceIntent = pendingLegacyDeinterlaceIntent
         let token = generation
+        if adjustments.rotationDegrees != videoAdjustments.rotationDegrees { commandRuntime?.videoService?.rotationDidChange() }
         videoAdjustments = adjustments
         legacyVideoRevision &+= 1
         let revision = legacyVideoRevision, fence = MPVPropertyTransactionFence()
@@ -4671,29 +5357,28 @@ extension PlaybackCoordinator {
             }
             do {
                 if c.model.engine == .mpv, let core = c.mpv {
-                    let deinterlace = deinterlaceIntent.map { $0 ? AdvancedDeinterlaceMode.on : .off }
-                        ?? c.advancedMedia.nativeDeinterlaceMode(base: adjustments.deinterlace)
-                    let filters = PlaybackCoordinator.appendMPVFilter(PlaybackCoordinator.composeFilters(PlaybackFilterBuilder.videoFilters(adjustments), extra: c.auxiliaryVideoFilters), c.configuration.extraMPVVideoFilter)
-                    let plannedDeband = c.commandRuntime?.videoService?.pictureEffects.plannedDeband
-                    c.commandRuntime?.videoService?.pictureEffects.noteDisturbance()    // the filter chain restarts: late frames are not the plan's doing
-                    var mutations: [MPVPropertyMutation] = [
-                        .number("brightness", adjustments.brightness), .number("contrast", adjustments.contrast),
-                        .number("saturation", adjustments.saturation), .number("hue", adjustments.hue), .number("gamma", adjustments.gamma),
-                        .string("video-rotate", String(adjustments.rotationDegrees)), .number("video-zoom", log2(adjustments.zoom)),
-                        .number("video-aspect-override", adjustments.aspectRatio ?? -1), .string("deinterlace", deinterlace.rawValue),
-                        .flag("deband", adjustments.deband || plannedDeband != nil), .string("vf", filters)]
-                    // The manual toggle uses the standard set, not mpv's defaults (grain 32); it wins over the
-                    // set picture-effect selection chose for the file.
-                    if adjustments.deband { mutations.append(contentsOf: MPVDebandSet.standard.mutations) }
-                    else if let plannedDeband { mutations.append(contentsOf: plannedDeband.mutations) }
-                    if !c.configuration.softwareRendering {
-                        mutations.append(.string("hwdec", MPVDecoderPolicy.hwdec(enabled: c.configuration.hardwareDecoding, renderMode: core.renderer.mode,
-                                                                                 needsSoftwareFrames: !filters.isEmpty || deinterlace != .off)))
+                    try await c.videoFilterGate.run {
+                        guard c.generation == token, c.legacyVideoRevision == revision, c.mpv === core, !fence.isCancelled else { throw CancellationError() }
+                        let deinterlace = deinterlaceIntent.map { $0 ? AdvancedDeinterlaceMode.on : .off }
+                            ?? c.advancedMedia.nativeDeinterlaceMode(base: adjustments.deinterlace)
+                        let filters = c.composedMPVVideoFilters(adjustments)
+                        let plannedDeband = c.commandRuntime?.videoService?.pictureEffects.plannedDeband
+                        c.commandRuntime?.videoService?.pictureEffects.noteDisturbance()    // the filter chain restarts: late frames are not the plan's doing
+                        var mutations: [MPVPropertyMutation] = [
+                            .number("brightness", adjustments.brightness), .number("contrast", adjustments.contrast),
+                            .number("saturation", adjustments.saturation), .number("hue", adjustments.hue), .number("gamma", adjustments.gamma),
+                            .string("video-rotate", String(adjustments.rotationDegrees)), .number("video-zoom", log2(adjustments.zoom)),
+                            .number("video-aspect-override", adjustments.aspectRatio ?? -1), .string("deinterlace", deinterlace.rawValue),
+                            .flag("deband", adjustments.deband || plannedDeband != nil), .string("vf", filters)]
+                        // The manual toggle uses the standard set, not mpv's defaults (grain 32); it wins over the
+                        // set picture-effect selection chose for the file.
+                        if adjustments.deband { mutations.append(contentsOf: MPVDebandSet.standard.mutations) }
+                        else if let plannedDeband { mutations.append(contentsOf: plannedDeband.mutations) }
+                        _ = try await core.applyVideoFilterTransaction(mutations, filters: filters,
+                            desiredDecoder: c.configuration.softwareRendering ? nil : c.mpvHWDec(for: filters),
+                            expectedGeneration: nil, namespace: c.legacyPropertyNamespace,
+                            domain: "legacy-video", revision: revision, fence: fence)
                     }
-                    let native = try await core.propertySnapshot([])
-                    guard c.generation == token, c.legacyVideoRevision == revision, !fence.isCancelled else { throw CancellationError() }
-                    _ = try await core.applyPropertyTransaction(mutations, expectedGeneration: native.generation,
-                        namespace: c.legacyPropertyNamespace, domain: "legacy-video", revision: revision, fence: fence)
                 } else {
                 let settings = PlaybackCoordinator.avVideoSettings(adjustments)
                 c.effects.apply(to: c.avEngine.player.currentItem, settings: settings, hdr: c.avEngine.metadata.hdr,

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 enum CinemaSourceKind: String, CaseIterable, Codable, Sendable {
@@ -66,10 +67,209 @@ enum CinemaAvailability: Codable, Equatable, Sendable {
     case unavailable
 }
 
+enum CinemaScanReason: String, Sendable, CaseIterable {
+    case unreachable, timedOut, signInNeeded, forbidden, unreadable, tooLarge, vanished, serverBusy, notRunning, other
+
+    init(_ remote: RemoteDriveScanReason) {
+        switch remote {
+        case .unreachable: self = .unreachable
+        case .timedOut: self = .timedOut
+        case .signInNeeded: self = .signInNeeded
+        case .forbidden: self = .forbidden
+        case .unreadable: self = .unreadable
+        case .tooLarge: self = .tooLarge
+        case .vanished: self = .vanished
+        case .serverBusy: self = .serverBusy
+        case .notRunning: self = .notRunning
+        case .other: self = .other
+        }
+    }
+
+    static func forErrno(_ code: Int32) -> CinemaScanReason {
+        switch code {
+        case EACCES, EPERM: return .forbidden
+        case ENOENT, ENOTDIR: return .vanished
+        case ETIMEDOUT: return .timedOut
+        case EHOSTDOWN, ENETDOWN, ENOTCONN, EHOSTUNREACH, ENETUNREACH, ECONNREFUSED, ECONNRESET, EPIPE, ESHUTDOWN:
+            return .unreachable
+        default: return .other
+        }
+    }
+}
+
+struct CinemaScanListingError: Error, LocalizedError, Equatable, Sendable {
+    let reason: CinemaScanReason
+    let httpStatus: Int?
+    let posixErrno: Int32?
+
+    init(reason: CinemaScanReason, httpStatus: Int? = nil, posixErrno: Int32? = nil) {
+        self.reason = reason
+        self.httpStatus = httpStatus
+        self.posixErrno = posixErrno
+    }
+
+    init(_ remote: RemoteDriveScanError) {
+        self.init(reason: CinemaScanReason(remote.reason), httpStatus: remote.httpStatus, posixErrno: remote.posixErrno)
+    }
+
+    var errorDescription: String? {
+        FL("没有扫描成功：\(verbatim: reason.localizedLabel)")
+    }
+}
+
+struct CinemaMissedPath: Equatable, Hashable, Sendable {
+    /// Whole path components inside the source (never empty).
+    let components: [String]
+    /// Hint for report folder counts; protection always covers the path itself and everything below it.
+    let isFolder: Bool
+    let reason: CinemaScanReason
+    let httpStatus: Int?
+    let posixErrno: Int32?
+
+    init(components: [String], isFolder: Bool, reason: CinemaScanReason, httpStatus: Int? = nil, posixErrno: Int32? = nil) {
+        self.components = components
+        self.isFolder = isFolder
+        self.reason = reason
+        self.httpStatus = httpStatus
+        self.posixErrno = posixErrno
+    }
+}
+
+struct CinemaCommitOutcome: Equatable, Sendable {
+    /// Visible (not excluded), non-manual rows of this source that were not found in this scan
+    /// and were kept because they lie in or below a missed path.
+    let keptEntries: Int
+}
+
+struct CinemaScanResult: Equatable, Sendable {
+    let entries: [CinemaEntry]
+    let missedPaths: [CinemaMissedPath]
+    /// Whether the source/drive was still present and ready at the end of the scan.
+    let sourceIsOnline: Bool
+    /// Rows skipped individually (invalid UTF-8 name or un-storable metadata/path).
+    let skippedRows: Int
+    /// Whole path components of individually skipped rows so any previously stored entry at that path is kept.
+    let preservedSkippedPaths: [[String]]
+    /// Same-source, existing remote identities for entries whose new display path cannot be stored.
+    let preservedSkippedIDs: Set<String>
+    /// A file was inferred from a filename alone: only its strict descendants have not been listed.
+    let preservedDescendantsOf: Set<[String]>
+    /// Count of folders completely listed in this scan.
+    let listedFolders: Int
+
+    init(entries: [CinemaEntry], missedPaths: [CinemaMissedPath], sourceIsOnline: Bool = true,
+         skippedRows: Int = 0, preservedSkippedPaths: [[String]] = [], preservedSkippedIDs: Set<String> = [],
+         preservedDescendantsOf: Set<[String]> = [], listedFolders: Int = 0) {
+        self.entries = entries
+        self.missedPaths = missedPaths
+        self.sourceIsOnline = sourceIsOnline
+        self.skippedRows = skippedRows
+        self.preservedSkippedPaths = preservedSkippedPaths
+        self.preservedSkippedIDs = preservedSkippedIDs
+        self.preservedDescendantsOf = preservedDescendantsOf
+        self.listedFolders = listedFolders
+    }
+
+    var isPartial: Bool { !missedPaths.isEmpty }
+
+    /// Single source of truth for the missed-folder count reported by `CinemaService` and `CinemaCommand`.
+    var missedFolderCount: Int {
+        guard !missedPaths.isEmpty else { return 0 }
+        let directFolders = missedPaths.filter(\.isFolder).count
+        if directFolders > 0 { return directFolders }
+        return max(1, Set(missedPaths.map { Array($0.components.dropLast()) }).count)
+    }
+}
+
+extension CinemaPath {
+    /// Splits a relative path at the Unicode scalar `/` (U+002F), never by grapheme cluster,
+    /// so a component starting with a combining mark remains a distinct component.
+    static func scalarComponents(_ path: String) -> [String] {
+        guard !path.isEmpty else { return [] }
+        return path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).map {
+            String(String.UnicodeScalarView($0))
+        }
+    }
+
+    /// Whole-component prefix lookup using Swift canonical equivalence (case-sensitive).
+    /// Never matches the empty path. Missed and skipped paths protect themselves and their
+    /// descendants; an inferred media file protects only strict descendants.
+    static func containsProtectedPrefix(_ components: [String], in protected: Set<[String]>, strict: Bool = false) -> Bool {
+        let longest = components.count - (strict ? 1 : 0)
+        guard !protected.isEmpty, longest > 0 else { return false }
+        return (1...longest).contains { protected.contains(Array(components.prefix($0))) }
+    }
+}
+
+struct CinemaScanReport: Equatable, Sendable {
+    enum Outcome: Equatable, Sendable { case partial, failed }
+    let sourceID: String
+    let sourceName: String
+    let outcome: Outcome
+    let missedFolders: Int            // 0 when the root itself failed
+    let reasons: [CinemaScanReason: Int]
+    let keptEntries: Int              // visible, not manual, not found now, inside a missed path
+    let finishedAt: Date
+
+    private var reasonText: String {
+        let positive = reasons.filter { $0.value > 0 }
+        let order = Dictionary(uniqueKeysWithValues: CinemaScanReason.allCases.enumerated().map { ($1, $0) })
+        let primary = positive.max { a, b in
+            if a.value != b.value { return a.value < b.value }
+            return (order[a.key] ?? Int.max) > (order[b.key] ?? Int.max)
+        }?.key ?? .other
+        let label = primary.localizedLabel
+        return positive.count > 1 ? FL("\(verbatim: label)等") : label
+    }
+
+    var message: String {
+        let reason = reasonText
+        switch outcome {
+        case .partial:
+            if keptEntries > 0 {
+                return FL("“\(verbatim: sourceName)”有 \(missedFolders) 个文件夹没扫到：\(verbatim: reason)。里面原有的影片都保留着。")
+            }
+            return FL("“\(verbatim: sourceName)”有 \(missedFolders) 个文件夹没扫到：\(verbatim: reason)。")
+        case .failed:
+            if keptEntries > 0 {
+                return FL("“\(verbatim: sourceName)”没有扫描成功：\(verbatim: reason)。原有的影片都保留着。")
+            }
+            return FL("“\(verbatim: sourceName)”没有扫描成功：\(verbatim: reason)。")
+        }
+    }
+
+    var shortMessage: String {
+        let reason = reasonText
+        switch outcome {
+        case .partial:
+            return FL("\(missedFolders) 个文件夹没扫到：\(verbatim: reason)")
+        case .failed:
+            return FL("没有扫描成功：\(verbatim: reason)")
+        }
+    }
+}
+
+extension CinemaScanReason {
+    var localizedLabel: String {
+        switch self {
+        case .unreachable: return FL("连不上")
+        case .timedOut: return FL("等待超时")
+        case .signInNeeded: return FL("需要重新登录")
+        case .forbidden: return FL("没有访问权限")
+        case .unreadable: return FL("返回的内容无法识别")
+        case .tooLarge: return FL("文件夹里的东西太多")
+        case .vanished: return FL("扫描途中文件夹不见了")
+        case .serverBusy: return FL("服务器忙")
+        case .notRunning: return FL("QuarkFS 没有打开")
+        case .other: return FL("原因不明")
+        }
+    }
+}
+
 enum CinemaError: Error, LocalizedError, Codable, Equatable, Sendable {
     case invalidSource, invalidEntry, unsafePath, sourceUnavailable, staleSource
     case offlineVolume(volumeName: String)
-    case scanLimitExceeded, incompleteScan, emptyScan, invalidRecord
+    case scanLimitExceeded, emptyScan, invalidRecord
 
     var errorDescription: String? {
         switch self {
@@ -80,7 +280,6 @@ enum CinemaError: Error, LocalizedError, Codable, Equatable, Sendable {
         case .staleSource: return FL("来源已更改，请重新扫描")
         case .offlineVolume(let volumeName): return FL("请连接磁盘“\(verbatim: volumeName)”")
         case .scanLimitExceeded: return FL("已达到扫描上限，请选择更小的文件夹")
-        case .incompleteScan: return FL("扫描未完成，已保留原有条目")
         case .emptyScan: return FL("未找到视频，已保留原有条目")
         case .invalidRecord: return FL("无法读取影院记录")
         }

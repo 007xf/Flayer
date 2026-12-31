@@ -220,14 +220,9 @@ public final class PlaybackAdvancedMedia {
     public func applyDeinterlace(_ mode: AdvancedDeinterlaceMode) async throws {
         let operation = try begin(.deinterlace)
         defer { finish(operation) }
-        var changes: [MPVPropertyMutation] = []
-        if !operation.controller.configuration.softwareRendering {
-            changes.append(.string("hwdec", operation.controller.mpvHWDec(deinterlace: mode)))
-        }
-        changes.append(.string("deinterlace", mode.rawValue))
         let native = try await operation.core.propertySnapshot([])
         try check(operation)
-        try await transact(operation, nativeGeneration: native.generation, changes: changes)
+        try await transact(operation, nativeGeneration: native.generation, changes: [.string("deinterlace", mode.rawValue)])
         try check(operation); deinterlace = mode
     }
 

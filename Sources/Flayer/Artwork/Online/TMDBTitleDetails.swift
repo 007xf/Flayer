@@ -64,6 +64,14 @@ public struct TMDBDetailImage: Codable, Equatable, Hashable, Sendable {
         return ArtworkNetworkPolicy.imageURL(from: TMDBClient.defaultImageBase + kind.size + path, service: .tmdb)
     }
 
+    /// Separate, non-Codable size tier: existing detail URLs, keys and Codable kinds do not change.
+    var originalStillURL: URL? { largeBackdropURL(size: "original") }
+
+    fileprivate func largeBackdropURL(size: String) -> URL? {
+        guard kind == .backdrop, Self.valid(path), size == "original" || size == "w1280" else { return nil }
+        return ArtworkNetworkPolicy.imageURL(from: TMDBClient.defaultImageBase + size + path, service: .tmdb)
+    }
+
     private static func valid(_ path: String) -> Bool {
         path.count > 1 && TMDBClient.validPosterPath(path) && !path.dropFirst().contains("/")
     }
@@ -441,6 +449,27 @@ public extension TMDBClient {
         } catch {
             throw ArtworkOnlineError.network
         }
+    }
+
+    func largeStill(_ image: TMDBDetailImage, isAllowed: @escaping @Sendable () async -> Bool) async throws -> NormalizedArtwork {
+        guard let original = image.originalStillURL else { throw ArtworkOnlineError.badResponse }
+        func load(_ url: URL) async throws -> NormalizedArtwork {
+            try Task.checkCancellation()
+            guard await isAllowed() else { throw ArtworkOnlineError.disabled }
+            let data = try await fetchImage(at: url, maySend: isAllowed)
+            try Task.checkCancellation()
+            guard await isAllowed() else { throw ArtworkOnlineError.disabled }
+            return try ArtworkImageNormalizer.normalize(data, boxWidth: 2400, boxHeight: 2400)
+        }
+        // The bounded HTTP transport reports .tooLarge, and the decoder reports byte / pixel limits.
+        // Malformed bytes, ordinary HTTP failures and cancellation must not trigger an extra request.
+        do { return try await load(original) }
+        catch ArtworkOnlineError.tooLarge {}
+        catch ArtworkImageError.tooLarge {}
+        catch ArtworkImageError.dimensionsTooLarge {}
+        guard let smaller = image.largeBackdropURL(size: "w1280") else { throw ArtworkOnlineError.badResponse }
+        do { return try await load(smaller) }
+        catch ArtworkOnlineError.http(404) { throw ArtworkOnlineError.tooLarge } // original exists
     }
 
     private func localizedDetails<Value: TMDBLocalized>(preferred: String, originalLanguage: String?, path: String,

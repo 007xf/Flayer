@@ -284,149 +284,6 @@ enum BossKeyRules {
     static func capsuleTitle(_ data: BossKeySettingsData) -> String {
         data.recording ? FL("按下新快捷键…（Esc 取消）") : (data.shortcutText ?? FL("未设置"))
     }
-
-    // MARK: Height
-
-    /// How the shortcut row is drawn at a pane width. The row takes the first of these that fits the card's content width: label,
-    /// capsule and clear button on one line; the label above capsule and clear button; the label, the capsule alone and the clear
-    /// button, one under the other (a capsule whose text still does not fit one line wraps it; the text is never cut).
-    enum RecorderForm: Equatable { case oneLine, stacked, capsuleAlone }
-
-    /// The width of the card's content at a pane width: what a row has to lay itself out in.
-    static func contentWidth(paneWidth: CGFloat) -> CGFloat { paneWidth - InputPaneLayout.noteInset }
-
-    /// The widths of the shortcut row's parts, each on one line, measured as the row draws them.
-    private static func recorderParts(data: BossKeySettingsData) -> (label: CGFloat, capsule: CGFloat, clear: CGFloat) {
-        let label = FlayerFit.textWidth(FL("快捷键"), font: NSFont.systemFont(ofSize: NSFont.systemFontSize)) + FlayerSpace.xs + SettingsHelp.buttonSize
-        let pillFont = FlayerFit.nsFont(.cardCaption, emphasized: true)
-        let capsule = max(FlayerFit.textWidth(capsuleTitle(data), font: pillFont) + 2 * FlayerMetrics.chipPadding, FlayerMetrics.settingsKeyChordMinWidth)
-        let clear = FlayerFit.textWidth(FL("清除"), font: pillFont) + 2 * FlayerMetrics.chipPadding
-        return (label, capsule, clear)
-    }
-
-    /// `label, Spacer(minLength: sm), controls` has two stack gaps in addition to the spacer itself.
-    /// The capsule and clear button inside the controls keep their own, independent sm gap.
-    private static func recorderInlineWidth(_ part: (label: CGFloat, capsule: CGFloat, clear: CGFloat)) -> CGFloat {
-        part.label + 3 * FlayerSpace.sm + part.capsule + FlayerSpace.sm + part.clear
-    }
-
-    /// The form the shortcut row takes at this pane width: the same measure the row's `ViewThatFits` makes with each of its forms.
-    static func recorderForm(data: BossKeySettingsData, paneWidth: CGFloat) -> RecorderForm {
-        let part = recorderParts(data: data)
-        let content = contentWidth(paneWidth: paneWidth)
-        if recorderInlineWidth(part) <= content { return .oneLine }
-        if max(part.label, part.capsule + FlayerSpace.sm + part.clear) <= content { return .stacked }
-        return .capsuleAlone
-    }
-
-    /// The width a form needs at least. The capsule of the third form may wrap, so it needs no more than its longest unbreakable word.
-    static func recorderWidthNeeded(_ form: RecorderForm, data: BossKeySettingsData) -> CGFloat {
-        let part = recorderParts(data: data)
-        switch form {
-        case .oneLine: return recorderInlineWidth(part)
-        case .stacked: return max(part.label, part.capsule + FlayerSpace.sm + part.clear)
-        case .capsuleAlone:
-            let word = FlayerFit.widestUnbreakable(in: capsuleTitle(data), font: FlayerFit.nsFont(.cardCaption, emphasized: true)) + 2 * FlayerMetrics.chipPadding
-            return max(part.label, part.clear, min(part.capsule, max(word, FlayerMetrics.settingsKeyChordMinWidth)))
-        }
-    }
-
-    /// The lines the capsule's text takes beyond the first when the capsule is alone on its line and as wide as the card's content.
-    static func capsuleExtraLines(data: BossKeySettingsData, paneWidth: CGFloat) -> Int {
-        let text = capsuleTitle(data)
-        let font = FlayerFit.nsFont(.cardCaption, emphasized: true)
-        return max(FlayerFit.lineCount(text, font: font, width: max(contentWidth(paneWidth: paneWidth) - 2 * FlayerMetrics.chipPadding, 1)) - 1, 0)
-    }
-
-    /// What the shortcut row adds when it puts its label on a line of its own: the info button's height and the gap under it. Measured
-    /// on the 800 pt German picture (settings-input-boss-recording-de-800): the stacked row is 25 pt higher than the one-line row.
-    static var stackedLabelExtra: CGFloat { SettingsHelp.buttonSize + FlayerSpace.sm }
-
-    /// What the retry button adds when it falls under the status line: the gap and the button's height. Measured on the 720 pt German
-    /// picture (settings-input-boss-unavailable-720).
-    static var stackedRetryExtra: CGFloat { FlayerSpace.xs + FlayerMetrics.chipHeight }
-
-    /// What a form adds to the pane's fixed form height beyond the one-line row (the row's own pitch is counted separately): the label's
-    /// line for the stacked form; for the third form also the clear button's line and every line the capsule's text wraps onto.
-    static func recorderExtraHeight(_ form: RecorderForm, extraCapsuleLines: Int = 0) -> CGFloat {
-        switch form {
-        case .oneLine: return 0
-        case .stacked: return stackedLabelExtra
-        case .capsuleAlone:
-            return stackedLabelExtra + FlayerSpace.sm + FlayerMetrics.chipHeight
-                + CGFloat(extraCapsuleLines) * InputPaneLayout.lineHeight(FlayerFit.nsFont(.cardCaption, emphasized: true))
-        }
-    }
-
-    /// Whether the shortcut row falls back to more than one line at this pane width.
-    static func recorderStacks(data: BossKeySettingsData, paneWidth: CGFloat) -> Bool {
-        recorderForm(data: data, paneWidth: paneWidth) != .oneLine
-    }
-
-    /// The width the saved-chord line has beside its clear button: the card's content less the button and the gap.
-    static func storedClearTextWidth(paneWidth: CGFloat) -> CGFloat {
-        let pillFont = FlayerFit.nsFont(.cardCaption, emphasized: true)
-        let button = FlayerFit.textWidth(FL("清除"), font: pillFont) + 2 * FlayerMetrics.chipPadding
-        return contentWidth(paneWidth: paneWidth) - FlayerSpace.sm - button
-    }
-
-    /// Whether the status row's "重试" button falls to a line of its own at this pane width.
-    static func retryStacks(text: String, paneWidth: CGFloat) -> Bool {
-        let pillFont = FlayerFit.nsFont(.cardCaption, emphasized: true)
-        let button = FlayerFit.textWidth(FL("重试"), font: pillFont) + 2 * FlayerMetrics.chipPadding
-        let symbol = FlayerSpace.xs + 14
-        // HStack has two gaps, and the spacer between the note and the button has its own minimum.
-        return FlayerFit.textWidth(text, font: FlayerFit.nsFont(.cardCaption)) + symbol + 3 * FlayerSpace.sm + button > contentWidth(paneWidth: paneWidth)
-    }
-
-    /// What the rows add to the pane's fixed form height: a row's own pitch plus a line for every line its text wraps onto.
-    /// `recorderExtra` is what the shortcut row's form adds (see `recorderExtraHeight`). A text measurement by itself does
-    /// not know about accessories: the state supplies the row whose text sits beside a 26 pt clear or retry button.
-    static func formHeightAddition(rows: [BossKeyRow], texts: [BossKeyRow: String], paneWidth: CGFloat,
-                                   recorderExtra: CGFloat = 0, retryStacked: Bool = false, inlineButton: BossKeyRow? = nil) -> CGFloat {
-        guard paneWidth > 0, !rows.isEmpty else { return 0 }
-        let font = FlayerFit.nsFont(.cardCaption)
-        let line = InputPaneLayout.lineHeight(font)
-        var total: CGFloat = 0
-        for row in rows {
-            let text = texts[row].map { [$0] } ?? []
-            switch row {
-            case .toggle:
-                total += InputPaneLayout.captionToggleRowPitch
-                    + CGFloat(InputPaneLayout.extraLines(text, font: font, width: paneWidth - InputPaneLayout.toggleInset)) * line
-            case .recorder:
-                total += InputPaneLayout.controlRowPitch + recorderExtra
-            case .status, .storedClear, .saveFailed, .inAppConflict, .attempt, .recordingGuide, .rejection:
-                let width: CGFloat
-                switch row {
-                case .storedClear: width = storedClearTextWidth(paneWidth: paneWidth)
-                case .recordingGuide: width = contentWidth(paneWidth: paneWidth)
-                default: width = contentWidth(paneWidth: paneWidth) - FlayerSpace.xs - 14
-                }
-                let caption = InputPaneLayout.noteRowPitch + CGFloat(InputPaneLayout.extraLines(text, font: font, width: width)) * line
-                // In the 860 pt pictures, a one-line saved chord or retry is 47 pt, not the plain note's 37.
-                // The two items share a line: take the larger pitch; never add the button to a wrapping caption.
-                total += row == inlineButton ? max(InputPaneLayout.controlRowPitch, caption) : caption
-                if row == .status && retryStacked { total += stackedRetryExtra }
-            }
-        }
-        return total
-    }
-
-    /// The addition for one state at one pane width.
-    static func formHeightAddition(data: BossKeySettingsData, paneWidth: CGFloat) -> CGFloat {
-        let rows = rows(for: data)
-        var texts: [BossKeyRow: String] = [:]
-        for row in rows { if let text = text(for: row, data: data) { texts[row] = text } }
-        let retry = rows.contains(.status) && hasRetry(data) && retryStacks(text: texts[.status] ?? "", paneWidth: paneWidth)
-        var recorderExtra: CGFloat = 0
-        if rows.contains(.recorder), paneWidth > 0 {
-            let form = recorderForm(data: data, paneWidth: paneWidth)
-            recorderExtra = recorderExtraHeight(form, extraCapsuleLines: form == .capsuleAlone ? capsuleExtraLines(data: data, paneWidth: paneWidth) : 0)
-        }
-        let inlineButton: BossKeyRow? = rows.contains(.storedClear) ? .storedClear : (hasRetry(data) && !retry ? .status : nil)
-        return formHeightAddition(rows: rows, texts: texts, paneWidth: paneWidth, recorderExtra: recorderExtra, retryStacked: retry, inlineButton: inlineButton)
-    }
 }
 
 /// Which menu item takes a command's chord before the command can run (the menu bar is served first).
@@ -466,7 +323,7 @@ struct BossKeySettingsRows: View {
     @Environment(\.flayerIncreaseContrast) private var increaseContrast
 
     var body: some View {
-        ForEach(BossKeyRules.rows(for: data), id: \.self) { row in rowView(row) }
+        ForEach(BossKeyRules.rows(for: data), id: \.self) { row in rowView(row).flayerLayoutProbe("settings.bossKey.\(row)") }
     }
 
     @ViewBuilder private func rowView(_ row: BossKeyRow) -> some View {
@@ -475,11 +332,11 @@ struct BossKeySettingsRows: View {
         case .toggle:
             Toggle(isOn: Binding(get: { data.optedIn }, set: { actions.setEnabled($0) })) {
                 Text(FL("全局老板键"))
-                Text(text).settingsCaption()
+                Text(text).settingsCaption().flayerLayoutProbe("settings.bossKey.text.toggle")
             }
         case .storedClear:
             HStack(spacing: FlayerSpace.sm) {
-                note(text, tone: .neutral).frame(maxWidth: .infinity, alignment: .leading)
+                note(text, tone: .neutral).flayerLayoutProbe("settings.bossKey.text.storedClear").frame(maxWidth: .infinity, alignment: .leading)
                 SettingsButton(FL("清除")) { actions.clear() }.wholeUnlessSource().accessibilityLabel(FL("清除老板键"))
             }
         case .recorder:
@@ -522,14 +379,15 @@ struct BossKeySettingsRows: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
+            .roomFormRow(.note)
         }
     }
 }
 
-/// The shortcut row: the label with its info button, the recording capsule and the clear button. Its form follows the card's content
-/// width (`BossKeyRules.recorderForm` measures the same forms): everything on one line; the label above capsule and clear button; the
-/// label, the capsule alone and the clear button, one under the other, where the capsule wraps its text rather than being cut or
-/// widening the pane. Only the Simplified Chinese picture keeps the buttons flexible: no modifier here changes it.
+/// The shortcut row: the label with its info button, the recording capsule and the clear button. It takes the first form that fits the
+/// width it is offered: everything on one line; the label above capsule and clear button; the label, the capsule alone and the clear
+/// button, one under the other, where the capsule wraps its text rather than being cut or widening the pane. Only the Simplified Chinese
+/// picture keeps the buttons flexible: no modifier here changes it.
 struct BossKeyRecorderRow: View {
     let data: BossKeySettingsData
     var actions = BossKeySettingsActions()

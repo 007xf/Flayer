@@ -6,7 +6,7 @@ extension FlayerMetrics {
     // MARK: Home
 
     /// The sidebar of the home screen.
-    static let homeSidebarWidth: CGFloat = 208
+    static let homeSidebarWidth: CGFloat = 216
     /// The sidebar hides when the content beside it would be narrower than this.
     static let homeContentBreakpoint: CGFloat = 760
     /// From this content width the hero carries the 接着看 strip; under `homeHeroStackBreakpoint` it stacks.
@@ -16,11 +16,10 @@ extension FlayerMetrics {
     static let homeScrolledThreshold: CGFloat = 1
     /// The surface colour painted over the top row's material once the content has scrolled, so that nothing shows through the search field.
     static let homeTopRowScrimOpacity: Double = 0.85
-    /// Top row in line with the window buttons, and the search field in it.
-    static let homeTopRowHeight: CGFloat = 52
-    static let homeSearchWidth: CGFloat = 420
+    /// The top row in line with the window buttons, from the window's top edge to the lower edge of its buttons.
+    static let homeTopRowHeight: CGFloat = RoomMetrics.topBarTop + RoomMetrics.topBarHeight
+    /// The height of a search field in a dialog.
     static let homeSearchHeight: CGFloat = 30
-    static let homeSearchRadius: CGFloat = 9
     /// Side margins and the distance between blocks.
     static let homeMargin: CGFloat = 32
     static let homeBlockGap: CGFloat = 22
@@ -29,12 +28,12 @@ extension FlayerMetrics {
     static let homeWashHeight: CGFloat = 360
     static let homeWashOpacity: Double = 0.16
     static let homeWashFirstLaunchOpacity: Double = 0.08
-    /// Distance of the sidebar's brand row from the window buttons above it.
-    static let homeSidebarTopInset: CGFloat = 28
-    static let homeSidebarPadding: CGFloat = 10
+    /// The sidebar's brand row, from the window's top edge; its first row begins at 104.
+    static let homeSidebarTopInset: CGFloat = 56
+    static let homeSidebarBottomInset: CGFloat = 16
     static let homeSidebarRowGap: CGFloat = 2
-    static let homeSidebarGroupTop: CGFloat = 18
-    static let homeSidebarGroupBottom: CGFloat = 6
+    static let homeSidebarGroupTop: CGFloat = 17
+    static let homeSidebarGroupBottom: CGFloat = 7
     /// Hero banner.
     static let homeHeroHeight: CGFloat = 236
     static let homeHeroPadding: CGFloat = 30
@@ -74,8 +73,9 @@ extension FlayerMetrics {
     static let homeTileMax: CGFloat = 168
     static let homeTileGap: CGFloat = 20
     static let homeMinimumColumns = 2
-    /// The few-titles layout: the wall column and the cards beside it, and the width the cards need.
-    static let homeFewGap: CGFloat = 28
+    /// The three actions beside a poster share its height, but never become shorter than the icon and its insets.
+    static let homeBesideCardMinHeight: CGFloat = 62
+    /// Minimum column width for the three actions beside a short wall.
     static let homeFewCardsMin: CGFloat = 300
     static let homeCardGap: CGFloat = 10
     static let homeCardRowGap: CGFloat = 16
@@ -94,40 +94,31 @@ extension FlayerMetrics {
     static let homeDropVeil: Double = 0.72
     /// The label's pill over the drop highlight.
     static let homeDropLabelOpacity: Double = 1
-    /// Narrow top row: the mark, the icon buttons and the least width of the search field.
-    static let homeCompactMark: CGFloat = 28
-    static let homeCompactButton: CGFloat = 28
-    static let homeCompactSearchMin: CGFloat = 96
+    /// The round buttons of the top row, the least width of its search field, and what a scrolled title asks for at least.
+    static let homeCompactButton: CGFloat = RoomMetrics.topButton
+    static let homeCompactSearchMin: CGFloat = 140
+    static let homeStickyTitleMin: CGFloat = 60
 
     // MARK: Match dialog
 
     static let matchDialogWidth: CGFloat = 560
     static let matchListHeight: CGFloat = 312
-    static let matchRowHeight: CGFloat = 72
-    static let matchRowPoster: CGFloat = 36
+    /// Only cached results sharing their plate with a consent disclosure have this reduced viewport.
+    static let matchPendingListMaxHeight: CGFloat = 185
+    static let matchRowHeight: CGFloat = 84
+    static let matchRowPoster: CGFloat = 44
     static let matchKindPickerWidth: CGFloat = 168
 
     /// The live rooms list.
     static let homeLiveRowPadding: CGFloat = 10
     static let homeLiveDot: CGFloat = 10
-    static let launchMark: CGFloat = 132
     /// Dash pattern of the drop outline.
     static let dropDash: [CGFloat] = [8, 6]
 
     // MARK: Transport
 
-    /// Available width below which the transport falls back to its two-row layout.
-    static let transportSingleRowBreakpoint: CGFloat = 528
-    /// Available width from which the single row also carries the previous / next and seek buttons, the audio menu
-    /// and AirPlay; below it those move into the overflow menu.
-    static let transportFullBreakpoint: CGFloat = 820
     static let transportRowHeight: CGFloat = 44
-    static let transportPlayButton: CGFloat = 40
-    static let transportTimeWidth: CGFloat = 38
-    static let transportDurationWidth: CGFloat = 40
     static let transportScrubberHeight: CGFloat = 22
-    static let volumeSliderWidth: CGFloat = 90
-    static let volumeSliderCompactWidth: CGFloat = 60
     static let speedMenuMinWidth: CGFloat = 36
     static let scrubPreviewWidth: CGFloat = 180
     static let scrubSkipPreviewMaxWidth: CGFloat = 260
@@ -135,7 +126,7 @@ extension FlayerMetrics {
     static let scrubPreviewImageHeight: CGFloat = 97
     static let scrubPreviewShortHeight: CGFloat = 30
     static let scrubPreviewTallHeight: CGFloat = 128
-    static let scrubThumbDiameter: CGFloat = 14
+    static let scrubThumbDiameter: CGFloat = 16
     static let scrubMarkerWidth: CGFloat = 2
     static let scrubBookmarkDiameter: CGFloat = 5
 
@@ -145,13 +136,13 @@ extension FlayerMetrics {
     static let trafficLightClearance: CGFloat = 78
     static let miniTrafficLightClearance: CGFloat = 68
     static let topBarTopInset: CGFloat = 10
-    static let topBarPillHeight: CGFloat = 38
+    static let topBarPillHeight: CGFloat = iconButton + 2 * FlayerSpace.xs
     static let topScrimHeight: CGFloat = 96
     static let bottomScrimHeight: CGFloat = 140
     /// Where toasts sit below the top edge, clear of the top bar.
-    static let osdTopInset: CGFloat = 60
+    static let osdTopInset: CGFloat = 64
     static let hudTopInsetWithChrome: CGFloat = 66
-    static let hudTopInsetWithoutChrome: CGFloat = 14
+    static let hudTopInsetWithoutChrome: CGFloat = 16
     static let hudWidth: CGFloat = 340
     static let osdLevelWidth: CGFloat = 90
     static let osdLevelHeight: CGFloat = 4
@@ -162,13 +153,7 @@ extension FlayerMetrics {
     static let scrubSkipBandHeight: CGFloat = 2
     static let scrubSkipBandGap: CGFloat = FlayerSpace.xxs
     static let pausedPlayButton: CGFloat = 76
-    static let errorCardMaxWidth: CGFloat = 460
-    static let translationRingDiameter: CGFloat = 14
-    static let translationRingLine: CGFloat = 2.5
     static let miniControlRowHeight: CGFloat = 40
-    static let miniButton: CGFloat = 28
-    static let miniPlayButton: CGFloat = 34
-    static let miniCornerButton: CGFloat = 26
     static let audioArtworkMax: CGFloat = 240
     static let audioPlaceholder: CGFloat = 180
     static let airPlayBackdropGutter: CGFloat = 40
@@ -184,6 +169,7 @@ extension FlayerMetrics {
     static let detailCardPaddingCompact: CGFloat = 20
     /// The card switches to its compact form under this inner width.
     static let detailCompactBreakpoint: CGFloat = 700
+    static let detailHeroTextMaxWidth: CGFloat = 520
     static let detailTextMaxWidth: CGFloat = 640
     static let detailOverviewMaxWidth: CGFloat = 620
     static let detailOverviewLines = 3
@@ -206,7 +192,7 @@ extension FlayerMetrics {
     static let detailEpisodeStatusWidth: CGFloat = 132
     static let detailEpisodeRowMinHeight: CGFloat = 114
     /// The detail scrim over the card: black at `detailScrimEdgeOpacity` at the left edge, `detailScrimTextOpacity` up to the end of the
-    /// text column, 30 % `detailArtFadeLength` further right, 45 % at the right edge.
+    /// text column, approaching 30 % across the following fade length and 45 % at the right edge when there is room.
     static let detailScrimTextOpacity: Double = 0.66
     static let detailScrimEdgeOpacity: Double = 0.78
     static let detailScrimFarOpacity: Double = 0.30

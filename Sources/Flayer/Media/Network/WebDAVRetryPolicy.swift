@@ -15,6 +15,7 @@ public struct WebDAVRetryPolicy: Sendable {
     }
 
     struct Budget {
+        static let defaultPassiveDeadline: Duration = .seconds(2)
         private let policy: WebDAVRetryPolicy
         /// The retry window opens at the first failure, so a slow first byte never uses it up.
         private var deadline: ContinuousClock.Instant?
@@ -23,10 +24,10 @@ public struct WebDAVRetryPolicy: Sendable {
         private var canRetryMissingFile: Bool
         private var canRetryEmptyBody = true
 
-        init(policy: WebDAVRetryPolicy, knownFile: Bool, passive: Bool = false) {
+        init(policy: WebDAVRetryPolicy, knownFile: Bool, passive: Bool = false, passiveDeadline: Duration? = nil) {
             self.policy = policy
             self.passive = passive
-            if passive { deadline = policy.now() + .seconds(2) }
+            if passive { deadline = policy.now() + (passiveDeadline ?? Self.defaultPassiveDeadline) }
             canRetryMissingFile = knownFile
         }
 

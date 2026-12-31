@@ -93,6 +93,39 @@ final class CloudGoogleDriveProvider: RemoteDriveProvider, RemoteDrivePlaybackCr
 
     func listIfReady(_ folder: RemoteDriveFolder) async -> [NetworkShareEntry]? { try? await list(folder) }
 
+    func listForScan(_ folder: RemoteDriveFolder, options: RemoteDriveScanOptions = .init()) async throws -> RemoteDriveScanListing {
+        try Task.checkCancellation()
+        guard availability == .ready else {
+            throw RemoteDriveScanError(reason: .signInNeeded)
+        }
+        guard folder.url == rootFolder.url, folder.itemID == nil else {
+            return RemoteDriveScanListing(entries: [])
+        }
+        do {
+            let picked = try await items.snapshot(accountKey: address.accountKey)
+            try Task.checkCancellation()
+            guard availability == .ready else {
+                throw RemoteDriveScanError(reason: .signInNeeded)
+            }
+            let rows = NetworkShareBrowser.sorted(CloudPickedItem.inSelectionOrder(picked).map { item in
+                var entry = NetworkShareEntry(url: address.url(itemID: item.fileID, name: item.name), name: item.name,
+                                              kind: .media, size: item.size, modified: nil)
+                entry.itemID = item.fileID
+                entry.etag = item.version
+                return entry
+            })
+            return RemoteDriveScanListing(entries: rows)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as RemoteDriveScanError {
+            throw error
+        } catch let error as CloudError {
+            throw error.scanError
+        } catch {
+            throw RemoteDriveScanError(reason: .unreadable)
+        }
+    }
+
     func stableSource(for entry: NetworkShareEntry) -> MediaSource { address.stableSource(for: entry) }
 
     func playbackSource(for entry: NetworkShareEntry) async throws -> MediaSource {

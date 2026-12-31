@@ -35,6 +35,16 @@ void *flayer_mpv_gl_pixel_format(flayer_mpv *);
 int flayer_mpv_gl_needs_frame(flayer_mpv *);
 /* Only a successful display submission clears this signal. Skip/readback consume only the general update. */
 int flayer_mpv_gl_needs_display(flayer_mpv *);
+/* A peek observes the next frame without consuming it or clearing the display signal.
+ * wait_ns is a remaining duration measured with mpv's clock, before any draw lead. */
+typedef struct { int needs_display; int64_t wait_ns; } flayer_mpv_display_timing;
+int flayer_mpv_gl_peek_display(flayer_mpv *, flayer_mpv_display_timing *out);
+int64_t flayer_mpv_target_delay_ns(int64_t raw_target, int64_t now_ns);
+int64_t flayer_mpv_time_ns(flayer_mpv *);
+/* Rechecks timing on the drawing context. A positive retry_ns means no render
+ * or swap; keep the request and retry after that duration, including for resizes. */
+int flayer_mpv_gl_submit_due(flayer_mpv *, int fbo, int width, int height, int flip_y, int force,
+                             int64_t lead_ns, int *submitted, int64_t *retry_ns);
 int flayer_mpv_gl_submit(flayer_mpv *, int fbo, int width, int height, int flip_y, int force, int *submitted);
 int flayer_mpv_gl_render(flayer_mpv *, int fbo, int width, int height, int flip_y, int force);
 int flayer_mpv_gl_skip(flayer_mpv *);

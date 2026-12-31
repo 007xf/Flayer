@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Flayer
 
-/// Defects of the audio review (lab/impl/audio-01 section 6), each shown on the real libmpv (silent: `ao=pcm`
+/// Regression tests for audio filter defects, each shown on the real libmpv (silent: `ao=pcm`
 /// into a scratch file or `ao=null`) before it was fixed. The slot label is the test's own: the open's background
 /// command setup writes the label of the audio effects, and must not take part.
 @Suite("Audio defect F4: stale slot snapshot", .serialized)

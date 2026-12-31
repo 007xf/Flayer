@@ -429,57 +429,16 @@ struct BossKeySettingsTests {
         #expect(FlayerKeyMenuConflicts.title(for: FlayerKeyChord(key: "f", command: true, control: true), in: nil as NSMenu?) == nil)
     }
 
-    // MARK: Height
-
-    @Test func formHeightAdditionIsZeroWhenMasterOff() {
-        let off = BossKeySettingsData(masterOn: false, optedIn: true, shortcutText: "⌃⌥⌘B", status: .active, attempt: .storage, saveFailed: true)
-        for width in [CGFloat(0), 400, 520, 860] { #expect(BossKeyRules.formHeightAddition(data: off, paneWidth: width) == 0) }
-        #expect(BossKeyRules.formHeightAddition(rows: [], texts: [:], paneWidth: 520) == 0)
-        #expect(BossKeyRules.formHeightAddition(data: BossKeySettingsData(masterOn: true, optedIn: false), paneWidth: 0) == 0, "no measured width yet")
-    }
-
-    @Test func formHeightGrowsWithWrappedLines() {
-        let data = BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .inUse, attempt: .inUse("⌥⌘K"))
-        let zh = source { BossKeyRules.formHeightAddition(data: data, paneWidth: 520) }
-        let de = inLanguage(.de) { BossKeyRules.formHeightAddition(data: data, paneWidth: 520) }
-        let wide = inLanguage(.de) { BossKeyRules.formHeightAddition(data: data, paneWidth: 1200) }
-        #expect(de > zh, "German takes more lines than Chinese at the least pane width")
-        #expect(de > wide)
-        let rows = BossKeyRules.rows(for: data)
-        let fixed = InputPaneLayout.captionToggleRowPitch + InputPaneLayout.controlRowPitch + 3 * InputPaneLayout.noteRowPitch
-        #expect(rows == [.toggle, .recorder, .attempt, .status])
-        #expect(wide >= fixed - InputPaneLayout.noteRowPitch)
-    }
-
-    @Test func theStackedFormsAreMeasuredFromTheTextAndTheWidth() {
-        let data = BossKeySettingsData(masterOn: true, optedIn: true, shortcutText: "⌃⌥⌘B", status: .unavailable)
-        #expect(!source { BossKeyRules.recorderStacks(data: data, paneWidth: 660) })
-        #expect(inLanguage(.de) { BossKeyRules.recorderStacks(data: BossKeySettingsData(masterOn: true, optedIn: true, recording: true), paneWidth: 520) },
-                "the long recording title does not fit beside the label in German at the least width")
-        #expect(source { BossKeyRules.retryStacks(text: BossKeyRules.statusText(.inUse, shortcut: "⌃⌥⌘B"), paneWidth: 520) })
-        #expect(!source { BossKeyRules.retryStacks(text: BossKeyRules.statusText(.unavailable, shortcut: "⌃⌥⌘B"), paneWidth: 900) })
-        let single = source { BossKeyRules.formHeightAddition(data: data, paneWidth: 900) }
-        let stacked = source { BossKeyRules.formHeightAddition(data: data, paneWidth: 420) }
-        #expect(stacked > single)
-    }
-
     // MARK: The rows at the least window width
 
-    /// The pane's width in a settings window of 720 pt (the least) in the language in use: the window less its sidebar.
-    private func leastPaneWidth() -> CGFloat { 720 - FlayerSettingsSidebarMetrics.current.ideal }
+    /// The least width the rows of the page get in the language in use.
+    private func leastPaneWidth() -> CGFloat { SettingsPaneTestWidths.narrowestPage() }
 
     private func shortcut(_ text: String? = "⌃⌥⌘B", optedIn: Bool = true, status: BossKeyStatus? = nil, recording: Bool = false,
                           rejection: BossKeyRejection? = nil, attempt: BossKeyAttempt? = nil, conflict: BossKeyConflict? = nil,
                           saveFailed: Bool = false) -> BossKeySettingsData {
         BossKeySettingsData(masterOn: true, optedIn: optedIn, shortcutText: text, status: status, recording: recording, rejection: rejection,
                             attempt: attempt, inAppConflict: conflict, saveFailed: saveFailed)
-    }
-
-    /// The sentences of the rows of one state, keyed by row.
-    private func sentences(of data: BossKeySettingsData) -> [BossKeyRow: String] {
-        var texts: [BossKeyRow: String] = [:]
-        for row in BossKeyRules.rows(for: data) { if let text = BossKeyRules.text(for: row, data: data) { texts[row] = text } }
-        return texts
     }
 
     /// Every state the render fixtures draw (K-a to K-i), and the recording state without a refusal as well.
@@ -496,110 +455,6 @@ struct BossKeySettingsTests {
          ("unavailable", shortcut(status: .unavailable)),
          ("overlap", shortcut("⌃⌘F", status: .active, conflict: BossKeyConflict(title: "全屏", chord: "⌃⌘F"))),  // l10n-ignore
          ("save error", shortcut(nil, optedIn: false, saveFailed: true))]
-    }
-
-    /// In every language and every state of the fixtures, at the pane width of a 720 pt window: the form the rules choose for the shortcut
-    /// row needs no more than the card's content width, and is the first of the three that does; the retry line and the clear line beside
-    /// their buttons can wrap into the width they have; and the height counts the form that is shown. Simplified Chinese keeps one line.
-    @Test(arguments: FlayerL10n.Language.allCases)
-    func everyRowFitsTheCardAtTheLeastWindowWidth(_ language: FlayerL10n.Language) {
-        inLanguage(language) {
-            let pane = leastPaneWidth()
-            let content = BossKeyRules.contentWidth(paneWidth: pane)
-            let pillFont = FlayerFit.nsFont(.cardCaption, emphasized: true)
-            let font = FlayerFit.nsFont(.cardCaption)
-            for (name, data) in fixtureStates {
-                let id = "\(language.rawValue) / \(name)"
-                let rows = BossKeyRules.rows(for: data)
-                if rows.contains(.recorder) {
-                    let form = BossKeyRules.recorderForm(data: data, paneWidth: pane)
-                    #expect(BossKeyRules.recorderWidthNeeded(form, data: data) <= content, "\(id): the \(form) form needs more than the \(content) pt of the card")
-                    if form != .oneLine { #expect(BossKeyRules.recorderWidthNeeded(.oneLine, data: data) > content, "\(id): one line would have fitted") }
-                    if form == .capsuleAlone { #expect(BossKeyRules.recorderWidthNeeded(.stacked, data: data) > content, "\(id): the stacked form would have fitted") }
-                    if language == .zhHans { #expect(form == .oneLine, "\(id): the source language keeps its single line") }
-                    let extra = BossKeyRules.recorderExtraHeight(form, extraCapsuleLines: form == .capsuleAlone ? BossKeyRules.capsuleExtraLines(data: data, paneWidth: pane) : 0)
-                    let texts = sentences(of: data)
-                    let retry = rows.contains(.status) && BossKeyRules.hasRetry(data) && BossKeyRules.retryStacks(text: texts[.status] ?? "", paneWidth: pane)
-                    #expect(BossKeyRules.formHeightAddition(data: data, paneWidth: pane)
-                            == BossKeyRules.formHeightAddition(rows: rows, texts: texts, paneWidth: pane, recorderExtra: extra, retryStacked: retry),
-                            "\(id): the height counts the form that is shown")
-                }
-                if rows.contains(.status), BossKeyRules.hasRetry(data), let text = BossKeyRules.text(for: .status, data: data) {
-                    let button = FlayerFit.textWidth(FL("重试"), font: pillFont) + 2 * FlayerMetrics.chipPadding
-                    let needed = BossKeyRules.retryStacks(text: text, paneWidth: pane)
-                        ? button
-                        : FlayerFit.textWidth(text, font: font) + FlayerSpace.xs + 14 + FlayerSpace.sm + button
-                    #expect(needed <= content, "\(id): the retry line needs \(needed) pt of \(content)")
-                    #expect(FlayerFit.widestUnbreakable(in: text, font: font) + FlayerSpace.xs + 14 <= content, "\(id): a word of the status line is wider than the card")
-                }
-                if rows.contains(.storedClear), let text = BossKeyRules.text(for: .storedClear, data: data) {
-                    let beside = BossKeyRules.storedClearTextWidth(paneWidth: pane)
-                    #expect(beside > 0 && FlayerFit.widestUnbreakable(in: text, font: font) <= beside, "\(id): a word of the saved-chord line does not fit beside its button")
-                    let lines = FlayerFit.lineCount(text, font: font, width: beside)
-                    let counted = BossKeyRules.formHeightAddition(rows: [.storedClear], texts: [.storedClear: text], paneWidth: pane)
-                    #expect(counted == InputPaneLayout.noteRowPitch + CGFloat(lines - 1) * InputPaneLayout.lineHeight(font), "\(id): the saved-chord line is counted at the width it has")
-                }
-            }
-        }
-    }
-
-    /// The least-width recording state is the one that broke: German and Russian take the third form (label, capsule, clear button), the
-    /// source language keeps its single line, and the height grows by exactly the lines of the form that is shown.
-    @Test func theRecordingStateTakesTheThirdFormWhereTheCapsuleAndTheClearButtonDoNotFitTogether() {
-        let recording = shortcut(recording: true, rejection: BossKeyRejection(hint: .needsModifiers, pressed: "⌘B"))
-        for language in [FlayerL10n.Language.de, .ru] {
-            inLanguage(language) {
-                let pane = leastPaneWidth()
-                let content = BossKeyRules.contentWidth(paneWidth: pane)
-                #expect(BossKeyRules.recorderWidthNeeded(.stacked, data: recording) > content, "\(language.rawValue): capsule and clear button do not fit side by side")
-                #expect(BossKeyRules.recorderForm(data: recording, paneWidth: pane) == .capsuleAlone, "\(language.rawValue)")
-                #expect(BossKeyRules.recorderStacks(data: recording, paneWidth: pane))
-                #expect(BossKeyRules.capsuleExtraLines(data: recording, paneWidth: pane) == 0, "\(language.rawValue): the capsule fits its own line")
-                let rows = BossKeyRules.rows(for: recording)
-                let texts = sentences(of: recording)
-                func height(_ extra: CGFloat) -> CGFloat { BossKeyRules.formHeightAddition(rows: rows, texts: texts, paneWidth: pane, recorderExtra: extra) }
-                let one = height(BossKeyRules.recorderExtraHeight(.oneLine))
-                let two = height(BossKeyRules.recorderExtraHeight(.stacked))
-                let three = height(BossKeyRules.recorderExtraHeight(.capsuleAlone))
-                #expect(two - one == BossKeyRules.stackedLabelExtra, "the label's own line")
-                #expect(three - two == FlayerSpace.sm + FlayerMetrics.chipHeight, "the clear button's line")
-                #expect(BossKeyRules.formHeightAddition(data: recording, paneWidth: pane) == three, "\(language.rawValue): the height is that of the third form")
-            }
-        }
-        source {
-            let pane = leastPaneWidth()
-            #expect(BossKeyRules.recorderForm(data: recording, paneWidth: pane) == .oneLine)
-            #expect(BossKeyRules.formHeightAddition(data: recording, paneWidth: pane)
-                    == BossKeyRules.formHeightAddition(rows: BossKeyRules.rows(for: recording), texts: sentences(of: recording), paneWidth: pane))
-        }
-    }
-
-    /// A capsule whose text does not fit one line even alone wraps; every line it wraps onto is counted.
-    @Test func aCapsuleThatDoesNotFitItsOwnLineWrapsAndTheHeightCountsTheLines() {
-        let recording = shortcut(recording: true)
-        inLanguage(.de) {
-            let pane: CGFloat = 270
-            let content = BossKeyRules.contentWidth(paneWidth: pane)
-            #expect(BossKeyRules.recorderForm(data: recording, paneWidth: pane) == .capsuleAlone)
-            let lines = BossKeyRules.capsuleExtraLines(data: recording, paneWidth: pane)
-            #expect(lines >= 1, "the long title does not fit \(content) pt on one line")
-            #expect(BossKeyRules.recorderWidthNeeded(.capsuleAlone, data: recording) <= content, "the longest word of the title fits")
-            let rows = BossKeyRules.rows(for: recording)
-            let texts = sentences(of: recording)
-            #expect(BossKeyRules.formHeightAddition(data: recording, paneWidth: pane)
-                    == BossKeyRules.formHeightAddition(rows: rows, texts: texts, paneWidth: pane, recorderExtra: BossKeyRules.recorderExtraHeight(.capsuleAlone, extraCapsuleLines: lines)))
-            #expect(BossKeyRules.recorderExtraHeight(.capsuleAlone, extraCapsuleLines: lines) - BossKeyRules.recorderExtraHeight(.capsuleAlone)
-                    == CGFloat(lines) * InputPaneLayout.lineHeight(FlayerFit.nsFont(.cardCaption, emphasized: true)))
-        }
-    }
-
-    /// The retry button that falls under its status line adds the gap and its own height to the form, nothing else.
-    @Test func aRetryButtonUnderItsLineAddsTheGapAndTheButton() {
-        let texts: [BossKeyRow: String] = [.status: "x"]
-        let plain = BossKeyRules.formHeightAddition(rows: [.status], texts: texts, paneWidth: 520)
-        let stacked = BossKeyRules.formHeightAddition(rows: [.status], texts: texts, paneWidth: 520, retryStacked: true)
-        #expect(stacked - plain == BossKeyRules.stackedRetryExtra)
-        #expect(BossKeyRules.stackedRetryExtra == FlayerSpace.xs + FlayerMetrics.chipHeight)
     }
 
     /// Asks a view what width it wants when it is offered `width`, without a window: the layout is run by a hosting view.
@@ -629,17 +484,28 @@ struct BossKeySettingsTests {
         return box.size
     }
 
-    /// The row as drawn, not only as measured: offered the card's content width at the least window width it asks for no more, in every
-    /// language and every state that has a shortcut row (the German and Russian recording states did).
+    /// The row as drawn: offered the least width of the page it asks for no more, in every language and every state that has a shortcut
+    /// row (the German and Russian recording states did).
     @Test(arguments: FlayerL10n.Language.allCases)
     func theShortcutRowDrawnAtTheLeastWindowWidthIsNotWiderThanTheCard(_ language: FlayerL10n.Language) {
         inLanguage(language) {
-            let content = BossKeyRules.contentWidth(paneWidth: leastPaneWidth())
+            let content = leastPaneWidth()
             for (name, data) in fixtureStates where BossKeyRules.rows(for: data).contains(.recorder) {
                 let size = sizeOffered(content, to: data)
                 #expect(size.height > 20, "\(language.rawValue) / \(name): the row was measured (\(size))")
                 #expect(size.width <= content + 0.5, "\(language.rawValue) / \(name): the row asks for \(size.width) pt of \(content)")
+                if language == .zhHans { #expect(size.height < 40, "\(name): the source language keeps its single line, \(size)") }
             }
+        }
+    }
+
+    /// A capsule whose text does not fit one line even alone wraps; the row grows by the line and not in width.
+    @Test func aCapsuleThatDoesNotFitItsOwnLineWraps() {
+        inLanguage(.de) {
+            let recording = shortcut(recording: true)
+            let wide = sizeOffered(leastPaneWidth(), to: recording), narrow = sizeOffered(210, to: recording)
+            #expect(narrow.width <= 210.5, "\(narrow)")
+            #expect(narrow.height >= wide.height + 10, "\(narrow) against \(wide)")
         }
     }
 
@@ -658,7 +524,7 @@ struct BossKeySettingsTests {
     @Test(arguments: FlayerL10n.Language.allCases)
     func theToolbarDrawnAtTheLeastWindowWidthIsNotWiderThanThePane(_ language: FlayerL10n.Language) {
         inLanguage(language) {
-            let offered = leastPaneWidth() - 2 * FlayerMetrics.settingsCardInset
+            let offered = leastPaneWidth()
             for count in [0, 12, 128] {
                 let toolbar = InputPaneToolbar(query: .constant(""), onlyBound: .constant(false), customCount: count, restoreKeysEnabled: true,
                                                onRestoreAll: {}, onRestoreKeys: {})
@@ -763,7 +629,6 @@ struct BossKeySettingsTests {
         switch off {
         case .master:
             #expect(rows.isEmpty, "the master switch off: nothing at all")
-            #expect(BossKeyRules.formHeightAddition(data: data(), paneWidth: 860) == 0, "and no extra height")
         case .bossKey:
             #expect(rows == [.toggle, .storedClear], "only the switch itself stays, so that it can be turned on again")
             #expect(!rows.contains(.recorder) && !rows.contains(.status))
@@ -893,6 +758,7 @@ struct BossKeySettingsTests {
 
         FlayerPreferencesStore.$scopedStore.withValue(rig.store) {
             let host = NSHostingView(rootView: InputSettingsPane(session: session)
+                .formStyle(RoomFormStyle(width: 680))
                 .frame(width: 680, height: 640)
                 .flayerTextScaleRoot()
                 .flayerHostedRoot())

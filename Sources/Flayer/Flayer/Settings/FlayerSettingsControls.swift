@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The button of the settings window, the accounts pane and the utility panels: the compact capsule of the button family.
+/// The button of the settings, the accounts pane and the utility panels: the compact capsule of the button family.
 /// It reads like the system `Button` at the call site (a title, an optional role, a trailing action) and follows
 /// `.disabled(_:)` from the environment, so that a disabled one is drawn as the quiet disabled capsule.
 struct SettingsButton: View {
@@ -32,6 +32,150 @@ struct SettingsButton: View {
     }
 }
 
+/// A settings or utility row with an independently operable trailing control. The grouped form supplies its vertical insets.
+/// The second line wraps inside the label's column and the control stays at the trailing edge, vertically centred; the row stacks
+/// only when title, value and control do not fit side by side.
+struct FlayerSettingsActionRow<Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var value: String? = nil
+    /// Ink of the value when it says a state (an account's); nil is the secondary ink.
+    var valueStyle: AnyShapeStyle? = nil
+    var valueHelp: String? = nil
+    /// The platform dot in front of the title.
+    var brandHex: UInt32? = nil
+    /// Drawn in place of the title and second line (a status line, a title with a help button). `title` still names the row, and the
+    /// view answers for its own accessibility.
+    var customLabel: AnyView? = nil
+    @ViewBuilder var content: Content
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var ink: AnyShapeStyle {
+        valueStyle ?? AnyShapeStyle(isEnabled ? FlayerPalette.textSecondary : FlayerPalette.textTertiary)
+    }
+
+    var body: some View {
+        FlayerArrangedRow {
+            inline(probe: "settings.actionRow.control." + title)
+        } narrowest: {
+            // The narrowest side-by-side form is the same one; a candidate reports no probe of its own.
+            inline(probe: nil)
+        } stacked: {
+            VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                label(wrapsAll: true)
+                HStack(spacing: FlayerSpace.sm) {
+                    if let value { valueText(value).fixedSize(horizontal: false, vertical: true) }
+                    Spacer(minLength: 0)
+                    content.layoutPriority(1).flayerLayoutProbe("settings.actionRow.control." + title)
+                }
+            }
+        }
+        .flayerLayoutProbe("settings.actionRow." + title)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityHint(Text(verbatim: subtitle ?? ""))
+    }
+
+    /// The label column beside the value and the control. Only the title counts towards the row's ideal width: the second line
+    /// asks for none, so it wraps inside whatever the column gets, and the row stacks only when the title does not fit.
+    private func inline(probe: String?) -> some View {
+        HStack(alignment: .center, spacing: FlayerSpace.sm) {
+            label(wrapsAll: false).frame(maxWidth: .infinity, alignment: .leading)
+            trailing(probe: probe)
+        }
+    }
+
+    @ViewBuilder private func trailing(probe: String?) -> some View {
+        if let value { valueText(value).fixedSize() }
+        if let probe {
+            content.fixedSize(horizontal: true, vertical: false).flayerLayoutProbe(probe)
+        } else {
+            content.fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func valueText(_ value: String) -> some View {
+        Text(verbatim: value).foregroundStyle(ink).modifier(SettingsOptionalHelp(text: valueHelp))
+    }
+
+    private var titleLine: some View {
+        HStack(spacing: FlayerSpace.sm) {
+            if let brandHex { FlayerBrandDot(hex: brandHex) }
+            Text(verbatim: title).flayerDisabledLabel().roomFormTitle()
+        }
+    }
+
+    @ViewBuilder private func label(wrapsAll: Bool) -> some View {
+        if let customLabel {
+            if wrapsAll {
+                customLabel.roomFormTitle().fixedSize(horizontal: false, vertical: true)
+            } else {
+                customLabel.roomFormTitle().fixedSize(horizontal: false, vertical: true)
+                    .frame(idealWidth: FlayerMetrics.settingsActionLabelMinWidth, maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                if wrapsAll {
+                    titleLine.fixedSize(horizontal: false, vertical: true)
+                } else {
+                    titleLine.fixedSize(horizontal: true, vertical: false)
+                }
+                if let subtitle {
+                    let line = Text(verbatim: subtitle).settingsCaption().fixedSize(horizontal: false, vertical: true)
+                    if wrapsAll { line } else { line.frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading) }
+                }
+            }
+            // The container already speaks the title and hint; keep the control as a separate accessible child.
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// What explains a whole group, under its card. The grouped form would set a footer at the trailing edge; this one starts where the
+/// rows' text starts.
+struct SettingsSectionFooter<Content: View>: View {
+    /// Names the footer for layout tests.
+    let id: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.xs) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .flayerLayoutProbe("settings.footer." + id)
+    }
+}
+
+extension View {
+    /// The sentence that explains one control, under that control's title inside its label. `id` names it for layout tests.
+    func settingsExplanation(_ id: String) -> some View {
+        settingsCaption().fixedSize(horizontal: false, vertical: true).flayerLayoutProbe("settings.explanation." + id)
+    }
+}
+
+private struct SettingsOptionalHelp: ViewModifier {
+    let text: String?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let text { content.help(text) } else { content }
+    }
+}
+
+/// A read-only value of a tool window, in the secondary ink (the form's own value colour is too faint on the card).
+struct UtilityValueRow<Value: View>: View {
+    let title: String
+    @ViewBuilder var value: Value
+
+    var body: some View {
+        LabeledContent(title) {
+            value.foregroundStyle(FlayerPalette.textSecondary).flayerLayoutProbe("utility.value." + title)
+        }
+    }
+}
+
+extension UtilityValueRow where Value == Text {
+    init(_ title: String, value: String) { self.init(title: title) { Text(verbatim: value) } }
+}
+
 private struct UtilityPanelBodyHeightKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
 }
@@ -48,23 +192,32 @@ extension EnvironmentValues {
 /// notice (with a spinner while something runs) as the last row of that form, so that it sits right under the last group, scrolls
 /// with the content when the window is shorter, and never covers a form row or floats at the bottom of a tall window.
 /// Panels that need progress and actions pinned at the bottom pass an optional `footer` outside the scrolling form.
+///
+/// `inRoom`: the panel is a tool window of its own (`RoomToolWindow`): a larger title with an optional sentence under it, and rows with
+/// hairlines instead of grouped cards (`RoomToolFormStyle`). A panel that is a sheet of the settings stays as it was.
 struct UtilityPanelPage<Content: View, Footer: View>: View {
     let title: String
     var isBusy = false
     var status: String? = nil
     var titleInset: CGFloat = FlayerMetrics.settingsPaneInset
+    var inRoom = false
+    var subtitle: String? = nil
     @ViewBuilder let form: () -> Content
     @ViewBuilder let footer: () -> Footer
 
     @StateObject private var pageHeight = FlayerLocal<CGFloat>(0)
     @StateObject private var titleHeight = FlayerLocal<CGFloat>(0)
+    @Environment(\.roomInk) private var ink
 
     init(title: String, isBusy: Bool = false, status: String? = nil, titleInset: CGFloat = FlayerMetrics.settingsPaneInset,
+         inRoom: Bool = false, subtitle: String? = nil,
          @ViewBuilder form: @escaping () -> Content, @ViewBuilder footer: @escaping () -> Footer) {
         self.title = title
         self.isBusy = isBusy
         self.status = status
         self.titleInset = titleInset
+        self.inRoom = inRoom
+        self.subtitle = subtitle
         self.form = form
         self.footer = footer
     }
@@ -79,23 +232,41 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
     }
 
     var body: some View {
-        let content = VStack(alignment: .leading, spacing: 0) {
-            titleBlock
-            Form {
-                form()
-                if isBusy || status != nil {
-                    // A section without rows: only its footer, which the grouped form sets right under the last group.
-                    Section {} footer: {
-                        HStack(spacing: FlayerSpace.sm) {
-                            if isBusy { ProgressView().controlSize(.small) }
-                            if let status { FlayerInlineNotice(text: status) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        if inRoom {
+            page.tint(Color(nsColor: ink.tint)).flayerFamilyRoot(.room)
+        } else {
+            page
+        }
+    }
+
+    @ViewBuilder private var styledForm: some View {
+        if inRoom {
+            rows.formStyle(RoomToolFormStyle())
+        } else {
+            rows.formStyle(.grouped).toggleStyle(SettingsSwitchToggleStyle())
+        }
+    }
+
+    private var rows: some View {
+        Form {
+            form()
+            if isBusy || status != nil {
+                // A section without rows: only its footer, which the form sets right under the last group.
+                Section {} footer: {
+                    HStack(spacing: FlayerSpace.sm) {
+                        if isBusy { ProgressView().controlSize(.small) }
+                        if let status { FlayerInlineNotice(text: status) }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .formStyle(.grouped)
-            .toggleStyle(SettingsSwitchToggleStyle())
+        }
+    }
+
+    @ViewBuilder private var page: some View {
+        let content = VStack(alignment: .leading, spacing: 0) {
+            titleBlock
+            styledForm
             if hasFooter {
                 footer()
                     .environment(\.utilityPanelBodyHeight, bodyHeight)
@@ -111,15 +282,27 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
         }
     }
 
-    @ViewBuilder private var titleBlock: some View {
-        let block = Text(title)
-            .flayerFont(.sectionTitle)
+    private var heading: some View {
+        let title = Text(title)
+            .flayerFont(inRoom ? .roomWord : .sectionTitle)
             .foregroundStyle(FlayerPalette.textPrimary)
             .accessibilityAddTraits(.isHeader)
             .flayerLayoutProbe("utility.title")
-            .padding(.horizontal, titleInset)
-            .padding(.top, FlayerMetrics.settingsPaneTitleTop)
-            .padding(.bottom, FlayerMetrics.settingsPaneTitleBottom)
+        return VStack(alignment: .leading, spacing: RoomMetrics.toolSubtitleTop) {
+            title
+            if let subtitle {
+                Text(subtitle).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var titleBlock: some View {
+        let block = heading
+            .frame(maxWidth: inRoom ? .infinity : nil, alignment: .leading)
+            .padding(.horizontal, inRoom ? RoomMetrics.toolInset : titleInset)
+            .padding(.top, inRoom ? RoomMetrics.toolTitleTop : FlayerMetrics.settingsPaneTitleTop)
+            .padding(.bottom, inRoom ? 0 : FlayerMetrics.settingsPaneTitleBottom)
         if hasFooter {
             block
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -133,8 +316,9 @@ struct UtilityPanelPage<Content: View, Footer: View>: View {
 
 extension UtilityPanelPage where Footer == EmptyView {
     init(title: String, isBusy: Bool = false, status: String? = nil, titleInset: CGFloat = FlayerMetrics.settingsPaneInset,
-         @ViewBuilder form: @escaping () -> Content) {
-        self.init(title: title, isBusy: isBusy, status: status, titleInset: titleInset, form: form, footer: { EmptyView() })
+         inRoom: Bool = false, subtitle: String? = nil, @ViewBuilder form: @escaping () -> Content) {
+        self.init(title: title, isBusy: isBusy, status: status, titleInset: titleInset, inRoom: inRoom, subtitle: subtitle,
+                  form: form, footer: { EmptyView() })
     }
 }
 
@@ -217,7 +401,7 @@ struct SettingsStepperRow<Value: Strideable>: View {
     var body: some View {
         SettingsValueControlRow {
             HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.xs) {
-                Text(title).flayerDisabledLabel().accessibilityHidden(true)
+                Text(title).flayerDisabledLabel().roomFormTitle().accessibilityHidden(true)
                 if let help { SettingsHelpButton([help]).layoutPriority(1) }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -254,11 +438,15 @@ struct SettingsPickerRow<Value: Hashable, Label: View>: View {
     @Binding var selection: Value
     let items: [(Value, String)]
     var inlineGap: CGFloat = SettingsPickerMetrics.defaultInlineGap
+    /// A sentence that explains this one control; it stands under the title inside the label and wraps there.
+    var caption: String? = nil
     @ViewBuilder var rowLabel: Label
+    @Environment(\.roomForm) private var roomForm
 
     init(label: String, selection: Binding<Value>, items: [(Value, String)],
-         inlineGap: CGFloat = SettingsPickerMetrics.defaultInlineGap,
+         inlineGap: CGFloat = SettingsPickerMetrics.defaultInlineGap, caption: String? = nil,
          @ViewBuilder rowLabel: () -> Label) {
+        self.caption = caption
         self.label = label
         self._selection = selection
         self.items = items
@@ -266,19 +454,31 @@ struct SettingsPickerRow<Value: Hashable, Label: View>: View {
         self.rowLabel = rowLabel()
     }
 
-    private var styledLabel: some View { rowLabel.flayerDisabledLabel() }
+    private var styledLabel: some View { rowLabel.flayerDisabledLabel().roomFormTitle() }
+
+    @ViewBuilder private var captionedLabel: some View {
+        styledLabel
+        if let caption { Text(verbatim: caption).settingsExplanation(label) }
+    }
 
     var body: some View {
         // On the row the native labelled pop-up of the form (the source language's row, pixel for pixel); `measured` is its width.
         FlayerArrangedRow(measuresInline: true) {
-            Picker(selection: $selection) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
-            } label: { styledLabel }
+            if roomForm {
+                HStack(spacing: inlineGap) {
+                    RoomFormLabel { captionedLabel }
+                    popup
+                }
+            } else {
+                Picker(selection: $selection) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
+                } label: { captionedLabel }
+            }
         } narrowest: {
             measured
         } stacked: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                styledLabel.fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: FlayerSpace.xxs) { captionedLabel.fixedSize(horizontal: false, vertical: true) }
                 FlayerSegmentPopup(label: label, selection: $selection, items: items, form: .fullWidth)
             }
         }
@@ -288,11 +488,15 @@ struct SettingsPickerRow<Value: Hashable, Label: View>: View {
     private var measured: some View {
         HStack(alignment: .center, spacing: inlineGap) {
             styledLabel.fixedSize(horizontal: true, vertical: false)
-            Picker(label, selection: $selection) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
-            }
-            .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false)
+            popup
         }
+    }
+
+    private var popup: some View {
+        Picker(label, selection: $selection) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
+        }
+        .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).roomPopUpValue()
     }
 }
 
@@ -309,20 +513,28 @@ struct SettingsChoiceRow<Value: Hashable, Label: View>: View {
     @ViewBuilder var rowLabel: Label
     @StateObject private var segmentedWidth = FlayerLocal<CGFloat>(0)
     @StateObject private var popupWidth = FlayerLocal<CGFloat>(0)
+    @Environment(\.roomForm) private var roomForm
 
     /// The gap the form keeps between a label and its control.
     private static var gap: CGFloat { FlayerSpace.md }
 
-    private var segmented: some View { FlayerFittingPicker(label: label, selection: $selection, items: items).segmented }
+    /// In a form of the room the few values are a line of words, like every other choice there.
+    @ViewBuilder private var segmented: some View {
+        if roomForm {
+            FlayerFittingSegmented(label: label, selection: $selection, items: items.map { FlayerSegmentItem(value: $0.0, title: $0.1) }).segmented
+        } else {
+            FlayerFittingPicker(label: label, selection: $selection, items: items).segmented
+        }
+    }
 
     private var popup: some View {
         Picker(label, selection: $selection) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(verbatim: item.1).tag(item.0) }
         }
-        .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false)
+        .labelsHidden().pickerStyle(.menu).fixedSize(horizontal: true, vertical: false).roomPopUpValue()
     }
 
-    private var styledLabel: some View { rowLabel.flayerDisabledLabel() }
+    private var styledLabel: some View { rowLabel.flayerDisabledLabel().roomFormTitle() }
 
     var body: some View {
         // `LabeledContent` takes any width and moves its content under its label when they do not fit, so `ViewThatFits` could not
@@ -349,7 +561,7 @@ struct SettingsChoiceRow<Value: Hashable, Label: View>: View {
 
     /// A hidden copy of the label and a control on one line, its width reported through `key`.
     private func copy<Control: View, K: PreferenceKey>(of control: Control, key: K.Type) -> some View where K.Value == CGFloat {
-        HStack(spacing: Self.gap) { rowLabel.fixedSize(horizontal: true, vertical: false); control }
+        HStack(spacing: roomForm ? RoomFormMetrics.controlGap : Self.gap) { rowLabel.roomFormTitle().fixedSize(horizontal: true, vertical: false); control }
             .fixedSize(horizontal: true, vertical: false).hidden().accessibilityHidden(true)
             .background(GeometryReader { proxy in Color.clear.preference(key: key, value: proxy.size.width) })
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -369,13 +581,13 @@ private struct SettingsChoicePopupWidthKey: PreferenceKey {
 extension SettingsPickerRow where Label == Text {
     /// A row whose label is plain text.
     init(title: String, selection: Binding<Value>, items: [(Value, String)],
-         inlineGap: CGFloat = SettingsPickerMetrics.defaultInlineGap) {
-        self.init(label: title, selection: selection, items: items, inlineGap: inlineGap) { Text(title) }
+         inlineGap: CGFloat = SettingsPickerMetrics.defaultInlineGap, caption: String? = nil) {
+        self.init(label: title, selection: selection, items: items, inlineGap: inlineGap, caption: caption) { Text(title) }
     }
 }
 
 /// A text or secure field with its label inside a grouped form. Label and field sit side by side (the field at the trailing edge,
-/// its text right-aligned like the system form row) when the field keeps at least the width it needs; otherwise the label goes on
+/// framed, its text at the leading edge) when the field keeps at least the width it needs; otherwise the label goes on
 /// its own line above a full-width field. The label therefore never squeezes the field out, and a long label wraps at word
 /// boundaries on its own line.
 struct SettingsFieldRow: View {
@@ -386,15 +598,15 @@ struct SettingsFieldRow: View {
     /// Lines of a multi-line field (the block list); nil is a single-line field.
     var lines: ClosedRange<Int>? = nil
     /// The other rows of the run that read as one column (this row included or not): they share one label column, so that their
-    /// fields start at one x and have one width, and a placeholder longer than the minimum field makes the run's text leading.
+    /// fields start at one x and have one width.
     var column: [(label: String, prompt: String?)] = []
-    /// Every field of the card is drawn with the outline of an input and its text at the leading edge, placeholder or not: a card of
-    /// several inputs (the OpenAI-compatible service) where a placeholder read as a value beside a filled secure field was misleading.
+    /// Outlines a multi-line field in every language (single-line fields always are).
     var outlined = false
     /// A control that belongs to the field and sits at its trailing edge (the model list's pop-up and refresh button).
     var accessory: AnyView? = nil
     /// The text is not a value the field accepts: the field is outlined in the warning colour (the source manager's address).
     var isInvalid = false
+    @Environment(\.roomForm) private var roomForm
 
     /// The narrowest a field may get beside its label.
     static let minimumFieldWidth: CGFloat = 180
@@ -421,12 +633,6 @@ struct SettingsFieldRow: View {
         ([label] + column.map(\.label)).map { FlayerFit.textWidth($0, font: font) }.max() ?? 0
     }
 
-    /// True when a placeholder of the run needs more than the minimum field: the placeholders read as hints, so the fields of the
-    /// run keep their text at the leading edge, where the hints of the rows start at one x.
-    static func runTextIsLeading(prompts: [String?]) -> Bool {
-        prompts.contains { prompt in fieldMinimum(prompt: prompt) > minimumFieldWidth }
-    }
-
     /// Whether the side-by-side field is drawn with the outline of an empty field (for tests).
     /// An empty multi-line field is outlined beside its label in the eight languages that changed in round 2b; Simplified and
     /// Traditional Chinese keep the design form (no outline, the placeholder trailing-aligned on the label's row).
@@ -438,12 +644,12 @@ struct SettingsFieldRow: View {
         // Inside a `FlayerArrangementGroup` (the field rows of one card) the group decides (D5): one row that must stack stacks
         // them all, and they sit side by side only when every one of them fits. A row outside a group decides for itself.
         FlayerArrangedRow {
-            sideBySide
+            if roomForm { roomSideBySide } else { sideBySide }
         } narrowest: {
-            sideBySide
+            if roomForm { roomSideBySide } else { sideBySide }
         } stacked: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                Text(label).flayerDisabledLabel().fixedSize(horizontal: false, vertical: true)
+                Text(label).flayerDisabledLabel().roomFormTitle().fixedSize(horizontal: false, vertical: true)
                 // On its own line the field is drawn with an outline: an empty system form field has no visible extent.
                 HStack(spacing: FlayerSpace.sm) {
                     field(alignment: .leading, outlined: true).frame(maxWidth: .infinity, alignment: .leading)
@@ -465,14 +671,23 @@ struct SettingsFieldRow: View {
         }
     }
 
+    /// In the room every field of a form has the same width and ends on the same edge, so no label column is needed.
+    private var roomSideBySide: some View {
+        HStack(alignment: lines == nil ? .center : .top, spacing: RoomFormMetrics.controlGap) {
+            Text(label).flayerDisabledLabel().roomFormTitle().fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 0)
+            field(alignment: .leading, outlined: true).frame(width: Self.maximumFieldWidth)
+            accessory
+        }
+    }
+
     private var sideBySide: some View {
         HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.md) {
             sharedColumnLabel
-            // A field without a placeholder is empty and, in a grouped form, has no visible extent: it gets an outline. So does
-            // a multi-line field (the block list): its placeholder reads as a hint beside the label, not as a field (D11).
-            let multilineOutlined = Self.isOutlinedSideBySide(prompt: prompt, multiline: lines != nil)
-            field(alignment: outlined || (lines != nil && multilineOutlined) || Self.runTextIsLeading(prompts: column.map(\.prompt)) ? .leading : .trailing,
-                  outlined: outlined || multilineOutlined)
+            // A single-line input always has a frame and leading text. A multi-line field (the block list) keeps its own rule:
+            // its placeholder reads as a hint beside the label, not as a field (D11).
+            let framed = lines == nil || outlined || Self.isOutlinedSideBySide(prompt: prompt, multiline: true)
+            field(alignment: framed ? .leading : .trailing, outlined: framed)
                 .frame(minWidth: Self.fieldMinimum(prompt: prompt, multiline: lines != nil))
             accessory
         }
@@ -501,7 +716,7 @@ struct SettingsFieldRow: View {
 private struct OutlinedFieldStyle: ViewModifier {
     let outlined: Bool
     @ViewBuilder func body(content: Content) -> some View {
-        if outlined { content.textFieldStyle(.roundedBorder) } else { content }
+        if outlined { content.roomFormField() } else { content }
     }
 }
 
@@ -532,6 +747,6 @@ struct SettingsGlossaryAddRow: View {
         // D11: an empty field in a grouped form has no visible extent, so it is outlined like the other empty fields of the
         // settings, with the standard placeholder colour.
         TextField(title, text: text, prompt: Text(verbatim: title).foregroundStyle(FlayerPalette.textTertiary))
-            .labelsHidden().textFieldStyle(.roundedBorder)
+            .labelsHidden().roomFormField().multilineTextAlignment(.leading)
     }
 }

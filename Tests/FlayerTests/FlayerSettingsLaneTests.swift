@@ -5,7 +5,7 @@ import Testing
 @testable import Flayer
 
 /// Round 2, settings and browsers lane: R24 (no sidebar toggle), R25 (one action per account row), R26 (media-server posters),
-/// R27 (no horizontal rows in the drive browser), R28 (sidebar material in settings), R29 (large empty states).
+/// R27 (no horizontal rows in the drive browser), R28 (the categories of the settings), R29 (large empty states).
 @Suite("Settings and browsers, round 2")
 @MainActor
 struct FlayerSettingsLaneTests {
@@ -31,13 +31,15 @@ struct FlayerSettingsLaneTests {
         #expect(!text[row.lowerBound..<end.lowerBound].contains(".disabled("))
     }
 
-    // R24, R28
+    // R24, R28: the settings are a page of the main window, with no split view, window or sidebar material of their own.
 
-    @Test func theSettingsWindowCannotCollapseItsSidebarAndUsesTheSidebarMaterial() throws {
-        let text = try Self.source("Settings/FlayerSettingsWindow.swift")
-        #expect(text.contains("NavigationSplitView(columnVisibility: .constant(.all))"))
-        #expect(text.contains(".toolbar(removing: .sidebarToggle)"))
-        #expect(text.contains(".background(FlayerSidebarBackground())"))
+    @Test func theSettingsHaveNoWindowOfTheirOwn() throws {
+        for file in ["Settings/FlayerSettingsWindow.swift", "Settings/FlayerSettingsPresentation.swift", "Settings/FlayerSettingsSidebar.swift"] {
+            let text = try Self.source(file)
+            for piece in ["NavigationSplitView", "NSWindow(", "FlayerSidebarBackground", "flayerHostedRoot"] {
+                #expect(!text.contains(piece), "\(file): \(piece)")
+            }
+        }
     }
 
     // R26
@@ -63,8 +65,8 @@ struct FlayerSettingsLaneTests {
     @Test func theDriveBrowserHasNoHorizontalRowWithHiddenIndicators() throws {
         let nas = try Self.source("Features/NASBrowserView.swift")
         #expect(!nas.contains("showsIndicators: false"))
-        #expect(nas.contains("ForEach(state.resume) { item in NASPosterCard(item: item, state: state) }"))
-        let resume = try #require(nas.range(of: "FlayerSectionHeader(title: FL(\"继续观看\"))"))
+        #expect(nas.contains("ForEach(state.resume) { item in NASPosterCard(item: item, state: state, rest: rest, leave: leave) }"))
+        let resume = try #require(nas.range(of: "FlayerSectionHeader(title: FL(\"继续观看\"), count: nil, titleStyle: .title)"))
         #expect(nas[resume.upperBound...].prefix(400).contains("LazyVGrid(columns: posterColumns"), "继续观看 wraps into the grid")
     }
 

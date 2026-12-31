@@ -27,6 +27,8 @@ actor VodPanSouClient {
         init(_ share: VodPanSouShare) { url = share.url; extractionCode = share.extractionCode }
     }
     private var validity: [CheckedShare: (VodPanSouValidity, Date)] = [:]
+    /// Shares QuarkFS opened, and until when that counts.
+    private var opened: [CheckedShare: Date] = [:]
     private var pending: [UUID: (VodPanSouTransferIntent, VodPanSouShare, TimeInterval)] = [:]
 
     init(endpoint: VodPanSouEndpoint, gate: @escaping @Sendable () -> VodPanSouGate = { .init() },
@@ -43,7 +45,7 @@ actor VodPanSouClient {
         guard session == expected else { throw VodPanSouError.staleSession }
     }
     private func invalidate() {
-        session = UUID(); latestLogin = nil; pending.removeAll(); validity.removeAll()
+        session = UUID(); latestLogin = nil; pending.removeAll(); validity.removeAll(); opened.removeAll()
     }
     /// Local action works with gates disabled/offline. Upstream JWT logout is stateless.
     func logout() throws {
@@ -143,7 +145,15 @@ actor VodPanSouClient {
         return checks
     }
 
+    /// QuarkFS opened the share, passcode included. For two minutes that counts more than what the instance says about the link.
+    func noteOpened(_ share: VodPanSouShare) {
+        let date = now()
+        opened = opened.filter { $0.value > date }
+        opened[CheckedShare(share)] = date.addingTimeInterval(120)
+    }
+
     private func eligibility(_ share: VodPanSouShare) throws {
+        if let until = opened[CheckedShare(share)], until > now() { return }
         guard let (state, until) = validity[CheckedShare(share)], until > now() else { return }
         if state == .bad { throw VodPanSouError.invalidLink }
         if state == .locked { throw VodPanSouError.linkLocked }
@@ -154,8 +164,9 @@ actor VodPanSouClient {
         return writer == nil ? .readOnly : .explicitConfirmation
     }
 
-    /// Preparation is side-effect-free with respect to the account. No live write provider is shipped.
-    func prepareTransfer(_ selection: VodPanSouResult, to destination: VodPanSouDestination) throws -> VodPanSouTransferIntent {
+    /// Preparation is side-effect-free with respect to the account. `expectedTopLevelItems` is what the user saw in the share, if it was
+    /// inspected: a share that has another number of items by then is not saved.
+    func prepareTransfer(_ selection: VodPanSouResult, to destination: VodPanSouDestination, expectedTopLevelItems: Int? = nil) throws -> VodPanSouTransferIntent {
         try enabled()
         guard selection.session == session else { throw VodPanSouError.staleSession }
         try eligibility(selection.share)
@@ -164,7 +175,8 @@ actor VodPanSouClient {
         pending = pending.filter { $0.value.0.expiresAt > t && $0.value.2 > uptime }
         guard pending.count < 16 else { throw VodPanSouError.rateLimited }
         let ticket = VodPanSouTransferIntent(id: UUID(), shareURL: selection.id, title: selection.title,
-                                             destination: destination, expiresAt: t.addingTimeInterval(60))
+                                             destination: destination, expectedTopLevelItems: expectedTopLevelItems,
+                                             expiresAt: t.addingTimeInterval(60))
         pending[ticket.id] = (ticket, selection.share, uptime + 60)
         return ticket
     }
@@ -172,27 +184,34 @@ actor VodPanSouClient {
     /// Must be called by a separate user confirmation action; never called by search, checking, preview, selection or retries.
     /// Removes the intent before awaiting the provider, including unknown-outcome failures. Reconcile manually, never retry a write.
     func transferAfterUserConfirmation(_ ticket: VodPanSouTransferIntent, reviewedShare: URL,
-                                       reviewedDestination: VodPanSouDestination) async throws -> VodPanSouSavedItem {
+                                       reviewedDestination: VodPanSouDestination) async throws -> VodPanSouSavedShare {
         try enabled()
         guard let (stored, share, deadline) = pending.removeValue(forKey: ticket.id), ProcessInfo.processInfo.systemUptime < deadline,
               (0..<60).contains(now().timeIntervalSince(stored.expiresAt.addingTimeInterval(-60))),
               ticket.shareURL == stored.shareURL, ticket.destination == stored.destination,
               ticket.expiresAt == stored.expiresAt, ticket.title == stored.title,
+              ticket.expectedTopLevelItems == stored.expectedTopLevelItems,
               reviewedShare == stored.shareURL, reviewedDestination == stored.destination else {
             throw VodPanSouError.confirmationRequired
         }
         try eligibility(share)
         try Task.checkCancellation()
         guard let writer else { throw VodPanSouError.unsupportedWrite }
-        let saved: VodPanSouSavedItem
-        do { saved = try await writer.save(share, to: stored.destination) }
-        catch let e as VodPanSouError { throw e }
+        let saved: VodPanSouSavedShare
+        do {
+            saved = try await writer.save(.init(id: stored.id, share: share, destination: stored.destination,
+                                                expectedTopLevelItems: stored.expectedTopLevelItems))
+        } catch let e as VodPanSouError { throw e }
+        catch let e as QuarkFSSaveError where e.meansNothingWasSaved { throw e }
         // A provider throwing after dispatch does not prove that the cloud write failed.
         catch { throw VodPanSouError.writeOutcomeUnknown }
-        let prefix = stored.destination.folderPath == "/" ? "/" : stored.destination.folderPath + "/"
+        // The list of files may be short or empty. What it names has to lie in the folder the user confirmed.
+        let prefix = stored.destination.pathPrefix
         guard saved.accountID.utf8.elementsEqual(stored.destination.accountID.utf8),
-              saved.destinationFolderID.utf8.elementsEqual(stored.destination.folderID.utf8), VodPanSouDestination.validPath(saved.path),
-              saved.path != stored.destination.folderPath, saved.path.utf8.starts(with: prefix.utf8) else { throw VodPanSouError.writeOutcomeUnknown }
+              saved.destinationFolderID.utf8.elementsEqual(stored.destination.folderID.utf8),
+              saved.items.allSatisfy({ $0.path != "/" && VodPanSouDestination.validPath($0.path) && $0.path.utf8.starts(with: prefix.utf8) }) else {
+            throw VodPanSouError.writeOutcomeUnknown
+        }
         return saved
     }
 

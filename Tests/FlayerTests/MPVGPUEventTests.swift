@@ -400,7 +400,7 @@ private actor MPVSnapshotCollector {
 
 /// The 3 s 10-bit HEVC clip both tests of this file play, made once per process. ffmpeg runs through
 /// BackendProcess (a dispatch queue), so no cooperative-pool thread is parked while it encodes.
-private enum HEVCFixture {
+enum HEVCFixture {
     static let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("FlayerGPU-fixture-\(ProcessInfo.processInfo.processIdentifier)-" + UUID().uuidString)
     private static let cache = HEVCFixtureCache()

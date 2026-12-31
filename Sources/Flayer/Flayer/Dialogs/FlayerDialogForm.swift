@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 import SwiftUI
 
-// The form of a dialog or a sheet, laid out for text of any length (rule G1 of lab/design/l10n-layout-spec.md).
+// The form of a dialog or a sheet, laid out for text of any length so every label shares one unbroken column.
 //
 // A dialog form is a column of rows. Most rows are a label with a control beside it; the labels of all rows share one column. That
 // column is as wide as the widest label in the language in use (never narrower than the column the Simplified Chinese design has),
@@ -229,8 +229,8 @@ enum FlayerLineBreaks {
     /// A last line this short (a single CJK character with its full stop, one short word) is an orphan.
     static let orphanLimit = 3
 
-    /// The scale to draw a text at (G1): 1, or `FlayerFit.minimumOrphanScale` when the text at 1 ends with an orphan line and the
-    /// smaller scale takes fewer lines.
+    /// The scale to draw a text at to avoid leaving a short orphan final line: 1, or `orphanScale` when the text at 1 ends with
+    /// an orphan line and the smaller scale takes fewer lines.
     static func scale(for text: String, style: FlayerTextStyle, textScale: CGFloat, width: CGFloat) -> CGFloat {
         let font = FlayerFit.nsFont(style, scale: textScale)
         let displayed = FlayerFit.displayText(text, font: font, width: width)
@@ -265,7 +265,8 @@ struct FlayerDialogMessage: View {
     @Environment(\.flayerDialogTextWidth) private var width
 
     var body: some View {
-        // The Simplified Chinese interface is the design and keeps its line breaks (G8); every other language is set by the rule.
+        // The Simplified Chinese interface is the design baseline and keeps its original line breaks; every other
+        // language uses the orphan-line scale rule.
         let scale = FlayerL10n.current == .zhHans ? 1 : (width.map { FlayerLineBreaks.scale(for: text, style: .surfaceBody, textScale: textScale, width: $0) } ?? 1)
         FlayerShortText(text: text, style: .surfaceBody, relativeScale: scale)
             .foregroundStyle(FlayerPalette.textSecondary)

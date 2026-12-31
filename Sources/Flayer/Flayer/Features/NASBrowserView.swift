@@ -21,6 +21,9 @@ struct NASBrowserEnvironment {
     var verifyWebDAV: (URL, String, String) async throws -> Void = { _, _, _ in }
     var storeWebDAVPassword: (FlayerWebDAVServer, String) throws -> Void = { _, _ in }
     var savedWebDAVServers: () -> [FlayerWebDAVServer] = { [] }
+    var savedShares: () -> [FlayerSMBShare] = { [] }
+    /// What is mounted where, as the kernel has it.
+    var mounts: () -> [NetworkShareBrowser.MountedVolumeInfo] = { [] }
     /// The browser's timers (listing phases, the finished-reading figure). Tests pass an immediate or a manual one.
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// A short notice on the player window (the on-screen display); tests collect them.
@@ -32,7 +35,7 @@ struct NASBrowserEnvironment {
             open: { [weak session] in session?.open($0) },
             openItem: { [weak session] item, client in session?.openMediaServerItem(item, client: client) },
             loadSubtitle: { [weak session] url in
-                guard let session, session.hasMedia else { return }
+                guard let session, session.filmIsHere else { return }
                 session.loadExternal(url, kind: .subtitle)
             },
             makeClient: { MediaServerClient(account: $0, deviceID: FlayerPreferencesStore.shared.mediaServerDeviceID()) },
@@ -48,7 +51,26 @@ struct NASBrowserEnvironment {
                 try MediaServerKeychainStore(service: FlayerWebDAVServer.keychainService).setToken(password, for: server.keychainAccount)
             },
             savedWebDAVServers: { FlayerPreferencesStore.shared.value.webDAVServers },
+            savedShares: { FlayerPreferencesStore.shared.value.smbShares },
+            mounts: { NetworkShareBrowser.systemMounts() },
             showNotice: { [weak session] in session?.ui.showOSD($0, symbol: "exclamationmark.triangle") })
+    }
+}
+
+/// How far the pictures of the folder have been read, for the one line that says so.
+@MainActor
+final class DrivePictureReading: ObservableObject {
+    @Published fileprivate(set) var status = DrivePictureSessionStatus()
+}
+
+extension DrivePictureSessionStatus {
+    /// The figures that change with every picture put aside; whether anything is being read stays.
+    fileprivate var withoutProgress: DrivePictureSessionStatus {
+        var status = self
+        status.driveReadsFinished = 0
+        status.driveReadsTotal = isReading ? 1 : 0
+        status.bytesRead = 0
+        return status
     }
 }
 
@@ -94,8 +116,17 @@ final class NASBrowserState: ObservableObject {
     @Published private(set) var disconnected = false
     /// Library watch states of the listed files, by library path (summary line).
     @Published private(set) var watchStates: [String: DriveWatchState] = [:]
-    /// The session figures of the picture service (footnote, metered notice).
-    @Published private(set) var pictureStatus = DrivePictureSessionStatus()
+    /// The session figures of the picture service (footnote, metered notice). The page hears of them only when more has changed than how far
+    /// the reading has come: that changes with every picture, and the page would put the whole folder together anew each time.
+    let pictureReading = DrivePictureReading()
+    private(set) var pictureStatus: DrivePictureSessionStatus {
+        get { pictureReading.status }
+        set {
+            guard newValue != pictureReading.status else { return }
+            if newValue.withoutProgress != pictureReading.status.withoutProgress { objectWillChange.send() }
+            pictureReading.status = newValue
+        }
+    }
     /// The finished-reading figure of the footnote is showing (it goes after 6 s).
     @Published private(set) var showsReadingDone = false
     /// The history-off notice was answered (设置 opened, or the page left) for each host.
@@ -157,6 +188,8 @@ final class NASBrowserState: ObservableObject {
     var onMarkRefused: (() -> Void)?
     /// Offscreen snapshots only: the row drawn as hovered.
     private(set) var snapshotHovered: URL?
+    /// Offscreen snapshots only: the item drawn as the one with the keyboard.
+    var snapshotFocused: URL?
     /// Offscreen snapshots only: the item the folder is scrolled to (a folder of thousands photographed in the middle).
     var snapshotScrollTarget: URL?
     /// The services of the picture, watch and lookup seam; nil in tests that do not need them.
@@ -181,8 +214,20 @@ final class NASBrowserState: ObservableObject {
     private var listedOffsets: [URL: Int] = [:]
     private var pictureModels: [URL: DriveTilePicture] = [:]
     private var folderPictureModels: [URL: DriveFolderPicture] = [:]
+    private var folderArtModels: [URL: DriveFolderArt] = [:]
+    /// What the library said of the folders of the last listing that was asked about; a folder that is missing has no answer yet.
+    private var folderAnswers: [URL: DriveFolderArt.Answer] = [:]
+    /// What stands in the tile of each source; one that is missing has no answer yet.
+    @Published private(set) var sourcePictures: [String: SourcePicture] = [:]
+    /// The library has other films or posters than when it was asked, or its stills may be shown again or not any more.
+    @Published private(set) var artRevision: UInt64 = 0
+    /// Offscreen snapshots only: the answers were seeded, nobody is asked.
+    private var hasSeededArt = false
     private var snapshotPictures: [URL: (state: DrivePictureState, image: NSImage?)] = [:]
     private var snapshotFolderBackdrops: [URL: NSImage] = [:]
+    private var snapshotAwaitedFolders: Set<URL> = []
+    /// What the pictures of the listing are decoded at; it follows the width of the grid's tiles.
+    private(set) var tilePixelWidth = DriveFrameDecoder.pixelWidth
     private var parsedNames: [URL: ParsedMediaTitle] = [:]
     private var entryLibraryPaths: [URL: String] = [:]
     var entryStableURLs: [URL: URL] = [:]
@@ -214,20 +259,33 @@ final class NASBrowserState: ObservableObject {
     /// into their own state, so a poster arriving redraws one tile and never the grid.
     let posterCache = PosterImageCache(byteLimit: NASBrowserState.posterByteLimit)
     private var posterRequests: [String: Task<NSImage?, Never>] = [:]
-    nonisolated static let posterByteLimit = 48 * 1024 * 1024
-    /// The pixel width a tile is decoded at (2x the tile).
-    nonisolated static let posterPixelWidth = 264
+    nonisolated static let posterByteLimit = 96 * 1024 * 1024
+    /// Fetch and decode enough pixels for the widest actual grid tile on a 2× screen.
+    nonisolated static let posterPixelWidth = Int(ceil(2 * NASLibraryGrid.maximumTileWidth))
     private(set) var mountedShares: [UUID: URL] = [:]
+    private var openedShares = DriveShareFolders()
+    /// Where the films of each share are, also of one that is not mounted.
+    @Published private(set) var shareRoots: [UUID: URL] = [:]
     private var disconnectingShares = Set<UUID>()
 
     init(environment: NASBrowserEnvironment, services: DriveBrowserServices? = nil) {
         self.environment = environment
         self.services = services
+        if let lookup = services?.lookup as? LiveDriveOnlineLookup { lookup.stillWatches = TitleStillService.driveWatches }
     }
 
     deinit { task?.cancel(); signIn?.cancel(); phaseTask?.cancel(); doneTask?.cancel(); watchTask?.cancel(); detailRefreshTask?.cancel(); lookupTask?.cancel() }
 
-    func refreshVolumes() { volumes = environment.mountedVolumes() }
+    /// The history was cleared, or switched off or on: only what is connected now is still known.
+    func forgetShareFolders() {
+        openedShares.keepOnly(Set(mountedShares.keys))
+        shareRoots = shareRoots.filter { mountedShares[$0.key] != nil }
+    }
+
+    func refreshVolumes() {
+        shareRoots = openedShares.roots(of: environment.savedShares(), connected: Set(mountedShares.keys), mounts: environment.mounts())
+        volumes = environment.mountedVolumes()
+    }
 
     /// The footnote shown below the file list: only while a listing is actually displayed, never while
     /// loading or under any error/unavailable state.
@@ -245,13 +303,18 @@ final class NASBrowserState: ObservableObject {
                          showsReadingDone: Bool? = nil,
                          filter: String = "", driveNote: String? = nil, pictures: [URL: DrivePictureState] = [:], selected: Set<URL> = [],
                          hovered: URL? = nil, folderFacts: [URL: DriveFolderFacts] = [:], episodeTitles: [Int: String] = [:], failedPictures: Int = 0,
-                         folderBackdrops: [URL: NSImage] = [:], webDAVDraft: WebDAVDraft? = nil) {
+                         folderBackdrops: [URL: NSImage] = [:], awaitedFolders: Set<URL> = [], folderFilms: [URL: DriveFolderArt.Answer]? = nil,
+                         sourceFilms: [String: SourcePicture]? = nil, webDAVDraft: WebDAVDraft? = nil) {
         seeding = true; defer { seeding = false }
         if let webDAVDraft { self.webDAVDraft = webDAVDraft }
         self.snapshotHovered = hovered
         self.folderFacts = folderFacts; self.episodeTitles = episodeTitles; self.episodeTitlesRevision &+= 1; self.invalidateTitleWidthCaches(); self.failedPictures = failedPictures
-        self.snapshotFolderBackdrops = folderBackdrops
+        self.snapshotFolderBackdrops = folderBackdrops; self.snapshotAwaitedFolders = awaitedFolders
         folderPictureModels.values.forEach { $0.disappear() }; folderPictureModels = [:]
+        folderArtModels.values.forEach { $0.disappear() }; folderArtModels = [:]
+        hasSeededArt = folderFilms != nil || sourceFilms != nil
+        folderAnswers = hasSeededArt ? Dictionary(files.map { ($0.url, folderFilms?[$0.url] ?? .init()) }, uniquingKeysWith: { first, _ in first }) : [:]
+        sourcePictures = sourceFilms ?? [:]
         snapshotPictures = pictures.mapValues { state in
             if case .picture(let picture) = state { return (state, DriveFrameDecoder.snapshotImage(picture)) }
             return (state, nil)
@@ -567,6 +630,7 @@ final class NASBrowserState: ObservableObject {
                     guard !Task.isCancelled else { return }
                     if !exists { folder = mount }
                 }
+                self.openedShares.opened(share, at: folder, mount: mount, among: self.environment.savedShares())
                 self.path = [Crumb(title: share.name, target: .folder(folder))]
                 self.loadFolder(folder)
                 self.refreshVolumes()
@@ -700,8 +764,11 @@ final class NASBrowserState: ObservableObject {
     // MARK: Jellyfin / Emby
 
     func selectServer(_ account: MediaServerAccount) {
+        let previous = selection == .server(account.id) ? client : nil
         begin(.server(account.id))
-        client = environment.makeClient(account)
+        let current = environment.makeClient(account)
+        client = current
+        if previous !== current { TitleStillService.serverAvailable(current, in: self) }
         path = [Crumb(title: account.name, target: .library(nil))]
         loadLibrary(nil)
     }
@@ -765,7 +832,7 @@ final class NASBrowserState: ObservableObject {
         if let running = posterRequests[item.id] { return await running.value }
         guard let client, let tag = item.primaryImageTag else { return nil }
         let request = Task { [weak self] () -> NSImage? in
-            let data = try? await client.image(itemID: item.id, tag: tag, width: 320)
+            let data = try? await client.image(itemID: item.id, tag: tag, width: Self.posterPixelWidth)
             guard let data else { return nil }
             let decoded = await Task.detached(priority: .utility) { PosterDecoder.decode(data: data, pixelWidth: NASBrowserState.posterPixelWidth) }.value
             guard let decoded, let self else { return nil }
@@ -1222,7 +1289,9 @@ final class NASBrowserState: ObservableObject {
         let hasRememberedFailures = !status.isReading && !slowPausedHere && !status.readFailures.isEmpty && !isRoot && !path.isEmpty && detail == nil
         pictureStatus = status
         if status.isReading || slowPausedHere {
-            doneTask?.cancel(); doneTask = nil; showsReadingDone = false
+            doneTask?.cancel(); doneTask = nil
+            // This comes with every picture, and the page hears of every value that is set.
+            if showsReadingDone { showsReadingDone = false }
             return
         }
         if finished {
@@ -1324,6 +1393,7 @@ final class NASBrowserState: ObservableObject {
     /// Called only when the listing is replaced, never on a failed same-folder reload.
     private func filesChanged(from previous: [NetworkShareEntry]) {
         filesRevision &+= 1
+        if !seeding { hasSeededArt = false }
         cachedSummary = nil
         entryLibraryPaths = [:]
         entryStableURLs = [:]
@@ -1354,6 +1424,7 @@ final class NASBrowserState: ObservableObject {
         for old in previous {
             if let fresh = listedEntry(for: old.id), old.name == fresh.name, old.kind == fresh.kind { continue }
             folderPictureModels.removeValue(forKey: old.id)?.disappear()
+            folderArtModels.removeValue(forKey: old.id)?.disappear()
             parsedNames[old.id] = nil
         }
         if !failedPictureIDs.isEmpty { failedPictureIDs.formIntersection(listedOffsets.keys) }
@@ -1427,7 +1498,7 @@ final class NASBrowserState: ObservableObject {
         guard let folder = currentFolderRef, lastListing?.key == folder.url.absoluteString else { return }
         let videos = files.filter { $0.kind == .media }
         let allWatched = !videos.isEmpty && videos.allSatisfy { watchState(of: $0)?.phase == .watched }
-        let facts = DriveFolderFacts(videoCount: videos.count, allWatched: allWatched)
+        let facts = DriveFolderFacts(videoCount: videos.count, allWatched: allWatched, folderCount: files.filter { $0.kind == .folder }.count)
         if folderFacts[folder.url] != facts { folderFacts[folder.url] = facts }
     }
 
@@ -1495,6 +1566,8 @@ final class NASBrowserState: ObservableObject {
     /// Pushes a new picture policy to the picture service and refreshes or clears folder backdrops, series titles and tiles accordingly.
     func applyPicturePolicy(_ policy: DrivePicturePolicy) {
         let becameAllowed = !(lastAppliedPicturePolicy?.allowsOnlineLookup ?? false) && policy.allowsOnlineLookup
+        // The stored stills came from the online services too: they go and come back with the permission.
+        if let last = lastAppliedPicturePolicy, last.allowsOnlineLookup != policy.allowsOnlineLookup { artRevision &+= 1 }
         lastAppliedPicturePolicy = policy
         services?.pictures.apply(policy)
         if policy.allowsOnlineLookup {
@@ -1525,15 +1598,122 @@ final class NASBrowserState: ObservableObject {
         }
     }
 
+    // MARK: The library's pictures
+
+    /// The picture of a source's tile.
+    enum SourcePicture: Equatable {
+        case none
+        case films(DriveFolderArt.Answer)
+    }
+
+    /// What one question to the library rests on. The order, the filter and the layout of a listing are not part of it.
+    struct ArtInput: Equatable {
+        var folder: URL?
+        var files = 0
+        var places: [DriveArtPlace] = []
+        var revision: UInt64 = 0
+    }
+
+    func artInput(places: [DriveArtPlace]) -> ArtInput {
+        guard isRoot else { return ArtInput(folder: currentFolderRef?.url, files: filesRevision, revision: artRevision) }
+        return ArtInput(places: places, revision: artRevision)
+    }
+
+    /// Follows the library while the browser is on screen: one ear for the page, none for a row or a tile.
+    func followLibraryArt() async {
+        guard let services else { return }
+        var isFirst = true
+        for await _ in services.art.revisions() {
+            // The first number is no news: the page asks when it appears.
+            if !isFirst { artRevision &+= 1 }
+            isFirst = false
+        }
+    }
+
+    /// Asks the library once about everything this level shows.
+    func readLibraryArt(_ input: ArtInput) async {
+        guard let services, !hasSeededArt else { return }
+        if let folder = input.folder { await readFolderArt(folder, input: input, from: services.art) }
+        else if !input.places.isEmpty { await readSourceArt(input.places, from: services.art) }
+    }
+
+    private func readFolderArt(_ folder: URL, input: ArtInput, from art: any DriveLibraryArtProviding) async {
+        let folders = files.filter { $0.kind == .folder }
+        guard !folders.isEmpty else { return }
+        let levels = path.compactMap { crumb in folderRef(for: crumb).map { DriveArtLevel(url: $0.url, name: crumb.title) } }
+        let choices = await art.choices(below: folder, children: folders, levels: levels)
+        guard !Task.isCancelled else { return }
+        let stills = await Self.stills(for: Array(choices.choices.values), from: art)
+        guard !Task.isCancelled, currentFolderRef?.url == folder, filesRevision == input.files else { return }
+        let seasons = seasons(of: folders, choices.choices), last = folderAnswers
+        folderAnswers = Dictionary(folders.compactMap { entry -> (URL, DriveFolderArt.Answer)? in
+            guard let choice = choices[entry.url] else {
+                // Not known yet: it stays as it is, and its name is not looked up online either.
+                return choices.isComplete ? (entry.url, .init()) : last[entry.url].map { (entry.url, $0) }
+            }
+            var answer = Self.answer(choice, stills)
+            answer.season = seasons[entry.url]
+            return (entry.url, answer)
+        }, uniquingKeysWith: { first, _ in first })
+        for (id, model) in folderArtModels { if let answer = folderAnswers[id] { model.take(answer) } }
+    }
+
+    private func readSourceArt(_ places: [DriveArtPlace], from art: any DriveLibraryArtProviding) async {
+        let choices = await art.choices(at: places)
+        guard !Task.isCancelled else { return }
+        let stills = await Self.stills(for: Array(choices.choices.values), from: art)
+        guard !Task.isCancelled else { return }
+        let next = Dictionary(places.compactMap { place -> (String, SourcePicture)? in
+            guard let choice = choices[place.id] else {
+                return choices.isComplete ? (place.id, SourcePicture.none) : sourcePictures[place.id].map { (place.id, $0) }
+            }
+            let answer = Self.answer(choice, stills)
+            return (place.id, answer.isEmpty ? SourcePicture.none : .films(answer))
+        }, uniquingKeysWith: { first, _ in first })
+        if next != sourcePictures { sourcePictures = next }
+    }
+
+    /// A still only for what stands alone; the films of a collage show their posters.
+    private static func stills(for choices: [DriveArtChoice], from art: any DriveLibraryArtProviding) async -> [String: URL] {
+        let questions = Array(Set(choices.filter { $0.films.count == 1 }.map { $0.films[0].still }))
+        return questions.isEmpty ? [:] : await art.stills(questions)
+    }
+
+    private static func answer(_ choice: DriveArtChoice, _ stills: [String: URL]) -> DriveFolderArt.Answer {
+        .init(still: choice.films.count == 1 ? stills[choice.films[0].still.key] : nil, posters: choice.films.compactMap(\.poster))
+    }
+
+    /// Folders that would all have the same picture say which season they are, where their names do.
+    private func seasons(of folders: [NetworkShareEntry], _ choices: [URL: DriveArtChoice]) -> [URL: Int] {
+        let alone = folders.filter { choices[$0.url]?.isSingle == true }
+        var found: [URL: Int] = [:]
+        for group in Dictionary(grouping: alone, by: { choices[$0.url]!.films[0].key }).values where group.count > 1 {
+            for entry in group { found[entry.url] = MediaTitleParser.parse(name: entry.name, isFolder: true, parents: parentNames).season }
+        }
+        return found
+    }
+
+    /// The picture of a folder's tile or row: the library's, else the one `folderPictureModel` finds.
+    func folderArtModel(for entry: NetworkShareEntry) -> DriveFolderArt? {
+        guard entry.kind == .folder else { return nil }
+        if let known = folderArtModels[entry.id] { return known }
+        let online = folderPictureModel(for: entry)
+        guard services != nil || online != nil else { return nil }
+        let model = DriveFolderArt(online: online, answer: services == nil ? .init() : folderAnswers[entry.id]) { [weak self] in self?.tilePixelWidth ?? DriveFrameDecoder.pixelWidth }
+        folderArtModels[entry.id] = model
+        return model
+    }
+
     /// The series backdrop model of a visible folder tile (spec 2.3): obeys policy, 250 ms stay-visible delay, shared
-    /// 60-request gate, cancel on disappear, bounded 48 MB cache, and sends only the parser's cleaned folder title.
+    /// 60-request gate, cancel on disappear, 96 MiB cache shared with media server posters, and sends only the parser's cleaned folder title.
     func folderPictureModel(for entry: NetworkShareEntry) -> DriveFolderPicture? {
         guard entry.kind == .folder else { return nil }
         if let known = folderPictureModels[entry.id] { return known }
         let model: DriveFolderPicture
-        if let fixed = snapshotFolderBackdrops[entry.id] {
+        if snapshotFolderBackdrops[entry.id] != nil || snapshotAwaitedFolders.contains(entry.id) {
             model = DriveFolderPicture(query: nil, lookup: NoDriveOnlineLookup(), policy: { DrivePicturePolicy() },
-                                       sleep: { _ in }, decode: { _, _ in nil }, fixed: fixed)
+                                       sleep: { _ in }, decode: { _, _ in nil }, fixed: snapshotFolderBackdrops[entry.id],
+                                       awaitedForSnapshot: snapshotAwaitedFolders.contains(entry.id))
         } else {
             guard let services else { return nil }
             guard let query = DriveFolderLookupRule.query(forFolderName: entry.name, parents: parentNames) else { return nil }
@@ -1542,16 +1722,17 @@ final class NASBrowserState: ObservableObject {
                 query: query, lookup: services.lookup,
                 policy: { [weak self] in self?.lookupPolicy() ?? DrivePicturePolicy(preferences: FlayerPreferencesStore.shared.value, networkMediaOpen: false) },
                 sleep: environment.sleep,
-                decode: { cacheKey, data in
-                    let key = PosterImageKey(path: cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
+                decode: { [weak self] cacheKey, data in
+                    let width = self?.tilePixelWidth ?? DriveFrameDecoder.pixelWidth
+                    let key = PosterImageKey(path: cacheKey, pixelWidth: width)
                     if let hit = cache.image(for: key) { return hit }
-                    guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value else { return nil }
+                    guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data, pixelWidth: width) }).value else { return nil }
                     let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
                     cache.insert(image, cost: decoded.cost, for: key)
                     return image
                 },
-                cachedImage: { cacheKey in
-                    cache.image(for: PosterImageKey(path: cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth))
+                cachedImage: { [weak self] cacheKey in
+                    cache.image(for: PosterImageKey(path: cacheKey, pixelWidth: self?.tilePixelWidth ?? DriveFrameDecoder.pixelWidth))
                 },
                 gate: requestGate)
         }
@@ -1579,11 +1760,12 @@ final class NASBrowserState: ObservableObject {
                                               isAudio: kind == .audio, title: folderQuery, season: info.season, episode: info.episode, order: order)
             let cache = posterCache
             let entryID = entry.id
-            model = DriveTilePicture(request: request, service: services.pictures, sleep: environment.sleep, decode: { picture in
-                let key = PosterImageKey(path: picture.cacheKey, pixelWidth: DriveFrameDecoder.pixelWidth)
+            model = DriveTilePicture(request: request, service: services.pictures, sleep: environment.sleep, decode: { [weak self] picture in
+                let width = self?.tilePixelWidth ?? DriveFrameDecoder.pixelWidth
+                let key = PosterImageKey(path: picture.cacheKey, pixelWidth: width)
                 if let hit = cache.image(for: key) { return hit }
                 let data = picture.imageData
-                guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data) }).value,
+                guard let decoded = await Task.detached(priority: .utility, operation: { DriveFrameDecoder.decode(data: data, pixelWidth: width) }).value,
                       !Task.isCancelled else { return nil }
                 let image = NSImage(cgImage: decoded.image, size: NSSize(width: decoded.image.width, height: decoded.image.height))
                 cache.insert(image, cost: decoded.cost, for: key)
@@ -1603,6 +1785,17 @@ final class NASBrowserState: ObservableObject {
         pictureModels[entry.id] = model
         if model.hasFailed { updateFailedPicture(id: entry.id, failed: true) }
         return model
+    }
+
+    /// The grid has tiles of this width. Pictures that are in sight are decoded again when they are too small for it; smaller tiles keep
+    /// what they have.
+    func showTiles(pictureWidth: CGFloat) {
+        guard pictureWidth > 0 else { return }
+        let old = tilePixelWidth
+        tilePixelWidth = DriveFrameDecoder.pixelWidth(drawnAt: pictureWidth)
+        guard tilePixelWidth > old else { return }
+        pictureModels.values.forEach { $0.sharpen() }
+        folderArtModels.values.forEach { $0.sharpen() }
     }
 
     private func updateFailedPicture(id: URL, failed: Bool) {
@@ -1875,7 +2068,8 @@ final class NASBrowserState: ObservableObject {
             if !result.marked.isEmpty { self.refreshWatchStates() }
             if !result.marked.isEmpty || result.notMarked.isEmpty {
                 let allWatched = watched && result.notMarked.isEmpty && result.marked.count == sources.count
-                self.folderFacts[entry.url] = DriveFolderFacts(videoCount: sources.count, allWatched: allWatched)
+                self.folderFacts[entry.url] = DriveFolderFacts(videoCount: sources.count, allWatched: allWatched,
+                                                                folderCount: listed.filter { $0.kind == .folder }.count)
             }
         }
     }
@@ -1957,6 +2151,7 @@ final class NASBrowserState: ObservableObject {
         itemSelection.clear(); focusedID = nil; episodeTitles = [:]; episodeTitlesRevision &+= 1; invalidateTitleWidthCaches(); folderQuery = nil
         pictureModels.values.forEach { $0.disappear() }; pictureModels = [:]
         folderPictureModels.values.forEach { $0.disappear() }; folderPictureModels = [:]
+        folderArtModels.values.forEach { $0.disappear() }; folderArtModels = [:]; folderAnswers = [:]
         snapshotFolderBackdrops = [:]; parsedNames = [:]; failedPictureIDs.removeAll(); failedPictures = 0
         selection = place; form = nil; error = nil; loading = false
         files = []; items = []; resume = []; totalItems = 0; path = []
@@ -2005,14 +2200,29 @@ enum NASBrowserView {
 struct NASPosterCard: View {
     let item: MediaServerItem
     let state: NASBrowserState
-    /// The one observable state of this tile: its poster.
+    /// The pointer or the keyboard is at the tile, whose poster is there: its picture may go onto the ground.
+    var rest: ((MediaServerItem, _ poster: @escaping () -> NSImage?) -> Void)?
+    var leave: (MediaServerItem) -> Void = { _ in }
+    /// The observable state of this tile: its poster. Whether something is at the tile changes nothing that is drawn here.
     @StateObject private var poster = FlayerLocal<NSImage?>(nil)
+    @StateObject private var hovering = FlayerLocal(false)
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         FlayerPosterTile(title: item.displayTitle, caption: item.productionYear.map { String($0) }, image: poster.value,
                          progress: progress, placeholderSymbol: item.isFolder ? "folder" : "film") { state.activate(item) }
-            .frame(width: FlayerMetrics.posterWidth)
-            .task(id: item.id) { poster.value = await state.poster(for: item) }
+            .frame(maxWidth: .infinity)
+            .flayerLayoutProbe("nas.library.poster.\(item.id)")
+            .focused($isFocused)
+            .onHover { hovering.value = $0; follow() }
+            .onChange(of: isFocused) { follow() }
+            .onDisappear { leave(item) }
+            .task(id: item.id) { poster.value = await state.poster(for: item); follow() }
+    }
+
+    private func follow() {
+        guard hovering.value || isFocused else { return leave(item) }
+        if poster.value != nil { rest?(item) { [poster] in poster.value } }
     }
 
     private var progress: Double? {
@@ -2037,23 +2247,43 @@ struct DriveBrowserPanelFrame: ViewModifier {
 struct NASLibraryGrid: View {
     @ObservedObject var state: NASBrowserState
 
+    let innerWidth: CGFloat
+    /// The page has the wall of the window's layout, whose posters have one width; the panel divides its own width.
+    var frame: RoomLayout.Frame?
+    /// The page's ground follows the item the pointer or the keyboard rests on; the panel has no ground.
+    var rest: ((MediaServerItem, _ poster: @escaping () -> NSImage?) -> Void)?
+    var leave: (MediaServerItem) -> Void = { _ in }
+
+    // Just below the next wall breakpoint, one extra column's width and gap is shared among the current columns.
+    // The share is largest in the fewest columns. This upper bound also sizes the fetched and decoded image.
+    nonisolated static let maximumTileWidth = FlayerMetrics.homeTileMin
+        + (FlayerMetrics.homeTileMin + FlayerMetrics.homeTileGap) / CGFloat(FlayerMetrics.homeMinimumColumns)
+
+    // Use the wall's breakpoints, then divide the actual page or overlay width among its columns.
+    static func columns(innerWidth: CGFloat) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(minimum: 1), spacing: FlayerMetrics.homeTileGap, alignment: .top),
+              count: HomeLayout.columnCount(innerWidth: innerWidth))
+    }
+
     private var posterColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: FlayerMetrics.posterWidth, maximum: FlayerMetrics.posterWidth), spacing: FlayerSpace.md, alignment: .top)]
+        guard let frame else { return Self.columns(innerWidth: innerWidth) }
+        return Array(repeating: GridItem(.fixed(frame.wall.posterWidth), spacing: frame.pictureGap, alignment: .top), count: frame.wall.columns)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.sm) {
             if !state.resume.isEmpty {
-                FlayerSectionHeader(title: FL("继续观看"))
+                FlayerSectionHeader(title: FL("继续观看"), count: nil, titleStyle: .title)
                 // 继续观看 wraps into the same grid as the library: a plain wheel scrolls the page, there is no horizontal row.
-                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: FlayerSpace.lg) {
-                    ForEach(state.resume) { item in NASPosterCard(item: item, state: state) }
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
+                    ForEach(state.resume) { item in NASPosterCard(item: item, state: state, rest: rest, leave: leave) }
                 }
-                FlayerSectionHeader(title: FL("媒体库"))
+                FlayerSectionHeader(title: FL("媒体库"), count: nil, titleStyle: .title)
+                    .padding(.top, FlayerMetrics.homeTileGap - FlayerSpace.sm)
             }
             LazyVGrid(columns: posterColumns,
-                      alignment: .leading, spacing: FlayerSpace.lg) {
-                ForEach(state.items) { item in NASPosterCard(item: item, state: state) }
+                      alignment: .leading, spacing: FlayerMetrics.homeTileGap) {
+                ForEach(state.items) { item in NASPosterCard(item: item, state: state, rest: rest, leave: leave) }
             }
             if state.items.count < state.totalItems {
                 HStack { Spacer(); FlayerPillButton(title: FL("加载更多"), style: .secondary, isEnabled: !state.loading) { state.loadMore() }; Spacer() }
@@ -2080,8 +2310,8 @@ private struct NASEmptyChoice: View {
     var body: some View {
         FlayerEmptyState(symbol: "server.rack", title: FL("选择网络卷、SMB 共享或媒体服务器"),
                          message: FL("SMB 由 macOS 挂载，密码由系统管理；Jellyfin / Emby 请求服务器提供原始文件直接播放。"),
-                         actionTitle: FL("添加服务器…"), action: addServer,
-                         scale: .adaptive, secondActionTitle: FL("添加共享…"), secondAction: addShare)
+                         actionTitle: FL("添加服务器…"), action: addServer, actionStyle: .prominent,
+                         scale: .adaptive, secondActionTitle: FL("添加共享…"), secondAction: addShare, secondActionStyle: .secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -2193,7 +2423,7 @@ struct NASAddWebDAVForm: View {
                         .accessibilityHidden(true)
                     Spacer(minLength: FlayerSpace.sm)
                     Toggle(title, isOn: .constant(false))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(FlayerPalette.accent)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
                         .disabled(true).accessibilityLabel(title)
                 }
                 .padding(.vertical, FlayerSpace.xs)
@@ -2284,7 +2514,7 @@ struct NASSettingsSection: View {
             ForEach(store.value.mediaServers) { account in
                 HStack {
                     VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(account.name)
+                        Text(account.name).roomFormTitle()
                         Text("\(account.kind.displayName) · \(account.userName) · \(account.baseURL.host ?? "")").settingsCaption()
                     }
                     Spacer()
@@ -2294,7 +2524,7 @@ struct NASSettingsSection: View {
             ForEach(store.value.smbShares) { share in
                 HStack {
                     VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(share.name)
+                        Text(share.name).roomFormTitle()
                         Text(verbatim: share.url.absoluteString).settingsCaption()
                     }
                     Spacer()
@@ -2304,7 +2534,7 @@ struct NASSettingsSection: View {
             ForEach(store.value.webDAVServers) { server in
                 HStack {
                     VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(server.name).flayerLayoutProbe("nas.webdav.parent.\(server.id)")
+                        Text(server.name).roomFormTitle().flayerLayoutProbe("nas.webdav.parent.\(server.id)")
                         Text(verbatim: server.baseURL.absoluteString).settingsCaption()
                     }
                     Spacer()

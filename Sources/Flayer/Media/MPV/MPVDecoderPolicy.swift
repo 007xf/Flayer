@@ -4,8 +4,8 @@ import Foundation
 /// value. Init, every open and every filter change ask here, so switching
 /// hardware decoding off reaches the next open as "no" instead of being skipped.
 public enum MPVDecoderPolicy {
-    /// - Parameter needsSoftwareFrames: CPU video filters or deinterlacing are active,
-    ///   so VideoToolbox copies frames back instead of handing IOSurfaces to the GL interop.
+    /// - Parameter needsSoftwareFrames: A CPU video filter needs frames copied back from VideoToolbox;
+    ///   deinterlacing alone can keep the native IOSurfaces.
     public static func hwdec(enabled: Bool, renderMode: MPVRenderMode, needsSoftwareFrames: Bool) -> String {
         // The software display surface (tests, CLI) keeps CPU decoding as before.
         guard enabled, renderMode == .openGL else { return "no" }

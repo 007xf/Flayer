@@ -89,6 +89,63 @@ struct DriveFrameCacheTests {
         return RGBFrame(width: width, height: height, pixels: pixels)!
     }
 
+    @Test func titleStillReadsExistingFrameAtItsRealPixelSizeWithoutRefreshingOrFetching() throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-title-still")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = FakeArtworkClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let dir = root.appendingPathComponent("drive-frames", isDirectory: true)
+        let fs = InstrumentedDriveFrameFileSystem()
+        let cache = DriveFrameCache(directory: dir, clock: { clock.now() }, fileSystem: fs)
+        let id = makeIdentity(host: "drive.invalid", user: "test", path: "/v/时轨之门.mkv")
+        #expect(cache.storedStill(for: id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+        let jpeg = ArtworkTestSupport.jpeg(width: 320, height: 180)
+        let pic = DrivePicture(kind: .driveFrame, imageData: jpeg, pixelWidth: 480, pixelHeight: 270, cacheKey: "old")
+        #expect(cache.storeFrame(pic, for: id, persistHistory: true))
+        cache.flush()
+        let index = try Data(contentsOf: cache.indexURL)
+        fs.resetCounts()
+        clock.advance(seconds: 10)
+        let found = try #require(cache.storedStill(for: id))
+        #expect(found.picture.pixelWidth == 320 && found.picture.pixelHeight == 180)
+        #expect(found.picture.imageData == jpeg && found.picture.kind == .driveFrame)
+        #expect(found.file == dir.appendingPathComponent(id.cacheKey + ".jpg"))
+        let changed = makeIdentity(host: "drive.invalid", user: "test", path: "/v/时轨之门.mkv", size: 4_000_001)
+        #expect(cache.storedStill(for: changed) == nil)
+        clock.advance(seconds: DriveFrameCache.defaultMaxAge)
+        #expect(cache.storedStill(for: id) == nil)
+        cache.flush()
+        #expect(try Data(contentsOf: cache.indexURL) == index)
+        #expect(try Data(contentsOf: found.file) == jpeg)
+        #expect(fs.indexWriteCount == 0)
+    }
+
+    @Test func titleStillRejectsCorruptIndexOversizeAndOnlineFramesWithoutDeletingFiles() throws {
+        let root = try ArtworkTestSupport.scratchFolder("drive-title-still-reject")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = makeIdentity(host: "drive.invalid", user: "test", path: "/v/晴空物语.mp4")
+        let dir = root.appendingPathComponent("drive-frames", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let cache = DriveFrameCache(directory: dir)
+        let index = Data("{".utf8), jpg = ArtworkTestSupport.jpeg(width: 96, height: 54)
+        let frame = dir.appendingPathComponent(id.cacheKey + ".jpg")
+        try jpg.write(to: frame)
+        try index.write(to: cache.indexURL)
+        #expect(cache.storedStill(for: id) == nil)
+        #expect(try Data(contentsOf: cache.indexURL) == index)
+        #expect(try Data(contentsOf: frame) == jpg)
+
+        // This second cache received a real entry; only frames of the video belong to this source.
+        let other = DriveFrameCache(directory: root.appendingPathComponent("other", isDirectory: true))
+        for kind in [DrivePictureKind.onlineBackdrop, .onlineStill] {
+            #expect(other.storeFrame(samplePicture(width: 96, height: 54, kind: kind), for: id, persistHistory: true))
+            #expect(other.storedStill(for: id) == nil)
+        }
+        #expect(other.storeFrame(samplePicture(width: 640, height: 360), for: id, persistHistory: true))
+        #expect(other.storedStill(for: id) == nil)
+        other.flush()
+    }
+
     @Test func encoderScalesDownTo480WithoutEnlargingAndStripsMetadata() throws {
         let large = makeRGBFrame(width: 1280, height: 720)
         let encodedLarge = try #require(DriveFrameEncoder.encodeJPEG(large))

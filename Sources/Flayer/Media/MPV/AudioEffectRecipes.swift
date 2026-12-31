@@ -1,11 +1,11 @@
 import Foundation
 
 // The filter recipes of the audio-effect feature: one function per labelled instance that renders its ffmpeg
-// graph (the text inside `@label:lavfi=[...]`) from typed parameters. Every number comes from the parameter
-// table of lab/impl/audio-08-filter-recipes.md section 9 unless a comment says it was derived here. Pure: no
-// mpv, no AppKit. The tests pin the rendered text and run each graph through the real libmpv.
+// graph (the text inside `@label:lavfi=[...]`) from typed parameters. The unit tests pin the fixed filter
+// parameters; comments say which values were derived for this feature or measured. Pure: no mpv, no AppKit.
+// The tests pin the rendered text and run each graph through the real libmpv.
 //
-// Rules the recipes keep (audio-08): no filter that shifts the content in time (`superequalizer`,
+// Rules the recipes keep: no filter that shifts the content in time (`superequalizer`,
 // `firequalizer`, `dialoguenhance` are never used), `alimiter` always with `level=0` and `latency=1`, an
 // equaliser preamp that covers its own peak boost, and a loudness filter that returns the sample rate.
 

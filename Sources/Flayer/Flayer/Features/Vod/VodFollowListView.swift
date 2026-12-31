@@ -52,6 +52,16 @@ struct VodFollowRowModel: Equatable, Identifiable {
     var id: UUID { record.id }
     var title: String { record.title }
     var subtitle: String { String(subtitleAttributed.characters) }
+
+    /// Resolve semantic emphasis at display time so changing the user's text scale doesn't require reloading records.
+    func displaySubtitle(textScale: CGFloat) -> AttributedString {
+        var displayed = subtitleAttributed
+        for run in subtitleAttributed.runs where run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true {
+            displayed[run.range].inlinePresentationIntent = nil
+            displayed[run.range].font = FlayerTextStyle.cardCaption.font(scale: textScale).weight(.semibold)
+        }
+        return displayed
+    }
     var symbol: String { group.symbol }
 }
 
@@ -147,14 +157,15 @@ extension VodFollowListRules {
         }
         let separator = " · "
         var result = AttributedString(parts.joined(separator: separator))
-        func append(_ strings: [String], color: Color?) {
+        func append(_ strings: [String], color: Color?, emphasized: Bool = false) {
             guard !strings.isEmpty else { return }
             if !result.characters.isEmpty { result += AttributedString(separator) }
             var section = AttributedString(strings.joined(separator: separator))
             if let color { section.foregroundColor = color }
+            if emphasized { section.inlinePresentationIntent = .stronglyEmphasized }
             result += section
         }
-        append(news, color: FlayerPalette.accent)
+        append(news, color: FlayerPalette.Surface.text, emphasized: true)
         append(progress, color: failure == nil ? nil : FlayerPalette.warningText)
         let voice = (checking ? [FL("正在检查…")] : []) + news + parts + progress
         return (result, voice.joined(separator: separator))
@@ -295,7 +306,42 @@ struct VodFollowListActions {
     var dismissFailure: () -> Void = {}
     var reload: () -> Void = {}
     var consumedFocus: () -> Void = {}
+    /// The poster of a series for the window's ground: a follow record has none of its own. nil when none is kept here.
+    var picture: (VodFollowRecord) -> VodFollowPicture? = { _ in nil }
 }
+
+/// A poster that is kept on this Mac. `key` changes with the poster it stands for.
+struct VodFollowPicture {
+    let key: String
+    /// In memory already.
+    var held: NSImage?
+    var load: @MainActor () async -> NSImage? = { nil }
+}
+
+/// How the text of the rows is laid out: the name, and beside it (under it where there is no room) what happened.
+struct VodFollowColumns: Equatable {
+    var title: CGFloat
+    var stacked: Bool
+
+    /// `available`: the row without its buttons. A name takes what the longest one needs, as long as what happened keeps its room. Pure.
+    static func fit(titles: [String], available: CGFloat, textScale: CGFloat) -> Self {
+        let scale = max(textScale, 1), least = RoomMetrics.rowTitleWidthNarrow * scale, facts = FlayerMetrics.vodFollowFactsWidth * scale
+        guard available >= least + facts else { return Self(title: available, stacked: true) }
+        let font = FlayerFit.nsFont(.roomFolder, scale: textScale)
+        let longest = (titles.map { FlayerFit.textWidth($0, font: font) }.max() ?? 0).rounded(.up) + RoomMetrics.rowColumnGap
+        return Self(title: min(max(longest, RoomMetrics.rowTitleWidth * scale), available - facts), stacked: false)
+    }
+
+    /// How wide the lines are in a room page: they end before the place where a film without a still stands as a sharp poster.
+    static func lineWidth(in frame: RoomLayout.Frame) -> CGFloat {
+        let poster = RoomGroundMaker.posterFrame(RoomGeometry(size: frame.size, contentX: frame.contentX))
+        let free = poster.map { $0.minX - frame.lead - FlayerSpace.xl } ?? frame.innerWidth
+        return min(frame.innerWidth, free, FlayerMetrics.vodListMaxWidth)
+    }
+}
+
+/// Where the rows are, for a row that the keyboard reaches outside the window. Nothing is drawn from it.
+private final class VodFollowPlaces: ObservableObject { var rects: [UUID: CGRect] = [:] }
 
 enum VodFollowFocus: Hashable {
     case row(UUID), more(UUID)
@@ -310,12 +356,20 @@ enum VodFollowFocus: Hashable {
 private struct VodFollowingRow: View {
     let row: VodFollowRowModel
     let compact: Bool
+    let columns: VodFollowColumns
     let noSources: Bool
+    /// The light stands on this row, and its film on the ground.
+    let isCurrent: Bool
     let actions: VodFollowListActions
     let focus: FocusState<VodFollowFocus?>.Binding
+    let rest: () -> Void
+    let leave: () -> Void
+    @StateObject private var hovering = FlayerLocal(false)
+    @Environment(\.flayerHoverOverride) private var hoverOverride
     @StateObject private var anchor = HomeMenuAnchor()
     @StateObject private var showingPreferences = FlayerLocal(false)
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerTextScale) private var textScale
 
     private func sections(fromMore: Bool) -> [[HomeMenuAnchor.MenuItem]] {
         row.menu.map { section in
@@ -339,25 +393,32 @@ private struct VodFollowingRow: View {
         HStack(spacing: FlayerSpace.sm) {
             if let episode = row.playEpisode {
                 let label = FL("播放第 \(episode) 集")
-                if compact {
-                    FlayerIconButton(symbol: "play.fill", label: label, size: FlayerMetrics.rowButton) { actions.open(row, episode) }
-                } else {
-                    FlayerPillButton(title: label, style: .secondary, size: .compact) { actions.open(row, episode) }
-                        .accessibilityLabel(label)
+                Group {
+                    if compact {
+                        FlayerIconButton(symbol: "play.fill", label: label, size: FlayerMetrics.rowButton) { actions.open(row, episode) }
+                    } else {
+                        FlayerPillButton(title: label, style: .secondary, size: .compact) { actions.open(row, episode) }
+                            .accessibilityLabel(label)
+                    }
                 }
-            } else if row.group == .waiting || row.group == .paused {
-                FlayerBadge(text: row.group.title, tone: row.group == .waiting ? .info : .neutral)
+                .flayerLayoutProbe("vod.follow.play.\(row.id)")
             }
             if !row.eventIDs.isEmpty {
                 FlayerIconButton(symbol: "xmark", label: FL("忽略这条更新"), size: FlayerMetrics.rowButton) {
                     actions.perform(.ignore, row, false)
                 }
+                .flayerLayoutProbe("vod.follow.dismiss.\(row.id)")
+            } else {
+                Color.clear.frame(width: FlayerMetrics.rowButton, height: FlayerMetrics.rowButton)
+                    .accessibilityHidden(true).allowsHitTesting(false)
+                    .flayerLayoutProbe("vod.follow.slot.\(row.id)")
             }
             FlayerIconButton(symbol: "ellipsis", label: FL("“\(verbatim: row.title)”的更多操作"), size: FlayerMetrics.rowButton) {
                 showMenu(returnToMore: true)
             }
                 .focused(focus, equals: .more(row.id))
                 .background(HomeMenuAnchorView(anchor: anchor))
+                .roomPopover(isPresented: $showingPreferences.value)
                 .popover(isPresented: anchor.popoverPresentation(
                     isPresented: $showingPreferences.value,
                     hasOtherFocus: { focus.wrappedValue != nil && focus.wrappedValue != .more(row.id) },
@@ -372,26 +433,54 @@ private struct VodFollowingRow: View {
                 }
         }
         .fixedSize()
+        .flayerLayoutProbe("vod.follow.accessory.\(row.id)")
+    }
+
+    private var name: some View {
+        Text(FlayerDisplayText.sanitized(row.title)).flayerFont(.roomFolder)
+            .foregroundStyle(row.record.enabled ? FlayerPalette.textPrimary : FlayerPalette.textSecondary)
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    private func facts(lines: Int) -> some View {
+        HStack(spacing: FlayerSpace.gap) {
+            if row.isChecking { VodBusySpinner() }
+            Text(row.displaySubtitle(textScale: textScale)).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                .lineLimit(lines).truncationMode(.tail).fixedSize(horizontal: false, vertical: lines > 1)
+        }
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if row.isChecking {
-                VodBusySpinner().frame(width: FlayerMetrics.rowGlyph).padding(.leading, FlayerSpace.control)
-            }
+        let lit = !isCurrent && (hoverOverride ?? hovering.value)
+        HStack(spacing: FlayerSpace.md) {
             // Sibling buttons, rather than buttons embedded in the row's button, keep Tab and VoiceOver independent.
-            FlayerRow(title: row.title, subtitle: row.subtitle, symbol: row.isChecking ? nil : row.symbol) {
-                actions.open(row, nil)
+            Button { actions.open(row, nil) } label: {
+                Group {
+                    if columns.stacked {
+                        VStack(alignment: .leading, spacing: FlayerSpace.xs) { name; facts(lines: 2) }.padding(.vertical, FlayerSpace.sm)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            name.padding(.trailing, RoomMetrics.rowColumnGap).frame(width: columns.title, alignment: .leading)
+                            facts(lines: 1).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.leading, RoomMetrics.beamLead)
+                .frame(maxWidth: .infinity, minHeight: RoomMetrics.folderHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .attributedSubtitle(row.subtitleAttributed)
-            .frame(minHeight: FlayerMetrics.rowHeightTwoLines)
+            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
             .help(row.subtitle)
             .accessibilityLabel(row.title)
             .accessibilityValue(row.spokenValue)
             .accessibilityHint(FL("打开这部影片的详情"))
+            // One stop of the keyboard whether or not the system's keyboard navigation reaches buttons.
+            .focusable(false)
+            .focusable()
             .focused(focus, equals: .row(row.id))
-            .onKeyPress(keys: [.space, .return, .delete]) { press in
-                if press.key == .delete, press.modifiers.contains(.command) {
+            .focusEffectDisabled()
+            .onKeyPress(keys: KeyEquivalent.backspaces.union([.space, .return]), phases: .down) { press in
+                if KeyEquivalent.backspaces.contains(press.key), press.modifiers.contains(.command) {
                     actions.perform(.unsubscribe, row, false)
                 } else if press.key == .space {
                     showMenu()
@@ -400,7 +489,18 @@ private struct VodFollowingRow: View {
                 } else { return .ignored }
                 return .handled
             }
+            .overlay { FlayerFocusRing(shape: .rounded(RoomMetrics.beamRadius), isFocused: focus.wrappedValue == .row(row.id)) }
+            .flayerLayoutProbe("vod.follow.row.\(row.id)")
             accessory
+        }
+        .background {
+            RoomBeam(strength: isCurrent ? 1 : RoomPalette.hoverBeam).opacity(isCurrent || lit ? 1 : 0)
+                .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: lit)
+                .animation(FlayerMotion.optional(FlayerMotion.beam, reduceMotion: reduceMotion), value: isCurrent)
+        }
+        .onHover { inside in
+            hovering.value = inside
+            if inside { rest() } else { leave() }
         }
         .accessibilityElement(children: .contain)
         .contextMenu { VodFollowContextMenu(sections: sections(fromMore: false)) }
@@ -408,13 +508,44 @@ private struct VodFollowingRow: View {
     }
 }
 
+/// 追更: one big line for each series, in its groups; the film of the line the light rests on is on the ground. In a room page the lines
+/// scroll with the page, under its words; elsewhere the list scrolls itself.
 struct VodFollowListBody: View {
     let data: VodFollowListData
     var actions = VodFollowListActions()
     var requestedFocus: VodFollowFocus?
     @FocusState private var focused: VodFollowFocus?
     @FocusState private var focusSearch: Bool
+    @StateObject private var chosen = FlayerLocal<UUID?>(nil)
+    @StateObject private var dwell = RoomDwell()
+    @StateObject private var places = VodFollowPlaces()
+    @StateObject private var loaded = FlayerLocal<(key: String, image: NSImage?)?>(nil)
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.flayerTextScale) private var textScale
+    @Environment(\.roomFrame) private var frame
+    @Environment(\.homeWallScroll) private var pageScroll
+    @Environment(\.vodEmptyAreaHeight) private var emptyAreaHeight
+    @Environment(\.vodPageCovered) private var covered
+
+    /// The line the light stands on: the one it last rested on while it is there, else the first.
+    static func current(_ chosen: UUID?, in rows: [VodFollowRowModel]) -> VodFollowRowModel? { rows.first { $0.id == chosen } ?? rows.first }
+
+    /// A series without a picture has a plain ground: another film's would say something untrue about it.
+    private var subject: RoomSubject? {
+        guard frame != nil, !covered, let row = Self.current(chosen.value, in: data.rows) else { return nil }
+        let id = "vod.follow.\(row.id)"
+        guard let picture = actions.picture(row.record) else { return RoomSubject(id: id, source: .none) }
+        if let held = picture.held { return RoomSubject(id: id, source: .pictures(still: nil, poster: held)) }
+        // Until it is read the film before it stays on the ground.
+        guard let loaded = loaded.value, loaded.key == picture.key else { return nil }
+        return RoomSubject(id: id, source: loaded.image.map { .pictures(still: nil, poster: $0) } ?? .none)
+    }
+
+    /// What has to be read for the line the light stands on.
+    private var wanted: VodFollowPicture? {
+        guard frame != nil, let row = Self.current(chosen.value, in: data.rows), let picture = actions.picture(row.record), picture.held == nil else { return nil }
+        return picture
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: FlayerSpace.lg) {
@@ -424,19 +555,35 @@ struct VodFollowListBody: View {
             if data.loadFailed {
                 FlayerEmptyState(symbol: "exclamationmark.triangle", title: FL("无法读取追更记录"),
                                  message: FL("追更记录无法读取，可能已损坏。"), actionTitle: FL("重试"), action: actions.reload, scale: .adaptive)
+                    .frame(height: frame == nil ? nil : emptyAreaHeight)
             } else if data.rows.isEmpty {
                 FlayerEmptyState(symbol: "bell", title: FL("还没有追更的剧"), message: FL("在影视详情里点“追更”。有新一集时，这里和首页都会显示。"),
                                  actionTitle: FL("去搜索"), action: actions.goSearch, actionStyle: .prominent, scale: .adaptive,
                                  secondActionTitle: data.canAddUpcoming ? FL("提前追更…") : nil, secondAction: data.canAddUpcoming ? actions.addUpcoming : nil,
                                  secondActionStyle: .secondary)
                     .focused($focusSearch)
+                    .frame(height: frame == nil ? nil : emptyAreaHeight)
+            } else if let frame {
+                list(width: frame.innerWidth, reveal: { id in
+                    guard let pageScroll, let rect = places.rects[id],
+                          let anchor = RoomRowRest.anchor(for: rect, viewport: pageScroll.viewportHeight) else { return }
+                    pageScroll.scrollTo(id.uuidString, anchor)
+                })
             } else {
                 GeometryReader { geometry in
-                    list(narrow: VodPageRules.isNarrow(width: geometry.size.width))
+                    ScrollViewReader { proxy in
+                        FlayerScrollView { list(width: geometry.size.width, reveal: { proxy.scrollTo($0.uuidString) }) }
+                    }
                 }
             }
         }
-        .padding(.top, FlayerSpace.lg)
+        .roomSubject(subject)
+        .task(id: wanted?.key) {
+            guard let wanted else { return }
+            let image = await wanted.load()
+            if !Task.isCancelled { loaded.value = (wanted.key, image) }
+        }
+        .onDisappear { dwell.cancel() }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: data.rows.map(\.id)) { old, new in
             guard let focused, let i = old.firstIndex(of: focused.rowID), !new.contains(focused.rowID) else { return }
@@ -445,61 +592,100 @@ struct VodFollowListBody: View {
         }
     }
 
-    private func list(narrow: Bool) -> some View {
-        ScrollViewReader { proxy in
-            FlayerScrollView {
-                VStack(alignment: .leading, spacing: FlayerSpace.xl) {
-                    if data.noSources {
-                        FlayerInlineNotice(text: FL("没有可用的影视源，暂时无法检查更新。"),
-                                           actions: [.init(title: FL("管理源"), action: actions.manageSources)])
-                    }
-                    ForEach(VodFollowGroup.allCases, id: \.self) { group in
-                        let members = data.rows.filter { $0.group == group }
-                        if !members.isEmpty {
-                            section(group, rows: members, narrow: narrow)
-                        }
-                    }
-                    if let hours = data.intervalHours {
-                        Text(VodFollowListRules.footer(hours: hours)).flayerFont(.caption)
-                            .foregroundStyle(FlayerPalette.textTertiary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .frame(maxWidth: FlayerMetrics.vodListMaxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(.bottom, FlayerSpace.xl)
-                .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.rows.map(\.group))
-                .focusSection()
-                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                    guard let focused, let i = data.rows.firstIndex(where: { $0.id == focused.rowID }),
-                          let arrow = VodFocusMove.arrow(of: press.key),
-                          let next = VodFocusMove.target(from: i, arrow: arrow, count: data.rows.count, columns: 1) else { return .ignored }
-                    self.focused = .row(data.rows[next].id)
-                    return .handled
-                }
+    private func list(width: CGFloat, reveal: @escaping (UUID) -> Void) -> some View {
+        let narrow = VodPageRules.isNarrow(width: width)
+        // The names stand on the page's margin; the band of light begins before it.
+        let inset = frame == nil ? 0 : RoomMetrics.beamLead
+        let line = (frame.map(VodFollowColumns.lineWidth) ?? min(width, FlayerMetrics.vodListMaxWidth)) + inset
+        let columns = VodFollowColumns.fit(titles: data.rows.map(\.title), available: line - RoomMetrics.beamLead - FlayerSpace.md
+                                               - (narrow ? 3 * FlayerMetrics.rowButton + 2 * FlayerSpace.sm : FlayerMetrics.vodFollowAccessoryWidth * max(textScale, 1)),
+                                           textScale: textScale)
+        return VStack(alignment: .leading, spacing: RoomMetrics.rowGroupGap) {
+            if data.noSources {
+                FlayerInlineNotice(text: FL("没有可用的影视源，暂时无法检查更新。"),
+                                   actions: [.init(title: FL("管理源"), action: actions.manageSources)])
+                    .padding(.leading, inset)
             }
-            .onChange(of: requestedFocus, initial: true) { _, target in
-                guard let target else { return }
-                if data.rows.contains(where: { $0.id == target.rowID }) {
-                    proxy.scrollTo(target.rowID)
-                    DispatchQueue.main.async { focused = target }
-                }
-                actions.consumedFocus()
+            ForEach(VodFollowGroup.allCases, id: \.self) { group in
+                let members = data.rows.filter { $0.group == group }
+                if !members.isEmpty { section(group, rows: members, narrow: narrow, columns: columns) }
             }
-            .onChange(of: focused) { _, target in if let target { proxy.scrollTo(target.rowID) } }
+            if let hours = data.intervalHours {
+                Text(VodFollowListRules.footer(hours: hours)).flayerFont(.caption)
+                    .foregroundStyle(FlayerPalette.textTertiary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, FlayerSpace.md)
+                    .padding(.leading, inset)
+            }
+        }
+        .frame(maxWidth: line, alignment: .leading)
+        .padding(.leading, -inset)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(.bottom, frame == nil ? FlayerSpace.xl : FlayerMetrics.homeBottomInset)
+        .animation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion), value: data.rows.map(\.group))
+        .focusSection()
+        .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            guard let focused, let i = data.rows.firstIndex(where: { $0.id == focused.rowID }),
+                  let arrow = VodFocusMove.arrow(of: press.key),
+                  let next = VodFocusMove.target(from: i, arrow: arrow, count: data.rows.count, columns: 1) else { return .ignored }
+            self.focused = .row(data.rows[next].id)
+            return .handled
+        }
+        .onChange(of: requestedFocus, initial: true) { _, target in
+            guard let target else { return }
+            if data.rows.contains(where: { $0.id == target.rowID }) {
+                // The rows have to be laid out before one of them can be brought into the window.
+                DispatchQueue.main.async { focused = target; reveal(target.rowID) }
+            }
+            actions.consumedFocus()
+        }
+        .onChange(of: focused) { old, target in
+            if let old, old.rowID != target?.rowID { dwell.leave(old.rowID) }
+            guard let target else { return }
+            rest(on: target.rowID)
+            reveal(target.rowID)
         }
     }
 
-    private func section(_ group: VodFollowGroup, rows: [VodFollowRowModel], narrow: Bool) -> some View {
+    private func rest(on id: UUID) {
+        guard frame != nil, id != Self.current(chosen.value, in: data.rows)?.id else { return }
+        dwell.rest(on: id) { chosen.value = id }
+    }
+
+    private func groupTitle(_ group: VodFollowGroup) -> some View {
+        Text(group.title).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var addButton: some View {
+        FlayerPillButton(title: FL("提前追更未开播的剧…"), symbol: "plus", style: .ghost, size: .compact, action: actions.addUpcoming)
+            .flayerLayoutProbe("vod.follow.add")
+    }
+
+    private func section(_ group: VodFollowGroup, rows: [VodFollowRowModel], narrow: Bool, columns: VodFollowColumns) -> some View {
         let add = data.canAddUpcoming && group == data.rows.first?.group
-        return VStack(alignment: .leading, spacing: FlayerSpace.sm) {
-            VodFollowSectionHeading(title: group.title, button: add ? FL("提前追更未开播的剧…") : nil,
-                                    narrow: narrow, add: actions.addUpcoming)
-            VStack(spacing: 0) {
-                ForEach(rows) { row in
-                    if row.id != rows.first?.id { Divider() }
-                    VodFollowingRow(row: row, compact: narrow, noSources: data.noSources, actions: actions, focus: $focused)
-                        .id(row.id).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
+        let current = frame == nil ? nil : Self.current(chosen.value, in: data.rows)?.id
+        return VStack(alignment: .leading, spacing: 0) {
+            // A long language in a narrow window: the button goes under the title instead of losing its words.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: FlayerSpace.md) {
+                    groupTitle(group)
+                    Spacer(minLength: 0)
+                    if add { addButton }
                 }
+                VStack(alignment: .leading, spacing: FlayerSpace.xs) {
+                    groupTitle(group)
+                    if add { addButton.environment(\.flayerGhostPillAlignsText, true) }
+                }
+                .padding(.vertical, FlayerSpace.xs)
+            }
+            .frame(minHeight: RoomMetrics.rowGroupHead)
+            .padding(.leading, RoomMetrics.beamLead)
+            .flayerLayoutProbe("vod.follow.group.\(group)")
+            ForEach(rows) { row in
+                VodFollowingRow(row: row, compact: narrow, columns: columns, noSources: data.noSources, isCurrent: row.id == current,
+                                actions: actions, focus: $focused, rest: { rest(on: row.id) }, leave: { dwell.leave(row.id) })
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(HomeWallGeometry.space)) }, action: { places.rects[row.id] = $0 })
+                    .id(row.id.uuidString).transition(FlayerMotion.transition(.fade, reduceMotion: reduceMotion))
             }
         }
     }
@@ -515,6 +701,16 @@ struct VodUnsubscribeConfirmation: View {
 
 @MainActor @Observable final class VodFollowFocusRequest {
     var target: VodFollowFocus?
+    /// The line whose run opened a detail, and the title of that detail (`VodTitle.id`): closing it leads back to the line. A detail that was opened in
+    /// another way does not.
+    @ObservationIgnored var opened: (row: UUID, id: String)?
+    /// The detail of `closed` has gone, and that of `shown` is there. The line to go back to, once. Whatever other detail comes or goes ends
+    /// the way back, so that it is not taken by the same title on a later visit.
+    func takeOpened(closed: String?, shown: String?) -> UUID? {
+        guard let opened, opened.id != shown else { return nil }
+        self.opened = nil
+        return shown == nil && opened.id == closed ? opened.row : nil
+    }
     var id: UUID? {
         get { target?.rowID }
         set { target = newValue.map(VodFollowFocus.row) }
@@ -529,7 +725,6 @@ struct VodFollowListLive: View {
     let session: FlayerSession
     @StateObject private var failure = FlayerLocal<String?>(nil)
     @StateObject private var retry = FlayerLocal(0)
-    @StateObject private var manager = FlayerLocal(false)
     @StateObject private var presentingSheet = FlayerLocal(false)
     private var availability: VodPageAvailability {
         VodPageAvailability((session.attachedPreferences ?? FlayerPreferencesStore.shared).value)
@@ -541,12 +736,8 @@ struct VodFollowListLive: View {
             let data = Self.snapshot(discovery: session.vod.discovery, availability: availability,
                                      noSources: session.vod.enabledSources.isEmpty, failure: failure.value, retry: retry.value)
             VodFollowListBody(data: data, actions: actions(request), requestedFocus: request.target)
-                .sheet(isPresented: $manager.value) {
-                    VodSourceManagerSheet(session: session, focusAddress: false) { manager.value = false }
-                }
                 .onDisappear {
                     request.id = nil
-                    manager.value = false
                     failure.value = nil
                 }
         }
@@ -576,7 +767,8 @@ struct VodFollowListLive: View {
                 if let episode {
                     session.playFollowedEpisode(subscriptionID: row.id, episode: episode, acknowledging: row.eventIDs)
                 } else {
-                    await VodFollowPlayback.open(row.record, episode: nil, acknowledging: [], session: session)
+                    _ = await VodFollowPlayback.open(row.record, episode: nil, acknowledging: [], session: session,
+                                                     opens: { request.opened = (row.id, $0.id) })
                 }
             }
         }, perform: { command, row, fromMore in
@@ -594,8 +786,32 @@ struct VodFollowListLive: View {
             guard availability.follow else { return }
             session.ui.vodPageMode = .search
             DispatchQueue.main.async { if session.ui.vodPageMode == .search { session.ui.vodSearchFocus += 1 } }
-        }, manageSources: { if availability.follow { manager.value = true } },
-           dismissFailure: { failure.value = nil }, reload: { retry.value &+= 1 }, consumedFocus: { request.id = nil })
+        }, manageSources: {
+            guard availability.follow, !presentingSheet.value else { return }
+            presentingSheet.value = true
+            Task { @MainActor in
+                defer { presentingSheet.value = false }
+                await VodSourceManagerSheet.open(session: session, focusAddress: false, window: session.window)
+            }
+        },
+           dismissFailure: { failure.value = nil }, reload: { retry.value &+= 1 }, consumedFocus: { request.id = nil },
+           picture: { Self.picture(for: $0, among: session.home.model.model.allTitles, posters: session.home.posters) })
+    }
+
+    /// A series that was watched here is a title of the home page too, and its poster may be kept already. Only what is kept is shown:
+    /// nothing is matched or fetched because the light rests on a line.
+    static func picture(for record: VodFollowRecord, among titles: [HomeTitle], posters: FlayerPosterStore) -> VodFollowPicture? {
+        guard let title = title(for: record, among: titles) else { return nil }
+        let width = RoomPictureProvider.posterPixels
+        return VodFollowPicture(key: title.key, held: posters.cachedUpdate(for: title, pixelWidth: width)?.image) {
+            await posters.storedImage(for: title, pixelWidth: width)
+        }
+    }
+
+    /// The watched series that a record follows. A film of the same name is another title.
+    static func title(for record: VodFollowRecord, among titles: [HomeTitle]) -> HomeTitle? {
+        let year = record.resolvedYear ?? record.year
+        return titles.first { $0.kind != .film && $0.displayTitle == record.title && ($0.year == nil || year == nil || $0.year == year) }
     }
 
     private func current(_ row: VodFollowRowModel) -> Bool {

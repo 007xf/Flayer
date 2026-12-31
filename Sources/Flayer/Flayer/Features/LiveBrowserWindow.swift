@@ -31,12 +31,16 @@ final class LiveBrowserState {
 @MainActor
 final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static var shared: LiveBrowserWindowController?
+    /// Has the web view fetch a page. A test puts its own here, so that no site is asked.
+    var loadPage: (WKWebView, URL) -> Void = { $0.load(URLRequest(url: $1)) }
 
     private let session: FlayerSession
     private let state = LiveBrowserState()
     private let webContainer = NSView()
     private var webView: WKWebView?
     private var observers: [NSKeyValueObservation] = []
+    /// Held only while the window is open.
+    private var pageAppearance: NSKeyValueObservation?
     /// The toolbar's keyboard-focus tracker, held here so that offscreen snapshots can put a ring on one of its buttons.
     private let chromeFocus = FlayerKeyboardFocus()
 
@@ -57,6 +61,15 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         controller.window?.makeKeyAndOrderFront(nil)
         if let url { controller.load(url) }
     }
+
+    /// Opens the window at a platform's own page, as a click on the start page does.
+    static func show(session: FlayerSession, platformID: String) {
+        show(session: session)
+        shared?.openPlatform(platformID)
+    }
+
+    /// The platforms that can be browsed (those with a home page), in the detector's order: the start page and the 直播 page list the same.
+    static func browsable(_ platforms: [FlayerLivePlatformInfo]) -> [FlayerLivePlatformInfo] { platforms.filter { homepages[$0.id] != nil } }
 
     /// Offscreen snapshots only: a browser window that is neither shown nor remembered as `shared`.
     static func makeForSnapshot(session: FlayerSession) -> LiveBrowserWindowController { LiveBrowserWindowController(session: session) }
@@ -88,6 +101,12 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.minSize = NSSize(width: 720, height: 480)
+        RoomToolWindow<EmptyView>.configure(window, stage: session.ui.stage)
+        // An empty unified toolbar makes the title bar as tall as the browser's own bar (52), so the window buttons and the bar's
+        // controls share one centre line. The bar draws its own hairline.
+        window.toolbar = NSToolbar()
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
         window.setFrameAutosaveName("FlayerLiveBrowser")
         if window.frame.origin == .zero { window.center() }
         super.init(window: window)
@@ -102,7 +121,14 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         guard let window else { return }
         let root = NSView()
         window.contentView = root
-        let chrome = NSHostingView(rootView: LiveBrowserChrome(state: state, session: session, actions: .init(
+        // One ground behind the whole window; the bar lies on it, the page covers the rest.
+        let stage = session.ui.stage
+        let ground = NSHostingView(rootView: RoomToolGround(stage: stage).ignoresSafeArea().flayerTextScaleRoot().flayerHostedRoot())
+        ground.sizingOptions = []
+        ground.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(ground)
+        pin(ground, to: root)
+        let actions = LiveBrowserActions(
             // From the start page these act on the page behind it, so show that page first.
             back: { [weak self] in self?.leaveStartPage(); self?.webView?.goBack() },
             forward: { [weak self] in self?.leaveStartPage(); self?.webView?.goForward() },
@@ -117,7 +143,10 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
             focusSiteSearch: { [weak self] in self?.focusSiteSearch() },
             playNative: { [weak self] in self?.playNative(self?.state.match) },
             clearLogin: { [weak self] in self?.clearLogin() },
-            home: { [weak self] in self?.showStartPage() })).flayerTextScaleRoot().flayerHostedRoot(focus: chromeFocus))
+            home: { [weak self] in self?.showStartPage() })
+        let chrome = NSHostingView(rootView: RoomToolWindow(stage: stage, drawsGround: false) { [state, session] in
+            LiveBrowserChrome(state: state, session: session, actions: actions)
+        }.flayerTextScaleRoot().flayerHostedRoot(focus: chromeFocus))
         for view in [chrome, webContainer] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
@@ -139,12 +168,14 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         pin(start)
     }
 
-    private func pin(_ view: NSView) {
+    /// Fills `parent`, the page area when none is named.
+    private func pin(_ view: NSView, to parent: NSView? = nil) {
+        let parent = parent ?? webContainer
         NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            view.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            view.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+            view.topAnchor.constraint(equalTo: parent.topAnchor),
+            view.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
         ])
     }
 
@@ -160,7 +191,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
 
     /// The platforms the start page offers (those with a home page), in the detector's order.
     private var offeredPlatformIDs: [String] {
-        session.liveDetector.supportedPlatforms.map(\.id).filter { Self.homepages[$0] != nil }
+        Self.browsable(session.liveDetector.supportedPlatforms).map(\.id)
     }
 
     /// The platform a main-frame navigation to `url` counts as opening: the supported platform that owns the host, else nil.
@@ -186,6 +217,21 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     }
 
     func windowDidBecomeKey(_ notification: Notification) { reloadRecents() }
+
+    /// The shared window is opened again after it was closed.
+    override func showWindow(_ sender: Any?) {
+        followPageAppearance()
+        super.showWindow(sender)
+    }
+
+    func followPageAppearance() {
+        if pageAppearance == nil { pageAppearance = webView?.followSystemAppearance() }
+    }
+
+    // In full screen a toolbar is a strip of its own that would cover the bar: the empty one is hidden for that time.
+    func windowWillEnterFullScreen(_ notification: Notification) { window?.toolbar?.isVisible = false }
+    func windowDidExitFullScreen(_ notification: Notification) { window?.toolbar?.isVisible = true }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { window.toolbar?.isVisible = true }
 
     /// Return in the address bar: a live-room address starts native playback at once (as the address sheet did),
     /// any other address loads in the browser.
@@ -225,7 +271,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         state.showsStartPage = false
         webContainer.subviews.first { $0.identifier?.rawValue == "start" }?.isHidden = true
         webView?.isHidden = false
-        webView?.load(URLRequest(url: url))
+        if let webView { loadPage(webView, url) }
         updateMatch(url)
     }
 
@@ -243,6 +289,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
         webContainer.addSubview(view)
         pin(view)
         webView = view
+        pageAppearance = view.followSystemAppearance()
         state.platformID = platformID
         observers = [
             view.observe(\.url, options: [.new]) { [weak self] view, _ in
@@ -423,12 +470,14 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     private func showLoadError(_ reason: String?, retry: URL? = nil) {
         webContainer.subviews.first { $0.identifier?.rawValue == "loadError" }?.removeFromSuperview()
         guard let reason else { return }
-        let card = NSHostingView(rootView: LiveBrowserLoadErrorView(reason: reason, address: retry?.absoluteString ?? state.address) { [weak self] in
+        let error = LiveBrowserLoadErrorView(reason: reason, address: retry?.absoluteString ?? state.address) { [weak self] in
             self?.showLoadError(nil)
             if let retry, ["http", "https"].contains(retry.scheme?.lowercased() ?? "") { self?.load(retry) }
             else if let webView = self?.webView, webView.url != nil { webView.reload() }
             else if let url = URL(string: self?.state.address ?? "") { self?.load(url) }
-        }.flayerTextScaleRoot().flayerHostedRoot())
+        }
+        let card = NSHostingView(rootView: RoomToolWindow(stage: session.ui.stage, drawsGround: false) { error }
+            .flayerTextScaleRoot().flayerHostedRoot())
         card.translatesAutoresizingMaskIntoConstraints = false
         card.identifier = NSUserInterfaceItemIdentifier("loadError")
         webContainer.addSubview(card)
@@ -436,6 +485,7 @@ final class LiveBrowserWindowController: NSWindowController, NSWindowDelegate, W
     }
 
     func windowWillClose(_ notification: Notification) {
+        pageAppearance = nil
         webView?.evaluateJavaScript("document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})")
     }
 }
@@ -445,13 +495,16 @@ struct LiveBrowserLoadErrorView: View {
     let reason: String
     let address: String
     let reload: () -> Void
+    @Environment(\.roomInk) private var ink
 
     var body: some View {
         FlayerEmptyState(symbol: "wifi.exclamationmark", title: reason, message: address.isEmpty ? nil : address,
                          actionTitle: FL("重新加载"), action: reload, scale: .adaptive, textMaxWidth: FlayerMetrics.liveErrorTextWidth)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(FlayerPalette.Surface.background)
-            .flayerFamilyRoot(.surface)
+            .padding(.horizontal, RoomMetrics.toolInset)
+            // Opaque: the page that failed is still behind this.
+            .background(Color(nsColor: ink.color))
+            .flayerFamilyRoot(.room)
     }
 }
 
@@ -516,7 +569,7 @@ enum LiveBrowserSiteSearch {
     }
 }
 
-/// 2 pt progress line along the bottom edge of the toolbar, in the accent colour. It sits over the toolbar's own
+/// 2 pt progress line along the bottom edge of the toolbar, in the mark colour. It sits over the toolbar's own
 /// edge, so nothing moves when it appears.
 struct LiveBrowserLoadingLine: View {
     let progress: Double
@@ -528,7 +581,7 @@ struct LiveBrowserLoadingLine: View {
 
     var body: some View {
         GeometryReader { proxy in
-            Rectangle().fill(FlayerPalette.accent)
+            Rectangle().fill(FlayerPalette.mark)
                 .frame(width: proxy.size.width * Self.fraction(progress: progress), height: FlayerMetrics.loadingLineHeight)
                 // Under Reduce Motion the line jumps to its width instead of growing.
                 .animation(reduceMotion ? nil : FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: false), value: progress)
@@ -594,7 +647,6 @@ private struct LiveBrowserChrome: View {
         }
         .padding(.horizontal, FlayerSpace.md)
         .frame(maxHeight: .infinity)
-        .background(FlayerPalette.Surface.background)
         .overlay(alignment: .bottom) { Rectangle().fill(FlayerPalette.hairline).frame(height: FlayerMetrics.outlineWidth) }
         .overlay(alignment: .bottom) { LiveBrowserLoadingLine(progress: state.loadProgress, isLoading: state.isLoading && !state.showsStartPage) }
         // The hosting view clips to the toolbar's 52 pt: the rings stay inside their controls.
@@ -602,17 +654,20 @@ private struct LiveBrowserChrome: View {
         // The window's content reaches under the title bar: without this the toolbar is laid out below the title bar's
         // safe area, in a band shorter than its controls, and clips the bottom of every ring and of the loading line.
         .ignoresSafeArea(.container, edges: .top)
-        .flayerFamilyRoot(.surface)
+        .flayerFamilyRoot(.room)
     }
 }
 
 struct LiveBrowserStartPage: View {
     let session: FlayerSession
     let state: LiveBrowserState
+    /// Stands in for the session's platforms in layout tests: the catalogue's names stay in the language that first read them.
+    var listedPlatforms: [FlayerLivePlatformInfo]? = nil
     let open: (String) -> Void
+    @Environment(\.flayerTextScale) private var textScale
 
     private var platforms: [FlayerLivePlatformInfo] {
-        session.liveDetector.supportedPlatforms.filter { LiveBrowserWindowController.homepages[$0.id] != nil }
+        LiveBrowserWindowController.browsable(listedPlatforms ?? session.liveDetector.supportedPlatforms)
     }
 
     static func matches(_ platforms: [FlayerLivePlatformInfo], query: String) -> [FlayerLivePlatformInfo] {
@@ -648,19 +703,23 @@ struct LiveBrowserStartPage: View {
         let filtering = !state.platformFilter.isEmpty
         let listed = filtering ? Self.matches(platforms, query: state.platformFilter) : platforms
         let expanded = filtering || layout.showsAllPlatforms
-        let twoLines = LiveBrowserTileText.needsTwoLines(recents)
-        FlayerCenteredColumn(maxWidth: FlayerMetrics.liveStartColumnWidth, padding: FlayerSpace.xxl) {
+        let twoLines = LiveBrowserTileText.needsTwoLines(recents, textScale: textScale)
+        // With the 常用 group the page is the two groups, from the top; without it the introduction stands centred.
+        FlayerCenteredColumn(maxWidth: FlayerMetrics.liveStartColumnWidth, padding: FlayerSpace.xxl,
+                             alignment: layout.showsRecents ? .top : .center) {
             VStack(spacing: FlayerSpace.xl) {
-                VStack(spacing: FlayerSpace.md) {
-                    Text(FL("直播浏览器")).flayerFont(.emptyTitle).foregroundStyle(FlayerPalette.textPrimary)
-                    Text(FL("像平时一样浏览直播网站。打开直播间后，点击顶部的“在 Flayer 中原生播放”即可用 Flayer 播放，自动选择最佳画质与线路。平台登录请到“设置 › 账号”；在这里登录同样有效，两处使用同一份登录数据。"))
+                if !layout.showsRecents {
+                    VStack(spacing: FlayerSpace.md) {
+                        Text(FL("直播浏览器")).flayerFont(.emptyTitle).foregroundStyle(FlayerPalette.textPrimary)
+                        Text(FL("像平时一样浏览直播网站。打开直播间后，点击顶部的“在 Flayer 中原生播放”即可用 Flayer 播放，自动选择最佳画质与线路。平台登录请到“设置 › 账号”；在这里登录同样有效，两处使用同一份登录数据。"))
+                            .flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: FlayerMetrics.liveStartTextWidth)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(FL("找主播或房间：先选平台，再用站内搜索。"))
                         .flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: FlayerMetrics.liveStartTextWidth)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(FL("找主播或房间：先选平台，再用站内搜索。"))
-                    .flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary)
                 if filtering {
                     HStack {
                         if listed.isEmpty { Text(FL("没有匹配的平台")).foregroundStyle(FlayerPalette.textSecondary) }
@@ -671,10 +730,12 @@ struct LiveBrowserStartPage: View {
                     VStack(alignment: .leading, spacing: FlayerSpace.sm) {
                         Text(FL("常用")).flayerFont(.groupLabel).foregroundStyle(FlayerPalette.textSecondary)
                             .accessibilityAddTraits(.isHeader)
+                            .flayerLayoutProbe("live.recents.header")
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: FlayerMetrics.liveRecentTileMinimum), spacing: FlayerMetrics.livePlatformCardGap)],
                                   spacing: FlayerMetrics.livePlatformCardGap) {
                             ForEach(recents, id: \.id) { platform in
                                 PlatformTile(platform: platform, large: true, twoLineNames: twoLines) { open(platform.id) }
+                                    .flayerLayoutProbe("live.recent.\(platform.id)")
                             }
                         }
                         if layout.showsDisclosureRow {
@@ -689,6 +750,7 @@ struct LiveBrowserStartPage: View {
                               spacing: FlayerMetrics.livePlatformCardGap) {
                         ForEach(listed, id: \.id) { platform in
                             PlatformTile(platform: platform) { open(platform.id) }
+                                .flayerLayoutProbe("live.platform.\(platform.id)")
                         }
                     }
                 }
@@ -756,9 +818,10 @@ struct PlatformTile: View {
 
     /// The platform's own brand colour: third-party identity, not interface chrome.
     private func dot(size: CGFloat, glyph: CGFloat) -> some View {
-        Circle().fill(Color(hex: platform.brandColorHex))
-            .frame(width: size, height: size)
-            .overlay(Text(LiveBrowserTileText.monogram(of: platform)).font(.flayerGlyph(glyph, weight: .bold)).foregroundStyle(FlayerPalette.OnVideo.text))
+        FlayerBrandDot(hex: platform.brandColorHex, size: size)
+            .overlay(Text(LiveBrowserTileText.monogram(of: platform)).font(.flayerGlyph(glyph, weight: .bold))
+                .foregroundStyle(FlayerBrandDot.glyphColor(on: platform.brandColorHex)))
+            .flayerLayoutProbe("live.dot.\(platform.id)")
             .accessibilityHidden(true)
     }
 

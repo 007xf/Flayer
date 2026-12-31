@@ -200,12 +200,13 @@ struct VodFollowButton: View {
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
-        FlayerCapsuleButton(title: VodFollowRules.buttonTitle(model), symbol: VodFollowRules.buttonSymbol(model), style: .onImageSecondary,
-                            size: .regular, isEnabled: !model.isUnreadable, action: press)
+        FlayerPillButton(title: VodFollowRules.buttonTitle(model), symbol: VodFollowRules.buttonSymbol(model), size: .hero,
+                         isEnabled: !model.isUnreadable, action: press)
             .focused($focused)
             .animation(FlayerMotion.optional(FlayerMotion.quick, reduceMotion: reduceMotion), value: model.kind)
             .background(HomeMenuAnchorView(anchor: anchor))
             .overlay { if VodFollowRules.hasMenu(model) { VodRightClickCatcher(action: openMenu) } }
+            .roomPopover(isPresented: $preferencesOpen)
             .popover(isPresented: anchor.popoverPresentation(
                 isPresented: $preferencesOpen,
                 restoreFocus: { focused = true }
@@ -293,7 +294,7 @@ struct VodFollowStatusLine: View {
                     } else if line.isWarning {
                         Image(systemName: "exclamationmark.triangle.fill").font(.flayerGlyph(13)).foregroundStyle(FlayerPalette.warning).accessibilityHidden(true)
                     }
-                    Text(line.text).flayerFont(.cardCaption)
+                    Text(line.text).flayerFont(.roomCaption)
                         .foregroundStyle(line.isWarning ? FlayerPalette.textPrimary : FlayerPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

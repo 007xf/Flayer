@@ -23,6 +23,7 @@ import Foundation
     @ObservationIgnored private let preferences: @MainActor () -> FlayerPreferencesStore
     @ObservationIgnored private let vault: any VodPanSouTokenStoring
     @ObservationIgnored private let transport: any VodPanSouTransporting
+    @ObservationIgnored private let writer: (any VodPanSouAuthorizedWriter)?
     @ObservationIgnored private var cached: (key: Key, client: VodPanSouClient)?
     @ObservationIgnored private var operation = 0
     private var storedHealth: VodPanSouHealth?
@@ -34,10 +35,11 @@ import Foundation
     @ObservationIgnored private var errorIsFromAuthRead = false
 
     init(preferences: @escaping @MainActor () -> FlayerPreferencesStore, vault: any VodPanSouTokenStoring = VodPanSouKeychain(),
-         transport: any VodPanSouTransporting = VodPanSouHTTP()) {
+         transport: any VodPanSouTransporting = VodPanSouHTTP(), writer: (any VodPanSouAuthorizedWriter)? = nil) {
         self.preferences = preferences
         self.vault = vault
         self.transport = transport
+        self.writer = writer
     }
 
     private func currentKey() -> Key {
@@ -57,13 +59,16 @@ import Foundation
         observedKey = key
     }
 
+    /// The save entry of QuarkFS, for everything but the save itself: that goes through the client, which holds the confirmed ticket.
+    var saveService: (any QuarkFSSaveServing)? { writer as? any QuarkFSSaveServing }
+
     /// The client of the address and switch in force; opened once per key. Throws what opening throws (`.disabled`, `.invalidEndpoint`).
     func client() throws -> VodPanSouClient {
         followKey()
         let key = currentKey()
         if let cached, cached.key == key { return cached.client }
         cached = nil
-        let opened = try preferences().openVodPanSouClient(vault: vault, transport: transport)
+        let opened = try preferences().openVodPanSouClient(vault: vault, transport: transport, writer: writer)
         cached = (key, opened)
         return opened
     }

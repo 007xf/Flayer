@@ -80,22 +80,10 @@ enum HomeLayout {
         return CGFloat(count) * tileWidth + CGFloat(count - 1) * FlayerMetrics.homeTileGap
     }
 
-    /// Whether a wall of `wallCount` titles gets the few-titles layout (the wall with the three opening actions). Decided from the
+    /// Whether a wall of `wallCount` titles is short: the three opening actions then follow it. Decided from the
     /// window width and the minimum sidebar width, so the same window shows the same content in every language.
     static func isFewTitles(wallCount: Int, frame: Frame) -> Bool {
         HomeRules.isFewTitles(wallCount: wallCount, columns: frame.fewColumns)
-    }
-
-    /// In the few-titles layout the action cards sit beside the wall when there is room for them, otherwise below it as one row of
-    /// three equal cards (`cardsRowBelowWall`); they are never left out.
-    static func cardsBesideWall(innerWidth: CGFloat, wallCount: Int, tileWidth: CGFloat) -> Bool {
-        wallCount > 0 && innerWidth - wallWidth(count: wallCount, tileWidth: tileWidth) - FlayerMetrics.homeFewGap >= FlayerMetrics.homeFewCardsMin
-    }
-
-    /// Below the wall the three cards stand in one row when each gets at least `homeFewCardsMin` / 2 (their captions may take two
-    /// lines); in a narrower column they stand one under the other.
-    static func cardsRowBelowWall(innerWidth: CGFloat) -> Bool {
-        innerWidth >= FlayerMetrics.homeFewCardsMin * 2
     }
 
     // MARK: Scrolling
@@ -105,6 +93,9 @@ enum HomeLayout {
     static func isScrolled(contentOffsetY: CGFloat, topInset: CGFloat = 0) -> Bool {
         contentOffsetY + topInset > FlayerMetrics.homeScrolledThreshold
     }
+
+    /// Whether a page has scrolled far enough that its ground goes out of focus; it is clear again on the way back.
+    static func isSoft(offset: CGFloat) -> Bool { offset > RoomMetrics.softScroll }
 
     // MARK: Arrow keys
 
@@ -128,13 +119,13 @@ enum HomeLayout {
 
     // MARK: Keeping the focused tile in view
 
-    /// Where the scroll view must put a tile so that it is clear of the 52 pt top row (and the bottom edge), or nil when the tile is
+    /// Where the scroll view must put a tile so that it is clear of the top row and of the fade under it (and the bottom edge), or nil when the tile is
     /// already fully inside the visible area. `tileTop` is the tile's top edge in the scroll view's own coordinates (0 at the top of
     /// what is visible), `tileHeight` its height with the caption, `viewportHeight` the visible height. The anchor is the one
     /// `ScrollViewReader.scrollTo` takes: the point of the tile that is put at the same fraction of the visible area; the value is
     /// chosen so that the tile's top edge lands just under the top row, or its bottom edge just above the bottom edge.
     static func revealAnchor(tileTop: CGFloat, tileHeight: CGFloat, viewportHeight: CGFloat) -> UnitPoint? {
-        let topClear = FlayerMetrics.homeTopRowHeight + FlayerSpace.sm
+        let topClear = RoomMetrics.scrollFadeStart + FlayerSpace.xs
         let bottomClear = FlayerSpace.lg
         let room = viewportHeight - tileHeight
         guard viewportHeight > 0, room > topClear + bottomClear else { return tileTop < topClear || tileTop + tileHeight > viewportHeight ? .center : nil }
@@ -152,15 +143,15 @@ enum HomeLayout {
     }
 
     static func keyStep(keys: [String], from current: String, columns: Int, direction: Direction,
-                        gridTop: CGFloat, gridHeight: CGFloat, viewportHeight: CGFloat) -> KeyStep? {
+                        gridTop: CGFloat, gridHeight: CGFloat, viewportHeight: CGFloat, gap: CGFloat = FlayerMetrics.homeTileGap) -> KeyStep? {
         guard let index = keys.firstIndex(of: current), let next = neighbor(of: index, count: keys.count, columns: columns, direction: direction) else { return nil }
-        return KeyStep(key: keys[next], anchor: revealAnchor(forIndex: next, count: keys.count, columns: columns, gridTop: gridTop, gridHeight: gridHeight, viewportHeight: viewportHeight))
+        return KeyStep(key: keys[next], anchor: revealAnchor(forIndex: next, count: keys.count, columns: columns, gridTop: gridTop, gridHeight: gridHeight, viewportHeight: viewportHeight, gap: gap))
     }
 
     /// `revealAnchor` for the tile at `index`, from the grid's geometry.
-    static func revealAnchor(forIndex index: Int, count: Int, columns: Int, gridTop: CGFloat, gridHeight: CGFloat, viewportHeight: CGFloat) -> UnitPoint? {
+    static func revealAnchor(forIndex index: Int, count: Int, columns: Int, gridTop: CGFloat, gridHeight: CGFloat, viewportHeight: CGFloat,
+                             gap: CGFloat = FlayerMetrics.homeTileGap) -> UnitPoint? {
         let rows = max((count + max(columns, 1) - 1) / max(columns, 1), 1)
-        let gap = FlayerMetrics.homeTileGap
         let pitch = (gridHeight + gap) / CGFloat(rows)
         let tileHeight = max(pitch - gap, 1)
         let row = index / max(columns, 1)

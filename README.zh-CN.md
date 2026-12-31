@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.7.2 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
+Flayer 是 Apple Silicon Mac 上的视频播放器，用 Swift、SwiftUI 和 AppKit 编写。它可以播放本地文件、网页地址、直播间和网盘里的文件，播放内核可用 libmpv，也可用系统自带的 AVFoundation。本文对应 0.8.0 版。Flayer 是独立、非商业的自由软件项目，依据 GNU 通用公共许可证第 3 版或（由您选择的）任何更高版本授权。
 
 <img src="docs/images/zh-Hans/player.png" width="820" alt="Flayer 的深色播放窗口">
 

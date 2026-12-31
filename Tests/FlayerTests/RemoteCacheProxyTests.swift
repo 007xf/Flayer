@@ -254,7 +254,7 @@ struct RemoteCacheProxyTests {
         #expect(fixture.upstream.requests.count == requestsBefore)
         #expect(await second.fractionCached(for: descriptor.identity) == 1)
 
-        let entries = try fixture.cacheFiles()
+        let entries = try await fixture.settledCacheFiles()
         let index = try #require(entries.first { $0.pathExtension == "json" })
         #expect(entries.count == 2)
         let metadata = try String(contentsOf: index, encoding: .utf8)
@@ -953,14 +953,42 @@ struct RemoteCacheProxyTests {
                                   options: options)
         }
 
+        private static func isMissingFileError(_ error: Error) -> Bool {
+            if let cocoa = error as? CocoaError, cocoa.code == .fileReadNoSuchFile { return true }
+            if let posix = error as? POSIXError, posix.code == .ENOENT { return true }
+            let ns = error as NSError
+            if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError { return true }
+            if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) { return true }
+            if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+                return isMissingFileError(underlying)
+            }
+            return false
+        }
+
         func cacheFiles() throws -> [URL] {
             let files = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]))
             return try files.compactMap { candidate -> URL? in
-                guard let url = candidate as? URL, try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                guard let url = candidate as? URL else { return nil }
+                do {
+                    guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return nil }
+                    return url
+                } catch where Self.isMissingFileError(error) {
                     return nil
                 }
-                return url
             }
+        }
+
+        func settledCacheFiles(timeout: Duration = .seconds(30)) async throws -> [URL] {
+            let clock = ContinuousClock()
+            let deadline = clock.now + timeout
+            var entries = try cacheFiles()
+            while entries.contains(where: { $0.lastPathComponent.hasPrefix("index.pending") }) {
+                let now = clock.now
+                if Task.isCancelled || now >= deadline { break }
+                try? await clock.sleep(for: min(.milliseconds(10), deadline - now))
+                entries = try cacheFiles()
+            }
+            return entries
         }
 
         func close() {

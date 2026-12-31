@@ -356,17 +356,12 @@ struct RemoteCacheSettingsSection: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(display.usageAccessibilityLabel)
-            LabeledContent {
+            FlayerSettingsActionRow(title: FL("清除缓存"), subtitle: FL("关闭“记录播放历史与媒体库”时不写入缓存；清除播放历史也会清除缓存。")) {
                 SettingsButton(FL("清除缓存…")) {
                     Task { await controller.requestClear() }
                 }
                 .disabled(!display.canClear)
                 .fixedSize()
-            } label: {
-                Text(FL("清除缓存"))
-                Text(FL("关闭“记录播放历史与媒体库”时不写入缓存；清除播放历史也会清除缓存。"))
-                    .settingsCaption()
-                    .fixedSize(horizontal: false, vertical: true)
             }
             if display.clearedNotice {
                 SettingsNote(text: FL("网络视频缓存已清除"))

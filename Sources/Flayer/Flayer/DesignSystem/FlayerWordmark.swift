@@ -46,8 +46,8 @@ struct FlayerWordmarkData: Equatable {
     }
 }
 
-/// The two cuts: the small one for the sidebar (optical size 27) and the large one (144) for the launch moment, the
-/// first-launch screen and About.
+/// The two cuts: the small one (optical size 27) for the sidebar and the launch moment, which flies the sidebar's own, and the large one
+/// (144) for About.
 enum FlayerWordmarkCut: Equatable, CaseIterable {
     case small, large
 
@@ -61,11 +61,13 @@ struct FlayerWordmarkShape: Shape {
     func path(in rect: CGRect) -> Path { cut.data.path(in: rect) }
 }
 
-/// "Flayer" in the brand gradient, drawn from vector outlines (no font is involved). Sized by the height of a capital
+/// "Flayer" in the brand gradient (or in the text colour, beside the mark in the sidebar), drawn from vector outlines (no font is involved). Sized by the height of a capital
 /// letter: the frame is the line box of the font, so the ascender of the l and the descender of the y have room.
 struct FlayerWordmark: View {
     var cut: FlayerWordmarkCut = .small
     var capHeight: CGFloat
+    /// Drawn in the text colour; the mark next to it keeps the brand's.
+    var isPlain = false
 
     /// The cap height of a size of type in a cut: the wordmark "at the height of 27 pt type" has this cap height.
     static func capHeight(typeSize: CGFloat, cut: FlayerWordmarkCut) -> CGFloat {
@@ -78,7 +80,7 @@ struct FlayerWordmark: View {
 
     var body: some View {
         FlayerWordmarkShape(cut: cut)
-            .fill(FlayerPalette.flameGradient)
+            .fill(isPlain ? AnyShapeStyle(FlayerPalette.textPrimary) : AnyShapeStyle(FlayerPalette.flameGradient))
             .frame(width: boxWidth, height: boxHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Flayer")

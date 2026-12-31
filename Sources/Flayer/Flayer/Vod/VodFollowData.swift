@@ -108,6 +108,8 @@ public struct VodChartEntry: Equatable, Identifiable, Sendable {
     /// Bangumi convention: Monday = 1 ... Sunday = 7; nil on the popularity chart.
     public let weekday: Int?
     public internal(set) var posterURL: URL?
+    /// A validated TMDB image path, carried only by the in-memory chart page.
+    public internal(set) var backdropPath: String?
     public internal(set) var score: Double?
     public internal(set) var rank: Int?
 

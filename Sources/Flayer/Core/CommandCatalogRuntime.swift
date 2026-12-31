@@ -529,9 +529,10 @@ public final class CommandCatalogRuntime {
         return (split.rest, !split.items.isEmpty)
     }
     private func invalidInput() -> FlayerError { .init(category: .unsupportedFormat, message: FL("命令参数不符合要求")) }
-    private func performInput(_ purpose: CommandInputPurpose, controller c: any FlayerPlayerControlling) async throws {
+    func performInput(_ purpose: CommandInputPurpose, controller c: any FlayerPlayerControlling) async throws {
         guard let inputHandler else { throw invalidInput() }
-        let identity = mediaIdentity?() ?? c.model.media?.sourceURL?.absoluteString
+        let bindsMedia = purpose.requiresSameMediaAfterInput
+        let identity = bindsMedia ? (mediaIdentity?() ?? c.model.media?.sourceURL?.absoluteString) : nil
         let subtitle = c.model.selectedTracks[.subtitle]
         let subtitleIdentity = subtitleSelectionIdentity?()
         let current: Double?
@@ -555,7 +556,7 @@ public final class CommandCatalogRuntime {
         let selectedItems = selectionProvider?() ?? []
         guard let value = try await inputHandler(request) else { return }
         try Task.checkCancellation()
-        guard identity == (mediaIdentity?() ?? c.model.media?.sourceURL?.absoluteString) else { throw CancellationError() }
+        if bindsMedia, identity != (mediaIdentity?() ?? c.model.media?.sourceURL?.absoluteString) { throw CancellationError() }
         if purpose == .subtitleTiming {
             guard subtitle == c.model.selectedTracks[.subtitle], subtitleIdentity == subtitleSelectionIdentity?() else { throw CancellationError() }
         }

@@ -498,7 +498,7 @@ struct SmartPlaylistRuleEditor: View {
     private var initialFocus: SmartPlaylistEditorFocus { .initial(for: draft, isNew: data.isNew) }
 
     var body: some View {
-        UtilityPanelPage(title: data.isNew ? FL("新建智能列表") : FL("编辑智能列表"), form: { form }, footer: { footer })
+        UtilityPanelPage(title: data.isNew ? FL("新建智能列表") : FL("编辑智能列表"), inRoom: true, form: { form }, footer: { footer })
             .defaultFocus($editingFocus, initialFocus == .name ? nil : initialFocus, priority: .userInitiated)
             .onChange(of: editingFocus, initial: true) { _, value in observeFieldFocus?(value) }
             .accessibilityElement(children: .contain)
@@ -517,7 +517,6 @@ struct SmartPlaylistRuleEditor: View {
                 Section {} footer: {
                     FlayerInlineNotice(text: error, actions: [FlayerNoticeAction(title: FL("重新载入"), action: actions.reload)])
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, -FlayerSpace.control)
                 }
             } else {
                 Section { FlayerInlineNotice(text: error) }
@@ -549,7 +548,7 @@ struct SmartPlaylistRuleEditor: View {
                 }
                 if data.issues.contains(.noConditions), let text = Rules.text(for: .noConditions) { warning(text) }
                 Text(Rules.countText(draft)).flayerFont(.caption)
-                    .foregroundStyle(Rules.nodeCount(draft) >= Rules.maximumNodes ? AnyShapeStyle(FlayerPalette.warning) : AnyShapeStyle(FlayerPalette.textSecondary))
+                    .foregroundStyle(Rules.nodeCount(draft) >= Rules.maximumNodes ? AnyShapeStyle(FlayerPalette.warningText) : AnyShapeStyle(FlayerPalette.textSecondary))
             }
         }
     }
@@ -571,7 +570,7 @@ struct SmartPlaylistRuleEditor: View {
     private func submitName() { if data.canSave { actions.save() } }
 
     private func warning(_ text: String) -> some View {
-        Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warning).fixedSize(horizontal: false, vertical: true)
+        Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -628,7 +627,7 @@ private struct GroupBody: View {
                 SettingsButton(FL("添加条件")) { actions.edit(Rules.addingCondition(draft, toGroup: group.id)) }
             }
             if let issue = Rules.issue(for: group.id, in: data.issues), let text = Rules.text(for: issue) {
-                Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warning)
+                Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warningText)
             }
         }
         .padding(.leading, isRoot ? 0 : FlayerMetrics.smartPlaylistGroupIndent - FlayerSpace.sm)
@@ -712,7 +711,7 @@ struct SmartPlaylistConditionRow: View {
                 removeButton
             }
             if let issue, let text = Rules.text(for: issue) {
-                Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warning).fixedSize(horizontal: false, vertical: true)
+                Text(text).flayerFont(.caption).foregroundStyle(FlayerPalette.warningText).fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .contain)

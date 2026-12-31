@@ -13,6 +13,7 @@ struct CloudHubSheet: View {
     let refreshed: () -> Void
     @Environment(\.dismiss) private var dismiss
     @StateObject private var ui = CloudHubSheetState()
+    @Environment(\.roomInk) private var ink
 
     private var configured: Bool { accounts.configuredServices.contains(service) }
     private var localAccounts: [CloudAccount] { accounts.accounts.filter { $0.service == service } }
@@ -20,60 +21,26 @@ struct CloudHubSheet: View {
     private var busy: Bool { ui.task != nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack { Text(service.productName).font(.title2); Spacer(); Button(FL("关闭")) { dismiss() } }
-            if ui.edits || !configured {
-                Text(FL("本机 OAuth 配置")).font(.headline)
-                TextField("Application (client) ID", text: $ui.clientID)
-                    .onChange(of: ui.clientID) { _, new in if ui.imported?.id != new { ui.imported = nil } }
-                if service == .googleDrive {
-                    Button(FL("导入 Google 桌面客户端 JSON…")) { ui.importing = true }
-                    Text(FL("只在此 Mac 使用。点保存后，可选的桌面客户端密钥存入钥匙串。")).font(.caption)
-                } else {
-                    Picker(FL("账户类型"), selection: $ui.tenantType) {
-                        Text(FL("个人 Microsoft 账户")).tag("consumers")
-                        Text(FL("工作或学校账户")).tag("organizations")
-                        Text(FL("个人和组织账户")).tag("common")
-                        Text(FL("单个组织")).tag("tenant")
-                    }
-                    if ui.tenantType == "tenant" { TextField("Directory (tenant) ID", text: $ui.tenantID) }
-                    Text("Microsoft Entra · Mobile and desktop applications · http://localhost · Files.Read").font(.caption)
-                }
-                HStack {
-                    Button(FL("保存本机配置")) { save() }.disabled(ui.clientID.isEmpty || busy || locked)
-                    if configured { Button(FL("取消")) { ui.edits = false; ui.imported = nil; ui.message = nil } }
-                }
-            } else {
-                Text(service == .googleDrive ? FL("仅列出你在 Google Drive 中选择的文件") : FL("以只读方式浏览 OneDrive")).font(.caption)
-                Button(FL("添加账户…")) { perform { try await accounts.addAccount(service) } }.disabled(busy)
-                if !locked { Button(FL("本机 OAuth 配置")) { ui.edits = true; ui.message = nil } }
-                if !localAccounts.isEmpty {
-                    FlayerScrollView {
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(localAccounts) { account in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(account.displayName)
-                                    if account.state == .needsSignIn { Text(FL("请重新登录")).font(.caption) }
-                                    HStack {
-                                        Button(FL("重新登录")) { perform { try await accounts.signInAgain(account) } }
-                                        if service == .googleDrive {
-                                            Button(FL("选择视频…")) { perform { try await accounts.pickGoogleVideos(account) } }
-                                        }
-                                        Button(FL("移除本机账户…"), role: .destructive) { ui.removing = account }
-                                    }.disabled(busy)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxHeight: min(240, CGFloat(localAccounts.count * 76)))
-                }
-            }
+        VStack(alignment: .leading, spacing: FlayerSpace.xl) {
+            Text(service.productName).flayerFont(.roomDialogTitle).foregroundStyle(FlayerPalette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            if ui.edits || !configured { configuration } else { accountList }
             if busy {
-                HStack { ProgressView().controlSize(.small); Button(FL("取消")) { ui.task?.cancel(); accounts.cancelSignIn() } }
+                HStack(spacing: FlayerSpace.md) {
+                    ProgressView().controlSize(.small)
+                    FlayerPillButton(title: FL("取消"), style: .secondary, size: .compact) { ui.task?.cancel(); accounts.cancelSignIn() }
+                }
             }
-            if let text = ui.message { Text(text).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            if let text = ui.message {
+                Text(text).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textPrimary).fixedSize(horizontal: false, vertical: true)
+            }
+            buttons
         }
-        .padding(22).frame(minWidth: 460)
+        .padding(FlayerSpace.xxl)
+        .frame(minWidth: RoomMetrics.dialogWidth, idealWidth: RoomMetrics.dialogWidth)
+        .background { Color(nsColor: ink.solid).ignoresSafeArea() }
+        .flayerFamilyRoot(.room)
         .onAppear {
             let local = preferences.value.cloudDeveloper
             ui.clientID = service == .oneDrive ? local.oneDriveClientID : local.googleClientID
@@ -98,6 +65,88 @@ struct CloudHubSheet: View {
             Button(FL("取消"), role: .cancel) {}
             Button(FL("移除本机账户…"), role: .destructive) { perform { _ = try await accounts.removeAccount(account); return nil } }
         } message: { _ in Text(FL("只移除此 Mac 保存的授权和列表，不会删除网盘文件。")) }
+    }
+
+    // MARK: Parts
+
+    private func caption(_ text: String) -> some View {
+        Text(text).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var configuration: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.md) {
+            Text(FL("本机 OAuth 配置")).flayerFont(.roomCategory).foregroundStyle(FlayerPalette.textPrimary).accessibilityAddTraits(.isHeader)
+            FlayerField(placeholder: "Application (client) ID", text: $ui.clientID)
+                .onChange(of: ui.clientID) { _, new in if ui.imported?.id != new { ui.imported = nil } }
+            if service == .googleDrive {
+                FlayerPillButton(title: FL("导入 Google 桌面客户端 JSON…"), style: .secondary) { ui.importing = true }
+                caption(FL("只在此 Mac 使用。点保存后，可选的桌面客户端密钥存入钥匙串。"))
+            } else {
+                FlayerChoiceRow(label: FL("账户类型"), selection: $ui.tenantType, items: [
+                    FlayerSegmentItem(value: "consumers", title: FL("个人 Microsoft 账户")),
+                    FlayerSegmentItem(value: "organizations", title: FL("工作或学校账户")),
+                    FlayerSegmentItem(value: "common", title: FL("个人和组织账户")),
+                    FlayerSegmentItem(value: "tenant", title: FL("单个组织")),
+                ], preferPopup: true) {
+                    Text(FL("账户类型")).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textPrimary)
+                }
+                if ui.tenantType == "tenant" { FlayerField(placeholder: "Directory (tenant) ID", text: $ui.tenantID) }
+                caption("Microsoft Entra · Mobile and desktop applications · http://localhost · Files.Read")
+            }
+        }
+    }
+
+    private var accountList: some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.md) {
+            caption(service == .googleDrive ? FL("仅列出你在 Google Drive 中选择的文件") : FL("以只读方式浏览 OneDrive"))
+            if !localAccounts.isEmpty {
+                FlayerScrollView {
+                    LazyVStack(alignment: .leading, spacing: FlayerSpace.lg) {
+                        ForEach(localAccounts) { account in row(account) }
+                    }
+                }
+                .frame(maxHeight: min(280, CGFloat(localAccounts.count) * 92))
+            }
+        }
+    }
+
+    private func row(_ account: CloudAccount) -> some View {
+        VStack(alignment: .leading, spacing: FlayerSpace.sm) {
+            Text(account.displayName).flayerFont(.roomLine).foregroundStyle(FlayerPalette.textPrimary).lineLimit(1).truncationMode(.middle).help(account.displayName)
+            if account.state == .needsSignIn { Text(FL("请重新登录")).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.warningText) }
+            FlayerFlowLayout(spacing: FlayerSpace.sm, lineSpacing: FlayerSpace.sm) {
+                FlayerPillButton(title: FL("重新登录"), style: .secondary, size: .compact) { perform { try await accounts.signInAgain(account) } }
+                if service == .googleDrive {
+                    FlayerPillButton(title: FL("选择视频…"), style: .secondary, size: .compact) { perform { try await accounts.pickGoogleVideos(account) } }
+                }
+                FlayerPillButton(title: FL("移除本机账户…"), style: .destructive, size: .compact) { ui.removing = account }
+            }
+            .disabled(busy)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(account.displayName)
+    }
+
+    /// One row, as in every dialog: the main button at the far right.
+    private var buttons: some View {
+        FlayerFlowLayout(spacing: RoomMetrics.heroActionGap, lineSpacing: RoomMetrics.heroActionGap) {
+            if ui.edits || !configured {
+                if configured {
+                    FlayerPillButton(title: FL("取消"), style: .secondary, size: .hero) { ui.edits = false; ui.imported = nil; ui.message = nil }
+                }
+                close
+                FlayerPillButton(title: FL("保存本机配置"), style: .prominent, size: .hero, isEnabled: !ui.clientID.isEmpty && !busy && !locked) { save() }
+            } else {
+                if !locked { FlayerPillButton(title: FL("本机 OAuth 配置"), style: .secondary, size: .hero) { ui.edits = true; ui.message = nil } }
+                close
+                FlayerPillButton(title: FL("添加账户…"), style: .prominent, size: .hero, isEnabled: !busy) { perform { try await accounts.addAccount(service) } }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var close: some View {
+        FlayerPillButton(title: FL("关闭", context: "close"), style: .secondary, size: .hero, isCancel: true) { dismiss() }
     }
 
     private func perform(_ body: @escaping @MainActor () async throws -> CloudGooglePickResult?) {

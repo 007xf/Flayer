@@ -141,7 +141,8 @@ extension FlayerSession {
                              reportInterval: TimeInterval = 10) -> Task<Void, Never> {
         mediaServer.pending?.cancel()
         ui.lastError = nil
-        let generation = controller.generation
+        failedOnTheWay = nil
+        let mark = openingMark
         mediaServer.last = .init(item: item, client: client, streamURL: nil, failure: nil)
         let report = reportProgress ?? FlayerPreferencesStore.shared.value.mediaServerReportProgress
         let task = Task { [weak self] in
@@ -168,8 +169,8 @@ extension FlayerSession {
                     subtitles = (try? await client.downloadSubtitles(plan, into: folder)) ?? []
                 }
                 try Task.checkCancellation()
-                // Something else was opened while the plan was prepared; that open wins.
-                guard self.controller.generation == generation else { return }
+                // Something else was opened while the plan was prepared, and that open wins; or the user has gone back since.
+                guard self.isStill(mark) else { return }
                 self.finishMediaServerStream()
                 var source = MediaSource(url: plan.streamURL, kind: .virtual, title: plan.title)
                 source.headers = plan.headers
@@ -191,9 +192,9 @@ extension FlayerSession {
                 self.mediaServerStreamOpened(stream, completed: !opening.isCancelled, reportInterval: report ? reportInterval : nil)
             } catch is CancellationError {
             } catch let error as FlayerError {
-                if error.category != .cancelled, !Task.isCancelled { self.reportMediaServerFailure(error) }
+                if error.category != .cancelled, !Task.isCancelled, self.isStill(mark) { self.reportMediaServerFailure(error) }
             } catch {
-                if !Task.isCancelled { self.reportMediaServerFailure(FlayerError(category: .internalError, message: FL("无法打开媒体服务器中的项目"), recoveries: [.retry])) }
+                if !Task.isCancelled, self.isStill(mark) { self.reportMediaServerFailure(FlayerError(category: .internalError, message: FL("无法打开媒体服务器中的项目"), recoveries: [.retry])) }
             }
         }
         mediaServer.pending = task
@@ -202,13 +203,15 @@ extension FlayerSession {
 
     /// A failure before the player opened anything. Over other media an error card would cover
     /// it (and its 关闭 would stop it), so it shows as an OSD and 重试 keeps meaning that media.
+    /// While the camera is on the way back from other media, the card waits until the player is closed (`closeOnArrival`), also when that
+    /// media has failed meanwhile.
     private func reportMediaServerFailure(_ error: FlayerError) {
-        if hasMedia {
+        if filmIsHere {
             mediaServer.last = nil
             ui.showOSD(error.message, symbol: "exclamationmark.triangle")
         } else {
             mediaServer.last?.failure = error
-            report(error)
+            if roomCamera?.closesOnArrival ?? false { failedOnTheWay = (error, controller.generation) } else { report(error) }
         }
     }
 

@@ -147,6 +147,20 @@ public actor LocalArtworkProbe {
         self.limit = max(1, cacheLimit)
     }
 
+    /// Confirm candidates through a caller-owned directory handle rather than following symlinks with stat.
+    /// Returning nil rejects just this candidate, e.g. when an earlier thumb is upright or not this title's.
+    /// This overload does not hold a shared actor or cache a decision about ownership or image bytes.
+    static func lookup<Value>(for video: URL, parsed: ParsedMediaTitle, role: LocalArtworkRole,
+                              accepting: (URL) -> Value?) -> Value? {
+        guard video.isFileURL else { return nil }
+        return firstAccepted(LocalArtworkLayout.candidates(video: video, parsed: parsed, role: role), accepting)
+    }
+
+    private static func firstAccepted<Value>(_ candidates: [URL], _ accepting: (URL) -> Value?) -> Value? {
+        for url in candidates { if let result = accepting(url) { return result } }
+        return nil
+    }
+
     /// Nil for anything that is not a local file, and when no candidate exists.
     public func lookup(for video: URL, parsed: ParsedMediaTitle, role: LocalArtworkRole = .poster) -> LocalArtworkMatch? {
         guard video.isFileURL else { return nil }
@@ -158,14 +172,12 @@ public actor LocalArtworkProbe {
            zip(entry.directories, current).allSatisfy({ $0.path == $1.path && $0.modified == $1.modified }) {
             return entry.match
         }
-        var found: LocalArtworkMatch?
         // A directory that does not exist cannot hold any candidate: skip its names.
         let existing = Set(current.filter { $0.modified != nil }.map(\.path))
-        for candidate in candidates where existing.contains(candidate.deletingLastPathComponent().path) {
-            if let info = fileSystem.info(at: candidate), info.isRegularFile, info.size > 0 {
-                found = LocalArtworkMatch(url: candidate, size: info.size, modified: info.modified)
-                break
-            }
+        let found: LocalArtworkMatch? = Self.firstAccepted(candidates) { candidate in
+            guard existing.contains(candidate.deletingLastPathComponent().path),
+                  let info = fileSystem.info(at: candidate), info.isRegularFile, info.size > 0 else { return nil }
+            return LocalArtworkMatch(url: candidate, size: info.size, modified: info.modified)
         }
         if cache.count >= limit { cache.removeAll(keepingCapacity: true) }
         cache[key] = Entry(directories: current, match: found)
@@ -198,4 +210,113 @@ public actor LocalArtworkProbe {
     }
 
     public func forgetAll() { cache.removeAll(); confirmedMisses.removeAll() }
+}
+
+/// Local still reads can be trapped indefinitely in a kernel call on a dead mount. A suspended Swift task
+/// does not release that thread. Account for actual dispatch work, not for callers waiting for its answer.
+/// The pool is shared by side-cars and the frame's readable check, and is separate from image decoding.
+actor StillLocalIOPool {
+    static let shared = StillLocalIOPool()
+    private static let workers = DispatchQueue(label: "Flayer.Still.LocalBlocking", qos: .utility, attributes: .concurrent)
+    private let mounts: @Sendable () -> [NetworkShareBrowser.MountedVolumeInfo]
+    private let deadline: Duration
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private let perVolumeLimit = 2
+    private let maxWaiting = 60
+
+    private struct Work {
+        let volume: String
+        var start: (@Sendable () -> Void)?
+        var abandon: (@Sendable () -> Void)?
+        let timer: Task<Void, Never>
+    }
+    private var jobs: [UUID: Work] = [:]
+    private var running: [String: Int] = [:]
+    private var waiting: [String: [UUID]] = [:]
+
+    init(mounts: @escaping @Sendable () -> [NetworkShareBrowser.MountedVolumeInfo] = { NetworkShareBrowser.systemMounts() },
+         deadline: Duration = .seconds(5),
+         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.mounts = mounts
+        self.deadline = deadline
+        self.sleep = sleep
+    }
+
+    func volumeKey(for url: URL) -> String {
+        volume(for: url)
+    }
+
+    private func volume(for url: URL) -> String {
+        // MNT_NOWAIT mount facts, and lexical path components only. Do not stat the file to choose
+        // its pool: that first stat is precisely what can hang. Use one bucket for aliases to a mount.
+        let path = url.noFollowPathComponents
+        let mount = mounts().filter { path.starts(with: $0.mountPoint.noFollowPathComponents) }
+            .max { $0.mountPoint.noFollowPathComponents.count < $1.mountPoint.noFollowPathComponents.count }
+        guard let mount else { return "/" }
+        return mount.mountSource.isEmpty ? mount.mountPoint.path : mount.mountSource
+    }
+
+    func read<Value: Sendable>(at url: URL, _ operation: @escaping @Sendable () -> Value) async -> Value? {
+        guard !Task.isCancelled else { return nil }
+        let volume = volume(for: url), id = UUID()
+        let result: Value? = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Value?, Never>) in
+                guard !Task.isCancelled, (waiting[volume]?.count ?? 0) < maxWaiting else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let sleep = self.sleep, deadline = self.deadline
+                let timer = Task { [weak self] in
+                    do { try await sleep(deadline) } catch { return }
+                    if !Task.isCancelled { await self?.cancel(id) }
+                }
+                jobs[id] = Work(volume: volume, start: {
+                    let value = operation()
+                    Task { await self.completed(id) { continuation.resume(returning: value) } }
+                }, abandon: { continuation.resume(returning: nil) }, timer: timer)
+                waiting[volume, default: []].append(id)
+                drain(volume)
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+        return Task.isCancelled ? nil : result
+    }
+
+    private func drain(_ volume: String) {
+        while (running[volume] ?? 0) < perVolumeLimit, let id = waiting[volume]?.first {
+            waiting[volume]?.removeFirst()
+            guard var job = jobs[id], let start = job.start else { continue }
+            job.start = nil
+            jobs[id] = job
+            running[volume, default: 0] += 1
+            Self.workers.async(execute: start)
+        }
+        if waiting[volume]?.isEmpty == true { waiting[volume] = nil }
+    }
+
+    private func cancel(_ id: UUID) {
+        guard var job = jobs[id], let abandon = job.abandon else { return }
+        job.timer.cancel()
+        job.abandon = nil
+        if job.start != nil {
+            // Never hand cancelled, queued work to a thread.
+            waiting[job.volume]?.removeAll { $0 == id }
+            jobs[id] = nil
+            if waiting[job.volume]?.isEmpty == true { waiting[job.volume] = nil }
+        } else {
+            // Its thread may still be blocked in the kernel. The slot remains occupied until it returns.
+            jobs[id] = job
+        }
+        abandon()
+    }
+
+    private func completed(_ id: UUID, deliver: @Sendable () -> Void) {
+        guard let job = jobs.removeValue(forKey: id) else { return }
+        job.timer.cancel()
+        if job.abandon != nil { deliver() }
+        let count = (running[job.volume] ?? 1) - 1
+        running[job.volume] = count == 0 ? nil : count
+        drain(job.volume)
+    }
 }

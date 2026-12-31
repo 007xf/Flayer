@@ -79,7 +79,7 @@ public struct VodDriveProvider: RemoteDriveProvider, Sendable {
 
         let lines = item.parsedLines
         guard let (line, episode) = Self.selectEpisode(from: lines, record: record),
-              VodProbe.isAllowedFetchURL(episode.streamURL, initialURL: vodSource.baseURL) else {
+              VodProbe.isAllowedFetchURL(episode.streamURL, initialURL: vodSource.baseURL, initialIsConfiguredSource: true) else {
             throw Self.sourceUnavailableError()
         }
 

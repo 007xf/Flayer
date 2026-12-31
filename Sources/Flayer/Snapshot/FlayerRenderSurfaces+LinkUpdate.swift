@@ -45,14 +45,9 @@ extension FlayerRenderSurfaces {
             env.fixture.apply(.playing)
             FlayerPreferencesStore.shared.value.appUpdateLastCheck = lastCheck
             let model = updateModel(phase)
-            let content = Form {
+            var built = settingsForm(env, size: linkUpdateSettingsSize) {
                 Section(FL("Flayer 更新")) { FlayerUpdateSettingsRows(model: model, store: FlayerPreferencesStore.shared) }
             }
-            .formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = linkUpdateSettingsSize
-            built.titled = true
-            built.title = FL("Flayer 设置")
             built.notes.append("The update section of the General pane as the pane builds it; the check result is injected, no request was made.")
             built.notes.append(note)
             return built
@@ -64,14 +59,9 @@ extension FlayerRenderSurfaces {
             env.fixture.apply(.playing)
             FlayerPreferencesStore.shared.clearRememberedLinkHosts()
             for host in hosts { FlayerPreferencesStore.shared.rememberLinkHost(host) }
-            let content = Form {
+            var built = settingsForm(env, size: externalLinksSettingsSize) {
                 Section(FL("外部链接")) { ExternalLinkSourcesRows(store: FlayerPreferencesStore.shared) }
             }
-            .formStyle(.grouped)
-            var built = FlayerRenderBuilt(view: env.host(content))
-            built.size = externalLinksSettingsSize
-            built.titled = true
-            built.title = FL("Flayer 设置")
             built.notes.append("The external-links section of the General pane as the pane builds it, on the snapshot's own preferences.")
             built.notes.append(note)
             return built
@@ -82,10 +72,8 @@ extension FlayerRenderSurfaces {
         let width = FlayerMetrics.aboutWidth
         return .init(name: name, group: "window", size: CGSize(width: width, height: 560)) { env in
             let model = updateModel(phase)
-            let height = FlayerUtilityWindows.fittingHeight(of: FlayerAboutView(updates: model).tint(FlayerPalette.accent), width: width) ?? 560
-            var built = titledWindow(env, title: FL("关于 Flayer"), size: CGSize(width: width, height: height), hidesTitle: true) {
-                FlayerAboutView(updates: model).flayerTextScaleRoot()
-            }
+            let height = FlayerUtilityWindows.fittingHeight(of: RoomToolWindow(stage: nil) { FlayerAboutView(updates: model) }, width: width) ?? 560
+            var built = toolWindow(env, title: FL("关于 Flayer"), size: CGSize(width: width, height: height)) { FlayerAboutView(updates: model) }
             built.notes.append("The About window's content at its fitting size; the check result is injected, no request was made.")
             built.notes.append(note)
             return built

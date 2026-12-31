@@ -40,7 +40,10 @@ enum VodBangumiCharts {
             throw VodFollowError.invalidInput
         }
         guard await permitted() else { throw VodFollowError.stale }
-        let response = try await queue.send(request, maySend: permitted)
+        let response: ArtworkHTTPResponse
+        do { response = try await queue.send(request, maySend: permitted) }
+        catch ArtworkOnlineError.disabled { throw VodFollowError.stale }
+        guard await permitted() else { throw VodFollowError.stale }
         guard (200...299).contains(response.status), response.body.count <= 2_097_152 else { throw VodFollowError.unavailable }
         return try parse(response.body, kind: kind)
     }
@@ -82,7 +85,10 @@ enum VodBangumiCharts {
         let headers = ["User-Agent": OnlineArtworkService.userAgent, "Accept": "application/json"]
         let request = ArtworkHTTPRequest(service: api, url: url, headers: headers, followsRedirects: false, priority: .interactive)
         guard await permitted() else { throw VodFollowError.stale }
-        let response = try await queue.send(request, maySend: permitted)
+        let response: ArtworkHTTPResponse
+        do { response = try await queue.send(request, maySend: permitted) }
+        catch ArtworkOnlineError.disabled { throw VodFollowError.stale }
+        guard await permitted() else { throw VodFollowError.stale }
         guard (200...299).contains(response.status),
               response.body.count <= 2_097_152,
               response.body.range(of: Data(secret.utf8)) == nil else {
@@ -175,6 +181,10 @@ enum VodBangumiCharts {
             if let posterPath = row["poster_path"] as? String, posterPath.hasPrefix("/"),
                let url = ArtworkNetworkPolicy.imageURL(from: TMDBClient.defaultImageBase + "w500" + posterPath, service: .tmdb) {
                 entry.posterURL = url
+            }
+            if let path = row["backdrop_path"] as? String,
+               let image = TMDBDetailImage(kind: .backdrop, path: path), image.url != nil {
+                entry.backdropPath = image.path
             }
             if let vote = number(row["vote_average"]), vote > 0, vote <= 10 {
                 entry.score = vote

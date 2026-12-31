@@ -33,9 +33,10 @@ public struct LibraryItem: Identifiable, Hashable, Codable, Sendable {
         self.title = title.isEmpty ? url.deletingPathExtension().lastPathComponent : title
     }
 
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "wma", "ogg", "oga", "opus", "ape", "wv", "mpc", "tak", "tta", "alac", "aiff", "aif", "dsf", "dff", "mka", "amr", "ra", "au"]
+
     public var isAudio: Bool {
-        let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "wma", "ogg", "oga", "opus", "ape", "wv", "mpc", "tak", "tta", "alac", "aiff", "aif", "dsf", "dff", "mka", "amr", "ra", "au"]
-        return audioExtensions.contains(url.pathExtension.lowercased())
+        Self.audioExtensions.contains(url.pathExtension.lowercased())
     }
 
     public var resumeDescription: String? {

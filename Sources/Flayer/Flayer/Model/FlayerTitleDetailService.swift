@@ -38,10 +38,7 @@ enum TitleDetailEnrichment<Value: Equatable & Sendable>: Equatable, Sendable {
 /// Local files and playback are available independently of the finite streams of TMDB updates.
 @MainActor
 final class FlayerTitleDetailService {
-    private struct Match: Equatable, Sendable {
-        let id: String
-        let media: TMDBMediaType
-    }
+    private typealias Match = StoredTitleMatch
 
     private struct Context: Sendable {
         let key: String
@@ -92,11 +89,13 @@ final class FlayerTitleDetailService {
     /// Active automatic split passes keyed by anchor key; entries remove themselves on completion so memory stays bounded.
     private var autoSplitTasks: [String: (id: UUID, signature: Int, generation: Int, task: Task<Void, Never>)] = [:]
     /// Latest newer file set that arrived while a pass for the same key was already in flight (N15).
-    private var pendingAutoSplit: [String: (title: HomeTitle, signature: Int, files: [ArtworkItem])] = [:]
+    private var pendingAutoSplit: [String: (title: HomeTitle, signature: Int, files: [ArtworkItem], allowsAutoSplit: @MainActor () -> Bool)] = [:]
     /// Active auto-split pass count exposed for tests verifying bounded task cleanup (R5).
     var activeAutoSplitTaskCountForTesting: Int { autoSplitTasks.count }
     /// Notified when detail-page movie write-through stores collection membership so Home can refresh (070-decision §5).
     var onFilmCollectionDiscovered: (@MainActor () -> Void)?
+    /// Bounded off-cooperative-pool I/O used when selecting a collection part for stills (G4).
+    var stillIOPool: StillLocalIOPool = .shared
     private var filmCollectionWriteThroughTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
 
     /// Awaits every in-flight detail-page film collection write-through task (for tests).
@@ -107,10 +106,14 @@ final class FlayerTitleDetailService {
         }
     }
 
-    /// Writes film collection facts from an already-fetched TMDB movie detail response through to `film_collection_member`.
-    /// When `details.collectionID == nil`, stores "checked, no collection" synchronously (0 extra requests); when present,
-    /// populates all parts via cache or a lowest-priority `/3/collection/{id}` fetch.
-    private func writeThroughMovieCollection(movieID: String, details: TMDBTitleDetails, client: TMDBClient, language: String, generation: Int) {
+    /// Writes film collection facts through one shared registered task for both detail pages and stills,
+    /// so neither blocks on `/collection/<id>` and both never request the same collection twice.
+    /// `isAllowed` checks the originating subject's live switches, history and generation before each
+    /// request and before writing, independent of whether a still's own flight has already ended.
+    private func writeThroughMovieCollection(
+        movieID: String, details: TMDBTitleDetails, client: TMDBClient, language: String, generation: Int,
+        isAllowed: @escaping @Sendable () async -> Bool
+    ) {
         guard !isPassive, recordsHistory(), let store, store.currentGeneration == generation,
               TMDBClient.validDetailProviderID(movieID) else { return }
         if details.collectionID == nil {
@@ -118,29 +121,39 @@ final class FlayerTitleDetailService {
             return
         }
         guard filmCollectionWriteThroughTasks[movieID] == nil else { return }
+        let permitted: @Sendable () async -> Bool = { [weak self] in
+            guard !Task.isCancelled, await isAllowed() else { return false }
+            return await MainActor.run { [weak self] in
+                guard let self else { return false }
+                return !self.isPassive && self.recordsHistory() && store.currentGeneration == generation
+            }
+        }
         let taskID = UUID()
-        let nowFn = self.now
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self, self.filmCollectionWriteThroughTasks[movieID]?.id == taskID {
                     self.filmCollectionWriteThroughTasks.removeValue(forKey: movieID)
                 }
             }
-            guard let self else { return }
-            let stored = await ArtworkResolver.writeThroughFilmCollection(
-                movieID: movieID,
-                details: details,
-                tmdb: client,
-                store: store,
-                language: language,
-                generation: generation,
-                persistHistory: { [weak self] in await MainActor.run { self?.recordsHistory() ?? false } },
-                isAllowed: { [weak self] in await MainActor.run { self?.isMovieCurrent(generation: generation) ?? false } },
-                now: nowFn
-            )
-            if stored { self.onFilmCollectionDiscovered?() }
+            guard let self, await permitted() else { return }
+            if await self.persistMovieCollection(movieID: movieID, details: details, client: client, store: store,
+                                                 language: language, generation: generation, permitted: permitted) {
+                self.onFilmCollectionDiscovered?()
+            }
         }
         filmCollectionWriteThroughTasks[movieID] = (taskID, task)
+    }
+
+    private func persistMovieCollection(
+        movieID: String, details: TMDBTitleDetails, client: TMDBClient, store: ArtworkStore, language: String,
+        generation: Int, permitted: @escaping @Sendable () async -> Bool
+    ) async -> Bool {
+        // The resolver also reads persistHistory at each cache write, including cached collections.
+        // Fold the current owner permission into that check to prevent an old still storing facts.
+        await ArtworkResolver.writeThroughFilmCollection(
+            movieID: movieID, details: details, tmdb: client, store: store, language: language, generation: generation,
+            persistHistory: permitted, isAllowed: permitted, now: now
+        )
     }
 
     private let titles = Loads<TMDBTitleDetails>()
@@ -218,8 +231,8 @@ final class FlayerTitleDetailService {
     /// file set (per session) once a pass actually ran (R1/N9). Runs beside the page, never delaying its stream; a found split
     /// or revert reloads the page through the invalidation the injected closure performs. If a newer file set arrives while a pass
     /// for the same key is in flight, remembers the latest pending one and evaluates it as soon as the running pass ends (N15).
-    private func startAutoSplitPass(for title: HomeTitle, files: [ArtworkItem]) {
-        guard let evaluate = evaluateAutoSplits, recordsHistory(), !isPassive, allowsMatching(), !files.isEmpty,
+    private func startAutoSplitPass(for title: HomeTitle, files: [ArtworkItem], allowsAutoSplit: @escaping @MainActor () -> Bool) {
+        guard allowsAutoSplit(), let evaluate = evaluateAutoSplits, recordsHistory(), !isPassive, allowsMatching(), !files.isEmpty,
               !SeriesUnitScope.isUnitKey(title.key), !HomeModelBuilder.isNetworkKey(title.key) else { return }
         var hasher = Hasher()
         hasher.combine(files.count)
@@ -233,7 +246,7 @@ final class FlayerTitleDetailService {
         let startGeneration = autoSplitInvalidationGeneration[key] ?? 0
         if let running = autoSplitTasks[key] {
             if running.signature == signature && running.generation == startGeneration && pendingAutoSplit[key] == nil { return }
-            pendingAutoSplit[key] = (title, signature, files)
+            pendingAutoSplit[key] = (title, signature, files, allowsAutoSplit)
             return
         }
         let taskID = UUID()
@@ -243,7 +256,7 @@ final class FlayerTitleDetailService {
                     self.autoSplitTasks[key] = nil
                     if let next = self.pendingAutoSplit.removeValue(forKey: key),
                        self.autoSplitSignatures[key] != next.signature {
-                        self.startAutoSplitPass(for: next.title, files: next.files)
+                        self.startAutoSplitPass(for: next.title, files: next.files, allowsAutoSplit: next.allowsAutoSplit)
                     }
                 }
             }
@@ -253,6 +266,7 @@ final class FlayerTitleDetailService {
                 guard !Task.isCancelled, self.recordsHistory(), !self.isPassive, self.allowsMatching(),
                       (self.autoSplitInvalidationGeneration[key] ?? 0) == startGeneration else { return }
             }
+            guard allowsAutoSplit() else { return }
             let result = await evaluate(key, files)
             guard let self, (self.autoSplitInvalidationGeneration[key] ?? 0) == startGeneration else { return }
             if result.didRun {
@@ -291,7 +305,7 @@ final class FlayerTitleDetailService {
 
     /// Returns the database result immediately, followed by the merged result once folder discovery finishes.
     /// Discovery is skipped completely when history is off or in passive mode, and cancelled on stream termination.
-    func localDetailsUpdates(for title: HomeTitle) -> AsyncStream<TitleDetailLocal> {
+    func localDetailsUpdates(for title: HomeTitle, allowsAutoSplit: @escaping @MainActor () -> Bool = { true }) -> AsyncStream<TitleDetailLocal> {
         let posterFile = posters.publishedFile(for: title)
         let filmPosters = publishedFilmPosters(for: title)
         let allowDiscovery = recordsHistory() && !isPassive && discoverer != nil
@@ -386,7 +400,7 @@ final class FlayerTitleDetailService {
                 let (merged, episodeItems) = await withTaskCancellationHandler { await discoveryWork.value } onCancel: { discoveryWork.cancel() }
                 guard !Task.isCancelled, recordsHistory() else { return }
                 if let merged { continuation.yield(merged) }
-                self.startAutoSplitPass(for: title, files: episodeItems)
+                self.startAutoSplitPass(for: title, files: episodeItems, allowsAutoSplit: allowsAutoSplit)
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -671,7 +685,7 @@ final class FlayerTitleDetailService {
 
     func titleDetails(for title: HomeTitle, language: String = FlayerL10n.current.rawValue)
         -> AsyncStream<TitleDetailEnrichment<TMDBTitleDetails>> {
-        updates(for: title, language: language, loads: titles, cacheKey: { $0.titleKey }) { context, client in
+        updates(for: title, language: language, loads: titles, cacheKey: { $0.titleKey }, persistResult: false) { context, client in
             try await ArtworkRequestLane.$current.withValue(.interactive) {
                 try await self.fetchTitle(in: context, client: client)
             }
@@ -691,7 +705,7 @@ final class FlayerTitleDetailService {
             } else if let entry = await self.cached(TMDBTitleDetails.self, key: context.titleKey, context: context) {
                 lang = entry.value.originalLanguage
             } else {
-                let details = await self.refresh(key: context.titleKey, context: context, loads: self.titles, fetch: self.fetchTitle)
+                let details = await self.refresh(key: context.titleKey, context: context, loads: self.titles, persistResult: false, fetch: self.fetchTitle)
                 lang = details?.originalLanguage
             }
             guard self.isCurrent(context) else { throw ArtworkOnlineError.disabled }
@@ -763,20 +777,8 @@ final class FlayerTitleDetailService {
                 }
                 continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
                 let result = await self.loadByGeneration(key: key, generation: generation, loads: self.titles) { client in
-                    let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
-                        try await client.titleDetails(
-                            media: .movie,
-                            providerID: movieID,
-                            language: code,
-                            isAllowed: { await self.isMovieCurrent(generation: generation) }
-                        )
-                    }
-                    guard self.isMovieCurrent(generation: generation) else { return nil }
-                    let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
-                    guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
-                    self.store?.detailCache.write(data, key: key, extension: "json", generation: generation)
-                    self.writeThroughMovieCollection(movieID: movieID, details: value, client: client, language: code, generation: generation)
-                    return value
+                    try await self.fetchDetailsByID(media: .movie, providerID: movieID, language: code, generation: generation,
+                                                    client: client, isAllowed: { await self.isMovieCurrent(generation: generation) })
                 }
                 guard !Task.isCancelled else { return }
                 if !self.isMovieCurrent(generation: generation) {
@@ -826,19 +828,8 @@ final class FlayerTitleDetailService {
                 }
                 continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
                 let result = await self.loadByGeneration(key: key, generation: generation, loads: self.titles) { client in
-                    let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
-                        try await client.titleDetails(
-                            media: .tv,
-                            providerID: tvID,
-                            language: code,
-                            isAllowed: { await self.isMovieCurrent(generation: generation) }
-                        )
-                    }
-                    guard self.isMovieCurrent(generation: generation) else { return nil }
-                    let cached = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
-                    guard let data = try? JSONEncoder().encode(cached), client.detailCacheDataIsSafe(data) else { return nil }
-                    self.store?.detailCache.write(data, key: key, extension: "json", generation: generation)
-                    return value
+                    try await self.fetchDetailsByID(media: .tv, providerID: tvID, language: code, generation: generation,
+                                                    client: client, isAllowed: { await self.isMovieCurrent(generation: generation) })
                 }
                 guard !Task.isCancelled else { return }
                 if !self.isMovieCurrent(generation: generation) {
@@ -1148,6 +1139,60 @@ final class FlayerTitleDetailService {
         return isMovieCurrent(generation: generation) && !Task.isCancelled ? decoded : nil
     }
 
+    // Read only. In particular this must never enter the poster resolver or start discovery.
+    var allowsStillLookup: Bool { unavailableReason == nil }
+
+    struct StillPart: Sendable, Equatable {
+        let video: URL
+        let key: String
+        let members: [String]
+        let media: TMDBMediaType
+        let id: String?
+        let uncertain: Bool
+        let videoUnreachable: Bool
+    }
+
+    func stillPartResult(for title: HomeTitle) async -> StillPart? {
+        if title.isCollection {
+            guard let read = await reader.readCollectionForStill(title: title, pool: stillIOPool),
+                  !Task.isCancelled else { return nil }
+            let parts = TitleDetailCollection.parts(from: read.local)
+            guard let key = TitleDetailCollection.defaultPartKey(in: parts, initialKey: read.local.initialFilmKey),
+                  let part = parts.first(where: { $0.id == key }) else { return nil }
+            let video = part.playbackFile.url
+            return StillPart(
+                video: video,
+                key: part.film.homeKey ?? key,
+                members: part.film.memberKeys,
+                media: .movie,
+                id: part.tmdbMovieID,
+                uncertain: read.uncertain,
+                videoUnreachable: read.unreachableURLs.contains(video)
+            )
+        }
+        return StillPart(
+            video: title.resumeItem.url,
+            key: title.key,
+            members: title.memberKeys,
+            media: title.kind == .series ? .tv : .movie,
+            id: nil,
+            uncertain: false,
+            videoUnreachable: false
+        )
+    }
+
+    func stillPart(for title: HomeTitle) async -> (video: URL, key: String, members: [String], media: TMDBMediaType, id: String?)? {
+        guard let part = await stillPartResult(for: title) else { return nil }
+        return (part.video, part.key, part.members, part.media, part.id)
+    }
+
+    func storedStillMatch(key: String, members: [String], media: TMDBMediaType, partID: String?) -> (TMDBMediaType, String, TMDBDetailImage?)? {
+        guard let store, !HomeModelBuilder.isNetworkKey(key) else { return nil }
+        guard let still = StoredMatchFacts(store: store, keys: partID == nil ? [key] + members : [])
+            .still(key: key, members: members, media: media, partID: partID) else { return nil }
+        return (still.match.media, still.match.id, still.backdrop)
+    }
+
     private var unavailableReason: TitleDetailUnavailableReason? {
         guard allowsMatching() else {
             guard awaitingPosterAnswer() else { return .matchingOff }
@@ -1160,48 +1205,7 @@ final class FlayerTitleDetailService {
 
     private func match(key: String, memberKeys: [String], fallback: TMDBMediaType) -> Match? {
         guard let store else { return nil }
-        let records = store.records(forKeys: [key] + memberKeys)
-        func matched(_ record: ArtworkRecord) -> Match? {
-            guard !record.isPendingRescope,
-                  record.source == .online, record.provider == ArtworkService.tmdb.rawValue,
-                  TMDBClient.validDetailProviderID(record.providerID) else { return nil }
-            return Match(id: record.providerID, media: record.contentFacts?.media ?? fallback)
-        }
-        func unitDecisionMatch(for unitKey: String) -> Match? {
-            guard let scope = SeriesUnitScope.parse(unitKey),
-                  let decision = store.unitDecision(anchorKey: scope.anchorKey, season: scope.season),
-                  decision.isSplit,
-                  decision.provider == ArtworkService.tmdb.rawValue,
-                  let providerID = decision.providerID,
-                  TMDBClient.validDetailProviderID(providerID) else { return nil }
-            return Match(id: providerID, media: decision.media ?? .tv)
-        }
-        if let canonical = records[key], !canonical.isPendingRescope, canonical.source == .online || canonical.userLocked {
-            if let onlineMatch = matched(canonical) {
-                return onlineMatch
-            }
-            // N16: a split unit `K#sN` whose artwork row is a `.user` image still has its online entry in `series_unit_decision`.
-            if SeriesUnitScope.parse(key) != nil {
-                return unitDecisionMatch(for: key)
-            }
-            return nil
-        }
-        let aliasMatches = memberKeys.compactMap { records[$0].flatMap(matched) }
-        if let first = aliasMatches.first, aliasMatches.allSatisfy({ $0 == first }) {
-            return first
-        }
-        // D5.2: also consult shared `online_match_cache` (e.g. matched earlier in Drive Browser).
-        let cacheKind = fallback == .tv ? "series" : "film"
-        for candidateKey in [key] + memberKeys {
-            if let cached = store.onlineMatch(forKey: candidateKey, kind: cacheKind),
-               !cached.isMiss, cached.provider == ArtworkService.tmdb.rawValue,
-               TMDBClient.validDetailProviderID(cached.providerID) {
-                return Match(id: cached.providerID, media: cached.contentFacts?.media ?? fallback)
-            }
-        }
-        // 070 decision 1 (U4): a split unit key `K#sN` may have a `series_unit_decision` row before its
-        // poster/artwork row or online match cache exists. Fall back to the split decision's TMDB match.
-        return unitDecisionMatch(for: key)
+        return StoredMatchFacts(store: store, keys: [key] + memberKeys).match(key: key, memberKeys: memberKeys, fallback: fallback)
     }
 
     private func context(for title: HomeTitle, language: String) -> Context? {
@@ -1229,14 +1233,45 @@ final class FlayerTitleDetailService {
         return .unavailable
     }
 
-    private func fetchTitle(in context: Context, client: TMDBClient) async throws -> TMDBTitleDetails {
-        let details = try await client.titleDetails(media: context.match.media, providerID: context.match.id, language: context.language,
-                                                    isAllowed: { await self.isCurrent(context) })
-        if context.match.media == .movie {
-            writeThroughMovieCollection(movieID: context.match.id, details: details, client: client,
-                                        language: context.language, generation: context.generation)
+    /// The single by-ID title-cache writer for the title page and the still service.
+    /// Details are cached and returned immediately; collection discovery runs through the shared
+    /// `filmCollectionWriteThroughTasks` registry using `collectionAllowed` (subject's live permission).
+    func fetchDetailsByID(
+        media: TMDBMediaType, providerID: String, language: String, generation: Int, client: TMDBClient,
+        isAllowed: @escaping @Sendable () async -> Bool,
+        collectionAllowed: (@Sendable () async -> Bool)? = nil
+    ) async throws -> TMDBTitleDetails {
+        guard TMDBClient.validDetailProviderID(providerID) else { throw ArtworkOnlineError.badResponse }
+        guard !isPassive, let store, store.currentGeneration == generation,
+              !Task.isCancelled, await isAllowed(), !Task.isCancelled, store.currentGeneration == generation else {
+            throw ArtworkOnlineError.disabled
         }
-        return details
+        let code = TMDBDetailLanguage.interfaceCode(language)
+        let value = try await ArtworkRequestLane.$current.withValue(.interactive) {
+            try await client.titleDetails(media: media, providerID: providerID, language: code, isAllowed: isAllowed)
+        }
+        guard !Task.isCancelled, await isAllowed(), !Task.isCancelled, store.currentGeneration == generation else {
+            throw ArtworkOnlineError.disabled
+        }
+        if recordsHistory() {
+            let entry = TitleDetailCache.Entry(value: value, expiresAt: now().addingTimeInterval(TitleDetailCache.lifetime))
+            guard let data = try? JSONEncoder().encode(entry), client.detailCacheDataIsSafe(data) else {
+                throw ArtworkOnlineError.badResponse
+            }
+            guard !Task.isCancelled, await isAllowed(), !Task.isCancelled, store.currentGeneration == generation,
+                  recordsHistory() else { throw ArtworkOnlineError.disabled }
+            store.detailCache.write(data, key: "\(media.rawValue)/\(providerID)/\(code)", extension: "json", generation: generation)
+            if media == .movie {
+                writeThroughMovieCollection(movieID: providerID, details: value, client: client, language: code,
+                                            generation: generation, isAllowed: collectionAllowed ?? isAllowed)
+            }
+        }
+        return value
+    }
+
+    private func fetchTitle(in context: Context, client: TMDBClient) async throws -> TMDBTitleDetails {
+        try await fetchDetailsByID(media: context.match.media, providerID: context.match.id, language: context.language,
+                                   generation: context.generation, client: client, isAllowed: { await self.isCurrent(context) })
     }
 
     private func cached<Value: Codable & Sendable>(_ type: Value.Type, key: String, context: Context) async
@@ -1252,6 +1287,7 @@ final class FlayerTitleDetailService {
 
     private func updates<Value: Codable & Equatable & Sendable>(
         for title: HomeTitle, language: String, loads: Loads<Value>, cacheKey: (Context) -> String?,
+        persistResult: Bool = true,
         fetch: @escaping @MainActor (Context, TMDBClient) async throws -> Value
     ) -> AsyncStream<TitleDetailEnrichment<Value>> {
         if let reason = unavailableReason {
@@ -1280,7 +1316,7 @@ final class FlayerTitleDetailService {
                     return
                 }
                 continuation.yield(entry.map { .ready($0.value, freshness: .refreshing) } ?? .loading)
-                let result = await refresh(key: key, context: context, loads: loads, fetch: fetch)
+                let result = await refresh(key: key, context: context, loads: loads, persistResult: persistResult, fetch: fetch)
                 guard !Task.isCancelled else { return }
                 if !isCurrent(context) {
                     continuation.yield(changedState())
@@ -1295,12 +1331,13 @@ final class FlayerTitleDetailService {
     }
 
     private func refresh<Value: Codable & Sendable>(
-        key: String, context: Context, loads: Loads<Value>,
+        key: String, context: Context, loads: Loads<Value>, persistResult: Bool = true,
         fetch: @escaping @MainActor (Context, TMDBClient) async throws -> Value
     ) async -> Value? {
         await load(key: key, context: context, loads: loads) { client in
             let value = try await fetch(context, client)
             guard self.isCurrent(context) else { return nil }
+            guard persistResult else { return value }
             let entry = TitleDetailCache.Entry(value: value, expiresAt: self.now().addingTimeInterval(TitleDetailCache.lifetime))
             guard let data = try? JSONEncoder().encode(entry), client.detailCacheDataIsSafe(data) else { return nil }
             self.store?.detailCache.write(data, key: key, extension: "json", generation: context.generation)

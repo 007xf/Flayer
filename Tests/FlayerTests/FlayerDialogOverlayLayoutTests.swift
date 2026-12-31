@@ -3,8 +3,8 @@ import SwiftUI
 import Testing
 @testable import Flayer
 
-/// Lane D of the layout stage: dialogs, overlays, utility panels and the NAS / drive browser, laid out for the text of every language
-/// (rules G1-G6 and P8-P11 of lab/design/l10n-layout-spec.md).
+/// Dialogs, overlays, utility panels and the NAS / drive browser, laid out for the text of every language:
+/// controls fit wider, on more lines or as a menu, and never with a broken word.
 @MainActor
 @Suite("Dialog, overlay and panel layout in every language")
 struct FlayerDialogOverlayLayoutTests {
@@ -146,36 +146,6 @@ struct FlayerDialogOverlayLayoutTests {
         #expect(FlayerLineBreaks.measure("", font: FlayerFit.nsFont(.surfaceBody), width: 300).lines == 0)
     }
 
-    // MARK: Quick search categories (G6, P10)
-
-    @Test func theCategoryColumnHoldsItsWidestCategoryOnOneLineWithinTheRuleOfG6() {
-        for language in languages {
-            FlayerL10n.$override.withValue(language) {
-                let titles = FlayerQuickSearchScope.allCases.map(\.title)
-                let width = QuickSearchLayout.scopeWidth(titles: titles)
-                #expect(width >= FlayerMetrics.quickSearchScopeWidth && width <= FlayerFit.SidebarMaximum.quickSearchCategories, "\(language.rawValue): \(width)")
-                let widest = titles.map { FlayerFit.textWidth($0, font: FlayerFit.nsFont(.rowLabel, emphasized: true)) }.max() ?? 0
-                if width < FlayerFit.SidebarMaximum.quickSearchCategories {
-                    #expect(width - FlayerSidebarSizing.chrome(outerPadding: FlayerSpace.sm) >= widest, "\(language.rawValue): the widest category is cut")
-                }
-            }
-        }
-        // Simplified Chinese keeps today's width.
-        FlayerL10n.$override.withValue(.zhHans) {
-            #expect(QuickSearchLayout.scopeWidth(titles: FlayerQuickSearchScope.allCases.map(\.title)) == FlayerMetrics.quickSearchScopeWidth)
-        }
-    }
-
-    @Test func aWiderCategoryColumnTakesItsWidthFromThePanesAndNeverFromTheResults() {
-        let wide = QuickSearchLayout.make(availableWidth: 1000, availableHeight: 600, scopeWidth: 200, wantsScope: true, wantsPreview: true)
-        let narrow = QuickSearchLayout.make(availableWidth: 1000, availableHeight: 600, wantsScope: true, wantsPreview: true)
-        #expect(wide.mainMinWidth == narrow.mainMinWidth)
-        // At 200 the preview goes earlier than at 156, never the results column.
-        let tight = QuickSearchLayout.make(availableWidth: QuickSearchLayout.mainPreferredMinWidth + 201 + 225 - 1, availableHeight: 600, scopeWidth: 200,
-                                           wantsScope: true, wantsPreview: true)
-        #expect(tight.showsScope && !tight.showsPreview)
-    }
-
     @Test func aWrapRowTakesASecondLineInsteadOfBeingCutInTheMiddle() {
         let title = "Wiedergabe läuft gerade jetzt"
         let row = FlayerWrapRow(title: title, symbol: "play.fill", isSelected: true) {}
@@ -232,7 +202,7 @@ struct FlayerDialogOverlayLayoutTests {
                     (label: "Длительность", value: "44:10")]
         let oneLine = host(FilePropertiesView.grid(rows: [(label: "Ab", value: "44:10")], textScale: 1), width: 472).fittingSize.height
         let grid = host(FilePropertiesView.grid(rows: [rows[1], rows[2]], textScale: 1), width: 472).fittingSize.height
-        #expect(grid == oneLine * 2 + FlayerSpace.gap, "labels of one word stay on one line")
+        #expect(grid == oneLine * 2 + FlayerSpace.control, "labels of one word stay on one line")
         // A label of one long word: the column grows to hold it rather than breaking it.
         let long = host(FilePropertiesView.grid(rows: [(label: "Emplacement", value: "44:10")], textScale: 1), width: 472).fittingSize.height
         #expect(long == oneLine)

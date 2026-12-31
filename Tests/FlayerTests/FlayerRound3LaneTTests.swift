@@ -177,7 +177,7 @@ struct FlayerRound3LaneTTests {
             #expect(estimated.maxHeight > FlayerMetrics.capsuleHeight * 4, "scale \(scale): band \(estimated.maxHeight)")
 
             let worst = FlayerChromeBounds(topChromeMaxY: (FlayerMetrics.topBarTopInset + FlayerMetrics.topBarPillHeight) * 2,
-                                           transportMinY: minimum.height - FlayerMetrics.transportHeight - FlayerSpace.chromeInset)
+                                           transportMinY: minimum.height - RoomMetrics.playerLineTop)
             let measured = TranslateSheetLayout.verticalBounds(windowWidth: minimum.width, windowHeight: minimum.height, hasMedia: true,
                                                                inspectorWidth: inspector, chromeBounds: worst)
             #expect(measured.topLimit == worst.topChromeMaxY! + FlayerSpace.lg, "scale \(scale): worst case fell back: \(measured)")
@@ -243,7 +243,9 @@ struct FlayerRound3LaneTTests {
                 // 1. Default size (1180 × 720, inspector closed) and 2. 900 × 400 with inspector open (two-row transport bar).
                 for (width, height, inspectorOpen) in [(CGFloat(1180), CGFloat(720), false), (CGFloat(900), CGFloat(400), true)] {
                     session.ui.isMiniMode = false
-                    session.ui.inspectorVisible = inspectorOpen
+                    // In so low a window an open list has the place of the controls; under the sheet neither is seen, so the edges are
+                    // measured without it.
+                    session.ui.inspectorVisible = false
 
                     // First measure actual laid-out chrome edges on the stage with overlay closed.
                     session.ui.overlay = .none
@@ -261,12 +263,13 @@ struct FlayerRound3LaneTTests {
                     let topBarMaxY = (0..<Int(height / 2)).last { rowHasLitPixels(chromeRep, yFromTop: $0, xRange: 180...480) } ?? 56
                     let transportMinY = (Int(height / 2)..<Int(height)).first { rowHasLitPixels(chromeRep, yFromTop: $0, xRange: 180...480) } ?? Int(height - 76)
                     if inspectorOpen {
-                        // With inspector open at 900 pt, transport gets ~504 pt (< 528) and uses two rows (~88 pt tall -> minY ~296).
+                        // The title, the line and the row stand over each other.
                         #expect(transportMinY <= Int(height) - 96,
                                 "Expected two-row transport bar at 900×400 with inspector open, got transportMinY=\(transportMinY)")
                     }
 
                     // Now open the failed translate overlay in the full PlayerChromeView and capture laid-out button bounds.
+                    session.ui.inspectorVisible = inspectorOpen
                     session.ui.overlay = .translate
                     let buttonsBox = ProbeBox<CGRect>()
                     let (_, fullHost) = settledStage(
@@ -768,7 +771,7 @@ struct FlayerRound3LaneTTests {
                 PlayerChromeView(session: session)
                     .onPreferenceChange(LiveTimelineView.LaidOutStateKey.self) { box.value = $0 }
                     .background(Color.black)
-                    .environment(\.flayerSnapshot, FlayerSnapshotContext(standInGlass: true, expandedControls: expandedVolume)),
+                    .environment(\.flayerSnapshot, FlayerSnapshotContext(standInGlass: true)),
                 width: width, height: 720
             )
             return box.value
@@ -803,7 +806,7 @@ struct FlayerRound3LaneTTests {
 
         // 2. Spanish, German, French, Russian in the real PlayerChromeView with inspector closed vs inspector open:
         //    - Inspector closed (1180 pt): full "on air for …" sentence is shown on one line.
-        //    - Inspector open at tighter single-row width with expanded volume (928 pt): short duration alone is chosen while
+        //    - A row too narrow for the sentence: short duration alone is chosen while
         //      keeping the full sentence in tooltip and VoiceOver label, and keeping latency visible.
         //    - Without elapsed time (`startedAt == nil`): latency is never dropped even in tight bars.
         for language in [FlayerL10n.Language.es, .de, .fr, .ru] {
@@ -827,11 +830,15 @@ struct FlayerRound3LaneTTests {
                 #expect((openDefaultState?.height ?? 99) <= FlayerMetrics.transportScrubberHeight + 4,
                         "\(language.rawValue) inspector open (1180): wrapped to height \(String(describing: openDefaultState?.height))")
 
-                // Inspector open near single-row breakpoint with expanded volume (928 pt -> 532 pt transport):
-                // full sentence no longer fits, so the real bar chooses the short duration while preserving full sentence in help & a11y!
-                let tightState = observeTimeline(width: 928, inspectorOpen: true, expandedVolume: true)
+                // The row is as wide as the window whatever is open. The first width at which the full sentence no longer fits: the real bar chooses the short duration while preserving full sentence in help & a11y! (Narrower still, the delay gives way as well: play, the state and full screen come first.)
+                var tight: CGFloat = 900
+                var tightState = observeTimeline(width: tight, inspectorOpen: false, expandedVolume: false)
+                while tightState?.visibleElapsed == elapsed.full, tight > 420 {
+                    tight -= 20
+                    tightState = observeTimeline(width: tight, inspectorOpen: false, expandedVolume: false)
+                }
                 #expect(tightState?.visibleElapsed == elapsed.short,
-                        "\(language.rawValue) inspector open + expanded volume (928): expected short '\(elapsed.short)', got \(String(describing: tightState))")
+                        "\(language.rawValue) \(tight) pt: expected short '\(elapsed.short)', got \(String(describing: tightState))")
                 #expect(tightState?.elapsedHelp == elapsed.full && tightState?.elapsedAccessibilityLabel == elapsed.full)
                 #expect(tightState?.visibleLatency == latency,
                         "\(language.rawValue) tight bar must keep latency '\(latency)'")
@@ -839,7 +846,7 @@ struct FlayerRound3LaneTTests {
 
                 // Without elapsed time (`startedAt == nil`) in tight bar: latency is still present!
                 setLive(withElapsed: false)
-                let noElapsedTight = observeTimeline(width: 928, inspectorOpen: true, expandedVolume: true)
+                let noElapsedTight = observeTimeline(width: tight, inspectorOpen: false, expandedVolume: false)
                 #expect(noElapsedTight?.visibleLatency == latency,
                         "\(language.rawValue) without elapsed time must never drop latency")
             }
@@ -849,8 +856,9 @@ struct FlayerRound3LaneTTests {
         coordinator.library.close()
     }
 
-    /// The live row as originally built before the non-zh-Hans layout changes (no preference, no extra sibling): the reference for Simplified Chinese.
-    private struct ReferenceLiveRow71bfd96: View {
+    /// The live row as originally built before the non-zh-Hans layout changes (no preference, no extra sibling), without the
+    /// live line, which has its own place above the row since 0.8.0: the reference for Simplified Chinese.
+    private struct BaselineSimplifiedChineseLiveRow: View {
         let session: FlayerSession
         var body: some View {
             HStack(spacing: FlayerSpace.md) {
@@ -858,7 +866,6 @@ struct FlayerRound3LaneTTests {
                     FlayerLiveDot()
                     Text(FL("直播中")).flayerFont(.caption).foregroundStyle(FlayerPalette.textPrimary)
                 }
-                Capsule().fill(FlayerPalette.liveTrack).frame(minWidth: FlayerSpace.xl, minHeight: FlayerMetrics.scrubberHeight, maxHeight: FlayerMetrics.scrubberHeight)
                 if let latency = session.model.live?.latencySeconds {
                     Text(FlayerL10n.decimal(FL("延迟 %.1fs"), latency)).flayerFont(.time).foregroundStyle(FlayerPalette.textSecondary)
                 }
@@ -874,11 +881,11 @@ struct FlayerRound3LaneTTests {
                     }
                 }
             }
-            .frame(minHeight: FlayerMetrics.transportScrubberHeight)
+            .frame(minHeight: RoomMetrics.playerLineHeight)
         }
     }
 
-    @Test func simplifiedChineseLiveRowFitsExactlyLikeTheReferenceAt71bfd96() async throws {
+    @Test func simplifiedChineseLiveRowFitsExactlyLikeTheBaselineReference() async throws {
         let (coordinator, session, folder) = try makeIsolatedSession()
         defer { try? FileManager.default.removeItem(at: folder) }
         let platform = FlayerLivePlatformInfo(id: "bilibili", displayName: "Bilibili", brandColorHex: 0x00A1D6)
@@ -899,7 +906,7 @@ struct FlayerRound3LaneTTests {
                     reconnectAttempt: reconnecting ? 2 : 0, isReconnecting: reconnecting, danmakuAvailable: false
                 )
                 let real = fitting(LiveTimelineView(session: session))
-                let reference = fitting(ReferenceLiveRow71bfd96(session: session))
+                let reference = fitting(BaselineSimplifiedChineseLiveRow(session: session))
                 #expect(real.width == reference.width && real.height == reference.height,
                         "zh live row (elapsed=\(withElapsed) latency=\(withLatency) reconnecting=\(reconnecting)): \(real) vs reference \(reference)")
                 #expect(real.width > 0)

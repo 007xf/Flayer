@@ -70,30 +70,139 @@ struct DriveTitleDetailSource {
                    unitDecisions: snapshot.unitDecisions, unitDecisionsFor: snapshot.unitDecisionsFor))
     }
 
-    /// The reading of the folder for the page opened on `input.clicked`; nil when that entry is not a media file or has no stable address.
-    static func make(_ input: Input) -> Output? {
+    struct FolderSnapshot: Sendable {
+        var folderNames: [String]
+        var entries: [NetworkShareEntry]
+        var stableURLs: [URL: URL]
+        var unitDecisions: [Int: SeriesUnitDecision] = [:]
+        var unitDecisionsFor: (@Sendable (String) -> [Int: SeriesUnitDecision])? = nil
+    }
+
+    private struct FolderContext {
+        let itemKind: DriveItemKind
+        let siblings: [NetworkShareEntry]
+        let folderName: String
+        let folder: ParsedMediaTitle
+        let folderSeason: Int?
+        let parsed: [URL: ParsedMediaTitle]
+        let numbered: [NetworkShareEntry]
+        let sample: ParsedMediaTitle?
+        let seriesRep: ParsedMediaTitle
+    }
+
+    private struct Reading {
+        let siblings: [NetworkShareEntry]
+        let folderName: String
+        let parsed: [URL: ParsedMediaTitle]
+        let kind: TitleDetailKind
+        let year: Int?
+        let rawDisplayTitle: String
+        let anchorTitleKey: String?
+        let decisions: [Int: SeriesUnitDecision]
+        let splitDecision: SeriesUnitDecision?
+        let unitScope: SeriesUnitScope?
+        let displayTitle: String
+        let pageYear: Int?
+        let season: Int
+        let query: DriveLookupQuery?
+    }
+
+    /// The detail page and the folder's stored-still lookup use the same parser, kind and unit decision.
+    /// No file-size/read-state work is needed to build just the query.
+    static func query(_ input: Input) -> DriveLookupQuery? {
+        reading(input)?.query
+    }
+
+    /// Computes the detail page's lookup query for every requested entry in a folder while parsing
+    /// the folder's video names once and reading unit decisions at most once per unique anchor key.
+    static func queries(
+        in snapshot: FolderSnapshot,
+        for targets: [NetworkShareEntry],
+        parse: (String, Bool, [String]) -> ParsedMediaTitle = { MediaTitleParser.parse(name: $0, isFolder: $1, parents: $2) }
+    ) -> [URL: DriveLookupQuery] {
+        let eligible = targets.filter { $0.kind == .media && DriveItemKind($0) == .video && snapshot.stableURLs[$0.id] != nil }
+        guard !eligible.isEmpty else { return [:] }
+        let context = folderContext(itemKind: .video, folderNames: snapshot.folderNames, entries: snapshot.entries, parse: parse)
+        var decisionsCache: [String: [Int: SeriesUnitDecision]] = [:]
+        var result: [URL: DriveLookupQuery] = Dictionary(minimumCapacity: eligible.count)
+        for entry in eligible {
+            if let q = reading(clicked: entry, folderNames: snapshot.folderNames, context: context,
+                               unitDecisions: snapshot.unitDecisions, unitDecisionsFor: snapshot.unitDecisionsFor,
+                               decisionsCache: &decisionsCache, parse: parse).query {
+                result[entry.id] = q
+            }
+        }
+        return result
+    }
+
+    /// Runs `queries(in:for:)` off the main actor from a value snapshot taken on the main actor.
+    static func queriesAsync(in snapshot: FolderSnapshot, for targets: [NetworkShareEntry]) async -> [URL: DriveLookupQuery] {
+        guard !targets.isEmpty else { return [:] }
+        return await Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return [:] }
+            return Self.queries(in: snapshot, for: targets)
+        }.value
+    }
+
+    private static func folderContext(
+        itemKind: DriveItemKind,
+        folderNames: [String],
+        entries: [NetworkShareEntry],
+        parse: (String, Bool, [String]) -> ParsedMediaTitle
+    ) -> FolderContext {
+        let siblings = entries.filter { $0.kind == .media && DriveItemKind($0) == itemKind }
+        let folderName = folderNames.last ?? ""
+        let parents = Array(folderNames.dropLast())
+        let folder = parse(folderName, true, parents)
+        let folderSeason = MediaTitleParser.seasonNumber(ofFolderName: folderName)
+        var parsed: [URL: ParsedMediaTitle] = Dictionary(minimumCapacity: siblings.count)
+        for entry in siblings { parsed[entry.id] = parse(entry.name, false, folderNames) }
+        let numbered = siblings.filter { parsed[$0.id]?.episode != nil }
+        let sample = numbered.compactMap({ parsed[$0.id] }).first(where: { !$0.title.isEmpty }) ?? numbered.first.flatMap { parsed[$0.id] }
+        let seriesRep: ParsedMediaTitle = {
+            if let sample, !sample.title.isEmpty { return sample }
+            return folder
+        }()
+        return FolderContext(itemKind: itemKind, siblings: siblings, folderName: folderName, folder: folder,
+                             folderSeason: folderSeason, parsed: parsed, numbered: numbered, sample: sample, seriesRep: seriesRep)
+    }
+
+    private static func reading(_ input: Input) -> Reading? {
         let clicked = input.clicked
         guard clicked.kind == .media, input.stableURL(clicked) != nil else { return nil }
         let clickedKind = DriveItemKind(clicked)
-        let siblings = input.entries.filter { $0.kind == .media && DriveItemKind($0) == clickedKind }
-        let folderName = input.folderNames.last ?? ""
-        let parents = Array(input.folderNames.dropLast())
-        let folder = MediaTitleParser.parse(name: folderName, isFolder: true, parents: parents)
-        var parsed: [URL: ParsedMediaTitle] = [:]
-        for entry in siblings { parsed[entry.id] = MediaTitleParser.parse(name: entry.name, isFolder: false, parents: input.folderNames) }
-        let clickedParse = parsed[clicked.id] ?? MediaTitleParser.parse(name: clicked.name, isFolder: false, parents: input.folderNames)
-        let numbered = siblings.filter { parsed[$0.id]?.episode != nil }
+        let parse: (String, Bool, [String]) -> ParsedMediaTitle = { MediaTitleParser.parse(name: $0, isFolder: $1, parents: $2) }
+        let context = folderContext(itemKind: clickedKind, folderNames: input.folderNames, entries: input.entries, parse: parse)
+        var decisionsCache: [String: [Int: SeriesUnitDecision]] = [:]
+        return reading(clicked: clicked, folderNames: input.folderNames, context: context,
+                       unitDecisions: input.unitDecisions, unitDecisionsFor: input.unitDecisionsFor,
+                       decisionsCache: &decisionsCache, parse: parse)
+    }
+
+    private static func reading(
+        clicked: NetworkShareEntry,
+        folderNames: [String],
+        context: FolderContext,
+        unitDecisions: [Int: SeriesUnitDecision],
+        unitDecisionsFor: (@Sendable (String) -> [Int: SeriesUnitDecision])?,
+        decisionsCache: inout [String: [Int: SeriesUnitDecision]],
+        parse: (String, Bool, [String]) -> ParsedMediaTitle
+    ) -> Reading {
+        let clickedKind = context.itemKind
+        let siblings = context.siblings
+        let folderName = context.folderName
+        let folder = context.folder
+        let parsed = context.parsed
+        let clickedParse = parsed[clicked.id] ?? parse(clicked.name, false, folderNames)
+        let numbered = context.numbered
 
         let kind: TitleDetailKind
         if clickedKind == .video, numbered.count >= 2 { kind = .series }
         else if clickedKind == .video, clickedParse.kind == .movie { kind = .film }
         else { kind = .other }
 
-        let sample = numbered.compactMap({ parsed[$0.id] }).first(where: { !$0.title.isEmpty }) ?? numbered.first.flatMap { parsed[$0.id] }
-        let seriesRep: ParsedMediaTitle = {
-            if let sample, !sample.title.isEmpty { return sample }
-            return folder
-        }()
+        let sample = context.sample
+        let seriesRep = context.seriesRep
         let seriesTitle = seriesRep.title
         let year: Int? = {
             switch kind {
@@ -113,14 +222,17 @@ struct DriveTitleDetailSource {
             ? MediaTitleParser.titleKey(title: rawDisplayTitle, year: year) : nil
         let decisions: [Int: SeriesUnitDecision] = {
             guard kind == .series, let anchorTitleKey, !anchorTitleKey.isEmpty else { return [:] }
-            if !input.unitDecisions.isEmpty { return input.unitDecisions }
-            return input.unitDecisionsFor?(anchorTitleKey) ?? [:]
+            if !unitDecisions.isEmpty { return unitDecisions }
+            if let cached = decisionsCache[anchorTitleKey] { return cached }
+            let loaded = unitDecisionsFor?(anchorTitleKey) ?? [:]
+            decisionsCache[anchorTitleKey] = loaded
+            return loaded
         }()
         // 070 decision 1: a folder whose season N >= 2 carries a `split` decision is a work of its own. Its page reads exactly this
         // folder as season 1 of the decision's entry and never lists its siblings (the unit discovery is skipped for it).
         let splitDecision: SeriesUnitDecision? = {
             guard kind == .series, let anchorTitleKey, !anchorTitleKey.isEmpty,
-                  let folderSeason = MediaTitleParser.seasonNumber(ofFolderName: folderName), folderSeason >= 2,
+                  let folderSeason = context.folderSeason, folderSeason >= 2,
                   let decision = decisions[folderSeason], decision.isSplit,
                   decision.anchorKey == anchorTitleKey else { return nil }
             return decision
@@ -135,6 +247,44 @@ struct DriveTitleDetailSource {
         let pageYear: Int? = splitDecision.map { $0.matchedYear } ?? year
         let season = unitScope != nil ? 1 : (folder.season ?? sample?.season ?? 1)
 
+        let query: DriveLookupQuery? = {
+            switch kind {
+            case .series:
+                if let unitScope, let splitDecision {
+                    // The unit resolves by the decision's entry, never by a name search: the query carries the unit key and the
+                    // decision's own title and year (nothing of the folder or the files).
+                    var cleaned = seriesRep
+                    cleaned.title = unitTitleRaw ?? rawDisplayTitle
+                    cleaned.alternateTitle = nil
+                    cleaned.year = splitDecision.matchedYear
+                    cleaned.enclosingSeriesTitle = nil
+                    cleaned.subfolderTitle = nil
+                    return DriveLookupQuery(parsed: cleaned, kind: .series, unitKey: unitScope.unitKey)
+                }
+                var cleaned = seriesRep
+                if cleaned.year == nil { cleaned.year = year }
+                return DriveLookupQuery(parsed: cleaned, kind: .series)
+            case .film:
+                return DriveLookupQuery(parsed: clickedParse, kind: .film)
+            case .other:
+                return nil
+            }
+        }()
+        return Reading(siblings: siblings, folderName: folderName, parsed: parsed, kind: kind, year: year,
+                       rawDisplayTitle: rawDisplayTitle, anchorTitleKey: anchorTitleKey, decisions: decisions,
+                       splitDecision: splitDecision, unitScope: unitScope, displayTitle: displayTitle,
+                       pageYear: pageYear, season: season, query: query)
+    }
+
+    /// The reading of the folder for the page opened on `input.clicked`; nil when that entry is not a media file or has no stable address.
+    static func make(_ input: Input) -> Output? {
+        guard let reading = reading(input) else { return nil }
+        let clicked = input.clicked
+        let siblings = reading.siblings, folderName = reading.folderName, parsed = reading.parsed
+        let kind = reading.kind, year = reading.year, rawDisplayTitle = reading.rawDisplayTitle
+        let anchorTitleKey = reading.anchorTitleKey, decisions = reading.decisions, splitDecision = reading.splitDecision
+        let unitScope = reading.unitScope, displayTitle = reading.displayTitle, pageYear = reading.pageYear
+        let season = reading.season
         var files: [TitleDetailFile] = []
         var sizes: [Int64: Int64] = [:]
         var byID: [Int64: NetworkShareEntry] = [:]
@@ -182,29 +332,7 @@ struct DriveTitleDetailSource {
                                      pinnedFileID: pinned, isDrive: true,
                                      isUserLocked: splitDecision?.userLocked ?? false,
                                      splitUnitScope: unitScope, unitDecisionsBySeason: carriedDecisions)
-        let query: DriveLookupQuery? = {
-            switch kind {
-            case .series:
-                if let unitScope, let splitDecision {
-                    // The unit resolves by the decision's entry, never by a name search: the query carries the unit key and the
-                    // decision's own title and year (nothing of the folder or the files).
-                    var cleaned = seriesRep
-                    cleaned.title = unitTitleRaw ?? rawDisplayTitle
-                    cleaned.alternateTitle = nil
-                    cleaned.year = splitDecision.matchedYear
-                    cleaned.enclosingSeriesTitle = nil
-                    cleaned.subfolderTitle = nil
-                    return DriveLookupQuery(parsed: cleaned, kind: .series, unitKey: unitScope.unitKey)
-                }
-                var cleaned = seriesRep
-                if cleaned.year == nil { cleaned.year = year }
-                return DriveLookupQuery(parsed: cleaned, kind: .series)
-            case .film:
-                return DriveLookupQuery(parsed: clickedParse, kind: .film)
-            case .other:
-                return nil
-            }
-        }()
+        let query = reading.query
         let seed = DriveGeneratedLabel.seed(seriesTitle: kind == .other ? nil : displayTitle, folderName: folderName)
         let safeDriveName = input.driveName.isEmpty ? "" : FlayerDisplayText.displayName(input.driveName)
         let safeFolderTitle = folderName.isEmpty ? "" : FlayerDisplayText.displayName(folderName)

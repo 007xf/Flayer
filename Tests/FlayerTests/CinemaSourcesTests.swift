@@ -35,7 +35,8 @@ import Testing
     @Test func aFailedLastScanReplacesTheTimeWithTheError() {
         let broken = CinemaSourceScanSummary(entryCount: 2, lastScannedAt: now, lastError: "超时") // l10n-ignore
         let text = CinemaSourcesRules.subtitle(source(), summary: broken, titleCount: 0, now: now)
-        #expect(text.hasSuffix("上次扫描出错：超时")) // l10n-ignore
+        #expect(text.hasPrefix("上次扫描出错：超时 · ")) // l10n-ignore
+        #expect(text.hasSuffix(" · 2 部")) // l10n-ignore
         #expect(CinemaSourcesRules.hasScanError(broken))
         #expect(!CinemaSourcesRules.hasScanError(CinemaSourceScanSummary(entryCount: 1, lastScannedAt: nil, lastError: "")))
     }

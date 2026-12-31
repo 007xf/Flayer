@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // The source manager (UI spec 1.5): one view that two hosts use. It outputs the sections of a grouped form (the list of sources and the
 // add section) and brings no form of its own: the sheet wraps it in `UtilityPanelPage`, the settings page puts it into its own form.
@@ -56,6 +57,7 @@ final class VodSourceManagerState: ObservableObject {
     @Published var focusRestoreSerial = 0
     /// The window the manager is in, for the save and open panels.
     let window = FlayerDialogWindowHolder()
+    let returnGate = VodSourceReturnGate()
 
     init(subpage: VodSourceSubpage? = nil) { self.subpage = subpage }
 
@@ -90,10 +92,11 @@ struct VodMinuteClock<Content: View>: View {
     }
 }
 
-/// Both row kinds reserve the same slot, independent of native checkbox and symbol metrics.
-struct VodSourceMarker<Checkbox: View>: View {
+/// The right end of a source row: its switch, or the mark of a hidden source. Both row kinds reserve the same slot.
+struct VodSourceMarker<Control: View>: View {
     let hidden: Bool
-    @ViewBuilder let checkbox: () -> Checkbox
+    var width = FlayerMetrics.vodSourceMarkerWidth
+    @ViewBuilder let control: () -> Control
 
     var body: some View {
         Group {
@@ -103,10 +106,124 @@ struct VodSourceMarker<Checkbox: View>: View {
                     .foregroundStyle(FlayerPalette.textTertiary)
                     .accessibilityHidden(true)
             } else {
-                checkbox()
+                control()
             }
         }
-        .frame(width: FlayerMetrics.vodSourceMarkerWidth)
+        .frame(width: width, alignment: .trailing)
+    }
+}
+
+/// What a dragged row carries: a property list with a key of its own, so that a row takes only another row. It is no text: the identifier
+/// could otherwise be dropped into the address field or into another application. (A type of the application's own would have to be
+/// declared in its Info.plist; without that a drop arrives empty.)
+struct VodSourceRowToken: Codable, Equatable, Transferable {
+    let id: UUID
+
+    private enum CodingKeys: String, CodingKey { case id = "app.flayer.vod-source-row" }
+
+    static let type = UTType.binaryPropertyList
+
+    static func encoder() -> PropertyListEncoder {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return encoder
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: type, encoder: encoder(), decoder: PropertyListDecoder())
+    }
+}
+
+/// The row of a source in the settings' form, drawn as the form of the room draws it: the end of the row keeps its width and the name
+/// gives way. The form's own style puts the whole end under a long name.
+private struct VodSourceRowContentStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .center, spacing: FlayerSpace.md) {
+            configuration.label.frame(maxWidth: .infinity, alignment: .leading)
+            configuration.content.fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+private struct VodSourceRowLayout: ViewModifier {
+    let inRoom: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if inRoom { content } else { content.labeledContentStyle(VodSourceRowContentStyle()) }
+    }
+}
+
+/// A row that is dragged onto another one takes its place. The system form does this by itself (`onMove`); the form of the room is a plain
+/// column and does not.
+struct VodSourceRowDrag: ViewModifier {
+    let id: UUID
+    let isOn: Bool
+    let drop: (UUID) -> Bool
+
+    /// What the row hands to a drag.
+    static func carried(by id: UUID) -> some Transferable { VodSourceRowToken(id: id) }
+
+    @StateObject private var targeted = FlayerLocal(false)
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if isOn {
+            content
+                .contentShape(Rectangle())
+                .background { if targeted.value { RoomBeam(strength: RoomPalette.hoverBeam).padding(.horizontal, -RoomMetrics.beamLead) } }
+                .draggable(Self.carried(by: id))
+                .dropDestination(for: VodSourceRowToken.self) { values, _ in values.first.map { drop($0.id) } ?? false }
+                    isTargeted: { targeted.value = $0 }
+        } else {
+            content
+        }
+    }
+}
+
+/// 只有全空的草稿让回车落到“完成”；无效但仍在编辑的草稿归文本框。
+enum VodSourcePanelReturn {
+    case add, edit, done
+
+    @MainActor init(_ draft: VodSourceDraft) {
+        if VodSourceManagerRules.canAdd(draft) {
+            self = .add
+        } else {
+            self = draft.address.isEmpty && draft.name.isEmpty ? .done : .edit
+        }
+    }
+
+    @MainActor func button(_ item: Self, action: @escaping () -> Void) -> SettingsButton {
+        SettingsButton(item == .add ? FL("添加") : FL("完成"), prominent: true, isDefault: item == self, action: action)
+    }
+}
+
+/// 文本框和默认按钮可能收到同一次回车；先占用事件，写入草稿之后也不能再次响应。
+@MainActor
+final class VodSourceReturnGate {
+    private weak var claimedReturn: NSEvent?
+    private let currentEvent: @MainActor () -> NSEvent?
+    private let composing: @MainActor () -> Bool
+
+    convenience init() {
+        self.init(currentEvent: { NSApp?.currentEvent }, composing: { FlayerInputOwnership.composingForCurrentEvent })
+    }
+
+    init(currentEvent: @escaping @MainActor () -> NSEvent?, composing: @escaping @MainActor () -> Bool) {
+        self.currentEvent = currentEvent
+        self.composing = composing
+    }
+
+    var returnEvent: NSEvent? {
+        guard let event = currentEvent(), event.type == .keyDown,
+              event.keyCode == 36 || event.keyCode == 76 else { return nil } // Return / numeric Enter
+        return event
+    }
+
+    func claim() -> Bool {
+        guard !composing() else { return false }
+        guard let event = returnEvent else { return true }
+        guard !event.isARepeat, claimedReturn !== event else { return false }
+        claimedReturn = event
+        return true
     }
 }
 
@@ -114,8 +231,8 @@ private struct VodFlexibleHealthBadgeKey: LayoutValueKey {
     static let defaultValue = false
 }
 
-/// Give the host its own line before wrapping badges. Only a health mark wider than a whole
-/// line is allowed to elide its tail; the pause and fault marks wrap independently.
+/// Give the host its own line before wrapping badges. The success rate is indivisible; only the
+/// other health marks may elide their text if wider than an entire line.
 struct VodSourceDetailLayout: Layout {
     static var hostTruncation: Text.TruncationMode { .tail }
 
@@ -222,14 +339,21 @@ struct VodSourceManagerSections: View {
     var subpageContent: (VodSourceSubpage) -> AnyView = { _ in AnyView(EmptyView()) }
     var window: FlayerDialogWindowHolder? = nil
     var actions = VodSourceManagerActions()
+    var returnGate = VodSourceReturnGate()
 
     /// The control the focus returns to when the sub-page that it opened closes (the state of the host keeps it while the list is gone).
     var returnTarget: Binding<VodSourceFocusTarget?> = .constant(nil)
     var focusRestoreSerial: Int = 0
+    /// The host's form does not move rows by itself.
+    var dragsRows = false
 
     @StateObject private var initialFocusApplied = FlayerLocal(false)
     @FocusState private var focus: VodSourceFocusTarget?
+    @Environment(\.roomInk) private var ink
+    @Environment(\.flayerFamily) private var family
     @Environment(\.flayerReduceMotion) private var reduceMotion
+    @Environment(\.roomForm) private var roomForm
+    @Environment(\.flayerTextScale) private var textScale
 
     static var addFields: [(label: String, prompt: String)] {
         [(FL("接口地址"), "https://example.invalid"), (FL("名字（可选）"), FL("不填就用网站地址"))]
@@ -267,6 +391,8 @@ struct VodSourceManagerSections: View {
             } else {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                     sourceRow(row, isFirst: index == 0)
+                        .flayerLayoutProbe("vod.source.rows.\(index)")
+                        .modifier(VodSourceRowDrag(id: row.id, isOn: dragsRows || roomForm, drop: { dropped($0, on: row.id) }))
                 }
                 // Dragging is the optional way to reorder; the menu's 上移 / 下移 / 移到最前 is the one that always works (keyboard users).
                 .onMove { actions.move($0, $1) }
@@ -291,7 +417,7 @@ struct VodSourceManagerSections: View {
             Text(FL("源"))
                 .sheet(isPresented: Binding(get: { subpage?.wrappedValue != nil }, set: { if !$0 { subpage?.wrappedValue = nil } }),
                        onDismiss: { restoreFocus() }) {
-                    if let page = subpage?.wrappedValue { subpageContent(page) }
+                    if let page = subpage?.wrappedValue { subpageContent(page).roomFormSheet() }
                 }
                 .onChange(of: features) { _, new in
                     // A page whose switch has been turned off goes away without a word.
@@ -359,29 +485,51 @@ struct VodSourceManagerSections: View {
         }
     }
 
-    private func sourceRow(_ row: VodSourceRow, isFirst: Bool) -> some View {
+    /// The move `onMove` would report for a row that was dropped on another: it takes the place of that one.
+    static func dropMove(_ dragged: UUID, on target: UUID, in ids: [UUID]) -> (offsets: IndexSet, destination: Int)? {
+        guard dragged != target, let from = ids.firstIndex(of: dragged), let to = ids.firstIndex(of: target) else { return nil }
+        return (IndexSet(integer: from), to > from ? to + 1 : to)
+    }
+
+    private func dropped(_ dragged: UUID, on target: UUID) -> Bool {
+        guard let move = Self.dropMove(dragged, on: target, in: rows.map(\.id)) else { return false }
+        actions.move(move.offsets, move.destination)
+        return true
+    }
+
+    func sourceRow(_ row: VodSourceRow, isFirst: Bool) -> some View {
         LabeledContent {
-            HStack(spacing: FlayerSpace.md) {
+            HStack(spacing: FlayerSpace.sm) {
                 result(row.outcome)
                 moreMenu(row)
+                VodSourceMarker(hidden: row.isHidden, width: markerWidth) {
+                    enableSwitch(row, isFirst: isFirst)
+                }
             }
         } label: {
-            HStack(alignment: .top, spacing: FlayerSpace.md) {
-                VodSourceMarker(hidden: row.isHidden) { checkbox(row, isFirst: isFirst) }
-                VodMinuteClock(now: now ?? (VodSourceHealthRules.rowNeedsClock(row.health) ? nil : Date())) { date in
-                    VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        Text(verbatim: row.name)
-                            .flayerFont(.rowLabel)
-                            .foregroundStyle(row.isHidden ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.textPrimary))
-                            .lineLimit(1).truncationMode(.tail)
-                            .flayerFullText(row.name)
-                            .accessibilityValue(row.isHidden ? VodSourceManagerRules.hiddenValue : "")
-                        details(row, now: date)
-                    }
+            VodMinuteClock(now: now ?? (VodSourceHealthRules.rowNeedsClock(row.health) ? nil : Date())) { date in
+                VStack(alignment: .leading, spacing: FlayerSpace.xxs) {
+                    Text(verbatim: row.name)
+                        .flayerFont(roomForm ? .roomButton : .rowLabel)
+                        .foregroundStyle(row.isHidden ? AnyShapeStyle(FlayerPalette.textSecondary) : AnyShapeStyle(FlayerPalette.textPrimary))
+                        .lineLimit(1).truncationMode(.tail)
+                        .flayerFullText(row.name)
+                        .accessibilityValue(row.isHidden ? VodSourceManagerRules.hiddenValue : "")
+                        .flayerLayoutProbe("vod.source.row.title")
+                    details(row, now: date)
                 }
             }
         }
+        .modifier(VodSourceRowLayout(inRoom: inRoom))
         .contextMenu { contextMenu(row) }
+    }
+
+    /// The panel over the window and the settings, which look the same; otherwise a plain system form.
+    private var inRoom: Bool { family == .room || roomForm }
+    /// Every form has its own size of switch, and this one is not to stand out from the others.
+    private var switchSize: ControlSize { roomForm ? .regular : inRoom ? .small : .mini }
+    private var markerWidth: CGFloat {
+        roomForm ? FlayerMetrics.vodSourceSettingsMarkerWidth : inRoom ? FlayerMetrics.vodSourceMarkerWidth : FlayerMetrics.vodSourceSmallMarkerWidth
     }
 
     private func details(_ row: VodSourceRow, now date: Date) -> some View {
@@ -393,6 +541,7 @@ struct VodSourceManagerSections: View {
                     .foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(1).truncationMode(VodSourceDetailLayout.hostTruncation)
                     .flayerFullText(host)
+                    .flayerLayoutProbe("vod.source.row.address")
                 ForEach(Array(Self.displayBadges(for: row).enumerated()), id: \.offset) { _, badge in badgeView(badge, now: date) }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -410,9 +559,8 @@ struct VodSourceManagerSections: View {
     /// playback cause draw as two ordinary marks so the flow can wrap between them, not inside either.
     static func displayBadges(for row: VodSourceRow) -> [VodSourceRowBadge] {
         row.badges.flatMap { badge -> [VodSourceRowBadge] in
-            guard case .health(let model) = badge, case .autoPaused = model.state, let fault = model.playback
-            else { return [badge] }
-            return [.health(.init(state: model.state)), .health(.init(state: .playbackOnly, playback: fault))]
+            guard case .health(let model) = badge else { return [badge] }
+            return VodSourceHealthRules.visualMarks(model).map { .health($0) }
         }
     }
 
@@ -425,8 +573,16 @@ struct VodSourceManagerSections: View {
     @ViewBuilder private func badgeView(_ badge: VodSourceRowBadge, now date: Date) -> some View {
         switch badge {
         case .health(let model):
-            VodSourceHealthBadge(model: model, now: date, fitsSourceRow: true)
-                .layoutValue(key: VodFlexibleHealthBadgeKey.self, value: true)
+            let isRate: Bool = if case .record = model.state { true } else { false }
+            let id: String = switch model.state {
+            case .record: "vod.source.row.rate"
+            case .playbackOnly: "vod.source.row.failure"
+            default: "vod.source.row.health"
+            }
+            VodSourceHealthBadge(model: model, now: date, fitsSourceRow: !isRate)
+                .fixedSize(horizontal: isRate, vertical: false)
+                .flayerLayoutProbe(id)
+                .layoutValue(key: VodFlexibleHealthBadgeKey.self, value: !isRate)
         case .network(let active):
             FlayerBadge(text: active ? FL("网络设置", context: "badge") : FL("网络设置未生效"), tone: active ? .neutral : .warning, symbol: "network")
         case .adult: FlayerBadge(text: FL("成人"))
@@ -460,11 +616,13 @@ struct VodSourceManagerSections: View {
         }
     }
 
-    @ViewBuilder private func checkbox(_ row: VodSourceRow, isFirst: Bool) -> some View {
+    @ViewBuilder private func enableSwitch(_ row: VodSourceRow, isFirst: Bool) -> some View {
         let toggle = Toggle(isOn: Binding(get: { row.enabled }, set: { actions.setEnabled(row.id, $0) })) {
             Text(verbatim: row.enableLabel)
         }
-        .toggleStyle(.checkbox)
+        .toggleStyle(.switch)
+        .controlSize(switchSize)
+        .tint(Color(nsColor: ink.tint))
         .labelsHidden()
         .accessibilityLabel(row.enableLabel)
         if isFirst {
@@ -492,6 +650,7 @@ struct VodSourceManagerSections: View {
                     .flayerFullText(text)
             }
             .frame(maxWidth: FlayerMetrics.vodSourceResultMaxWidth, alignment: .trailing)
+            .flayerLayoutProbe("vod.source.row.outcome")
         }
     }
 
@@ -502,12 +661,30 @@ struct VodSourceManagerSections: View {
 
     // MARK: 添加源
 
+    var addButton: SettingsButton { VodSourcePanelReturn(draft).button(.add, action: addIfPossible) }
+
+    private func addIfPossible() {
+        guard VodSourceManagerRules.canAdd(draft), returnGate.claim() else { return }
+        actions.add()
+    }
+
+    func submitAddFields(acceptsReturn: Bool) {
+        guard acceptsReturn else { return }
+        switch VodSourcePanelReturn(draft) {
+        case .add: addIfPossible()
+        case .edit: draft.addressVisited = true
+        case .done: break // The footer owns Return here; a field must never dismiss the panel.
+        }
+    }
+
     private var addSection: some View {
         let fields = Self.addFields
-        let layout = VodSourceNetworkFieldLayout(column: fields)
+        let layout = roomForm ? VodSourceNetworkFieldLayout(column: fields, labelFont: FlayerFit.nsFont(.roomButton, scale: textScale))
+            : VodSourceNetworkFieldLayout(column: fields)
         return Section(FL("添加源")) {
+            let invalid = VodSourceManagerRules.addressIsInvalid(draft)
             Group {
-                layout.row(fields[0].label, invalid: VodSourceManagerRules.addressIsInvalid(draft)) {
+                layout.row(fields[0].label, invalid: invalid, warning: invalid ? VodSourceManagerRules.addressNote(draft) : nil) {
                     TextField(fields[0].label, text: $draft.address, prompt: Text(verbatim: fields[0].prompt))
                 }
                 .focused($focus, equals: .address)
@@ -517,7 +694,7 @@ struct VodSourceManagerSections: View {
                 .focused($focus, equals: .name)
             }
             // A Return that confirms an input-method candidate must not also add the source.
-            .onSubmit { if !FlayerInputOwnership.composingForCurrentEvent { actions.add() } }
+            .onSubmit { submitAddFields(acceptsReturn: !FlayerInputOwnership.composingForCurrentEvent) }
             .onChange(of: focus) { old, new in
                 // The address is "visited" when the focus leaves it; a wrong address is called wrong only from then on.
                 if old == .address, new != .address, !draft.address.isEmpty { draft.addressVisited = true }
@@ -526,12 +703,11 @@ struct VodSourceManagerSections: View {
             .onAppear { applyInitialFocus() }
             .onChange(of: subpage?.wrappedValue) { _, page in if page == nil { restoreFocus() } }
             .onChange(of: focusRestoreSerial) { _, _ in restoreFocus() }
-            if let note = VodSourceManagerRules.addressNote(draft) {
+            if !invalid, let note = draft.storeError {
                 SettingsNote(text: note)
             }
             LabeledContent {
-                SettingsButton(FL("添加"), prominent: true, isDefault: true, action: actions.add)
-                    .disabled(!VodSourceManagerRules.canAdd(draft)).fixedSize()
+                addButton.disabled(!VodSourceManagerRules.canAdd(draft)).fixedSize()
             } label: {
                 EmptyView()
             }
@@ -590,6 +766,7 @@ struct VodSourceManagerLive: View {
     var presentSubpage: ((VodSourceSubpage) -> Void)? = nil
     /// What the host keeps for the manager while its list is off the screen; nil keeps it here.
     var state: VodSourceManagerState? = nil
+    var dragsRows = false
 
     @StateObject private var ownState = VodSourceManagerState()
 
@@ -605,7 +782,7 @@ struct VodSourceManagerLive: View {
 
     var body: some View {
         VodSourceManagerBody(session: session, initialFocus: initialFocus, fixture: fixture, presentSubpage: presentSubpage,
-                             state: state ?? ownState)
+                             dragsRows: dragsRows, state: state ?? ownState)
     }
 
     /// The lists from the store (or the fixture): with the master switch off every source is a row; otherwise the filter splits them.
@@ -652,6 +829,7 @@ private struct VodSourceManagerBody: View {
     var initialFocus: VodSourceManagerFocus?
     var fixture: VodSourceManagerFixture?
     var presentSubpage: ((VodSourceSubpage) -> Void)?
+    var dragsRows: Bool
     @ObservedObject var state: VodSourceManagerState
 
     @Environment(\.flayerReduceMotion) private var reduceMotion
@@ -673,8 +851,9 @@ private struct VodSourceManagerBody: View {
                                  },
                                  window: state.window,
                                  actions: fixture == nil ? liveActions(model) : VodSourceManagerActions(),
+                                 returnGate: state.returnGate,
                                  returnTarget: Binding(get: { state.returnTarget }, set: { state.returnTarget = $0 }),
-                                 focusRestoreSerial: state.focusRestoreSerial)
+                                 focusRestoreSerial: state.focusRestoreSerial, dragsRows: dragsRows)
     }
 
     /// What a sub-page does to the manager that opened it.
@@ -1065,7 +1244,18 @@ enum VodSourceDialogs {
 
 // MARK: - The sheet
 
-/// The sheet that 源 and 添加源… open (UI spec 1.5): `UtilityPanelPage` around the manager, 520 pt wide, 完成 in the footer.
+extension VodSourceManagerSheet {
+    /// The manager as a dialog of the main window: it lies over the page, without a frame of its own, and is never higher than the window.
+    static func open(session: FlayerSession, focusAddress: Bool, initialPage: VodSourceSubpage? = nil, fixture: VodSourceManagerFixture? = nil,
+                     window: NSWindow?, presented: ((NSPanel) -> Void)? = nil) async {
+        let _: Bool? = await FlayerDialog.run(window: window, width: FlayerMetrics.vodSourceSheetWidth, presented: presented) { finish in
+            VodSourceManagerSheet(session: session, focusAddress: focusAddress, fixture: fixture, initialPage: initialPage, isDialog: true) { finish(true) }
+        }
+    }
+}
+
+/// What 源 and 添加源… open (UI spec 1.5): `UtilityPanelPage` around the manager, 520 pt wide, 完成 in the footer. A sheet with the ground of
+/// the film, or a dialog over the main window (`open`).
 struct VodSourceManagerSheet: View {
     let session: FlayerSession
     var focusAddress: Bool
@@ -1075,17 +1265,20 @@ struct VodSourceManagerSheet: View {
     var heightOverride: CGFloat? = nil
     /// The sub-page the sheet opens on instead of the list; nil = the list.
     var initialPage: VodSourceSubpage? = nil
+    /// The window under it is the ground, and Escape, which a sheet has by itself, closes the list.
+    var isDialog = false
 
     /// What the manager keeps while a sub-page stands in the place of its list (H2: the same sheet changes page, spec 1.3).
     @StateObject private var state: VodSourceManagerState
 
     init(session: FlayerSession, focusAddress: Bool, fixture: VodSourceManagerFixture? = nil, heightOverride: CGFloat? = nil,
-         initialPage: VodSourceSubpage? = nil, close: @escaping () -> Void) {
+         initialPage: VodSourceSubpage? = nil, isDialog: Bool = false, close: @escaping () -> Void) {
         self.session = session
         self.focusAddress = focusAddress
         self.fixture = fixture
         self.heightOverride = heightOverride
         self.initialPage = initialPage
+        self.isDialog = isDialog
         self.close = close
         _state = StateObject(wrappedValue: VodSourceManagerState(subpage: initialPage))
     }
@@ -1102,16 +1295,19 @@ struct VodSourceManagerSheet: View {
     }
 
     var body: some View {
+        if isDialog { panel } else { panel.modifier(VodSourceSheetGround()) }
+    }
+
+    private var panel: some View {
         let model = VodSourceManagerLive.model(session: session, fixture: fixture, errors: [:])
         let page = fixture?.subpage ?? VodSourceManagerRules.gatedPage(state.subpage, features: model.features)
-        Group {
+        return Group {
             if let page {
                 VodSourceSubpageView(session: session, page: page, fixture: fixture,
                                      host: VodSourceSubpageHost(
                                         leave: { state.subpage = nil }, show: { state.subpage = $0 },
                                         feedAdded: { id, added in state.feedNotes[id] = VodFeedNote(kind: .subscribed(added: added)) }))
-                    .frame(width: FlayerMetrics.vodSourceSheetWidth,
-                           height: heightOverride == nil ? VodSourceManagerRules.subpageHeight(page) : nil)
+                    .modifier(VodSourcePanelSize(height: heightOverride == nil ? VodSourceManagerRules.subpageHeight(page) : nil))
             } else {
                 list(model)
             }
@@ -1130,18 +1326,42 @@ struct VodSourceManagerSheet: View {
         }
     }
 
-    private func list(_ model: VodSourceManagerLive.Model) -> some View {
-        UtilityPanelPage(title: FL("影视源")) {
-            VodSourceManagerLive(session: session, initialFocus: VodSourceManagerRules.initialFocus(rowCount: rowCount, focusAddress: focusAddress),
-                                 fixture: fixture, presentSubpage: { state.subpage = $0 }, state: state)
-        } footer: {
-            HStack {
-                Spacer(minLength: 0)
-                SettingsButton(FL("完成"), isDefault: true, action: close)
+    static func doneButton(draft: @escaping () -> VodSourceDraft, returnGate: VodSourceReturnGate,
+                           close: @escaping () -> Void) -> SettingsButton {
+        VodSourcePanelReturn(draft()).button(.done) {
+            // An explicit click still closes. A stale keyboard callback may not close after Add emptied the fields.
+            if returnGate.returnEvent != nil {
+                guard VodSourcePanelReturn(draft()) == .done, returnGate.claim() else { return }
             }
-            .padding(.horizontal, FlayerMetrics.vodSourceSheetFooterInset)
-            .padding(.vertical, FlayerSpace.md)
+            close()
         }
-        .frame(width: FlayerMetrics.vodSourceSheetWidth, height: heightOverride == nil ? VodSourceManagerRules.sheetHeight(layout: layout(model)) : nil)
+    }
+
+    private func list(_ model: VodSourceManagerLive.Model) -> some View {
+        VodSourcePanelPage(title: FL("影视源")) {
+            VodSourceManagerLive(session: session, initialFocus: VodSourceManagerRules.initialFocus(rowCount: rowCount, focusAddress: focusAddress),
+                                 fixture: fixture, presentSubpage: { state.subpage = $0 }, state: state, dragsRows: true)
+        } footer: {
+            VodSourceSubpageFooter {
+                Self.doneButton(draft: { fixture?.draft ?? state.draft },
+                                returnGate: state.returnGate, close: close)
+            }
+        }
+        .modifier(VodSourcePanelSize(height: heightOverride == nil ? VodSourceManagerRules.sheetHeight(layout: layout(model)) : nil))
+        .background {
+            if isDialog {
+                Button(action: close) { EmptyView() }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// The panel's width and height; over a low window it gives way, its form scrolls and its buttons stay.
+private struct VodSourcePanelSize: ViewModifier {
+    let height: CGFloat?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let wide = content.frame(width: FlayerMetrics.vodSourceSheetWidth)
+        if let height { wide.roomDialogHeight(exactly: height) } else { wide }
     }
 }

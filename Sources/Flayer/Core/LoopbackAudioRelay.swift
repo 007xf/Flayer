@@ -33,6 +33,10 @@ final class LoopbackAudioRelay: @unchecked Sendable {
     @TaskLocal static var dropDataCallbacksForTesting = false
     private let dropData = LoopbackAudioRelay.dropDataCallbacksForTesting
 
+    /// A test-only observation point on the relay queue, captured when this relay is created.
+    @TaskLocal static var beforeReadyResumeForTesting: (@Sendable () -> Void)? = nil
+    private let beforeReadyResume = LoopbackAudioRelay.beforeReadyResumeForTesting
+
     init(upstream: URL, headers: [String: String], requireFiniteLength: Bool = false,
          clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          authorize: (@Sendable (MediaSource) throws -> MediaSource)? = nil,
@@ -70,7 +74,8 @@ final class LoopbackAudioRelay: @unchecked Sendable {
 
     func start() async throws -> URL {
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try Task.checkCancellation()
+            let endpoint: URL = try await withCheckedThrowingContinuation { continuation in
                 queue.async {
                     guard !self.closed else { continuation.resume(throwing: CancellationError()); return }
                     self.ready = continuation
@@ -82,22 +87,33 @@ final class LoopbackAudioRelay: @unchecked Sendable {
                     self.listener.start(queue: self.queue)
                 }
             }
-        } onCancel: { close() }
+            try Task.checkCancellation()
+            return endpoint
+        } onCancel: { cancel() }
     }
 
     func close() {
-        queue.sync {
-            guard !closed else { return }
-            closed = true
-            listener.cancel()
-            ready?.resume(throwing: CancellationError())
-            ready = nil
-            for transfer in transfers.values { transfer.cancel() }
-            for connection in connections.values { connection.cancel() }
-            transfers.removeAll()
-            connections.removeAll()
-            resources.removeAll()
-        }
+        queue.sync { closeOnQueue() }
+    }
+
+    func cancel() {
+        // The cancelling thread can hold Swift's task-status lock while this queue is
+        // resuming the same task. Hand off cleanup without synchronously waiting for it.
+        queue.async { self.closeOnQueue() }
+    }
+
+    private func closeOnQueue() {
+        guard !closed else { return }
+        closed = true
+        let pending = ready
+        ready = nil
+        listener.cancel()
+        pending?.resume(throwing: CancellationError())
+        for transfer in transfers.values { transfer.cancel() }
+        for connection in connections.values { connection.cancel() }
+        transfers.removeAll()
+        connections.removeAll()
+        resources.removeAll()
     }
 
     var failure: AudioExtractionError? { queue.sync { lastFailure } }
@@ -135,6 +151,7 @@ final class LoopbackAudioRelay: @unchecked Sendable {
             }
             self.base = base
             rootPath = root.path
+            beforeReadyResume?()
             ready.resume(returning: root)
         case .failed, .cancelled, .waiting:
             self.ready = nil

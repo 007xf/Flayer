@@ -108,6 +108,8 @@ final class CinemaPageState {
     var removalFailure: String?
     /// 显示全部 on 最近添加 shows the grid without setting a filter; the reset and the display switch end it.
     var showsGridForJump = false
+    /// The shelf that opened the grid, kept across a page rebuild and cleared when its filter no longer applies.
+    var openedShelf: CinemaShelfJump?
     /// The sources form is on screen (a second request does nothing).
     var sourcesFormOpen = false
     /// Closes the sources form when the cinema is switched off while it is open (set by the form).

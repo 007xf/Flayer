@@ -37,6 +37,18 @@ extension FlayerRenderSurfaces {
         .init(name: "player-paused", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .paused) },
         .init(name: "player-idle", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .playing) { $0.ui.chromeVisible = false } },
         .init(name: "player-narrow", group: "player", size: narrow, overVideo: true) { mainStage($0, .playing) },
+        .init(name: "player-fullscreen", group: "player", size: CGSize(width: 1470, height: 924), overVideo: true) { env in
+            var built = mainStage(env, .playing, filmShape: 16.0 / 9) { $0.ui.isFullscreen = true }
+            built.notes.append("A 16:9 film on a screen that is a little higher: black above and below.")
+            return built
+        },
+        .init(name: "player-long-title", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { session in
+                let title = FlayerRenderSampleText.pick("雾港的回声", latin: "Echoes of Fog Harbor") // l10n-ignore: fixture title
+                session.model.media?.title = Array(repeating: title, count: 16).joined(separator: " ")
+            }
+        },
+        .init(name: "player-narrow-list", group: "player", size: narrow, overVideo: true) { mainStage($0, .playing) { $0.ui.inspectorVisible = true; $0.ui.inspectorTab = .video } },
         .init(name: "player-mini", group: "player", size: mini, overVideo: true) { mainStage($0, .playing) { $0.ui.isMiniMode = true } },
         .init(name: "player-scrub-hover-picture", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 0.35, picture: true) },
         .init(name: "player-scrub-hover-time", group: "player", usesWindowSize: true, overVideo: true) { scrubHover($0, fraction: 0.35, picture: false) },
@@ -56,7 +68,41 @@ extension FlayerRenderSurfaces {
         .init(name: "player-loading", group: "player", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .playing) { $0.model.phase = .loading }
         },
+        .init(name: "player-loading-speed", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.model.phase = .loading; $0.ui.snapshotBufferWord = PlayerBufferWord.of(bytesPerSecond: 42_000, quiet: nil) }
+        },
+        .init(name: "player-loading-waited", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.model.phase = .loading; $0.ui.snapshotBufferWord = PlayerBufferWord.waited(for: 47) }
+        },
+        .init(name: "player-loading-slow", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) {
+                $0.model.phase = .loading; $0.ui.snapshotSlowDrive = true
+                $0.ui.snapshotBufferWord = PlayerBufferWord.of(bytesPerSecond: nil, quiet: 72)
+            }
+        },
         .init(name: "player-buffering", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .buffering) },
+        .init(name: "player-buffering-speed", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .buffering) { $0.ui.snapshotBufferWord = PlayerBufferWord.of(bytesPerSecond: 2_400_000, quiet: nil) }
+        },
+        .init(name: "player-buffering-quiet", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .buffering) { $0.ui.snapshotBufferWord = PlayerBufferWord.of(bytesPerSecond: 2_400_000, quiet: 12) }
+        },
+        .init(name: "player-buffering-waited", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .buffering) { $0.ui.snapshotBufferWord = PlayerBufferWord.waited(for: 150) }
+        },
+        .init(name: "player-buffering-waited-list", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .buffering) {
+                $0.ui.inspectorTab = .info; $0.ui.inspectorVisible = true
+                $0.ui.snapshotBufferWord = PlayerBufferWord.waited(for: 47)
+            }
+        },
+        .init(name: "player-buffering-slow", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .buffering) { $0.ui.snapshotSlowDrive = true; $0.ui.snapshotBufferWord = PlayerBufferWord.of(bytesPerSecond: 42_000, quiet: nil) }
+        },
+        // The connection broke in the middle of a film, and the film stopped.
+        .init(name: "player-error-midway", group: "player", usesWindowSize: true, overVideo: true) { env in
+            mainStage(env, .playing) { $0.model.phase = .failed(FlayerRenderFixture.brokenOffFailure) }
+        },
         .init(name: "player-ended", group: "player", usesWindowSize: true, overVideo: true) { mainStage($0, .ended) },
         .init(name: "player-ended-single", group: "player", usesWindowSize: true, overVideo: true) { env in
             mainStage(env, .ended) { _ in env.fixture.useSingleItemPlaylist() }
@@ -83,19 +129,24 @@ extension FlayerRenderSurfaces {
                                                                  mode: .bilingual, completedSegments: 12, totalSegments: 40, state: .running)]
             }
         },
-        .init(name: "player-volume-expanded", group: "player", usesWindowSize: true, overVideo: true) { env in
+        .init(name: "player-volume-bar", group: "player", usesWindowSize: true, overVideo: true) { env in
             var built = mainStage(env, .playing, expandedControls: true)
-            built.notes.append("The volume slider is forced open; in the app it appears on hover.")
+            built.notes.append("The bar beside the speaker as it is under the pointer.")
+            return built
+        },
+        .init(name: "player-volume-expanded", group: "player", usesWindowSize: true, overVideo: true) { env in
+            var built = mainStage(env, .playing) { $0.ui.inspectorVisible = true; $0.ui.inspectorTab = .audio }
+            built.notes.append("The volume stands at the head of the sound list.")
             return built
         },
 
         .init(name: "player-volume-low", group: "player", usesWindowSize: true, overVideo: true) { env in
-            var built = mainStage(env, .playing, expandedControls: true) { $0.model.volume = 0.25; $0.model.isMuted = false }
+            var built = mainStage(env, .playing) { $0.ui.inspectorVisible = true; $0.ui.inspectorTab = .audio; $0.model.volume = 0.25; $0.model.isMuted = false }
             built.notes.append("Volume 25 %: one wave is lit, the other two are faint (the variable value of speaker.wave.3.fill).")
             return built
         },
         .init(name: "player-volume-muted", group: "player", usesWindowSize: true, overVideo: true) { env in
-            var built = mainStage(env, .playing, expandedControls: true) { $0.model.isMuted = true }
+            var built = mainStage(env, .playing) { $0.ui.inspectorVisible = true; $0.ui.inspectorTab = .audio; $0.model.isMuted = true }
             built.notes.append("Muted: the slashed speaker, no variable value.")
             return built
         },

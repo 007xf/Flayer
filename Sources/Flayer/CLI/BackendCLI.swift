@@ -27,8 +27,9 @@ public enum BackendCLI {
                 return 0
             }
             if command == "cinema" {
-                try emit(try await CinemaCommand.run(Array(args.dropFirst(2))))
-                return 0
+                let (output, exitCode) = try await CinemaCommand.execute(Array(args.dropFirst(2)))
+                try emit(output)
+                return exitCode
             }
             let options = try parse(Array(args.dropFirst(2)))
             switch command {

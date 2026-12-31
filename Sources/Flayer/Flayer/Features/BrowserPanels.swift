@@ -38,54 +38,58 @@ struct SubtitleBrowserView: View {
 
     let session: FlayerSession
     @StateObject private var state = SubtitleBrowserState()
+    @StateObject private var height = FlayerLocal<CGFloat>(0)
     @Environment(\.flayerReduceMotion) private var reduceMotion
 
     var body: some View {
         let position = session.model.position - session.model.subtitleDelay
         let filtered = state.query.isEmpty ? state.cues : state.cues.filter { $0.text.localizedCaseInsensitiveContains(state.query) }
         let currentID = state.cues.last(where: { $0.start <= position && position <= $0.end })?.id
-        FlayerSheet(title: FL("字幕浏览器"), symbol: "text.quote", onClose: { session.ui.overlay = .none }) {
+        RoomTitledScreen(title: FL("字幕浏览器"), close: { session.ui.overlay = .none }) {
             if state.loading {
                 HStack(spacing: FlayerSpace.sm) { ProgressView().controlSize(.small); Text(FL("正在读取字幕…")).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textSecondary) }
                     .frame(maxWidth: .infinity, minHeight: FlayerMetrics.emptyStateMinHeight)
             } else if state.cues.isEmpty {
-                // Nothing to browse: the sheet is as tall as this block, not a tall empty list.
                 FlayerSheetEmpty(symbol: "text.quote", title: state.error ?? FL("请先选择一条文本字幕轨"))
             } else {
-            FlayerTextField(placeholder: FL("搜索字幕文字"), text: $state.query, symbol: "magnifyingglass")
+            FlayerField(placeholder: FL("搜索字幕文字"), text: $state.query, style: .search, autofocus: true)
             ScrollViewReader { proxy in
                 FlayerScrollView {
-                    LazyVStack(alignment: .leading, spacing: FlayerSpace.xxs) {
-                        ForEach(filtered) { cue in
-                            Button {
-                                Self.seekCue(cue, on: session)
-                            } label: {
-                                HStack(alignment: .top, spacing: FlayerSpace.control) {
-                                    Text(FlayerFormat.time(cue.start)).flayerFont(.time)
-                                        .foregroundStyle(FlayerPalette.style(cue.id == currentID, FlayerPalette.accent, else: FlayerPalette.textTertiary))
-                                        .frame(width: FlayerMetrics.cueTimeWidth, alignment: .leading)
-                                    Text(flayerPlainSubtitle(cue.text))
-                                        .flayerFont(.rowLabel, emphasized: cue.id == currentID)
-                                        .foregroundStyle(FlayerPalette.style(cue.id == currentID, FlayerPalette.textPrimary, else: FlayerPalette.textSecondary))
-                                        .multilineTextAlignment(.leading)
-                                    Spacer(minLength: 0)
+                    // The band of light is where the film is.
+                    RoomBeamList(selection: currentID) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(filtered) { cue in
+                                Button {
+                                    Self.seekCue(cue, on: session)
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline, spacing: FlayerSpace.control) {
+                                        Text(FlayerFormat.time(cue.start)).flayerFont(.roomCaption).monospacedDigit()
+                                            .foregroundStyle(FlayerPalette.textTertiary)
+                                            .frame(width: FlayerMetrics.cueTimeWidth, alignment: .leading)
+                                        Text(flayerPlainSubtitle(cue.text)).flayerFont(.roomMeta)
+                                            .foregroundStyle(FlayerPalette.textPrimary)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, RoomMetrics.beamLead).padding(.vertical, FlayerSpace.sm)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, FlayerSpace.sm).padding(.vertical, FlayerSpace.gap)
-                                .background(RoundedRectangle(cornerRadius: FlayerRadius.control, style: .continuous).fill(FlayerPalette.style(cue.id == currentID, FlayerPalette.selectedFill, else: Color.clear)))
-                                .contentShape(Rectangle())
+                                .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(RoomMetrics.beamRadius))).focusEffectDisabled()
+                                .id(cue.id)
+                                .roomBeamRow(cue.id)
                             }
-                            .buttonStyle(FlayerPlainButtonStyle(focusShape: .rounded(FlayerRadius.control))).focusEffectDisabled()
-                            .id(cue.id)
                         }
                     }
+                    .roomClosesBelow(height.value)
                 }
-                .frame(maxHeight: FlayerMetrics.subtitleListHeight)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height.value = $0 }
+                .padding(.leading, -RoomMetrics.beamLead)
                 .onChange(of: currentID) {
                     if state.query.isEmpty, let currentID { withAnimation(FlayerMotion.adaptive(FlayerMotion.standard, reduceMotion: reduceMotion)) { proxy.scrollTo(currentID, anchor: .center) } }
                 }
             }
             HStack {
-                Text(FL("\(state.cues.count) 条")).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                Text(FL("\(state.cues.count) 条")).flayerFont(.roomCaption).monospacedDigit().foregroundStyle(FlayerPalette.textSecondary)
                 Spacer()
                 FlayerPillButton(title: FL("复制全部文字"), symbol: "doc.on.doc", style: .secondary) {
                     NSPasteboard.general.clearContents()
@@ -93,6 +97,7 @@ struct SubtitleBrowserView: View {
                     session.ui.showOSD(FL("字幕文字已复制"), symbol: "doc.on.doc")
                 }
             }
+            .padding(.bottom, FlayerSpace.xl)
             }
         }
         .task(id: session.model.selectedTracks[.subtitle]) { await state.load(session: session) }
@@ -160,46 +165,35 @@ struct SceneBrowserView: View {
     @StateObject private var state = SceneBrowserState()
 
     var body: some View {
-        FlayerSheet(title: source.title, symbol: "square.grid.3x3", width: FlayerMetrics.sceneSheetWidth, onClose: { session.ui.overlay = .none }) {
+        RoomTitledScreen(title: source.title, close: { session.ui.overlay = .none }) {
             if let note = state.note, state.items.isEmpty {
                 FlayerSheetEmpty(symbol: "square.grid.3x3", title: note)
             } else {
-            if let note = state.note, state.images.isEmpty {
-                Text(note).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-            }
-            // A few scenes take the height they need (the sheet is as tall as its rows, never stretched to a fixed height); many
-            // scroll within the limit. A frame with a maximum would grow to it, so the choice is made on the row count.
-            if Self.fitsWithoutScrolling(count: state.items.count) {
-                scenesGrid.frame(minHeight: FlayerMetrics.sceneGridMinHeight, alignment: .top)
-            } else {
-                FlayerScrollView { scenesGrid }.frame(height: FlayerMetrics.sceneGridHeight)
-            }
+                if let note = state.note, state.images.isEmpty {
+                    Text(note).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textSecondary)
+                }
+                GeometryReader { proxy in
+                    FlayerScrollView {
+                        scenesGrid(width: proxy.size.width).flayerLayoutProbe("scenes.rows").roomClosesBelow(proxy.size.height, margin: FlayerSpace.xxl)
+                    }
+                }
             }
         }
         .task { await state.load(source: source, session: session) }
     }
 
-    /// Whether `count` scenes fit in the grid's height limit without scrolling (a row is the thumbnail, its one-line caption and the gaps).
-    static func fitsWithoutScrolling(count: Int) -> Bool {
-        let layout = columns(innerWidth: FlayerMetrics.sceneSheetWidth - FlayerSpace.xl * 2)
-        let rows = (count + layout.count - 1) / layout.count
-        let row = FlayerMetrics.sceneThumbHeight + FlayerSpace.xs + FlayerMetrics.sceneCaptionHeight + FlayerSpace.control
-        return CGFloat(rows) * row - FlayerSpace.control <= FlayerMetrics.sceneGridHeight
-    }
-
-    /// The columns that fit the sheet's inner width with thumbnails of at least `sceneThumbMinWidth`, and the width each gets.
+    /// The columns that fit a width with thumbnails of at least `sceneThumbMinWidth`, and the width each gets.
     static func columns(innerWidth: CGFloat) -> (count: Int, width: CGFloat) {
         let gap = FlayerSpace.control
         let count = max(Int(((innerWidth + gap) / (FlayerMetrics.sceneThumbMinWidth + gap)).rounded(.down)), 1)
-        return (count, (innerWidth - gap * CGFloat(count - 1)) / CGFloat(count))
+        return (count, max((innerWidth - gap * CGFloat(count - 1)) / CGFloat(count), 1))
     }
 
-    /// Rows of fixed-width cells, not a lazy grid: the grid's height is known to `ViewThatFits`, so the sheet is as tall as its
-    /// rows and starts right under its header (a lazy grid left an empty band there).
-    private var scenesGrid: some View {
-        let layout = Self.columns(innerWidth: FlayerMetrics.sceneSheetWidth - FlayerSpace.xl * 2)
+    /// Rows of fixed-width cells, not a lazy grid: there are at most 48, and their pictures arrive one by one.
+    private func scenesGrid(width: CGFloat) -> some View {
+        let layout = Self.columns(innerWidth: width)
         let rows = stride(from: 0, to: state.items.count, by: layout.count).map { Array(state.items[$0..<min($0 + layout.count, state.items.count)]) }
-        return VStack(alignment: .leading, spacing: FlayerSpace.control) {
+        return VStack(alignment: .leading, spacing: FlayerSpace.lg) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .top, spacing: FlayerSpace.control) {
                     ForEach(row) { item in sceneCell(item).frame(width: layout.width, alignment: .topLeading) }
@@ -214,18 +208,9 @@ struct SceneBrowserView: View {
             Self.seekScene(at: item.time, on: session)
         } label: {
             VStack(alignment: .leading, spacing: FlayerSpace.xs) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous).fill(FlayerPalette.quietFill)
-                    if let image = state.images[item.id] {
-                        Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                }
-                .frame(height: FlayerMetrics.sceneThumbHeight)
-                .clipShape(RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous))
+                SceneThumbnail(image: state.images[item.id])
                 // One line, cut at its end: a long caption never pushes its tile out of line with the others.
-                Text(item.label).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
+                Text(item.label).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
                     .lineLimit(1).truncationMode(.tail)
             }
         }
@@ -239,15 +224,15 @@ struct SceneBrowserView: View {
 struct FavoritesView: View {
     let session: FlayerSession
     @ObservedObject var library: MediaLibrary
+    @StateObject private var height = FlayerLocal<CGFloat>(0)
 
     var body: some View {
-        FlayerSheet(title: FL("收藏夹"), symbol: "star", onClose: { session.ui.overlay = .none }) {
+        RoomTitledScreen(title: FL("收藏夹"), close: { session.ui.overlay = .none }) {
             if library.favoriteItems.isEmpty {
-                // A sheet with nothing but an empty state is as tall as that block (at least 220), not a tall empty list.
                 FlayerSheetEmpty(symbol: "star", title: FL("还没有收藏"), message: FL("播放时在“收藏 › 添加到收藏夹”收藏当前文件"))
             } else {
                 FlayerScrollView {
-                    LazyVStack(spacing: FlayerSpace.xxs) {
+                    LazyVStack(spacing: 0) {
                         ForEach(library.favoriteItems) { item in
                             let resume = session.ui.options.favoritesShowResume ? library.resumePosition(for: item.url) : nil
                             FlayerRow(title: item.title.isEmpty ? item.url.lastPathComponent : item.title,
@@ -264,8 +249,10 @@ struct FavoritesView: View {
                             }
                         }
                     }
+                    .flayerLayoutProbe("favorites.rows")
+                    .roomClosesBelow(height.value, margin: FlayerSpace.xxl)
                 }
-                .frame(maxHeight: FlayerMetrics.favoritesListMaxHeight)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height.value = $0 }
             }
         }
         .onAppear { library.refreshFavorites() }
@@ -297,16 +284,14 @@ struct FilePropertiesView: View {
             (FL("创建时间"), values?.creationDate.map(FlayerFileFacts.date) ?? ""),
             (FL("修改时间"), values?.contentModificationDate.map(FlayerFileFacts.date) ?? ""),
         ].filter { !$0.value.isEmpty }
-        FlayerSheet(title: FL("属性"), symbol: "info.circle", onClose: { session.ui.overlay = .none }) {
-            propertiesGrid(rows)
-            HStack {
-                Spacer()
-                if url.isFileURL {
-                    FlayerPillButton(title: FL("在访达中显示"), symbol: "folder", style: .secondary) {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    }
+        RoomDialogColumn(title: FL("属性")) { propertiesGrid(rows) } buttons: {
+            if url.isFileURL {
+                FlayerPillButton(title: FL("在访达中显示"), symbol: "folder", style: .secondary, size: .hero) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             }
+            FlayerPillButton(title: FL("关闭", context: "close"), style: .prominent, size: .hero, isCancel: true) { session.ui.overlay = .none }
+                .flayerLayoutProbe("sheet.close")
         }
     }
 
@@ -315,12 +300,12 @@ struct FilePropertiesView: View {
     /// The label column is as wide as the widest label (never narrower than the Chinese design's 70 pt) and a label never breaks inside
     /// a word (G1); the values take the rest and wrap.
     static func grid(rows: [(label: String, value: String)], textScale: CGFloat) -> some View {
-        let font = FlayerFit.nsFont(.cardCaption, scale: textScale)
+        let font = FlayerFit.nsFont(.roomCaption, scale: textScale)
         let floor = max(FlayerMetrics.propertiesLabelWidth, rows.map { FlayerFit.widestUnbreakable(in: $0.label, font: font) }.max() ?? 0)
-        return FlayerLabelValueGrid(labelFloor: floor, maxLabelShare: 0.4, columnSpacing: FlayerSpace.sm, rowSpacing: FlayerSpace.gap) {
+        return FlayerLabelValueGrid(labelFloor: floor, maxLabelShare: 0.4, columnSpacing: FlayerSpace.sm, rowSpacing: FlayerSpace.control) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                Text(row.label).flayerFont(.cardCaption).foregroundStyle(FlayerPalette.textSecondary)
-                Text(row.value).flayerFont(.surfaceBody).foregroundStyle(FlayerPalette.textPrimary).textSelection(.enabled)
+                Text(row.label).flayerFont(.roomCaption).foregroundStyle(FlayerPalette.textSecondary)
+                Text(row.value).flayerFont(.roomBody).foregroundStyle(FlayerPalette.textPrimary).textSelection(.enabled)
             }
         }
     }
@@ -334,4 +319,25 @@ func flayerPlainSubtitle(_ raw: String) -> String {
         .replacingOccurrences(of: "\\n", with: "\n")
         .replacingOccurrences(of: "\\h", with: " ")
         .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// The picture of a scene, cropped to the height of its row.
+struct SceneThumbnail: View {
+    let image: CGImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: FlayerRadius.sm, style: .continuous)
+        ZStack {
+            shape.fill(FlayerPalette.quietFill)
+            if let image {
+                Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(height: FlayerMetrics.sceneThumbHeight)
+        .clipShape(shape)
+        // The ground grows with a picture of another shape: only what is seen takes clicks.
+        .contentShape(shape)
+    }
 }
